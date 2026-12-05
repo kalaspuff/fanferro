@@ -1,7 +1,11 @@
 name: PR title
 
+# pull_request, not pull_request_target: GitHub refuses pull_request_target on public repositories
+# unless an Actions policy allows it (the run ends in "Startup failure" and this required check never
+# reports). The check only reads the pull request's title through the API, so the read-only token a
+# pull_request run gets, also for forks, is enough; no code of the pull request is checked out.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
