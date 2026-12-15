@@ -1887,7 +1887,7 @@ async fn an_abort_cuts_short_a_graceful_stop_waiting_for_a_download() {
 async fn subscription_confirmations_are_handled_internally() {
     let fx = fixture(ClientConfig::default()).await;
     fx.client.events().set_enabled(&[EventKind::ConfigWarning]);
-    fx.send(r#"{"Type":"SubscriptionConfirmation","MessageId":"1","Token":"t","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"confirm"}"#)
+    fx.send(&signed(r#"{"Type":"SubscriptionConfirmation","MessageId":"1","Token":"t","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"confirm"}"#))
         .await;
     fx.send("regular").await;
     let engine = fx.engine(|_| {});
@@ -1905,7 +1905,7 @@ async fn subscription_confirmations_are_handled_internally() {
 async fn unsubscribe_confirmations_are_reported_as_such() {
     let fx = fixture(ClientConfig::default()).await;
     fx.client.events().set_enabled(&[EventKind::ConfigWarning]);
-    fx.send(r#"{"Type":"UnsubscribeConfirmation","MessageId":"1","Token":"t","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"unsubscribed"}"#)
+    fx.send(&signed(r#"{"Type":"UnsubscribeConfirmation","MessageId":"1","Token":"t","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"unsubscribed"}"#))
         .await;
     let engine = fx.engine(|_| {});
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2118,7 +2118,7 @@ async fn decoding_keeps_the_body_intact_and_shares_a_raw_one() {
     };
     fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
     fx.send(
-        r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"wrapped \"body\""}"#,
+        &signed(r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"wrapped \"body\""}"#),
     )
     .await;
     let engine = fx.engine(|config| config.fifo = false);
@@ -2200,5 +2200,85 @@ async fn receive_gap_leaves_out_waiting_for_slots_and_pauses() {
     engine.resume();
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(engine.receive_health().receive_gap <= Duration::from_secs(1));
+    engine.close(true).await;
+}
+
+/// An SNS document signed as the memory broker signs those it delivers.
+fn signed(document: &str) -> String {
+    MemoryBroker::sign_sns_document(document).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
+    // Whoever can send to the queue can write a notification of any topic, without SNS's signature.
+    let forged = r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:admin","Message":"drop","Timestamp":"2026-12-15T00:00:00.000Z"}"#;
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send(forged).await;
+    let wrongly_signed = signed(forged).replace(r#""Message":"drop""#, r#""Message":"drop all""#);
+    fx.send(&wrongly_signed).await;
+    fx.send(&signed(forged)).await;
+    let engine = fx.engine(|_| {});
+    let deliveries = collect(&engine, 3).await;
+    let mut outcomes: Vec<String> = deliveries
+        .iter()
+        .map(|delivery| match &delivery.decoded {
+            Ok(decoded) => format!("ok {}", String::from_utf8_lossy(&decoded.wire.body)),
+            Err(error) => error.to_string(),
+        })
+        .collect();
+    outcomes.sort();
+    assert!(outcomes[0].contains("SNS message is not signed"), "{outcomes:?}");
+    assert!(outcomes[1].contains("does not verify"), "{outcomes:?}");
+    assert_eq!(outcomes[2], "ok drop");
+    assert!(deliveries.iter().filter(|delivery| delivery.sns.is_some()).count() == 1, "only the signed one is SNS's");
+    for delivery in &deliveries {
+        delivery.lease.mark_active();
+        delivery.lease.ack().await.unwrap();
+    }
+    engine.close(true).await;
+
+    // Off (emulators that do not sign): unwrapped as before.
+    let fx = fixture(ClientConfig { verify_sns_signatures: false, ..ClientConfig::default() }).await;
+    fx.send(forged).await;
+    let engine = fx.engine(|_| {});
+    let deliveries = collect(&engine, 1).await;
+    assert_eq!(body(&deliveries[0]), "drop");
+    deliveries[0].lease.mark_active();
+    deliveries[0].lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::ConfigWarning, EventKind::SubscriptionConfirmed]);
+    let sns = &fx.client.backend().sns;
+    let queue_arn = "arn:aws:sqs:us-east-1:000000000000:work";
+    let mut topics = Vec::new();
+    for name in ["orders", "other"] {
+        let topic = sns.create_topic(name, &StringMap::new(), &StringMap::new()).await.unwrap();
+        sns.subscribe(&topic, "sqs", queue_arn, &StringMap::new()).await.unwrap();
+        topics.push(topic);
+    }
+    for topic in &topics {
+        fx.send(&signed(&format!(
+            r#"{{"Type":"SubscriptionConfirmation","MessageId":"{topic}","Token":"t","TopicArn":"{topic}","Message":"confirm","SubscribeURL":"https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription","Timestamp":"2026-12-15T00:00:00.000Z"}}"#
+        )))
+        .await;
+    }
+    let orders = topics[0].clone();
+    let engine = fx.engine(|config| {
+        config.auto_confirm_subscriptions = true;
+        config.subscribed_topics = vec![orders];
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(fx.stored().is_empty(), "control messages are deleted");
+    let events = fx.client.events().drain(10);
+    let confirmed: Vec<_> = events.iter().filter(|e| e.kind == EventKind::SubscriptionConfirmed).collect();
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(confirmed[0].fields.get("topic_arn"), Some(&crate::events::FieldValue::Str(topics[0].clone())));
+    let warning = events.iter().find(|e| e.kind == EventKind::ConfigWarning).unwrap();
+    assert!(warning.message.contains("does not subscribe the queue to"), "{}", warning.message);
+    assert_eq!(warning.fields.get("topic_arn"), Some(&crate::events::FieldValue::Str(topics[1].clone())));
     engine.close(true).await;
 }

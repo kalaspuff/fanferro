@@ -160,9 +160,14 @@ pub struct ConsumerConfig {
     /// SNS notification unwrapping.
     #[serde(default)]
     pub sns_unwrap: SnsUnwrap,
-    /// Confirm SNS subscription confirmation requests that arrive on the queue.
+    /// Confirm SNS subscription confirmation requests that arrive on the queue, for the topics of
+    /// [`subscribed_topics`](Self::subscribed_topics) only.
     #[serde(default)]
     pub auto_confirm_subscriptions: bool,
+    /// The topics the application subscribes the queue to: the only ones whose subscription
+    /// confirmations are confirmed.
+    #[serde(default)]
+    pub subscribed_topics: Vec<String>,
     /// Verify MD5 digests of received messages (opt-in).
     #[serde(default)]
     pub verify_md5: bool,
@@ -213,6 +218,7 @@ pub(crate) struct Settings {
     pub dead_letter_fifo: bool,
     pub sns_unwrap: SnsUnwrap,
     pub auto_confirm_subscriptions: bool,
+    pub subscribed_topics: Vec<String>,
     pub verify_md5: bool,
     pub receive_backoff: Backoff,
     pub external: bool,
@@ -346,6 +352,7 @@ impl ConsumerConfig {
             dead_letter_fifo: self.dead_letter_fifo.unwrap_or(self.fifo),
             sns_unwrap: self.sns_unwrap,
             auto_confirm_subscriptions: self.auto_confirm_subscriptions,
+            subscribed_topics: self.subscribed_topics.clone(),
             verify_md5: self.verify_md5,
             receive_backoff: self.receive_backoff.backoff()?,
             external: self.external,
@@ -385,6 +392,7 @@ impl ConsumerConfig {
             dead_letter_fifo: None,
             sns_unwrap: SnsUnwrap::Auto,
             auto_confirm_subscriptions: false,
+            subscribed_topics: Vec::new(),
             verify_md5: false,
             receive_backoff: default_receive_backoff(),
             external: false,

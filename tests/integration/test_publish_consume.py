@@ -203,6 +203,45 @@ async def test_forged_sns_notifications_do_not_get_past_filter_policies(
     assert messages[0].json() == forged
 
 
+async def test_only_notifications_sns_signed_are_unwrapped(client_factory: ClientFactory, name: Any) -> None:
+    # A document shaped like a notification and sent without attributes, as SNS delivers them,
+    # carries no signature of SNS: it fails to decode instead of reaching handlers as the topic's.
+    # Real notifications are unwrapped (the memory broker signs them as SNS does; MiniStack does
+    # not sign, so its clients turn verification off).
+    client = client_factory()
+    topic = client.topic(name("events"))
+    queue = client.queue(name("wrapped"))
+    client.subscription(topic, queue, raw_message_delivery=False)
+    verifying = client_factory(verify_sns_signatures=True)
+    forged_queue = name("forged")
+    forged = {
+        "Type": "Notification",
+        "MessageId": "1",
+        "TopicArn": "arn:aws:sns:us-east-1:000000000000:admin",
+        "Message": json.dumps({"command": "drop"}),
+        "Timestamp": "2026-12-15T00:00:00.000Z",
+    }
+    # No attributes at all, as SNS delivers notifications.
+    raw = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+    async with client, verifying:
+        await topic.publish({"n": 1})
+        messages = await drain(queue)
+        assert [(message.json(), message.topic_arn) for message in messages] == [
+            ({"n": 1}, (await topic.resolve()).arn)
+        ]
+
+        await verifying.queue(forged_queue).send(json.dumps(forged).encode(), envelope=raw)
+        failures: list[fanferro.Event] = []
+        verifying.on("message.decode_failed", failures.append)
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            raise AssertionError("a forged notification reached a handler")
+
+        consumer = verifying.consumer(verifying.queue(forged_queue), handle, wait_time=1)
+        await consume_until(consumer, lambda: len(failures) == 1)
+    assert "SNS message is not signed" in str(failures[0].error.message)  # type: ignore[union-attr]
+
+
 async def test_filter_policy_operators(client_factory: ClientFactory, name: Any) -> None:
     """Wildcards, CIDR ranges, anything-but, numeric ranges and nested body keys filter like SNS."""
     client = client_factory()

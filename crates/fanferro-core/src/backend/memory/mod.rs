@@ -17,6 +17,7 @@
 //! `tokio::time::Instant`, so tests can pause and advance the clock.
 
 pub mod filter_policy;
+mod sns_signing;
 mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -421,6 +422,19 @@ impl MemoryBroker {
             subscriptions: state.subscriptions.len(),
             buckets: state.buckets.len(),
         }
+    }
+
+    /// Signs an SNS document (a notification or subscription confirmation, as JSON) as the broker
+    /// signs those it delivers, so that consumers of its clients accept it: for tests that craft
+    /// SNS messages.
+    pub fn sign_sns_document(document: &str) -> Result<String> {
+        let mut document: serde_json::Value = serde_json::from_str(document)
+            .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
+        if !document.is_object() {
+            return Err(Error::validation("an SNS document must be a JSON object"));
+        }
+        sns_signing::sign(&mut document);
+        Ok(document.to_string())
     }
 
     /// Removes every queue, topic, subscription and bucket.
@@ -1446,9 +1460,6 @@ fn notification_body(
         "TopicArn": topic_arn,
         "Message": request.message,
         "Timestamp": format_timestamp(OffsetDateTime::now_utc()),
-        "SignatureVersion": "1",
-        "Signature": "bWVtb3J5LWJhY2tlbmQ=",
-        "SigningCertURL": format!("https://sns.{region}.amazonaws.com/SimpleNotificationService-memory.pem"),
         "UnsubscribeURL": format!("https://sns.{region}.amazonaws.com/?Action=Unsubscribe&SubscriptionArn={subscription_arn}"),
     });
     if let Some(subject) = &request.subject {
@@ -1460,6 +1471,7 @@ fn notification_body(
     if !attributes.is_empty() {
         document["MessageAttributes"] = serde_json::Value::Object(attributes);
     }
+    sns_signing::sign(&mut document);
     document.to_string()
 }
 
@@ -2010,6 +2022,9 @@ impl ObjectStoreApi for MemoryObjects {
 #[async_trait]
 impl HttpFetch for MemoryHttp {
     async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+        if let Some(certificate) = sns_signing::certificate_at(url) {
+            return Ok(Bytes::from_static(certificate.as_bytes()));
+        }
         let Some(rest) = url.strip_prefix("memory://s3/") else {
             return Err(Error::Http("the in-memory backend can only fetch memory:// URLs".into()));
         };

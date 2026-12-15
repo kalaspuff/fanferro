@@ -41,7 +41,9 @@ fn aws_config() -> AwsConfig {
     }
 }
 
+/// A client of the emulator, which does not sign SNS notifications as SNS does (parity S12).
 async fn client(config: ClientConfig) -> Client {
+    let config = ClientConfig { verify_sns_signatures: false, ..config };
     Client::connect(&aws_config(), config).await.expect("connect")
 }
 
@@ -398,7 +400,9 @@ async fn long_polls_outlast_configured_timeouts() {
     let short =
         TimeoutSettings { read: Some(1.0), attempt: Some(1.0), operation: Some(1.0), ..TimeoutSettings::default() };
     let aws = AwsConfig { timeouts: short, ..aws_config() };
-    let client = Client::connect(&aws, ClientConfig::default()).await.expect("connect");
+    let client = Client::connect(&aws, ClientConfig { verify_sns_signatures: false, ..ClientConfig::default() })
+        .await
+        .expect("connect");
     let queue = client
         .ensure_queue(&QueueSpec { name: Some(unique("e2e-timeout")), policy: create(), ..QueueSpec::default() })
         .await

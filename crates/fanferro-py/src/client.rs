@@ -308,6 +308,13 @@ impl PyMemoryBroker {
         self.inner.queue_urls()
     }
 
+    /// Signs an SNS document (a notification or subscription confirmation, as JSON) as the broker
+    /// signs those it delivers, so that consumers verifying SNS signatures accept it.
+    #[staticmethod]
+    fn sign_sns_document(document: &str) -> PyResult<String> {
+        MemoryBroker::sign_sns_document(document).map_err(to_py_err)
+    }
+
     /// Deletes every queue, topic, subscription and bucket.
     fn reset(&self) {
         self.inner.reset();

@@ -54,7 +54,7 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
    `testing.wait_for(condition)`, `testing.record_published(client)` (what was published) and
    `testing.peek(queue)` (in-memory queue contents, nothing received); handler unit tests with
    `fanferro.testing.build_message(obj, attempt=..., topic=...)`, routers and outcomes with
-   `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`).
+   `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`, with `verify_sns_signatures=False`: MiniStack does not sign SNS notifications, which consumers verify by default; the memory broker signs them, and `fanferro.MemoryBroker.sign_sns_document(json)` signs one a test crafts).
    Lambda functions: build the handler in a function of the client, and test it with `memory_client()` and
    `fanferro.testing.invoke_sqs_handler(handler, queue)`. Fast retries in tests:
    `RetryPolicy(backoff=fanferro.Backoff.immediate())` (delays are whole seconds). AWS notifications as AWS

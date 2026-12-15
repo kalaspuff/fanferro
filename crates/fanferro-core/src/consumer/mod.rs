@@ -608,11 +608,18 @@ impl EngineInner {
                 });
             }
         }
-        let unwrapped = if sns_notification::may_be_wrapped(&message.attributes) {
+        let mut unwrapped = if sns_notification::may_be_wrapped(&message.attributes) {
             sns_notification::unwrap(&message.body, self.settings.sns_unwrap)
         } else {
             Ok(None)
         };
+        // Whoever can send to the queue can write a notification of any topic: only one SNS
+        // signed is unwrapped (or confirmed); any other fails to decode.
+        if let Ok(Some(document)) = &unwrapped
+            && let Err(error) = self.client.verify_sns_signature(&document.signed).await
+        {
+            unwrapped = Err(error);
+        }
         let (body, mut attributes, sns) = match unwrapped {
             Ok(Some(unwrapped)) => {
                 if unwrapped.info.kind != SnsMessageKind::Notification {
@@ -674,7 +681,12 @@ impl EngineInner {
     }
 
     async fn handle_sns_control(&self, lease: Lease, info: SnsInfo) {
-        let confirm = self.settings.auto_confirm_subscriptions && info.kind == SnsMessageKind::SubscriptionConfirmation;
+        let requested =
+            self.settings.auto_confirm_subscriptions && info.kind == SnsMessageKind::SubscriptionConfirmation;
+        // Only subscriptions the application made: the owner of another topic can subscribe the
+        // queue to it (SNS delivers the request if the queue policy lets the topic send).
+        let subscribed = self.settings.subscribed_topics.contains(&info.topic_arn);
+        let confirm = requested && subscribed;
         if confirm && let Some(token) = &info.token {
             match self.client.backend().sns.confirm_subscription(&info.topic_arn, token).await {
                 Ok(subscription_arn) => self.client.events().emit(EventKind::SubscriptionConfirmed, || {
@@ -700,6 +712,11 @@ impl EngineInner {
                     "dropped an SNS unsubscribe confirmation: the queue's subscription to the topic was removed"
                 }
                 _ if confirm => "dropped an SNS subscription confirmation without a token; confirm it manually",
+                _ if requested => {
+                    "dropped an SNS subscription confirmation of a topic the application does not subscribe the queue \
+                     to: auto_confirm_subscriptions confirms only the topics of its subscriptions (declare one, or \
+                     confirm it manually)"
+                }
                 _ => {
                     "dropped an SNS subscription confirmation; enable auto_confirm_subscriptions or confirm it manually"
                 }
