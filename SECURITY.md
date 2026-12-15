@@ -24,8 +24,13 @@ During 0.x only the latest minor release receives fixes.
   (and `s3:DeleteObject`) on the payload buckets only, too.
 * **Integrity**: offloaded payloads are verified against the size and SHA-256 recorded in the pointer;
   SQS MD5 digests of message bodies and attributes are verified.
-* **Secrets**: fanferro never logs message bodies or credentials; presigned URLs are redacted from
-  HTTP error messages. `Credentials.__repr__` hides the secret key.
+* **Secrets**: fanferro never logs message bodies or credentials. Decode errors, which are logged
+  and recorded in `fanferro.dead-letter`, name paths and types, not the values of a body. Reprs show
+  the size of bodies and the names of attributes and headers, not their values, and the host of a
+  presigned URL, not the URL; presigned URLs are redacted from HTTP error messages too.
+  `Credentials.__repr__` hides the secret key.
+* **Log and terminal injection**: log texts of events and the output of `fanferro dlq` escape the
+  unprintable characters of what messages hold (ids, types, error messages, bodies).
 * **Queue policies**: subscriptions add a statement allowing only the subscribed topic (`aws:SourceArn`)
   to send to the queue.
 * **Dead-letter redrive**: `redrive()` and `fanferro dlq redrive` move a message back to the queue

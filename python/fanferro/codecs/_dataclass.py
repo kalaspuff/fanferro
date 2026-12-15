@@ -25,6 +25,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from typing import Any
 
+from fanferro._utils import printable
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -67,10 +68,15 @@ def _render(path: _Path) -> str:
     parts: list[str] = []
     while isinstance(path, tuple):
         path, segment, kind = path
-        parts.append(segment if kind == _FIELD else f"[{segment}]" if kind == _INDEX else f".{segment}")
+        parts.append(segment if kind == _FIELD else f"[{segment}]" if kind == _INDEX else f".{printable(str(segment))}")
     parts.append(path)
     parts.reverse()
     return "".join(parts)
+
+
+def _kind(value: Any) -> str:
+    """What a value of a message is, for errors: its type, never the value (personal data, maybe)."""
+    return "null" if value is None else f"a {type(value).__name__} value"
 
 
 def convert(value: Any, target: Any, path: str = "$") -> Any:
@@ -231,7 +237,7 @@ def _literal_converter(args: tuple[Any, ...]) -> _Converter:
                 return member
         if value in others:
             return value
-        raise DecodeError(f"{_render(path)}: expected one of {args!r}, got {value!r}")
+        raise DecodeError(f"{_render(path)}: expected one of {args!r}, got {_kind(value)}")
 
     return convert_literal
 
@@ -433,8 +439,8 @@ def _class_converter(target: type) -> _Converter:
         def convert_enum(value: Any, path: _Path) -> Any:
             try:
                 return target(value)
-            except ValueError as error:
-                raise DecodeError(f"{_render(path)}: {error}") from error
+            except ValueError:
+                raise DecodeError(f"{_render(path)}: expected a {target.__name__} value, got {_kind(value)}") from None
 
         return convert_enum
     if target is bool:
@@ -475,8 +481,8 @@ def _class_converter(target: type) -> _Converter:
         def convert_parsed(value: Any, path: _Path) -> Any:
             try:
                 return parse(value)
-            except (TypeError, ValueError, decimal.InvalidOperation) as error:
-                raise DecodeError(f"{_render(path)}: cannot convert {value!r} to {target.__name__}: {error}") from error
+            except (TypeError, ValueError, decimal.InvalidOperation):
+                raise DecodeError(f"{_render(path)}: cannot convert {_kind(value)} to {target.__name__}") from None
 
         return convert_parsed
 
