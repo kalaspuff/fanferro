@@ -272,10 +272,10 @@ def main() -> int:
     if missing:
         print(f"describe these attributes in scripts/generate_reference.py: {sorted(missing)}", file=sys.stderr)
         return 1
-    EVENTS.write_text(render_events())
-    ATTRIBUTES.write_text(render_attributes())
-    METRICS.write_text(render_metrics())
-    OPTIONS_STUB.write_text(render_options_stub())
+    EVENTS.write_text(render_events(), encoding="utf-8")
+    ATTRIBUTES.write_text(render_attributes(), encoding="utf-8")
+    METRICS.write_text(render_metrics(), encoding="utf-8")
+    OPTIONS_STUB.write_text(render_options_stub(), encoding="utf-8")
     written = ", ".join(str(path.relative_to(ROOT)) for path in (EVENTS, ATTRIBUTES, METRICS, OPTIONS_STUB))
     print(f"wrote {written}")
     return 0

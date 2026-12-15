@@ -78,20 +78,31 @@ jobs:
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      # An EncodingWarning for every text file opened or process run without an encoding (then the
+      # locale's, cp1252 on Windows): pytest's filterwarnings = ["error"] fails the test anywhere.
+      PYTHONWARNDEFAULTENCODING: "1"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
         python: ["3.12", "3.13", "3.14", "3.15"]
+        include:
+          # Python 3.12.3, the oldest 3.12 in wide use (Ubuntu 24.04's), on both architectures: its
+          # typing module differs from later 3.12 releases (get_type_hints). uv downloads it where
+          # the runner has another 3.12; the job keeps its name, which the ruleset may require.
+          - python: "3.12"
+            python-version: "3.12.3"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: ${{ matrix.python }}
+          python-version: ${{ matrix.python-version || matrix.python }}
           enable-cache: true
       - run: uv sync
+      - run: uv run python -VV
       - name: Tests (unit, integration on memory + MiniStack, e2e)
         run: uv run pytest -n auto --dist worksteal --durations=25 --cov=fanferro --cov-report=term --cov-report=xml
       - uses: actions/upload-artifact@v7
@@ -103,6 +114,8 @@ jobs:
   uvloop:
     name: Python 3.12 on uvloop
     runs-on: ubuntu-latest
+    env:
+      PYTHONWARNDEFAULTENCODING: "1"  # as in the python job
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -112,6 +125,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - run: uv sync
+      - run: uv run python -VV
       - name: Runtime tests and integration on memory + MiniStack, on uvloop's event loop
         run: uv run pytest -n auto --dist worksteal --durations=25 tests/unit/test_awaitables.py tests/unit/test_uvloop.py tests/integration
         env:
@@ -120,6 +134,8 @@ jobs:
   other-platforms:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONWARNDEFAULTENCODING: "1"  # as in the python job
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +149,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv sync
+      - run: uv run python -VV
       - name: Tests without the emulator
         run: uv run pytest -n auto --dist worksteal --durations=25 -m "not e2e" -k "not ministack"
 

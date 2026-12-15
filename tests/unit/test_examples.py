@@ -26,6 +26,6 @@ async def test_example_runs(example: str) -> None:
 
 
 def test_examples_are_listed_in_the_readme() -> None:
-    readme = (Path(__file__).resolve().parents[2] / "examples" / "README.md").read_text()
+    readme = (Path(__file__).resolve().parents[2] / "examples" / "README.md").read_text(encoding="utf-8")
     for example in EXAMPLES:
         assert f"{example}.py" in readme, f"examples/README.md does not mention {example}.py"

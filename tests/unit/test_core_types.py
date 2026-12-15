@@ -160,7 +160,7 @@ def test_native_errors_created_in_python_have_the_declared_attributes(error_type
     # as ThrottledError("slow down") themselves, and Error::NotFound becomes a ResourceNotFoundError
     # without the details of an AWS call.
     error = error_type("boom")
-    stub = ast.parse((Path(fanferro.__file__).parent / "_core.pyi").read_text())
+    stub = ast.parse((Path(fanferro.__file__).parent / "_core.pyi").read_text(encoding="utf-8"))
     declared = {
         node.name: [ast.unparse(item.target) for item in node.body if isinstance(item, ast.AnnAssign)]
         for node in stub.body

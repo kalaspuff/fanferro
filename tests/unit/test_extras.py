@@ -646,7 +646,7 @@ def test_public_api_is_exported() -> None:
 
 
 def test_stub_matches_native_module() -> None:
-    tree = ast.parse((ROOT / "python" / "fanferro" / "_core.pyi").read_text())
+    tree = ast.parse((ROOT / "python" / "fanferro" / "_core.pyi").read_text(encoding="utf-8"))
     stub_names = {node.name for node in tree.body if isinstance(node, ast.ClassDef | ast.FunctionDef)} | {
         node.target.id for node in tree.body if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
     }
@@ -656,7 +656,7 @@ def test_stub_matches_native_module() -> None:
 
 
 def test_version_consistency() -> None:
-    cargo = (ROOT / "Cargo.toml").read_text()
+    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     version = re.search(r'^version = "([^"]+)"', cargo, re.MULTILINE)
     assert version is not None
     assert fanferro.__version__ == version.group(1)
