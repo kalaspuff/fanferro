@@ -120,7 +120,11 @@ def test_benchmark_runs_one_telemetry_configuration() -> None:
 
 def test_wheel_smoke_test_passes() -> None:
     result = subprocess.run(
-        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")], capture_output=True, encoding="utf-8", timeout=120, check=False
+        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert " OK on " in result.stdout
@@ -344,6 +348,7 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
 
 
 def test_release_notes_of_the_current_version_exist() -> None:
-    version = tomllib.loads((SCRIPTS.parent / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    cargo = tomllib.loads((SCRIPTS.parent / "Cargo.toml").read_text(encoding="utf-8"))
+    version = cargo["workspace"]["package"]["version"]
     notes = load("release_notes").section((SCRIPTS.parent / "CHANGELOG.md").read_text(encoding="utf-8"), version)
     assert notes, f"CHANGELOG.md needs a section for {version}"
