@@ -88,6 +88,10 @@ cache-keys = [
     { file = "crates/**/*.rs" },
     { file = "crates/**/Cargo.toml" },
 ]
+# Build the editable install with Cargo's `editable` profile (Cargo.toml). Only uv commands run in
+# this checkout apply it (also `uv pip install`, so release.yml's sdist test passes --no-config);
+# `uv build`, maturin, pip and installs from the sdist elsewhere keep the release and dist profiles.
+config-settings-package = { fanferro = { "maturin.build-args" = "--profile editable" } }
 
 [tool.maturin]
 manifest-path = "crates/fanferro-py/Cargo.toml"
