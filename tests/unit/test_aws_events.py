@@ -194,3 +194,68 @@ async def test_handlers_annotated_with_the_classes_receive_the_events() -> None:
         await client.consumer(queue, router, wait_time=1).run_until_idle(idle_for=0.3, timeout=10)
     assert [task.last_status for task in tasks] == ["RUNNING"]
     assert [action.ec2_instance_id for action in actions] == ["i-0598c7d356eba48d7"]
+
+
+_NOTIFICATIONS = {aws.S3Event, aws.SesBounceNotification, aws.SesComplaintNotification, aws.SesDeliveryNotification}
+"""Classes of notifications AWS sends to SNS and SQS directly, never through EventBridge."""
+
+
+def _typed_classes() -> list[tuple[type[aws.AwsDocument], str]]:
+    types = fanferro.Client(region="us-east-1").types
+    return [
+        (cls, name)
+        for cls in vars(aws).values()
+        if isinstance(cls, type) and issubclass(cls, aws.AwsDocument) and cls.aws_message_type is not None
+        for name in types.names_of(cls)
+    ]
+
+
+@pytest.mark.parametrize(("cls", "message_type"), _typed_classes(), ids=lambda value: getattr(value, "__name__", value))
+def test_the_envelope_sends_events_as_eventbridge_delivers_them(cls: type[aws.AwsDocument], message_type: str) -> None:
+    """The detail of every EventBridge event class is wrapped in its event; notifications are sent as they are."""
+    envelope = AwsNotifications()
+    wire = envelope.wrap(fanferro.Payload(b"{}", content_type="application/json", message_type=message_type, id="1"))
+    if cls in _NOTIFICATIONS or message_type in {"aws.cloudwatch.alarm", "aws.autoscaling.test_notification"}:
+        assert wire.body == b"{}"
+        return
+    event = json.loads(wire.body)
+    assert event["detail"] == {}
+    payload = envelope.unwrap(wire)
+    assert payload is not None
+    assert (payload.message_type, payload.id, payload.source) == (message_type, "1", event["source"])
+    assert payload.headers["detail-type"] == event["detail-type"]
+
+
+async def test_published_event_classes_reach_their_handlers() -> None:
+    """Tests can publish the classes of EventBridge events with the envelope that consumers unwrap."""
+    tasks: list[fanferro.Message[aws.EcsTaskStateChange]] = []
+    actions: list[aws.AutoScalingLifecycleAction] = []
+    router = fanferro.Router()
+
+    @router.route
+    async def on_task(message: fanferro.Message[aws.EcsTaskStateChange]) -> None:
+        tasks.append(message)
+
+    @router.route
+    async def on_lifecycle(action: aws.AutoScalingLifecycleAction) -> None:
+        actions.append(action)
+
+    client = testing.memory_client()
+    queue = client.queue("infrastructure")
+    task = aws.EcsTaskStateChange.from_json(ECS_TASK_RUNNING)
+    # A hook's direct notification (with Service), and the same action as EventBridge's detail.
+    direct = aws.AutoScalingLifecycleAction.from_json(AUTO_SCALING_LAUNCHING)
+    detail = aws.AutoScalingLifecycleAction.from_json({**AUTO_SCALING_LAUNCHING, "Service": None})
+    async with client:
+        await queue.send(task, envelope=AwsNotifications(), time=datetime(2026, 11, 1, 12, tzinfo=UTC))
+        for action in (direct, detail):
+            await queue.send(action, envelope=AwsNotifications())
+        await client.consumer(queue, router, wait_time=1).run_until_idle(idle_for=0.3, timeout=10)
+    [message] = tasks
+    assert message.body == task
+    assert (message.type, message.source) == ("aws.ecs.task_state_change", "aws.ecs")
+    assert message.time == datetime(2026, 11, 1, 12, tzinfo=UTC)
+    metadata = aws.EventBridgeMetadata.of(message)
+    assert metadata is not None
+    assert metadata.detail_type == "ECS Task State Change"
+    assert sorted(actions, key=lambda action: action.service or "") == [detail, direct]
