@@ -66,9 +66,12 @@ adds `fanferro.dead-letter` (when the message has fewer than 10 attributes): a J
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`
 (`info.reason`, `info.attempt`, `info.time` as a `datetime`; `info.document` is the whole document).
 
-Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default; well above on
-FIFO queues) so SQS redrive is only the safety net
-(with `strategy="visibility"`, a consumer emits a `config.warning` when `max_attempts` exceeds it).
+Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default) so SQS redrive
+is only the safety net (with `strategy="visibility"`, a consumer emits a `config.warning` when
+`max_attempts` exceeds it). On FIFO queues keep it at least twice `max_attempts`, more where several
+messages of a group may fail in a row: SQS also counts the receives of messages handed back while an
+earlier message of their group is retried (see [FIFO queues](consuming.md#fifo-queues)). Unset, it
+is 20 for FIFO queues, and a consumer warns when it is below twice `max_attempts`.
 
 The consumer finds the DLQ from `DeadLetterPolicy(queue=...)`, the queue's `DeadLetterQueue`
 declaration, or the queue's `RedrivePolicy`. Without one, `on_missing_queue` applies

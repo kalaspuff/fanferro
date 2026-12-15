@@ -117,6 +117,22 @@ use), raw and wrapped delivery, X-Ray headers of active topics, presigned URLs. 
 `prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `cidr`, `anything-but`, `numeric`, `exists`,
 `$or`, nested keys of `MessageBody` policies), with its limits, and a policy SNS would refuse fails
 when it is set. Share one `MemoryBroker` between clients with `memory_client(broker=broker)`.
+`memory_client()` creates what its resources need while it provisions, the buckets of
+`LargePayloads` included (as if they set `create_bucket`), unless its `provisioning` creates
+nothing.
+
+### Messages as other producers send them
+
+`queue.send()` and `topic.publish()` add fanferro's attributes (`fanferro.id`, `fanferro.type` for
+typed bodies). AWS notifications (S3, SES, EventBridge) are recognised only on messages without
+attributes of their own, so put them on a queue as AWS sends them with the `AwsNotifications`
+envelope; a body that does not decode needs its content type, or bytes go as
+`application/octet-stream`:
+
+```python
+await queue.send(s3_notification, envelope=fanferro.envelopes.AwsNotifications())  # aws.s3.event
+await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")  # decode error
+```
 
 A long poll that a stopping consumer aborts ends with the connection on the broker. SQS goes on
 serving it until its wait time ends, and a message sent meanwhile goes to it and stays invisible for
@@ -131,7 +147,8 @@ release while stopping out of such polls, on SQS and on such a broker.
 for its retry is in flight, not visible, so a handler that fails once returns from it with the
 message still waiting. `run_until_idle(pending=True)` waits until nothing is in flight or delayed
 either (bounded by `timeout`), so that retry and dead-letter flows run to their end without a
-`Backoff.immediate()` in the test:
+`Backoff.immediate()` in the test (which still makes them faster: retry delays are whole seconds,
+as SQS's visibility timeouts are, so `Backoff.constant(0.1)` waits a second per retry):
 
 ```python
 async def test_retries_until_the_service_is_back() -> None:

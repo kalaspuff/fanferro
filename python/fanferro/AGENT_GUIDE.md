@@ -18,10 +18,12 @@ compact reference for writing applications with it. Print it with `fanferro guid
 5. **Publish from DB transactions with the outbox** (`topic.prepare()` + `OutboxRelay`), never
    "commit then publish" for business-critical events.
 6. **Always give queues a dead-letter queue** (`dead_letter=fanferro.DeadLetterQueue(...)`) and keep
-   its `max_receive_count` at least `RetryPolicy.max_attempts` (both 5 by default; well above on
-   FIFO queues).
+   its `max_receive_count` at least `RetryPolicy.max_attempts` (5 and 5 by default), and at least
+   twice it on FIFO queues (their default is 20; see Ordering).
 7. **Return to ack, raise to retry.** Raise `fanferro.Reject` for permanent errors (dead-letter now),
-   `fanferro.Discard` for irrelevant messages, `fanferro.Retry(delay=...)` for "not yet".
+   `fanferro.Discard` for messages that should not have arrived (logged as a warning; return for
+   routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
+   no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
 9. **Stay within 10 message attributes**; fanferro uses 1-2 by default for JSON bodies and up to 4
    for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
@@ -66,7 +68,10 @@ class InvoicePaid(BaseModel):
     amount_cents: int
 
 
-client = fanferro.Client(source="urn:service:billing")  # region/credentials from the environment
+client = fanferro.Client(
+    source="urn:service:billing",  # region and credentials come from the environment
+    provisioning=fanferro.Provisioning.ensure(),  # this service owns its resources; else existing()
+)
 events = client.topic("billing-events")
 ledger = client.queue(
     "ledger-updates",
@@ -113,6 +118,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Consume | `consumer = client.consumer(queue, ...)`, `@consumer.route(Type)`, `await consumer.run()` |
 | Route | `fanferro.Router()`, `router.route(Type, when=matchers..., priority=...)`, `router.default` |
 | Batch handler | `@consumer.route(Type, batch=fanferro.Batch(max_size=100, max_wait=0.5))` on `async def h(messages: list[fanferro.Message[Type]]) -> fanferro.BatchResult \| None` (return `None` = ack all, raise = retry all, `BatchResult(failed=...)` = fail some) |
+| Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
 | Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
 | Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed`, `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
@@ -139,8 +145,12 @@ Consumer options: `concurrency`, `prefetch`, `batch_size`, `min_receive_batch`,
 `receive_batch_wait`, `wait_time`, `pollers`, `max_pollers`, `rate_limit`, `visibility_timeout`,
 `heartbeat`, `retry`, `dead_letter`, `shutdown`, `handler_timeout`, `ordering`, `strict_ordering`,
 `envelopes`, `middleware`, `auto_ack`, `settle_linger`, `sns_unwrap`, `auto_confirm_subscriptions`,
-`delete_offloaded_payloads`, `max_receive_failures`, `name`. For throughput, raise `concurrency`: receives follow (extra
-receive loops run while receives come back full), so `pollers` rarely needs changing. Options and policy fields in seconds (and `delay=` in
+`delete_offloaded_payloads`, `max_receive_failures`, `name`: `help(fanferro.Consumer)` describes each, and
+every class and function of fanferro documents its options in its docstring. For throughput, raise
+`concurrency`: receives follow (extra receive loops run while receives come back full), so `pollers`
+rarely needs changing. `client.run()` stops on SIGTERM/SIGINT: receiving stops, running handlers get
+`ShutdownPolicy.drain_timeout` (30 s) to finish, then they are cancelled and their messages released;
+give the container's stop timeout more than that. Options and policy fields in seconds (and `delay=` in
 publishes, `Retry`, `Requeue` and settlements) also take a `timedelta`.
 
 ## Credentials and region
@@ -199,6 +209,29 @@ async def b(message: fanferro.Message[OrderPlaced]) -> None:  # message + metada
 async def c(message: fanferro.Message[bytes]) -> None: ...  # anything; never fails to decode
 ```
 
+Handlers that need dependencies (a database pool, an API client) are closures registered without the
+decorator syntax:
+
+```python
+from collections.abc import Awaitable, Callable
+from typing import Protocol
+
+
+class Stock(Protocol):
+    async def reserve(self, order_id: str) -> None: ...
+
+
+def reserve_stock(stock: Stock) -> Callable[[OrderPlaced], Awaitable[None]]:
+    async def handle(order: OrderPlaced) -> None:
+        await stock.reserve(order.order_id)
+
+    return handle
+
+
+def wire(consumer: fanferro.Consumer, stock: Stock) -> None:
+    consumer.route(OrderPlaced)(reserve_stock(stock))  # tests pass a fake Stock
+```
+
 Supported body types: pydantic models (and `list[Model]`, discriminated unions), dataclasses,
 `msgspec.Struct`, protobuf messages, `dict`/`list` (JSON), `str`, `bytes`; anything else via a
 custom `Codec`.
@@ -214,7 +247,10 @@ async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.Batch
 ```
 
 `BatchResult({message_or_position: error})` gives each failed message its error (`Reject` →
-dead-letter, `Retry(delay=...)`, any exception → retry policy). `concurrency` counts batch calls;
+dead-letter, `Retry(delay=...)`, any exception → retry policy); `result = fanferro.BatchResult()`
+then `result.fail(message, error)` builds one. A batch handler that raises retries the whole batch,
+ignoring a `BatchResult` it was building: catch the error and fail the messages it concerns
+instead, so that rejected ones still go to the dead-letter queue. `concurrency` counts batch calls;
 `prefetch` grows to fit `max_size` unless set explicitly. On FIFO queues a batch holds at most one
 message per group. Test with `await fanferro.testing.dispatch_batch(router, [msg1, msg2])`.
 
@@ -240,8 +276,11 @@ other producers) only match `when=` routes and the default route.
 | Situation | Do |
 | --- | --- |
 | Downstream temporarily down | let the exception propagate (retried with backoff) or `raise fanferro.Retry(delay=30)` |
-| Invalid message forever | `raise fanferro.Reject("reason")` → dead-letter queue with metadata |
-| Irrelevant message | `raise fanferro.Discard("reason")` |
+| Invalid message forever | `raise fanferro.Reject("reason")` → dead-letter queue with metadata (the reason is logged and stored with the message: no personal data in it) |
+| Message that should not have arrived | `raise fanferro.Discard("reason")` (logged as a warning); for routine skips (a type or prefix the handler ignores) just return |
+| Body does not decode into the route's type | nothing: dead-lettered with the decode error (`DeadLetterPolicy(on_decode_error=...)`) |
+| No route matches (an unknown type, or a message without a type that no `when=` or default route takes) | nothing: dead-lettered (`DeadLetterPolicy(on_unroutable="discard")` drops them instead) |
+| Retries used up | dead-lettered (`DeadLetterPolicy(on_exhausted=...)`); `RetryPolicy(max_attempts=None)` retries until SQS's redrive policy moves the message |
 | Many transient errors | `consumer.pause()`; `consumer.resume()` later |
 | Retry long sequences without SQS redrive interfering | `RetryPolicy(strategy="requeue")` |
 | Certain exception types are permanent | `RetryPolicy(dead_letter_on=(ValidationError,))` |
@@ -257,12 +296,23 @@ twice within 5 minutes is deduplicated. Group ids, deduplication ids and the mes
 deduplication id by default) must be 1-128 ASCII letters, digits and punctuation (no spaces);
 others raise `ValidationError` before sending.
 
+A failing message holds its group back while it is retried: the group's later messages, received
+with it, are handed back unprocessed each time, and SQS counts those receives toward the queue's
+`maxReceiveCount`. A FIFO queue's `DeadLetterQueue` therefore defaults to `max_receive_count=20`
+(consumers warn below twice `RetryPolicy.max_attempts`); raise it where several messages of a group
+may fail in a row, or SQS moves the messages behind them to the dead-letter queue unprocessed. A
+message whose retries run out is dead-lettered and its group goes on without it: where later
+messages depend on it (balances, state machines), retry it for longer (`max_attempts`, `Backoff`)
+and alert on `message.dead_lettered`.
+
 ## Large messages
 
 `fanferro.Client(large_payloads=fanferro.LargePayloads(bucket="...", reference="both"))` offloads
 messages above 256 KiB (body plus attributes, or above a queue's lower maximum message size) to S3
-and sends a pointer (bucket/key and/or presigned URL). Consumers fetch transparently. Add an S3
-lifecycle rule on the prefix (expiring well after the queue's retention period).
+and sends a pointer (bucket/key and/or presigned URL). Consumers fetch transparently. The bucket
+must exist: create it with infrastructure as code (or `LargePayloads(create_bucket=True)` creates it
+while provisioning; `memory_client()` creates it in tests), with an S3 lifecycle rule on the prefix
+(expiring well after the queue's retention period).
 `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
 whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3
@@ -278,18 +328,50 @@ to decode. Grant consumers `s3:GetObject` on the payload buckets only.
 prepared = await events.prepare(InvoicePaid(...))  # inside the request
 async with db.transaction():
     await db.execute("INSERT INTO invoices ...")
-    await db.execute("INSERT INTO outbox (id, message) VALUES ($1, $2)", prepared.message_id, prepared.to_json())
+    await db.execute(
+        "INSERT INTO outbox (id, message, fifo_group) VALUES ($1, $2, $3)",
+        prepared.message_id,
+        prepared.to_json(),
+        prepared.fifo_group,  # None for standard topics and queues
+    )
 
 relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implements OutboxStore
 asyncio.create_task(relay.run())  # separate worker
 ```
 
-`OutboxStore.claim_batch` must lock rows (`FOR UPDATE SKIP LOCKED`) and skip rows given up with
+An `OutboxStore` has four methods: `claim_batch(limit)` returns `OutboxRecord(id, message,
+attempts)` for unpublished rows in insertion order (`message=fanferro.PreparedMessage.from_json(row)`),
+`mark_published(ids)`, `mark_failed(record, error)` (count the attempt, release the claim) and
+`mark_abandoned(record, error)`; `fanferro.outbox.InMemoryOutbox` is one for tests. In tests, run a
+round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
+`run()`. `record_published(client)` records messages when they are prepared, so in outbox tests
+look at the queues (`peek`, `drain`) to see what the relay published.
+
+`OutboxStore.claim_batch` must lock rows (`FOR UPDATE SKIP LOCKED`, or a lease column on databases
+without it, such as SQLite, longer than a relay round) and skip rows given up with
 `mark_abandoned` (records whose attempts failed for good `OutboxRelay(max_attempts=10)` times). With
 several relays, claims must also be exclusive per FIFO message group (store
 `prepared.fifo_group` in a column), else groups arrive out of order; or run one relay. A round
 cancelled at shutdown still marks what it published and releases the other claims
 (`OutboxStore.release`, optional). See `docs/guides/patterns.md`.
+
+## Idempotency
+
+```python
+from datetime import timedelta
+
+dedup = fanferro.idempotency.idempotent(ttl=timedelta(hours=1))  # in-memory store: one process only
+worker = client.consumer(queue, middleware=[dedup])
+```
+
+The middleware claims a key (`"<queue>:<message.id>"`; `key=` to change it) before the handler
+runs, marks it completed when the handler succeeds, and acks later copies without running the
+handler (`message.duplicate`, `consumer.stats().duplicates`). A copy that arrives while another
+consumer holds the claim is postponed by `retry_delay` (30 s; `idempotent(retry_delay=1)` in
+tests). Several processes need a shared store: implement `fanferro.idempotency.IdempotencyStore`
+(`claim`, `complete`, `release`) on Redis, DynamoDB or SQL. For exactly-once *effects*, use the
+inbox pattern instead: insert `message.id` into a processed-messages table in the same database
+transaction as the handler's writes, and return without doing anything when it is already there.
 
 ## Observability
 
@@ -307,6 +389,15 @@ async def alert(event: fanferro.Event) -> None: ...
 Async hooks are bounded: at most `client.events.max_pending_hooks` (1,000) run at once (later
 events skip them and are reported as `events.dropped`), and `client.close()` cancels hooks still
 running after `client.events.flush_timeout` (5 s); still give network calls in hooks a timeout.
+
+Telemetry needs `opentelemetry-api` (`fanferro[otel]`) and an OpenTelemetry SDK the application
+configures. Spans: `publish <topic>` or `send <queue>` (producer) and `process <queue>` (consumer,
+a child of the producer's span, so a message's processing is in its publisher's trace;
+`Telemetry(consumer_span_parent="link")` starts a linked trace instead). Tests give the client
+their own providers rather than set OpenTelemetry's global ones, which can be set only once:
+`Telemetry(tracer_provider=provider, meter_provider=meter_provider)` with an SDK `TracerProvider`
+around an `InMemorySpanExporter` and a `MeterProvider` with an `InMemoryMetricReader`. Counters on
+demand: `client.metrics().client` (publishes, offloaded payloads...) and `.consumers[name]`.
 
 Event kinds: `fanferro events`. Trace context carriers: message attributes and the AWS X-Ray trace
 header (written and read by default), CloudEvents envelope (read by default)
@@ -347,23 +438,51 @@ async def test_flow() -> None:
         # consume_until(consumer, lambda: len(seen) == 2), wait_for(cond), peek(queue): no receive
 ```
 
+* pytest runs these `async def` tests with pytest-asyncio and `asyncio_mode = "auto"` in
+  `[tool.pytest.ini_options]`.
+* Retries in tests: `RetryPolicy(backoff=fanferro.Backoff.immediate())`. Delays are whole seconds
+  (SQS's visibility timeouts are), so `Backoff.constant(0.1)` still waits a second per retry.
+* Messages as others send them: `queue.send()` adds fanferro's attributes (`fanferro.id`,
+  `fanferro.type`), and AWS notifications are recognised only without attributes of their own, so
+  put S3, SES or EventBridge bodies on a queue with
+  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())`. A body that does not
+  decode: `await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")`
+  (bytes are sent as `application/octet-stream` otherwise).
+* Several services or pipelines: clients created with `memory_client(broker=broker)` around one
+  `fanferro.testing.MemoryBroker()` share queues, topics and buckets; run a pipeline's consumers in
+  order (`await first.run_until_idle(pending=True)`, then the next).
+* Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
+  `client.stop()` and `await task`.
+* `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`
+  for a retry, `("dead_letter", {"reason": ...})`, `("requeue", ...)`, `("release", {})`.
+
 ## AWS Lambda
 
 A Lambda function with an SQS event source mapping uses the consumer's routing and policies through
-`fanferro.aws_lambda.sqs_handler`; create the client, the router and the handler at module level:
+`fanferro.aws_lambda.sqs_handler`; create the client, the router and the handler at module level
+(warm invocations reuse them), with a function that builds them around a client, so tests can pass a
+memory client:
 
 ```python run
-client = fanferro.Client(source="urn:service:billing")
-payments = client.queue("payments", dead_letter=fanferro.DeadLetterQueue("payments-dlq"))
-router = fanferro.Router()
+def build(client: fanferro.Client) -> fanferro.aws_lambda.SqsEventHandler:
+    payments = client.queue("payments", dead_letter=fanferro.DeadLetterQueue("payments-dlq"))
+    router = fanferro.Router()
+
+    @router.route(PaymentCaptured)
+    async def book(payment: PaymentCaptured) -> None: ...
+
+    return fanferro.aws_lambda.sqs_handler(client, router, queue=payments, retry=fanferro.RetryPolicy(max_attempts=3))
 
 
-@router.route(PaymentCaptured)
-async def book(payment: PaymentCaptured) -> None: ...
-
-
-handler = fanferro.aws_lambda.sqs_handler(client, router, queue=payments, retry=fanferro.RetryPolicy(max_attempts=3))
+# The function's handler; infrastructure as code creates the queues and the event source mapping.
+handler = build(fanferro.Client(source="urn:service:billing", provisioning=fanferro.Provisioning.existing()))
 ```
+
+Tests call `build(fanferro.testing.memory_client())`, send messages to the queue, and
+`await fanferro.testing.invoke_sqs_handler(handler, queue)`: it receives up to 10 messages as the
+event source mapping would, awaits `handler.handle(event)` and deletes the records the response does
+not list. `await handler.handle({"Records": [...]})` takes an event built by hand. A batch route
+gets the records of an invocation that it matches in one batch (`Batch.max_wait` is not waited for).
 
 The function returns `batchItemFailures`: acked, discarded, dead-lettered and requeued records are
 left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the
@@ -387,9 +506,9 @@ backoff as the record's visibility timeout). The event source mapping must have
   `ReportBatchItemFailures` (or the handler with `report_batch_item_failures=False`).
 * Creating a client per request: create it once and share it.
 * `max_receive_count` (SQS redrive) lower than `RetryPolicy.max_attempts`: SQS moves messages before
-  fanferro's retries finish (fanferro logs a `config.warning`). On FIFO queues keep it well above:
-  SQS also counts the receives of messages handed back while an earlier message of their group was
-  retried.
+  fanferro's retries finish (fanferro logs a `config.warning`). On FIFO queues keep it at least twice
+  `max_attempts` (unset, it is 20): SQS also counts the receives of messages handed back while an
+  earlier message of their group was retried.
 * Using more than 10 attributes, empty attribute values, or names starting with `fanferro.`.
 * Combining matchers without parentheses: `(m.topic() == "a") | (m.topic() == "b")`, or with
   `and`, `or` and `not` (they raise `TypeError`): use `&`, `|` and `~`.

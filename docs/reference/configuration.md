@@ -151,7 +151,7 @@ constructors `exponential()`, `constant()`, `immediate()`.
 `on_decode_error` / `on_unroutable` (`"dead_letter"`; or `"retry"`, `"discard"`, `"leave"`),
 `on_missing_queue` (`"leave"`), `include_error` (`True`).
 
-`DeadLetterQueue`: `name` (without the prefix), `max_receive_count` (5; 1-1000), `attributes` (14
+`DeadLetterQueue`: `name` (without the prefix), `max_receive_count` (`None`: 5, or 20 for FIFO queues; 1-1000), `attributes` (14
 days of retention), `tags` (`{}`), `provisioning` (the queue's), `prefixed` (`True`: the client's
 `queue_prefix` applies). Queues may share one; its first declaration sets its attributes.
 

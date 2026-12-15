@@ -252,9 +252,12 @@ A message that was released unprocessed because an earlier message of its group 
 received again, which SQS counts, but it was not a processing attempt: the consumer remembers its
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
 `maxReceiveCount` counts them, and so does another consumer process that receives the group next:
-keep `max_receive_count` well above `max_attempts` on FIFO queues, or use `batch_size=1`, which
-never receives a group's later messages before its earlier ones are settled (one receive call per
-message).
+one message that uses up `max_attempts` adds up to `max_attempts - 1` receives to each message
+behind it. Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
+room for three such messages in a row with the default 5 attempts; a consumer warns below twice),
+or use `batch_size=1`, which never receives a group's later messages before its earlier ones are
+settled (one receive call per message). Otherwise SQS moves the messages behind a failing one to
+the dead-letter queue without their handler ever running.
 
 ## SNS subscriptions
 

@@ -21,7 +21,9 @@ the object, and is signed with it, so the body is hashed once. Consumers
 resolve pointers before your handler runs; handlers never notice. Per destination:
 `client.topic("x", large_payloads=LargePayloads(...))` or `large_payloads=None` to disable.
 `create_bucket=True` creates the bucket when the client provisions (`async with client` or
-`client.provision()`), the client's and those of topics and queues, each once.
+`client.provision()`), the client's and those of topics and queues, each once; otherwise the
+bucket must exist (publishing fails with `NoSuchBucket`). `fanferro.testing.memory_client()` creates
+the buckets either way, unless its provisioning policy creates nothing.
 `Client(bucket_prefix="staging-")` prepends an environment prefix to every bucket name (opt one
 out with `prefixed=False`); see
 [Deployment → Several environments in one AWS account](deployment.md#several-environments-in-one-aws-account). The
