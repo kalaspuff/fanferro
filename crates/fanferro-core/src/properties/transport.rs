@@ -34,6 +34,7 @@ fn offload_settings(threshold: usize, format: PointerFormat, reference: Referenc
         format,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     }
 }
 
