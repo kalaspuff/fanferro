@@ -33,8 +33,10 @@ be wrapped: SNS adds the notification itself.
   removed: a message fanferro published keeps its id (architecture invariant 4); one tomodachi
   published has the uuid4 tomodachi generated. Without a `service_uuid`, envelopes use a UUID
   generated once per process, so equal settings keep envelopes equal.
-* Compressed data may expand to 64 MiB at most; a message that expands further is an envelope
-  error, not an allocation of unbounded size.
+* Compressed data may expand to 16 MiB at most (64 MiB in fanferro 0.10.1 and earlier); a message that
+  expands further is an envelope error, not an allocation of unbounded size. zlib expands data up
+  to about 1000 times, so even a message within SNS's 256 KiB could take hundreds of MiB, for each
+  message a consumer holds in flight; tomodachi's own data of that size expands to a few MiB.
 
 ## Consequences
 

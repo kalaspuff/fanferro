@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::client::pointer_to_py;
-use crate::convert::{Repr, attributes_to_py, seconds, time_to_py};
+use crate::convert::{Repr, attributes_to_py, message_time_to_py, seconds, time_to_py};
 use crate::errors::{EnvelopeError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
 use crate::runtime::{Convert, future_into_py, handle, pending_future};
 use crate::types::{PyAttributeValue, PyPayload, wire_to_py};
@@ -308,7 +308,7 @@ impl PyDelivery {
         dict.set_item("message_id", &info.message_id)?;
         dict.set_item("topic_arn", &info.topic_arn)?;
         dict.set_item("subject", info.subject.clone())?;
-        dict.set_item("timestamp", info.timestamp.map(|t| time_to_py(py, t)).transpose()?)?;
+        dict.set_item("timestamp", message_time_to_py(py, info.timestamp)?)?;
         dict.set_item("sequence_number", info.sequence_number.clone())?;
         Ok(Some(dict))
     }

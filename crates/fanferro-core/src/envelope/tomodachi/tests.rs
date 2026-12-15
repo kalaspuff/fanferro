@@ -195,12 +195,29 @@ fn reads_every_tomodachi_data_encoding() {
 
 #[test]
 fn decompression_is_bounded() {
-    let bomb = BASE64.encode(zlib_compress(&vec![b' '; MAX_DECOMPRESSED_SIZE + 1]));
-    let body = format!(
-        r#"{{"metadata": {{"protocol_version": "tomodachi-json-base--1.0.0", "data_encoding": "base64_gzip_json"}}, "data": "{bomb}"}}"#
-    );
-    let error = TomodachiJson::default().unwrap(&wire(body)).unwrap_err();
-    assert!(error.to_string().contains("expands to more than"), "{error}");
+    // About 16 KiB of zlib data that expands to 16 MiB: a message of at most 256 KiB could expand
+    // to 64 MiB before, and the consumer holds the data of every message in flight (twice, with
+    // the copy Python reads), so a few such messages took gigabytes.
+    assert_eq!(MAX_DECOMPRESSED_SIZE, 16 * 1024 * 1024);
+    let message = |size: usize| {
+        let data = BASE64.encode(zlib_compress(&vec![b' '; size]));
+        wire(format!(
+            r#"{{"metadata": {{"protocol_version": "tomodachi-json-base--1.0.0", "data_encoding": "base64_gzip_json"}}, "data": "{data}"}}"#
+        ))
+    };
+    let error = TomodachiJson::default().unwrap(&message(MAX_DECOMPRESSED_SIZE + 1)).unwrap_err();
+    assert!(error.to_string().contains("expands to more than 16777216 bytes"), "{error}");
+    let payload = TomodachiJson::default().unwrap(&message(MAX_DECOMPRESSED_SIZE / 2 + 1)).unwrap().unwrap();
+    assert_eq!(payload.data.len(), MAX_DECOMPRESSED_SIZE / 2 + 1);
+}
+
+#[test]
+fn decompressed_data_keeps_no_spare_capacity() {
+    // The output buffer grows by doubling: data just over a power of two kept twice its size.
+    let data = super::zlib_decompress(&zlib_compress(&vec![b'x'; 4 * 1024 * 1024 + 1]), "test").unwrap();
+    assert_eq!(data.len(), 4 * 1024 * 1024 + 1);
+    let vec = Vec::from(data);
+    assert!(vec.capacity() < 5 * 1024 * 1024, "{}", vec.capacity());
 }
 
 #[test]
