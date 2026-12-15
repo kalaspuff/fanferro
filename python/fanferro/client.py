@@ -36,7 +36,7 @@ from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics, Consumer
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 
     from fanferro.consumer import Consumer
     from fanferro.middleware import ConsumeMiddleware, PublishMiddleware
@@ -776,7 +776,7 @@ class Client:
                     await subscription.resolve()
 
     @contextlib.asynccontextmanager
-    async def _queue_policy_turn(self, *queue_arns: str | None) -> AsyncIterator[None]:
+    async def _queue_policy_turn(self, *queue_arns: str | None) -> AsyncGenerator[None]:
         """Holds the locks of the given queues, so one subscription at a time rewrites each queue's policy.
 
         Subscriptions write the ``Policy`` of their queue (and of their dead-letter queue)
