@@ -125,7 +125,7 @@ def memory_client(**options: Unpack[ClientOptions]) -> Client:
     options.setdefault("region", "us-east-1")
     broker = options.pop("broker", None)
     client = Client(broker=broker if broker is not None else MemoryBroker(), **options)
-    client._create_payload_buckets = provisioning.create
+    client._create_payload_buckets = provisioning is not None and provisioning.create
     return client
 
 
