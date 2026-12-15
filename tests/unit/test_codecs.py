@@ -27,6 +27,7 @@ from fanferro.codecs import (
     DataclassCodec,
     EncodedBody,
     JsonCodec,
+    MsgspecCodec,
     ProtobufCodec,
     PydanticCodec,
     TextCodec,
@@ -472,8 +473,28 @@ class _LeakyStruct(msgspec.Struct):
     level: Literal["low", "high"]
 
 
+class _TaggedA(msgspec.Struct, tag="a"):
+    pass
+
+
+class _TaggedB(msgspec.Struct, tag="b"):
+    pass
+
+
 class _LeakyModel(pydantic.BaseModel):
     n: int
+    ident: uuid.UUID = uuid.UUID(int=0)
+
+
+class _KindA(pydantic.BaseModel):
+    kind: Literal["a"]
+
+
+class _KindB(pydantic.BaseModel):
+    kind: Literal["b"]
+
+
+_Kinds = Annotated[_KindA | _KindB, pydantic.Field(discriminator="kind")]
 
 
 def _error_chain(error: BaseException | None) -> str:
@@ -493,7 +514,10 @@ def _error_chain(error: BaseException | None) -> str:
         (_Leaky, {"when": "SECRET-3"}),
         (_Leaky, {"ident": "SECRET-4"}),
         (_LeakyStruct, {"level": "SECRET-5"}),
+        (_TaggedA | _TaggedB, {"type": "SECRET-5b"}),
         (_LeakyModel, {"n": "SECRET-6"}),
+        (_LeakyModel, {"n": 1, "ident": "SECRET-6a"}),
+        (_Kinds, {"kind": "SECRET-6b"}),
         (timestamp_pb2.Timestamp, "SECRET-7"),
         (fanferro.aws.S3Object, {"key": "k", "size": "SECRET-8"}),
     ],
@@ -504,3 +528,29 @@ def test_decode_errors_leave_out_the_values_of_the_body(target: Any, body: Any) 
     with pytest.raises(fanferro.DecodeError) as raised:
         CodecRegistry().decode(json.dumps(body).encode(), target, "application/json")
     assert "SECRET" not in _error_chain(raised.value), _error_chain(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("target", "body"),
+    [
+        (Literal["low", "high"], "SECRET-1"),
+        (_Level, "SECRET-2"),
+        (_TaggedA | _TaggedB, {"type": "SECRET-3"}),
+    ],
+)
+def test_msgspec_decode_errors_leave_out_the_values_of_the_body(target: Any, body: Any) -> None:
+    # Without a path (the value is the whole body) msgspec's error ends with the value.
+    with pytest.raises(fanferro.DecodeError) as raised:
+        MsgspecCodec().decode(json.dumps(body).encode(), target, "application/json")
+    assert "SECRET" not in _error_chain(raised.value), _error_chain(raised.value)
+
+
+def test_msgspec_decode_errors_escape_unknown_field_names() -> None:
+    class Strict(msgspec.Struct, forbid_unknown_fields=True):
+        pass
+
+    with pytest.raises(fanferro.DecodeError) as raised:
+        MsgspecCodec().decode(b'{"a\\u001b[31mb": 1}', Strict, "application/json")
+    # Field names are kept (they tell what to fix), with what could control a terminal escaped.
+    assert "\x1b" not in str(raised.value)
+    assert "a\\x1b[31mb" in str(raised.value)

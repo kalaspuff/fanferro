@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from typing import Any
 
+from fanferro._utils import printable
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -68,14 +70,23 @@ class MsgspecCodec(SettingsEquality):
         return None
 
 
+_QUOTING_VALUES = ("Invalid enum value", "Invalid value")
+"""Errors of msgspec that quote a value of the message (enums and literals; tags of unions)."""
+
+_PATH = re.compile(r" - at `(?:key` in `)?\$[^`]*`\Z")
+"""Where msgspec says the error is (``$`` alone when the value is the whole body)."""
+
+
 def _without_values(error: Exception) -> str:
-    """The error of msgspec without the value it quotes for enums and literals.
+    """The error of msgspec without the values it quotes, and with control characters escaped.
 
     ``Invalid enum value 'x' - at `$.level``` becomes ``Invalid enum value - at `$.level```: errors
-    are logged, and values of a message may be personal data.
+    are logged, and values of a message may be personal data. Field names are kept (``Object
+    contains unknown field `x```), like the keys in the paths of other codecs' errors, escaped.
     """
     message = str(error)
-    if message.startswith("Invalid enum value"):
-        _, separator, where = message.rpartition(" - at ")
-        return f"Invalid enum value{separator}{where}"
-    return message
+    for prefix in _QUOTING_VALUES:
+        if message.startswith(prefix):
+            where = _PATH.search(message)
+            return printable(prefix + (where.group() if where is not None else ""))
+    return printable(message)

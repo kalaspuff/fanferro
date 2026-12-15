@@ -137,13 +137,33 @@ class PydanticCodec(SettingsEquality):
         return None
 
 
-def _errors(error: Any) -> str:
-    """A pydantic ``ValidationError`` without the input values its text shows (``input_value=``).
+_MESSAGES_WITHOUT_INPUT = {
+    "union_tag_invalid": "Input tag found using {discriminator} does not match any of the expected tags: "
+    "{expected_tags}",
+    "uuid_parsing": "Input should be a valid UUID",
+}
+"""Messages of the errors whose own message quotes the input (its tag; a character of it)."""
 
-    Decode errors are logged, and values of a message may be personal data.
+
+def _errors(error: Any) -> str:
+    """A pydantic ``ValidationError`` without the input values its text shows.
+
+    Decode errors are logged, and values of a message may be personal data: the input
+    (``input_value=``) is left out, and so is what some messages quote of it. Keys in the
+    locations are kept, escaped, like those in the paths of other codecs' errors.
     """
-    details = error.errors(include_url=False, include_context=False, include_input=False)
+    details = error.errors(include_url=False, include_input=False)
     return "; ".join(
-        f"{printable('.'.join(str(part) for part in detail['loc'])) or '$'}: {detail['msg']} [type={detail['type']}]"
+        f"{printable('.'.join(str(part) for part in detail['loc'])) or '$'}: {_message(detail)} [type={detail['type']}]"
         for detail in details
     )
+
+
+def _message(detail: Any) -> str:
+    template = _MESSAGES_WITHOUT_INPUT.get(detail["type"])
+    if template is None:
+        return printable(detail["msg"])
+    try:
+        return template.format(**detail.get("ctx", {}))
+    except (KeyError, IndexError):  # a pydantic version with other context
+        return template.split(" found using ", 1)[0]
