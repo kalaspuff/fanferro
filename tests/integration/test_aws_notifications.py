@@ -21,7 +21,9 @@ from tests.aws_samples import (
     CLOUDWATCH_ALARM,
     COMPLAINT,
     DELIVERY,
+    ECS_TASK_RUNNING,
     EVENTBRIDGE_S3_CREATED,
+    EVENTBRIDGE_S3_DELETED,
     MAIL,
     S3_PUT,
     S3_TEST,
@@ -165,6 +167,64 @@ async def test_eventbridge_events_reach_handlers_of_their_detail(client_factory:
     assert {message.type for message in uploads} == {"aws.s3.object_created"}
     assert uploads[0].body.object.key == "example-key"
     assert all(notification.bounce.permanent for notification in bounces)
+
+
+async def test_published_eventbridge_events_reach_handlers(client_factory: ClientFactory, name: Any) -> None:
+    """The AwsNotifications envelope wraps the classes of EventBridge events, and events with a detail type."""
+    client = client_factory()
+    topic_name, raw_queue, wrapped_queue = name("eb-out"), name("eb-out-raw"), name("eb-out-wrapped")
+    topic = client.topic(topic_name)
+    client.queue(raw_queue)
+    client.queue(wrapped_queue)
+    client.subscription(topic_name, raw_queue)
+    client.subscription(topic_name, wrapped_queue, raw_message_delivery=False)
+    tasks: list[fanferro.Message[aws.EcsTaskStateChange]] = []
+    deletions: list[fanferro.Message[aws.S3ObjectEvent]] = []
+    paid: list[fanferro.Message[InvoicePaid]] = []
+    router = fanferro.Router()
+
+    @router.route
+    async def on_task(message: fanferro.Message[aws.EcsTaskStateChange]) -> None:
+        tasks.append(message)
+
+    @router.route("aws.s3.object_deleted")
+    async def on_deleted(message: fanferro.Message[aws.S3ObjectEvent]) -> None:
+        deletions.append(message)
+
+    @router.route
+    async def on_paid(message: fanferro.Message[InvoicePaid]) -> None:
+        paid.append(message)
+
+    task = aws.EcsTaskStateChange.from_json(ECS_TASK_RUNNING)
+    deleted = aws.S3ObjectEvent.from_json(json.loads(EVENTBRIDGE_S3_DELETED)["detail"])
+    invoice = InvoicePaid(invoice_id="i-1", amount=9.5)
+    event_headers = {"detail-type": "InvoicePaid", "account": "111122223333", "resources": "arn:a,arn:b"}
+    envelope = AwsNotifications()
+    async with client:
+        for destination in (topic, client.queue(raw_queue)):
+            await destination.publish(task, envelope=envelope)
+            await destination.publish(deleted, envelope=envelope, type="aws.s3.object_deleted")
+            await destination.publish(invoice, envelope=envelope, headers=event_headers, source="com.acme.billing")
+        for queue_name, copies in ((raw_queue, 2), (wrapped_queue, 1)):
+            counts = (len(tasks), len(deletions), len(paid))
+            await consume_until(
+                client.consumer(client.queue(queue_name), router, wait_time=1),
+                lambda counts=counts, copies=copies: (
+                    (len(tasks), len(deletions), len(paid)) == tuple(count + copies for count in counts)
+                ),
+            )
+
+    assert all(message.body == task and message.source == "aws.ecs" for message in tasks)
+    assert {message.envelope for message in tasks + deletions} == {"aws"}
+    assert all(message.body == deleted and message.type == "aws.s3.object_deleted" for message in deletions)
+    assert all(message.body == invoice and message.type == "InvoicePaid" for message in paid)
+    metadata = aws.EventBridgeMetadata.of(paid[0])
+    assert metadata is not None
+    assert (metadata.source, metadata.account, metadata.resources) == (
+        "com.acme.billing",
+        "111122223333",
+        ("arn:a", "arn:b"),
+    )
 
 
 async def test_alarms_and_lambda_dead_letters(client_factory: ClientFactory, name: Any) -> None:

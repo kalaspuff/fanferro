@@ -308,3 +308,130 @@ fn recognises_lambda_dead_letters_by_their_attributes() {
     wire.attributes.remove("ErrorMessage");
     assert_eq!(AwsNotifications.unwrap(&wire).unwrap(), None);
 }
+
+fn json(body: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(body).unwrap()
+}
+
+#[test]
+fn wraps_the_detail_of_aws_service_events_in_an_eventbridge_event() {
+    let detail = r#"{"clusterArn":"arn:c","lastStatus":"RUNNING"}"#;
+    let time = OffsetDateTime::parse("2026-11-01T12:00:00.250+02:00", &Rfc3339).unwrap();
+    let payload = Payload {
+        data: Bytes::from_static(detail.as_bytes()),
+        content_type: Some("application/json".into()),
+        message_type: Some("aws.ecs.task_state_change".into()),
+        id: Some("m-1".into()),
+        time: Some(time),
+        source: Some("my-service".into()),
+        ..Payload::default()
+    };
+    let wire = AwsNotifications.wrap(&payload).unwrap();
+    assert!(wire.attributes.is_empty());
+    let event = json(&wire.body);
+    assert_eq!(event["version"], "0");
+    assert_eq!(event["id"], "m-1");
+    assert_eq!(event["detail-type"], "ECS Task State Change");
+    // The service's source, whatever the producer's is.
+    assert_eq!(event["source"], "aws.ecs");
+    assert_eq!(event["time"], "2026-11-01T10:00:00Z");
+    assert_eq!(event["resources"], serde_json::json!([]));
+    assert_eq!(event["detail"], json(detail.as_bytes()));
+    assert!(event.get("account").is_none() && event.get("region").is_none());
+    // Consumers unwrap it as the event EventBridge delivers.
+    let received = AwsNotifications.unwrap(&wire).unwrap().unwrap();
+    assert_eq!(received.message_type.as_deref(), Some("aws.ecs.task_state_change"));
+    assert_eq!(received.id.as_deref(), Some("m-1"));
+    assert_eq!(received.source.as_deref(), Some("aws.ecs"));
+    assert_eq!(received.time.unwrap().unix_timestamp(), time.unix_timestamp());
+    assert_eq!(&received.data[..], detail.as_bytes());
+
+    // Without an id or a time: a generated id, the time of publishing.
+    let wire = AwsNotifications.wrap(&Payload { id: None, time: None, ..payload }).unwrap();
+    let event = json(&wire.body);
+    assert!(!event["id"].as_str().unwrap().is_empty());
+    assert!(OffsetDateTime::parse(event["time"].as_str().unwrap(), &Rfc3339).is_ok());
+}
+
+#[test]
+fn every_aws_service_event_round_trips_through_its_wrapper() {
+    for (message_type, source, detail_type) in eventbridge::AWS_EVENTS {
+        let payload = Payload {
+            data: Bytes::from_static(b"{}"),
+            message_type: Some((*message_type).to_string()),
+            id: Some("1".into()),
+            ..Payload::default()
+        };
+        let wire = AwsNotifications.wrap(&payload).unwrap();
+        let event = json(&wire.body);
+        assert_eq!((event["source"].as_str(), event["detail-type"].as_str()), (Some(*source), Some(*detail_type)));
+        let received = AwsNotifications.unwrap(&wire).unwrap().unwrap();
+        assert_eq!(received.message_type.as_deref(), Some(*message_type));
+    }
+}
+
+#[test]
+fn sends_notifications_of_event_types_as_they_are() {
+    // Auto Scaling's lifecycle hooks notify SQS and SNS directly too: such a document is sent as it
+    // is, the detail of the same type (without `Service`) in an event.
+    let direct = r#"{"LifecycleTransition":"autoscaling:EC2_INSTANCE_LAUNCHING","AutoScalingGroupName":"my-asg","EC2InstanceId":"i-1","Service":"AWS Auto Scaling"}"#;
+    let payload = Payload {
+        data: Bytes::from_static(direct.as_bytes()),
+        message_type: Some("aws.autoscaling.ec2_instance_launch_lifecycle_action".into()),
+        id: Some("1".into()),
+        ..Payload::default()
+    };
+    assert_eq!(&AwsNotifications.wrap(&payload).unwrap().body[..], direct.as_bytes());
+    let detail = r#"{"LifecycleTransition":"autoscaling:EC2_INSTANCE_LAUNCHING","AutoScalingGroupName":"my-asg","EC2InstanceId":"i-1"}"#;
+    let wire = AwsNotifications.wrap(&Payload { data: Bytes::from_static(detail.as_bytes()), ..payload }).unwrap();
+    assert_eq!(json(&wire.body)["detail-type"], "EC2 Instance-launch Lifecycle Action");
+    let received = AwsNotifications.unwrap(&wire).unwrap().unwrap();
+    assert_eq!(received.message_type.as_deref(), Some("aws.autoscaling.ec2_instance_launch_lifecycle_action"));
+    assert_eq!(&received.data[..], detail.as_bytes());
+    // Types that are not EventBridge events', or none, are sent as they are.
+    for message_type in [Some("aws.s3.event"), Some("aws.ses.bounce"), Some("orders.created"), None] {
+        let payload = Payload {
+            data: Bytes::from_static(b"{\"a\":1}"),
+            message_type: message_type.map(str::to_string),
+            ..Payload::default()
+        };
+        assert_eq!(&AwsNotifications.wrap(&payload).unwrap().body[..], b"{\"a\":1}", "{message_type:?}");
+    }
+}
+
+#[test]
+fn wraps_events_of_any_source_with_a_detail_type_header() {
+    let mut headers = Headers::new();
+    headers.insert("detail-type".into(), HeaderValue::String("InvoicePaid".into()));
+    headers.insert("account".into(), HeaderValue::String("111122223333".into()));
+    headers.insert("region".into(), HeaderValue::String("eu-north-1".into()));
+    headers.insert("resources".into(), HeaderValue::String("arn:a,arn:b".into()));
+    let payload = Payload {
+        data: Bytes::from_static(br#"{"invoice_id":"i-1"}"#),
+        message_type: Some("billing.invoice_paid".into()),
+        id: Some("e-1".into()),
+        source: Some("com.acme.billing".into()),
+        headers,
+        ..Payload::default()
+    };
+    let wire = AwsNotifications.wrap(&payload).unwrap();
+    let event = json(&wire.body);
+    assert_eq!(event["account"], "111122223333");
+    assert_eq!(event["region"], "eu-north-1");
+    assert_eq!(event["resources"], serde_json::json!(["arn:a", "arn:b"]));
+    let received = AwsNotifications.unwrap(&wire).unwrap().unwrap();
+    // The type consumers give it: the detail type, as for any event of this source.
+    assert_eq!(received.message_type.as_deref(), Some("InvoicePaid"));
+    assert_eq!(received.source.as_deref(), Some("com.acme.billing"));
+    assert_eq!(received.headers, payload.headers);
+    // What a consumer unwrapped is wrapped into the same event again (forwarding it).
+    let again = AwsNotifications.wrap(&Payload { message_type: received.message_type.clone(), ..received }).unwrap();
+    assert_eq!(json(&again.body), event);
+
+    // An event needs a source and a detail type.
+    let error = AwsNotifications.wrap(&Payload { source: None, ..payload.clone() }).unwrap_err();
+    assert!(error.to_string().contains("needs a source"), "{error}");
+    let mut empty = payload;
+    empty.headers.insert("detail-type".into(), HeaderValue::String(String::new()));
+    assert!(AwsNotifications.wrap(&empty).is_err());
+}

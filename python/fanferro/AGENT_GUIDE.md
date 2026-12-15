@@ -445,7 +445,8 @@ async def test_flow() -> None:
   (SQS's visibility timeouts are), so `Backoff.constant(0.1)` still waits a second per retry.
 * Messages as others send them: `queue.send()` adds fanferro's attributes (`fanferro.id`,
   `fanferro.type`), and AWS notifications are recognised only without them, so put S3, SES or
-  EventBridge bodies (a `dict` or JSON text) on a queue with
+  EventBridge bodies (a `dict` or JSON text, or a `fanferro.aws` class: an EventBridge event's
+  class is sent wrapped in its event) on a queue with
   `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (from a client with
   `telemetry=fanferro.Telemetry.disabled()` on the same broker where a test checks traces: trace
   attributes would put the consumer's span under the test's `send` span). A body that does not
