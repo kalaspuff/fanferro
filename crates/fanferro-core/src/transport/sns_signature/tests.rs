@@ -195,3 +195,29 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
     assert!(check(CERT_URL, "arn:aws:sns:us-west-2.evil:1:t").is_err(), "a region that is not a DNS label");
     assert!(check(CERT_URL, "not an arn").is_err());
 }
+
+/// Fails the first fetch as the network would, then serves [`CERTIFICATE`].
+#[derive(Debug, Default)]
+struct FlakyCertificates(AtomicUsize);
+
+#[async_trait]
+impl HttpFetch for FlakyCertificates {
+    async fn get(&self, _url: &str, _max_bytes: usize) -> crate::error::Result<Bytes> {
+        if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(Error::Http("connection reset".into()))
+        } else {
+            Ok(Bytes::from_static(CERTIFICATE.as_bytes()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn certificates_that_cannot_be_fetched_for_now_fail_retryably() {
+    let mut backend = MemoryBroker::new("us-west-2", "123456789012").backend();
+    backend.http = Arc::new(FlakyCertificates::default());
+    let cache = CertificateCache::default();
+    let document = notification("2", NOTIFICATION_SHA256);
+    let error = verify(&backend, &cache, &document).await.unwrap_err();
+    assert!(error.is_retryable(), "{error}");
+    verify(&backend, &cache, &document).await.expect("verifies once the certificate is fetched");
+}

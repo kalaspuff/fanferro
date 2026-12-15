@@ -290,9 +290,10 @@ they unwrap one:
   (`sns.<region>.amazonaws.com`, `.amazonaws.com.cn` in China), caches it, and checks the signature
   (`SignatureVersion` 1, SHA1withRSA, and 2, SHA256withRSA) over the fields SNS signs. A document
   whose signature does not verify, or that has none, fails to decode (`message.decode_failed`) and
-  is dead-lettered like any message that cannot be decoded. Consumers need outbound HTTPS to the
-  SNS endpoint (a VPC without internet access needs a NAT gateway or an SNS interface endpoint),
-  once per signing certificate.
+  is dead-lettered like any message that cannot be decoded; when the certificate cannot be fetched
+  for now (a network failure, an error of the endpoint), the message is retried. Consumers need
+  outbound HTTPS to the SNS endpoint (a VPC without internet access needs a NAT gateway or an SNS
+  interface endpoint), once per signing certificate.
 
 So `message.topic_arn` and `m.topic()` of an unwrapped notification name the topic that published
 it. The rest of a message is still what its sender wrote (types, ids, an `aws.s3.event` type or a
