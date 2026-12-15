@@ -215,7 +215,10 @@ impl Envelope for AwsNotifications {
         "aws"
     }
 
-    /// The payload as it is, without attributes: how AWS services send their notifications.
+    /// The document as AWS sends it, without attributes: the payload as it is for the notifications
+    /// AWS services send to SNS and SQS, and wrapped in an EventBridge event for the `detail` of
+    /// one (a payload with a `detail-type` header, or of the type of an AWS service's event that is
+    /// not a notification of its own: see [`eventbridge::wrap`]).
     fn wrap(&self, payload: &Payload) -> Result<WireMessage> {
         // A JSON document, whatever the content type says (a `str` body is text/plain).
         if serde_json::from_slice::<serde::de::IgnoredAny>(&payload.data).is_err() {
@@ -224,7 +227,14 @@ impl Envelope for AwsNotifications {
                 payload.content_type.as_deref().unwrap_or("binary data")
             )));
         }
-        Ok(WireMessage { body: payload.data.clone(), attributes: MessageAttributes::new() })
+        let bare = WireMessage { body: payload.data.clone(), attributes: MessageAttributes::new() };
+        // The detail of an EventBridge event arrives in its wrapper; a document consumers recognise
+        // as it is (Auto Scaling's direct notifications, say) is sent as it is.
+        let notification = || self.unwrap(&bare).is_ok_and(|payload| payload.is_some());
+        match eventbridge::wrap(payload, notification)? {
+            Some(body) => Ok(WireMessage { body, attributes: MessageAttributes::new() }),
+            None => Ok(bare),
+        }
     }
 
     fn unwrap(&self, wire: &WireMessage) -> Result<Option<Payload>> {

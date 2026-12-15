@@ -8,9 +8,11 @@ Built-in envelopes are implemented in Rust:
 * :class:`CloudEvents` - CloudEvents 1.0 structured JSON. JSON payloads are embedded verbatim,
   text as a string, binary as ``data_base64``. Headers become CloudEvents extension attributes.
 * :class:`CloudEventsProtobuf` - CloudEvents 1.0 protobuf format (compact binary).
-* :class:`AwsNotifications` - notifications of AWS services (S3 events, SES email notifications),
-  recognised by their body and given a message type (``aws.s3.event``, ``aws.ses.bounce``...); the
-  typed bodies are in :mod:`fanferro.aws`.
+* :class:`AwsNotifications` - notifications of AWS services (S3 events, SES email notifications)
+  and EventBridge events, recognised by their body and given a message type (``aws.s3.event``,
+  ``aws.ses.bounce``...); the typed bodies are in :mod:`fanferro.aws`. Publishing with it sends
+  documents as AWS does, the ``detail`` of an EventBridge event (a :mod:`fanferro.aws` class of one,
+  or a message with a ``detail-type`` header) wrapped in its event.
 
 :mod:`fanferro.envelopes.compat` holds the envelopes of other frameworks' services (tomodachi, and
 protobuf envelopes with a metadata message that tomodachi services bring).
@@ -70,7 +72,7 @@ Raw = RawEnvelope
 """No envelope (the default): payload bytes as the body, metadata in attributes."""
 
 AwsNotifications = AwsNotificationsEnvelope
-"""Notifications of AWS services (S3 events, SES notifications), recognised by their body."""
+"""Notifications of AWS services (S3 events, SES notifications) and EventBridge events, recognised by their body."""
 
 
 @runtime_checkable

@@ -61,7 +61,7 @@ crossing service boundaries.
 | `envelopes.Raw()` (default) | the payload bytes (e.g. the JSON document) | `fanferro.id`, `fanferro.type` (typed messages), `content-type` (non-JSON payloads) |
 | `envelopes.CloudEvents()` | CloudEvents 1.0 JSON; JSON data embedded verbatim | `content-type`, `fanferro.type` |
 | `envelopes.CloudEventsProtobuf()` | CloudEvents 1.0 protobuf (base64 on the wire) | `content-type`, `fanferro.type`, `fanferro.encoding` |
-| `envelopes.AwsNotifications()` | the document of an AWS service's notification (S3 events, SES email, CloudWatch alarms...) or an EventBridge event, whose `detail` becomes the payload (see [AWS notifications](aws-notifications.md)) | none |
+| `envelopes.AwsNotifications()` | the document of an AWS service's notification (S3 events, SES email, CloudWatch alarms...) or an EventBridge event, whose `detail` becomes the payload (publishing wraps an event's `detail` in it again; see [AWS notifications](aws-notifications.md)) | none |
 | `envelopes.compat.TomodachiJSON()`, `TomodachiProtobuf()` | tomodachi's envelopes (see [tomodachi services](#tomodachi-services)) | `fanferro.type` |
 
 ```python
