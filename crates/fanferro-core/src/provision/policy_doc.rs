@@ -186,6 +186,45 @@ pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &
     Ok(Some(document.to_string()))
 }
 
+/// Returns the policy without the statement fanferro added for `topic_arn` (by its id): `None`
+/// when it has none (or is not a JSON object), an empty string when no statement is left (which
+/// removes the policy: SQS rejects one without statements).
+pub fn without_topic_permission(policy: &str, topic_arn: &str) -> Option<String> {
+    let mut document = serde_json::from_str::<Value>(policy).ok()?;
+    let object = document.as_object_mut()?;
+    let sid = statement_id(topic_arn);
+    let statements: Vec<&Value> = object.get("Statement").map(as_list).unwrap_or_default();
+    if !statements.iter().any(|statement| statement_sid(statement) == Some(sid.as_str())) {
+        return None;
+    }
+    let kept: Vec<Value> =
+        statements.into_iter().filter(|statement| statement_sid(statement) != Some(sid.as_str())).cloned().collect();
+    if kept.is_empty() {
+        return Some(String::new());
+    }
+    object.insert("Statement".into(), Value::Array(kept));
+    Some(document.to_string())
+}
+
+/// The topics whose statements fanferro added to `policy`: the `aws:SourceArn` of each statement
+/// whose id is the one fanferro gives that topic's permission.
+pub fn managed_topics(policy: &str) -> Vec<String> {
+    let Ok(document) = serde_json::from_str::<Value>(policy) else { return Vec::new() };
+    let mut topics: Vec<String> = document
+        .get("Statement")
+        .map(as_list)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|statement| {
+            let sid = statement_sid(statement)?;
+            let topic = statement.get("Condition")?.get("ArnEquals")?.get("aws:SourceArn")?.as_str()?;
+            (sid.starts_with(MANAGED_SID_PREFIX) && sid == statement_id(topic)).then(|| topic.to_string())
+        })
+        .collect();
+    topics.dedup();
+    topics
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +317,34 @@ mod tests {
     #[test]
     fn invalid_policy_is_rejected() {
         assert!(with_topic_permission(Some("not json"), QUEUE, TOPIC).is_err());
+    }
+
+    #[test]
+    fn topic_permissions_are_revoked_by_their_statement_id() {
+        const OTHER: &str = "arn:aws:sns:us-east-1:111111111111:other";
+        let own = r#"{"Sid":"mine","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}"#;
+        let policy =
+            with_topic_permission(Some(&format!(r#"{{"Statement":[{own}]}}"#)), QUEUE, TOPIC).unwrap().unwrap();
+        let policy = with_topic_permission(Some(&policy), QUEUE, OTHER).unwrap().unwrap();
+        assert_eq!(managed_topics(&policy), [TOPIC, OTHER]);
+
+        let revoked = without_topic_permission(&policy, TOPIC).unwrap();
+        assert_eq!(managed_topics(&revoked), [OTHER]);
+        assert!(revoked.contains(r#""Sid":"mine""#), "other statements are kept: {revoked}");
+        assert_eq!(without_topic_permission(&revoked, TOPIC), None, "nothing left to revoke");
+        let revoked = without_topic_permission(&revoked, OTHER).unwrap();
+        assert!(managed_topics(&revoked).is_empty());
+        assert_eq!(serde_json::from_str::<Value>(&revoked).unwrap()["Statement"].as_array().unwrap().len(), 1);
+
+        // The last statement goes with the policy: SQS rejects one without statements.
+        let only = with_topic_permission(None, QUEUE, TOPIC).unwrap().unwrap();
+        assert_eq!(without_topic_permission(&only, TOPIC).as_deref(), Some(""));
+        // A statement of the application that allows the topic is not fanferro's to revoke.
+        let theirs = format!(
+            r#"{{"Statement":{{"Sid":"x","Effect":"Allow","Principal":{{"Service":"sns.amazonaws.com"}},"Action":"sqs:SendMessage","Condition":{{"ArnEquals":{{"aws:SourceArn":"{TOPIC}"}}}}}}}}"#
+        );
+        assert!(managed_topics(&theirs).is_empty());
+        assert_eq!(without_topic_permission(&theirs, TOPIC), None);
+        assert_eq!(without_topic_permission("not json", TOPIC), None);
     }
 }

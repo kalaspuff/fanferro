@@ -46,6 +46,7 @@ INVALID: dict[str, Callable[[], object]] = {
     "LargePayloads threshold": lambda: fanferro.LargePayloads("bucket", threshold=0),
     "LargePayloads bucket_owner": lambda: fanferro.LargePayloads("bucket", bucket_owner="me"),
     "PayloadFetch bucket_owners": lambda: fanferro.PayloadFetch(bucket_owners={"bucket": "1234"}),
+    "LargePayloads max_bytes": lambda: fanferro.LargePayloads("bucket", max_bytes=0),
     "AwsRetry max_attempts": lambda: fanferro.AwsRetry(max_attempts=0),
     "AwsRetry backoff": lambda: fanferro.AwsRetry(initial_backoff=-1),
     "Timeouts": lambda: fanferro.Timeouts(read=-1),

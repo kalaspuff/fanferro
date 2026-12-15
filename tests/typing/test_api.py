@@ -162,6 +162,7 @@ async def test_publishing_returns_typed_results() -> None:
         assert_type(prepared.fifo_group, str | None)
         again = fanferro.PreparedMessage.from_json(prepared.to_json())
         assert_type(await client.publish_prepared(again), fanferro.PublishResult)
+        assert_type(await queue.prune_topic_permissions(), list[str])
         counts = await queue.approximate_count()
         assert_type(counts, fanferro.QueueCounts)
         assert_type(counts.visible, int)

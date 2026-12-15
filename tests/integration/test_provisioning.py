@@ -236,6 +236,62 @@ async def test_teardown(client_factory: ClientFactory, name: Any) -> None:
         await observer.queue(queue.name).resolve()
 
 
+def _topics_allowed_by_fanferro(attributes: dict[str, str]) -> set[str]:
+    """The topics whose statements fanferro added to a queue policy."""
+    statements = json.loads(attributes.get("Policy") or "{}").get("Statement", [])
+    return {
+        statement["Condition"]["ArnEquals"]["aws:SourceArn"]
+        for statement in statements
+        if statement.get("Sid", "").startswith("fanferro-sns-")
+    }
+
+
+async def test_deleting_a_subscription_revokes_its_queue_policy_statements(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # Subscribing adds a statement letting the topic send to the queue (and to the subscription's
+    # dead-letter queue); deleting the subscription takes it away again, so a topic the
+    # application stopped listening to cannot deliver to the queue if subscribed again.
+    client = client_factory()
+    events, audit = client.topic(name("events")), client.topic(name("audit"))
+    queue, dead_letter = client.queue(name("listener")), client.queue(name("listener-sns-dlq"))
+    subscription = client.subscription(events, queue, dead_letter_queue=dead_letter)
+    client.subscription(audit, queue)
+    async with client:
+        events_arn, audit_arn = (await events.resolve()).arn, (await audit.resolve()).arn
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {events_arn, audit_arn}
+        assert _topics_allowed_by_fanferro(await dead_letter.get_attributes()) == {events_arn}
+        await subscription.delete()
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {audit_arn}
+        assert _topics_allowed_by_fanferro(await dead_letter.get_attributes()) == set()
+
+        # Removed without revoking (manage_queue_policy=False here, another tool, a subscription
+        # no longer declared): prune_topic_permissions() removes the statement left behind.
+        other = client_factory()
+        async with other:
+            await other.subscription(
+                other.topic(audit.name), other.queue(queue.name), manage_queue_policy=False
+            ).delete()
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {audit_arn}
+        assert await queue.prune_topic_permissions() == [audit_arn]
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == set()
+        assert await queue.prune_topic_permissions() == []
+
+
+async def test_deleting_a_subscription_again_revokes_what_was_left(client_factory: ClientFactory, name: Any) -> None:
+    # A subscription already gone from SNS (here deleted by a client that keeps the policy; in a
+    # retry, by the delete whose policy update failed): the statements it had are removed still.
+    client, other = client_factory(), client_factory()
+    topic, queue = client.topic(name("events")), client.queue(name("listener"))
+    subscription = client.subscription(topic, queue)
+    async with client, other:
+        topic_arn = (await topic.resolve()).arn
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {topic_arn}
+        await other.subscription(other.topic(topic.name), other.queue(queue.name), manage_queue_policy=False).delete()
+        await subscription.delete()
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == set()
+
+
 async def test_topic_by_arn_and_duplicates(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("by-arn"))

@@ -57,6 +57,21 @@ One observation per consumer, with the attributes `messaging.system` (`aws_sqs`)
 | `buffered` | `fanferro.consumer.buffered` | gauge | `{message}` | Messages decoded and waiting to be picked up by the dispatcher. |
 | `pollers` | `fanferro.consumer.pollers` | gauge | `{poller}` | Receive loops running. |
 
+The consumer's own counters and gauge (`consumer.stats()`, `fanferro.stats.ConsumerStats`), with
+the same attributes:
+
+| `ConsumerStats` field | Instrument | Kind | Unit | Description |
+| --- | --- | --- | --- | --- |
+| `active` | `fanferro.consumer.active` | gauge | `{message}` | Messages being processed by handlers right now. |
+| `duplicates` | `fanferro.consumer.duplicates` | counter | `{message}` | Messages skipped as duplicates by the idempotency store. |
+| `unroutable` | `fanferro.consumer.unroutable` | counter | `{message}` | Messages no route matched. |
+| `decode_failures` | `fanferro.consumer.message_decode_failures` | counter | `{message}` | Messages whose envelope, transport or codec could not decode them. |
+
+`processed`, `failed` and `handler_seconds` have no instrument of their own:
+`messaging.process.duration` records each message's processing (handler and settlement; with
+`error.type` when the handler raised). `decode_failures` is exported as `message_decode_failures`:
+`fanferro.consumer.decode_failures` is the engine's, which counts transport failures only.
+
 ## Client counters
 
 | `ClientCounters` field | Instrument | Unit | Description |

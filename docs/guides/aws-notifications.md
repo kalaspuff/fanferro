@@ -254,14 +254,33 @@ client.subscription("bucket-events", "uploads")
 
 The classes encode back into AWS's documents. `fanferro.testing.build_message()` and
 `fanferro.testing.dispatch()` take them like any body, and publishing one with the
-`AwsNotifications` envelope sends it as AWS does (the document, without attributes), so the
-consumer under test recognises it. That holds for the notifications AWS sends to SNS and SQS (S3,
-SES, CloudWatch alarms, Auto Scaling, Lambda records); the classes of EventBridge events are the
-event's `detail` only, which the envelope does not wrap in an event: publish those with the
-default envelope (`Raw`, whose `fanferro.type` attribute routes them) or pass them to `dispatch()`.
+`AwsNotifications` envelope sends it as AWS does, without attributes, so the consumer under test
+recognises it: the notifications AWS sends to SNS and SQS (S3, SES, CloudWatch alarms, Auto
+Scaling, Lambda records) as they are, and the classes of EventBridge events, which hold the
+event's `detail`, wrapped in an EventBridge event of their type (`detail-type` and `source` of the
+AWS service, the message's id and time, `resources` empty). An Auto Scaling lifecycle action is
+sent as the hook's direct notification when its `service` is `AWS Auto Scaling`, and as an
+EventBridge event otherwise.
 
 ```python
 event = aws.S3Event.from_json(json.loads(path.read_text()))  # a notification captured from S3
 await testing.dispatch(consumer, event)
 await topic.publish(event, envelope=fanferro.envelopes.AwsNotifications())
+
+task = aws.EcsTaskStateChange.from_json(json.loads(path.read_text()))  # an event's detail
+await queue.send(task, envelope=fanferro.envelopes.AwsNotifications())  # as EventBridge delivers it
+```
+
+Any message with a `detail-type` header is sent as an EventBridge event too: its source is the
+message's `source`, and its `account`, `region` and `resources` (comma-separated) headers become
+the event's, as `aws.EventBridgeMetadata.of()` reads them. That is how a test sends the events of
+a SaaS partner or an application's `PutEvents`:
+
+```python
+await queue.send(
+    InvoicePaid(invoice_id="i-1", amount=9.5),
+    envelope=fanferro.envelopes.AwsNotifications(),
+    source="com.acme.billing",
+    headers={"detail-type": "InvoicePaid", "account": "111122223333"},
+)
 ```

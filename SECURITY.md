@@ -36,7 +36,9 @@ During 0.x only the latest minor release receives fixes.
 * **Log and terminal injection**: log texts of events and the output of `fanferro dlq` escape the
   unprintable characters of what messages hold (ids, types, error messages, bodies).
 * **Queue policies**: subscriptions add a statement allowing only the subscribed topic (`aws:SourceArn`)
-  to send to the queue.
+  to send to the queue. `subscription.delete()` removes it again once no other subscription of the
+  topic delivers to the queue, and `queue.prune_topic_permissions()` removes those of topics that
+  no longer deliver to it (subscriptions deleted otherwise, or no longer declared).
 * **Dead-letter redrive**: `redrive()` and `fanferro dlq redrive` move a message back to the queue
   SQS recorded as its source, or to the `source` of its `fanferro.dead-letter` attribute only when
   that queue's `RedrivePolicy` names the dead-letter queue, since the sender of a message can set

@@ -185,7 +185,8 @@ Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Hea
 `create_missing()`, `ensure()`, `assume()`.
 
 `LargePayloads`: `bucket`, `prefix` (`"fanferro/"`), `threshold` (262144), `always` (`False`),
-`reference` (`"s3"`), `presign_ttl` (24 hours), `format` (`"fanferro"`), `encryption` (`None`),
+`max_bytes` (64 MiB: larger payloads raise `MessageTooLargeError` before upload; `None` for S3's
+5 GiB), `reference` (`"s3"`), `presign_ttl` (24 hours), `format` (`"fanferro"`), `encryption` (`None`),
 `bucket_key` (`True`), `storage_class` (`None`), `create_bucket` (`False`), `prefixed` (`True`:
 the client's `bucket_prefix` applies; `False` for a bucket shared by environments), `bucket_owner`
 (`None`: the client's own account; the 12-digit account id sent as S3's `ExpectedBucketOwner`).

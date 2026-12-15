@@ -408,6 +408,14 @@ def test_large_payload_settings() -> None:
         fanferro.LargePayloads("b", format="aws_extended", reference="url")
     with pytest.raises(ValueError, match="bucket"):
         fanferro.LargePayloads("")
+    # Producers refuse what consumers would refuse (64 MiB by default); None: S3's 5 GiB.
+    assert fanferro.LargePayloads("b").max_bytes == fanferro.PayloadFetch().max_bytes == 64 * 1024 * 1024
+    assert fanferro.LargePayloads("b").to_core()["max_bytes"] == 64 * 1024 * 1024
+    assert fanferro.LargePayloads("b", max_bytes=None).to_core()["max_bytes"] is None
+    assert fanferro.LargePayloads("b", max_bytes=5 * 1024**3).to_core()["max_bytes"] == 5 * 1024**3
+    for max_bytes in (0, -1, 5 * 1024**3 + 1):
+        with pytest.raises(fanferro.ConfigurationError, match="max_bytes must be positive and at most"):
+            fanferro.LargePayloads("b", max_bytes=max_bytes)
     assert fanferro.PayloadFetch(allowed_url_hosts=["*.example.com"]).to_core()["allowed_url_hosts"] == [
         "*.example.com"
     ]

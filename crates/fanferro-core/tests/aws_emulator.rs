@@ -190,6 +190,7 @@ async fn topic_fanout_with_claim_checks() {
         key_prefix: "e2e/".into(),
         threshold: 1024,
         always: false,
+        max_bytes: None,
         reference: ReferenceMode::Both,
         presign_ttl: 300.0,
         format: PointerFormat::Fanferro,

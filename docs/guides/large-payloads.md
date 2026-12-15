@@ -30,6 +30,11 @@ out with `prefixed=False`); see
 pointer takes one of the 10 message attributes, so an offloaded message can carry at most 9: a
 message with more fails before anything is uploaded.
 
+Payloads larger than `max_bytes` (64 MiB by default) fail with `MessageTooLargeError` before
+anything is uploaded too: consumers refuse payloads over their `PayloadFetch.max_bytes`, also 64 MiB
+by default, so a larger message would only be dead-lettered as undecodable. Raise both together to
+send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores with one upload.
+
 ## Bucket + key or presigned URL
 
 * `reference="s3"`: consumers need `s3:GetObject` (and KMS decrypt for SSE-KMS).
@@ -49,7 +54,7 @@ message with more fails before anything is uploaded.
 Whoever can send to a consumed queue, or publish to a subscribed topic, can write a pointer of
 their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers download:
 
-* `max_bytes` (64 MiB).
+* `max_bytes` (64 MiB, like `LargePayloads.max_bytes`, which keeps producers from offloading more).
 * `allowed_url_hosts`: the hosts presigned URLs may point to (`*.example.com` wildcards, any port).
   By default the endpoints of S3 only: `s3.<region>.amazonaws.com` and `<bucket>.s3...`,
   the legacy `s3-<region>` and `s3.amazonaws.com` names, dual-stack, FIPS, Transfer Acceleration,

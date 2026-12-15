@@ -105,6 +105,19 @@ fn default_presign_ttl() -> f64 {
     24.0 * 3600.0
 }
 
+/// The most consumers download by default ([`FetchSettings::max_bytes`]), and so the most producers
+/// offload by default ([`OffloadSettings::max_bytes`]): 64 MiB.
+pub const DEFAULT_MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The largest object S3 stores with one `PutObject` (5 GiB): the limit of offloaded payloads
+/// without [`OffloadSettings::max_bytes`].
+pub const S3_MAX_PUT_OBJECT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+#[allow(clippy::unnecessary_wraps)] // serde's default for an `Option` field
+fn default_max_bytes() -> Option<u64> {
+    Some(DEFAULT_MAX_PAYLOAD_BYTES)
+}
+
 /// When and how outgoing payloads are offloaded.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +133,11 @@ pub struct OffloadSettings {
     /// Offload every message regardless of size.
     #[serde(default)]
     pub always: bool,
+    /// Refuse payloads larger than this many bytes before uploading them
+    /// ([`DEFAULT_MAX_PAYLOAD_BYTES`] by default, what consumers download by default); `None`
+    /// allows up to [`S3_MAX_PUT_OBJECT_BYTES`].
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: Option<u64>,
     /// What the pointer contains.
     #[serde(default)]
     pub reference: ReferenceMode,
@@ -142,6 +160,11 @@ pub struct OffloadSettings {
 }
 
 impl OffloadSettings {
+    /// The most bytes a payload may have: [`max_bytes`](Self::max_bytes), or S3's maximum.
+    pub fn payload_limit(&self) -> u64 {
+        self.max_bytes.unwrap_or(S3_MAX_PUT_OBJECT_BYTES)
+    }
+
     /// Validates the settings.
     pub fn validate(&self) -> Result<()> {
         if self.bucket.is_empty() {
@@ -149,6 +172,15 @@ impl OffloadSettings {
         }
         if self.threshold == 0 {
             return Err(Error::config("large payload threshold must be positive"));
+        }
+        match self.max_bytes {
+            Some(0) => return Err(Error::config("large payload max_bytes must be positive")),
+            Some(max_bytes) if max_bytes > S3_MAX_PUT_OBJECT_BYTES => {
+                return Err(Error::config(format!(
+                    "large payload max_bytes must be at most {S3_MAX_PUT_OBJECT_BYTES} (5 GiB, the most S3 stores with one upload), got {max_bytes}"
+                )));
+            }
+            _ => {}
         }
         if self.format == PointerFormat::AwsExtended && self.reference != ReferenceMode::S3 {
             return Err(Error::config("the aws_extended pointer format only supports reference='s3'"));
@@ -258,7 +290,7 @@ impl OwnBuckets {
 impl Default for FetchSettings {
     fn default() -> Self {
         Self {
-            max_bytes: 64 * 1024 * 1024,
+            max_bytes: usize::try_from(DEFAULT_MAX_PAYLOAD_BYTES).unwrap_or(usize::MAX),
             allowed_url_hosts: Vec::new(),
             allow_http: false,
             allowed_buckets: Vec::new(),
@@ -756,6 +788,7 @@ mod tests {
             key_prefix: "p/".into(),
             threshold: 10,
             always: false,
+            max_bytes: None,
             reference: ReferenceMode::Both,
             presign_ttl: 60.0,
             format: PointerFormat::Fanferro,
