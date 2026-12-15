@@ -697,19 +697,56 @@ async fn invalid_filter_policies_are_refused() {
 #[tokio::test]
 async fn objects_and_presigned_urls() {
     let (_, backend) = broker();
-    assert!(!backend.objects.bucket_exists("b").await.unwrap());
+    assert!(!backend.objects.bucket_exists("b", None).await.unwrap());
     backend.objects.create_bucket("b").await.unwrap();
-    backend.objects.put_object("b", "p/k 1", Bytes::from_static(b"data"), &PutOptions::default()).await.unwrap();
-    assert_eq!(&backend.objects.get_object("b", "p/k 1", 10).await.unwrap()[..], b"data");
-    assert!(backend.objects.get_object("b", "p/k 1", 2).await.is_err());
+    backend.objects.put_object("b", "p/k 1", Bytes::from_static(b"data"), &PutOptions::default(), None).await.unwrap();
+    assert_eq!(&backend.objects.get_object("b", "p/k 1", 10, None).await.unwrap()[..], b"data");
+    assert!(backend.objects.get_object("b", "p/k 1", 2, None).await.is_err());
     let url = backend.objects.presign_get("b", "p/k 1", Duration::from_secs(60)).await.unwrap();
     assert_eq!(&backend.http.get(&url, 100).await.unwrap()[..], b"data");
     let expired = format!("{}?expires=1", url.split_once('?').unwrap().0);
     let error = backend.http.get(&expired, 100).await.unwrap_err().to_string();
     assert!(error.contains("expired at 1970-01-01T00:00:01Z"), "{error}");
-    backend.objects.delete_object("b", "p/k 1").await.unwrap();
+    backend.objects.delete_object("b", "p/k 1", None).await.unwrap();
     assert!(backend.http.get(&url, 100).await.is_err());
     assert!(backend.http.get("https://example.com/x", 100).await.is_err());
+}
+
+#[tokio::test]
+async fn buckets_have_owners() {
+    // S3's ExpectedBucketOwner: a bucket of another account answers 403 when the caller names its
+    // own account as the owner, as S3 does; without an owner the call goes through (a bucket
+    // policy of the other account could allow it).
+    let (broker, backend) = broker();
+    broker.create_bucket_owned_by("theirs", "111111111111");
+    let options = PutOptions::default();
+    let data = || Bytes::from_static(b"data");
+    backend.objects.put_object("theirs", "k", data(), &options, None).await.unwrap();
+    let own = Some("000000000000");
+    let denied = |error: Error| {
+        let aws = error.aws().unwrap();
+        assert_eq!(
+            (aws.kind, aws.code.as_deref(), aws.status),
+            (AwsErrorKind::AccessDenied, Some("AccessDenied"), Some(403))
+        );
+    };
+    denied(backend.objects.put_object("theirs", "k", data(), &options, own).await.unwrap_err());
+    denied(backend.objects.get_object("theirs", "k", 10, own).await.unwrap_err());
+    denied(backend.objects.delete_object("theirs", "k", own).await.unwrap_err());
+    denied(backend.objects.bucket_exists("theirs", own).await.unwrap_err());
+    assert_eq!(&backend.objects.get_object("theirs", "k", 10, Some("111111111111")).await.unwrap()[..], b"data");
+    assert!(backend.objects.bucket_exists("theirs", Some("111111111111")).await.unwrap());
+    assert!(!backend.objects.bucket_exists("missing", own).await.unwrap());
+
+    let error = backend.objects.get_object("theirs", "k", 10, Some("me")).await.unwrap_err();
+    assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidBucketOwnerAWSAccountID"));
+    let error = backend.objects.create_bucket("theirs").await.unwrap_err();
+    assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("BucketAlreadyExists"));
+
+    backend.objects.create_bucket("mine").await.unwrap();
+    backend.objects.create_bucket("mine").await.unwrap();
+    backend.objects.put_object("mine", "k", data(), &options, own).await.unwrap();
+    denied(backend.objects.get_object("mine", "k", 10, Some("111111111111")).await.unwrap_err());
 }
 
 #[tokio::test]
@@ -718,12 +755,12 @@ async fn uploads_are_checked_against_their_sha256() {
     backend.objects.create_bucket("b").await.unwrap();
     let sha256 = |data: &[u8]| Some(hex::encode(sha2::Sha256::digest(data)));
     let matching = PutOptions { sha256: sha256(b"data"), ..PutOptions::default() };
-    backend.objects.put_object("b", "k", Bytes::from_static(b"data"), &matching).await.unwrap();
-    assert_eq!(&backend.objects.get_object("b", "k", 10).await.unwrap()[..], b"data");
+    backend.objects.put_object("b", "k", Bytes::from_static(b"data"), &matching, None).await.unwrap();
+    assert_eq!(&backend.objects.get_object("b", "k", 10, None).await.unwrap()[..], b"data");
     let other = PutOptions { sha256: sha256(b"other"), ..PutOptions::default() };
-    let error = backend.objects.put_object("b", "k", Bytes::from_static(b"changed"), &other).await.unwrap_err();
+    let error = backend.objects.put_object("b", "k", Bytes::from_static(b"changed"), &other, None).await.unwrap_err();
     assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("BadDigest"), "{error}");
-    assert_eq!(&backend.objects.get_object("b", "k", 10).await.unwrap()[..], b"data", "nothing was stored");
+    assert_eq!(&backend.objects.get_object("b", "k", 10, None).await.unwrap()[..], b"data", "nothing was stored");
 }
 
 #[tokio::test(start_paused = true)]

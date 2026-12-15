@@ -426,6 +426,15 @@ def test_large_payload_settings() -> None:
         fanferro.PayloadFetch(allowed_url_hosts="cdn.example.com")
     with pytest.raises(TypeError, match="allowed_buckets must be a list"):
         fanferro.PayloadFetch(allowed_buckets="payloads")
+    # The owner of a bucket is the client's account unless configured (ExpectedBucketOwner).
+    assert fanferro.LargePayloads("b").to_core()["bucket_owner"] is None
+    assert fanferro.LargePayloads("b", bucket_owner="111122223333").to_core()["bucket_owner"] == "111122223333"
+    owners = {"theirs": "111122223333"}
+    assert fanferro.PayloadFetch(bucket_owners=owners).to_core()["bucket_owners"] == owners
+    with pytest.raises(ValueError, match="bucket_owner must be a 12-digit AWS account id"):
+        fanferro.LargePayloads("b", bucket_owner="arn:aws:iam::111122223333:root")
+    with pytest.raises(ValueError, match=r"bucket_owners\['theirs'\] must be a 12-digit"):
+        fanferro.PayloadFetch(bucket_owners={"theirs": "11112222333x"})
 
 
 def test_aws_config_objects() -> None:

@@ -149,7 +149,7 @@ key or `SqsManagedEncryption()`. The in-memory broker drops such deliveries too.
 | Dead-letter / requeue | `sqs:SendMessage` on the DLQ / the queue |
 | Lookup and verify | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ListQueueTags`, `sns:GetTopicAttributes`, `sns:ListTagsForResource`, `sns:ListSubscriptionsByTopic`, `sns:GetSubscriptionAttributes`, `sts:GetCallerIdentity` (unless `account_id` is set) |
 | Create / update | `sqs:CreateQueue`, `sqs:SetQueueAttributes`, `sqs:TagQueue`, `sns:CreateTopic`, `sns:SetTopicAttributes`, `sns:TagResource`, `sns:Subscribe`, `sns:SetSubscriptionAttributes` |
-| Large payloads | `s3:PutObject` (publisher), `s3:GetObject` (consumer, unless presigned URLs), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS |
+| Large payloads | `s3:PutObject` (publisher), `s3:GetObject` (consumer, unless presigned URLs), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS, `sts:GetCallerIdentity` (the account that must own the bucket, unless `account_id` or `bucket_owner` is set) |
 | Payload bucket (`LargePayloads(create_bucket=True)`) | `s3:ListBucket` (`HeadBucket`), `s3:CreateBucket`, `s3:GetBucketLocation` (asked when `HeadBucket` is denied) |
 | Confirm subscriptions (`auto_confirm_subscriptions=True`) | `sns:ConfirmSubscription` |
 | Teardown helpers | `sqs:DeleteQueue`, `sqs:PurgeQueue`, `sns:DeleteTopic`, `sns:Unsubscribe`; `subscription.delete()` with `manage_queue_policy` and `queue.prune_topic_permissions()` also `sns:GetSubscriptionAttributes`, `sns:ListSubscriptionsByTopic`, `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:SetQueueAttributes` |

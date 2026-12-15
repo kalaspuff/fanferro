@@ -131,6 +131,7 @@ async fn offloads_large_messages() {
         format: PointerFormat::Fanferro,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     };
     let (broker, client) = setup(ClientConfig { offload: Some(offload), ..ClientConfig::default() }).await;
     client.backend().objects.create_bucket("payloads").await.unwrap();
@@ -607,6 +608,7 @@ async fn batches_upload_a_bounded_number_of_payloads_at_once() {
         format: PointerFormat::Fanferro,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     };
     let client =
         Client::with_backend(backend, ClientConfig { offload: Some(offload), ..ClientConfig::default() }).unwrap();

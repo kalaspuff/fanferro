@@ -299,18 +299,36 @@ pub struct PutOptions {
 }
 
 /// Object storage (S3) operations used for large payloads.
+///
+/// `expected_owner` is the account id that must own the bucket (S3's `ExpectedBucketOwner`): S3
+/// answers 403 `AccessDenied` for a bucket of another account, so a payload bucket name that
+/// someone else registered fails instead of receiving or serving bodies. `None` checks nothing.
 #[async_trait]
 pub trait ObjectStoreApi: Send + Sync + Debug {
     /// `PutObject`.
-    async fn put_object(&self, bucket: &str, key: &str, data: Bytes, options: &PutOptions) -> Result<()>;
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        expected_owner: Option<&str>,
+    ) -> Result<()>;
     /// `GetObject`, failing if the object is larger than `max_bytes`.
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize) -> Result<Bytes>;
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        expected_owner: Option<&str>,
+    ) -> Result<Bytes>;
     /// `DeleteObject`.
-    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()>;
-    /// A presigned `GET` URL valid for `ttl`.
+    async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()>;
+    /// A presigned `GET` URL valid for `ttl` (it cannot carry an owner condition: whoever fetches
+    /// it sends no headers of the signer).
     async fn presign_get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<String>;
-    /// Whether the bucket exists and is accessible.
-    async fn bucket_exists(&self, bucket: &str) -> Result<bool>;
+    /// Whether the bucket exists and is accessible (owned by `expected_owner`, when given).
+    async fn bucket_exists(&self, bucket: &str, expected_owner: Option<&str>) -> Result<bool>;
     /// `CreateBucket`.
     async fn create_bucket(&self, bucket: &str) -> Result<()>;
 }
