@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fanferro._core import traceparent_from_xray, xray_from_traceparent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Mapping
     from contextlib import AbstractContextManager
 
     from fanferro.envelopes import Envelope
@@ -389,7 +389,7 @@ class TelemetryRuntime:
     @contextlib.contextmanager
     def _publish_span(
         self, destination: str, kind: str, message_id: str | None, batch_size: int | None
-    ) -> Iterator[Any]:
+    ) -> Generator[Any]:
         assert self._tracer is not None
         assert self._otel is not None
         trace = self._otel["trace"]
@@ -493,7 +493,7 @@ class TelemetryRuntime:
         return self._process_span(message, queue)
 
     @contextlib.contextmanager
-    def _process_span(self, message: Message[Any], queue: str) -> Iterator[Any]:
+    def _process_span(self, message: Message[Any], queue: str) -> Generator[Any]:
         assert self._tracer is not None
         assert self._otel is not None
         trace = self._otel["trace"]
