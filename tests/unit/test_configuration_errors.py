@@ -29,6 +29,7 @@ INVALID: dict[str, Callable[[], object]] = {
     "consumer min_receive_batch": _consumer(min_receive_batch=0),
     "consumer wait_time": _consumer(wait_time=21),
     "consumer visibility_timeout": _consumer(visibility_timeout=-3),
+    "consumer visibility_timeout of 0": _consumer(visibility_timeout=0),
     "consumer handler_timeout": _consumer(handler_timeout=0),
     "consumer pollers": _consumer(pollers=0),
     "consumer max_pollers": _consumer(pollers=2, max_pollers=1),

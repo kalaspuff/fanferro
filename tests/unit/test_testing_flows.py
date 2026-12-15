@@ -104,6 +104,43 @@ async def test_drain_returns_and_acks_everything_in_a_queue() -> None:
         assert await drain(queue) == []
 
 
+async def test_drain_leaves_no_consumer_or_warning_behind() -> None:
+    client = memory_client()
+    worker = client.queue("worker", dead_letter=fanferro.DeadLetterQueue("worker-dlq"))
+
+    async def handle(order: Order) -> None: ...
+
+    consumer = client.consumer(worker, handle)
+    warnings: list[fanferro.Event] = []
+    client.on("config.warning", warnings.append)
+    async with client:
+        await worker.send(Order(1))
+        assert [message.json() for message in await drain(worker)] == [{"id": 1}]
+        assert worker.dead_letter_queue is not None
+        assert await drain(worker.dead_letter_queue) == []  # a queue without a dead-letter queue
+        assert client.consumers == [consumer]  # client.run() would run a drain's consumer too
+        assert list(client.metrics().consumers) == [consumer.name]
+    assert warnings == []
+
+
+async def test_drain_returns_messages_received_more_often_than_retries_allow() -> None:
+    client = memory_client()
+    queue = client.queue("redriven", dead_letter=fanferro.DeadLetterQueue("redriven-dlq", max_receive_count=6))
+
+    async def handle(order: Order) -> None:
+        raise RuntimeError("down")
+
+    retry = fanferro.RetryPolicy(max_attempts=10, backoff=fanferro.Backoff.immediate())
+    consumer = client.consumer(queue, handle, retry=retry, wait_time=1)
+    async with client:
+        await queue.send(Order(3))
+        await consumer.run_until_idle(pending=True)  # SQS's redrive moves it after six receives
+        assert queue.dead_letter_queue is not None
+        [moved] = await drain(queue.dead_letter_queue)
+    assert moved.json() == {"id": 3}
+    assert moved.receive_count == 7
+
+
 async def test_drain_of_a_dead_letter_queue() -> None:
     client = memory_client()
     queue = client.queue("failing", dead_letter=fanferro.DeadLetterQueue("failing-dlq"))

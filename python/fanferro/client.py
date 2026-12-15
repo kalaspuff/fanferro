@@ -887,6 +887,11 @@ class Client:
         """Consumers created by this client."""
         return list(self._consumers)
 
+    def _forget(self, consumer: Consumer) -> None:
+        """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
+        if consumer in self._consumers:
+            self._consumers.remove(consumer)
+
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
         self._telemetry.watch_consumer(consumer)

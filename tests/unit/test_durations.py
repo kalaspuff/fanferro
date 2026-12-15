@@ -42,7 +42,7 @@ def test_consumer_options_take_timedelta(option: str, value: float | timedelta) 
         ({"handler_timeout": timedelta(seconds=-5)}, "handler_timeout"),
         ({"handler_timeout": float("nan")}, "handler_timeout"),
         ({"visibility_timeout": -3}, "visibility_timeout"),
-        ({"visibility_timeout": 43201}, "visibility_timeout must be between 0 and 43200"),
+        ({"visibility_timeout": 43201}, "visibility_timeout must be more than 0 and at most 43200"),
         ({"visibility_timeout": timedelta(hours=13)}, "visibility_timeout"),
         ({"wait_time": timedelta(seconds=21)}, "wait_time must be between 0 and 20"),
         ({"wait_time": -1}, "wait_time"),
