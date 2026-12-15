@@ -60,6 +60,8 @@ class JsonCodec(SettingsEquality):
     def encode(self, value: Any) -> EncodedBody:
         try:
             data = self._dumps(value)
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
         except (TypeError, ValueError) as error:
             raise EncodeError(f"cannot encode {type(value).__name__} as JSON: {error}") from error
         return EncodedBody(data.encode() if isinstance(data, str) else data, self.content_type)

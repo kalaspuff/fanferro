@@ -572,10 +572,12 @@ class DataclassCodec(SettingsEquality):
 
     def encode(self, value: Any) -> EncodedBody:
         try:
-            data = _ENCODER.encode(to_jsonable(value))
+            data = _ENCODER.encode(to_jsonable(value)).encode()
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
         except (TypeError, ValueError) as error:
             raise EncodeError(f"cannot encode {type(value).__name__}: {error}") from error
-        return EncodedBody(data.encode(), self.content_type)
+        return EncodedBody(data, self.content_type)
 
     def can_decode(self, target: Any, content_type: str | None) -> bool:
         if (

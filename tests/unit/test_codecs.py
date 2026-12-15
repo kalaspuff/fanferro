@@ -326,6 +326,16 @@ def test_registry_order_and_helpers() -> None:
     )
 
 
+def test_text_that_utf8_cannot_encode_raises_an_encode_error(registry: CodecRegistry) -> None:
+    # A lone surrogate has no UTF-8 encoding: the text and dataclass codecs let UnicodeEncodeError
+    # escape, which `except fanferro.EncodeError` (as the other codecs raise) did not catch.
+    for value in ("caf\udce9", Item("caf\udce9"), {"name": "caf\udce9"}):
+        with pytest.raises(fanferro.EncodeError, match="as UTF-8: surrogates not allowed") as raised:
+            registry.encode(value)
+        assert "\udce9" not in str(raised.value), "values are not quoted"
+    assert registry.encode("caf\u00e9").data == "caf\u00e9".encode()
+
+
 _JSON_VALUES = st.recursive(
     st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False) | st.text(),
     lambda children: st.lists(children, max_size=4) | st.dictionaries(st.text(), children, max_size=4),

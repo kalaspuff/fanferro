@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fanferro.codecs._base import OCTET_STREAM, TEXT_CONTENT_TYPE, EncodedBody, SettingsEquality, is_json_content_type
-from fanferro.errors import DecodeError
+from fanferro.errors import DecodeError, EncodeError
 
 __all__ = ["BytesCodec", "TextCodec"]
 
@@ -46,7 +46,10 @@ class TextCodec(SettingsEquality):
         return isinstance(value, str)
 
     def encode(self, value: Any) -> EncodedBody:
-        return EncodedBody(value.encode(), self.content_type)
+        try:
+            return EncodedBody(value.encode(), self.content_type)
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode str as UTF-8: {error.reason}") from None
 
     def can_decode(self, target: Any, content_type: str | None) -> bool:
         return target is str and not is_json_content_type(content_type)
