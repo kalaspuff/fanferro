@@ -1,8 +1,8 @@
 """What applications see of fanferro's public API, checked by every type checker CI runs.
 
-pyrefly checks ``tests/typing`` in CI: each ``assert_type`` must hold, and nothing may be ``Any``
-where fanferro has a real type. Write it so that pyright (strict), mypy (--strict) and ty accept it
-too: it is what applications see of fanferro. pytest runs the functions too, on the memory broker, so the
+CI runs pyright (strict), mypy (--strict), ty and pyrefly over ``tests/typing``: each ``assert_type``
+must hold under all four, and nothing may be ``Any`` or unknown where fanferro has a real type
+(pyright's strict mode reports those). pytest runs the functions too, on the memory broker, so the
 code is also correct at runtime. Write what applications write, the way the guides show it.
 """
 

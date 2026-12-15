@@ -20,13 +20,17 @@ description: Default workflow for any change to the fanferro library (Rust core,
    - native API → `crates/fanferro-py` + `python/fanferro/_core.pyi`
    - config → Rust serde struct + Python dataclass `to_core()` + `docs/reference/configuration.md`
    - events → see the `fanferro-add-event-kind` skill
+   - public API → typed for every checker applications use (pyright, mypy, ty, pyrefly):
+     `assert_type` checks in `tests/typing/`, misuse they must reject in `tests/typing/test_misuse.py`
+     (each checker's own ignore comment), keyword options in `fanferro.options` (then
+     `uv run python scripts/generate_reference.py` for its closed stub `options.pyi`)
 5. **Document**: guide in `docs/guides/`, `python/fanferro/AGENT_GUIDE.md` + `skills/fanferro/SKILL.md`
    for user-facing behaviour, ADR in `docs/adr/` for decisions, examples if the API changed.
 6. **Verify** (all must pass):
    ```bash
    cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
    uv run ruff format python tests examples scripts && uv run ruff check python tests examples scripts
-   uv run pyrefly check
+   make typecheck   # pyrefly; pyright (strict, --verifytypes), mypy --strict, ty over tests/typing + examples
    uv run python scripts/check_consistency.py
    uv run pytest -n auto --dist worksteal
    ```

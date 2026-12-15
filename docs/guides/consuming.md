@@ -29,7 +29,8 @@ Type checkers check a handler against its route: `route(OrderPlaced)` takes a ha
 `OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]`), and
 `route(OrderPlaced, batch=...)` one of a list of either; pyright, mypy, ty and pyrefly report a
 handler of another type, or one that is not `async`. They see the decorated handler as a callable
-of that one argument: call it positionally (`await on_order(order)`).
+of that one argument: call it positionally (`await on_order(order)`). See
+[Type checkers](type-checkers.md).
 
 `Message` exposes the decoded `body`, envelope metadata (`id`, `type`, `time`, `source`,
 `subject`, `headers`, `content_type`), user `attributes` (`message.attribute("tenant")` returns
