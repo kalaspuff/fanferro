@@ -11,7 +11,7 @@ use fanferro_core::consumer::{ConsumerConfig, ConsumerEngine};
 use fanferro_core::envelope::EnvelopeSet;
 use fanferro_core::events::{Event, EventKind, FieldValue};
 use fanferro_core::provision::{
-    Drift, QueueInfo, QueueSpec, Report, SubscriptionInfo, SubscriptionSpec, TopicInfo, TopicSpec,
+    Drift, QueueInfo, QueueSpec, Report, SubscriptionInfo, SubscriptionSpec, SubscriptionTargets, TopicInfo, TopicSpec,
 };
 use fanferro_core::publish::{Destination, OutgoingMessage, Receipt};
 use fanferro_core::redrive::{NotMoved, PeekOptions, RedriveOptions, RedriveReport, dead_letter_source};
@@ -592,16 +592,21 @@ impl PyCoreClient {
         future_into_py(py, async move { client.unsubscribe(&arn).await })
     }
 
-    /// Removes a subscription and, with `revoke_queue_policy`, the statements fanferro added for
-    /// its topic to its queues' policies (awaitable list of the queue ARNs whose statement went).
+    /// Removes a subscription and, given `revoke` (`{"topic_arn", "queue_arns"}`: the targets the
+    /// caller knows, used when SNS no longer knows the subscription), the statements fanferro added
+    /// for its topic to its queues' policies (awaitable list of the queue ARNs whose statement went).
+    #[pyo3(signature = (arn, revoke=None))]
     fn delete_subscription<'py>(
         &self,
         py: Python<'py>,
         arn: String,
-        revoke_queue_policy: bool,
+        revoke: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
-        future_into_py(py, async move { client.delete_subscription(&arn, revoke_queue_policy).await })
+        let revoke: Option<SubscriptionTargets> = revoke
+            .map(|targets| depythonize(targets).map_err(|err| config_error("subscription targets", err)))
+            .transpose()?;
+        future_into_py(py, async move { client.delete_subscription(&arn, revoke.as_ref()).await })
     }
 
     /// Removes the statements fanferro added to a queue's policy for topics that no longer deliver

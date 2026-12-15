@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 pub use drift::Drift;
 pub use queue::QueueInfo;
-pub use subscription::SubscriptionInfo;
+pub use subscription::{SubscriptionInfo, SubscriptionTargets};
 pub use topic::TopicInfo;
 
 use std::time::Duration;

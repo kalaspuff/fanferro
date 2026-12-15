@@ -278,6 +278,20 @@ async def test_deleting_a_subscription_revokes_its_queue_policy_statements(
         assert await queue.prune_topic_permissions() == []
 
 
+async def test_deleting_a_subscription_again_revokes_what_was_left(client_factory: ClientFactory, name: Any) -> None:
+    # A subscription already gone from SNS (here deleted by a client that keeps the policy; in a
+    # retry, by the delete whose policy update failed): the statements it had are removed still.
+    client, other = client_factory(), client_factory()
+    topic, queue = client.topic(name("events")), client.queue(name("listener"))
+    subscription = client.subscription(topic, queue)
+    async with client, other:
+        topic_arn = (await topic.resolve()).arn
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {topic_arn}
+        await other.subscription(other.topic(topic.name), other.queue(queue.name), manage_queue_policy=False).delete()
+        await subscription.delete()
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == set()
+
+
 async def test_topic_by_arn_and_duplicates(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("by-arn"))

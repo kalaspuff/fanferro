@@ -1198,8 +1198,11 @@ class Subscription(_Resource):
             )
         core = await self._client._core()
         dead_letter = _redrive_target(info.attributes)
+        # What the subscription had, should SNS no longer know it: a retry after its statements
+        # could not be removed (the cached info is kept until they are) revokes them still.
+        targets = {"topic_arn": info.topic_arn, "queue_arns": [arn for arn in (info.queue_arn, dead_letter) if arn]}
         async with self._client._queue_policy_turn(info.queue_arn, dead_letter):
-            await core.delete_subscription(info.arn, self.manage_queue_policy)
+            await core.delete_subscription(info.arn, targets if self.manage_queue_policy else None)
         self._reset()
         self._client._drain_core_events()
 

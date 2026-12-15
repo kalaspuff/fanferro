@@ -700,7 +700,7 @@ async fn deleting_a_subscription_revokes_its_queue_policy_statements() {
     assert!(allows(&client, &queue, &events).await && allows(&client, &dead_letter, &events).await);
 
     // The other topic's statement stays; the subscription's go from the queue and its DLQ.
-    let revoked = client.delete_subscription(&subscription, true).await.unwrap();
+    let revoked = client.delete_subscription(&subscription, Some(&SubscriptionTargets::default())).await.unwrap();
     assert_eq!(revoked, [queue.arn.clone(), dead_letter.arn.clone()]);
     assert!(!allows(&client, &queue, &events).await && !allows(&client, &dead_letter, &events).await);
     assert!(allows(&client, &queue, &audit).await);
@@ -713,7 +713,7 @@ async fn deleting_a_subscription_revokes_its_queue_policy_statements() {
 
     // Without revoke_queue_policy (manage_queue_policy=False), the policies are not touched.
     let subscription = subscribe(&client, &events, &queue, None).await;
-    assert!(client.delete_subscription(&subscription, false).await.unwrap().is_empty());
+    assert!(client.delete_subscription(&subscription, None).await.unwrap().is_empty());
     assert!(allows(&client, &queue, &events).await);
 }
 
@@ -727,16 +727,26 @@ async fn statements_stay_while_another_subscription_of_the_topic_delivers_to_the
     let two = subscribe(&client, &events, &second, Some(&shared_dlq)).await;
 
     // The other subscription still sends undeliverable messages to the shared DLQ.
-    assert_eq!(client.delete_subscription(&one, true).await.unwrap(), [first.arn.as_str()]);
+    assert_eq!(
+        client.delete_subscription(&one, Some(&SubscriptionTargets::default())).await.unwrap(),
+        [first.arn.as_str()]
+    );
     assert!(!allows(&client, &first, &events).await);
     assert!(allows(&client, &shared_dlq, &events).await && allows(&client, &second, &events).await);
-    assert_eq!(client.delete_subscription(&two, true).await.unwrap(), [second.arn.clone(), shared_dlq.arn.clone()]);
+    assert_eq!(
+        client.delete_subscription(&two, Some(&SubscriptionTargets::default())).await.unwrap(),
+        [second.arn.clone(), shared_dlq.arn.clone()]
+    );
 
-    // A subscription already gone: nothing is known about its queues, nothing is revoked.
+    // A subscription already gone (a retry after the statements could not be removed): SNS no
+    // longer knows its topic and queues, the caller's are revoked.
     let three = subscribe(&client, &events, &first, None).await;
     client.unsubscribe(&three).await.unwrap();
-    assert!(client.delete_subscription(&three, true).await.unwrap().is_empty());
+    assert!(client.delete_subscription(&three, Some(&SubscriptionTargets::default())).await.unwrap().is_empty());
     assert!(allows(&client, &first, &events).await);
+    let known = SubscriptionTargets { topic_arn: events.arn.clone(), queue_arns: vec![first.arn.clone()] };
+    assert_eq!(client.delete_subscription(&three, Some(&known)).await.unwrap(), [first.arn.as_str()]);
+    assert!(!allows(&client, &first, &events).await);
 }
 
 #[tokio::test]
