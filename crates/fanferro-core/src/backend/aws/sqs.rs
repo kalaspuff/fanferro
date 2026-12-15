@@ -86,7 +86,7 @@ fn trace_header_attribute(header: &str) -> Result<MessageSystemAttributeValue> {
 
 fn millis_to_time(value: Option<&String>) -> Option<OffsetDateTime> {
     let millis: i128 = value?.parse().ok()?;
-    OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000).ok()
+    OffsetDateTime::from_unix_timestamp_nanos(millis.checked_mul(1_000_000)?).ok()
 }
 
 /// Converts a received message, moving its strings (bodies of up to 1 MiB) instead of copying them.
@@ -447,6 +447,15 @@ impl SqsApi for AwsSqs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_out_of_range_are_left_out() {
+        // 38 digits fit an i128, but not once multiplied into nanoseconds.
+        let huge = "9".repeat(38);
+        assert_eq!(millis_to_time(Some(&huge)), None);
+        assert_eq!(millis_to_time(Some(&format!("-{huge}"))), None);
+        assert_eq!(millis_to_time(Some(&"1545082649183".to_string())).map(|time| time.year()), Some(2018));
+    }
 
     #[test]
     fn collect_batch_aligns_results_by_id() {

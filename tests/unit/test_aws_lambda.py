@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime
 import json
 from typing import Any
 
@@ -128,6 +129,31 @@ async def test_recorded_records_are_unwrapped_and_routed() -> None:
         "ce-3": ({"order_id": 3}, "orders.placed.v1", "order-3", "cloudevents"),
         "b64-4": (b"\x00\x01binary", None, "b64-4", "raw"),
     }
+    await client.close()
+
+
+async def test_times_before_year_one_read_as_none() -> None:
+    # Such times are valid in RFC 3339 but no datetime: message.time and message.topic_arn raised
+    # ValueError for messages that anyone who can send to the queue could craft.
+    client = memory_client()
+    client.queue("orders")
+    seen: list[tuple[Any, ...]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        seen.append((message.time, message.topic_arn))
+
+    sns = json.loads(SNS["body"])
+    sns["Timestamp"] = "0000-01-01T00:00:00.000Z"
+    cloudevent = json.loads(CLOUDEVENT["body"])
+    cloudevent["time"] = "0000-06-01T00:00:00Z"
+    records = [
+        {**SNS, "messageId": "sns-0", "body": json.dumps(sns)},
+        {**CLOUDEVENT, "messageId": "ce-0", "body": json.dumps(cloudevent)},
+    ]
+    response = await fanferro.aws_lambda.sqs_handler(client, handle).handle({"Records": records})
+    assert response == {"batchItemFailures": []}
+    sent = datetime.datetime.fromtimestamp(1793500000, tz=datetime.UTC)  # message.time falls back to it
+    assert sorted(seen, key=repr) == [(sent, "arn:aws:sns:us-east-1:000000000000:orders"), (sent, None)]
     await client.close()
 
 

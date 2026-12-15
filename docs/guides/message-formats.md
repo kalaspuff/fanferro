@@ -252,8 +252,9 @@ in `data_definition` and `data_class`), pydantic models, dataclasses, msgspec st
 `json`, text `string` and bytes `raw`. Other content types (a MessagePack codec, say) fail before
 sending: the format has no name for them. Data over 60,000 bytes is compressed with zlib
 (`gzip_json`, ...; `compress_threshold`, `None` to never compress), and compressed data is read
-up to 64 MiB. A service that reads a topic's data with a protobuf class reads only `proto`: publish
-models to topics whose consumers read JSON.
+up to 16 MiB (a message whose data expands further fails to decode, so that a small crafted
+message cannot take a consumer's memory). A service that reads a topic's data with a protobuf
+class reads only `proto`: publish models to topics whose consumers read JSON.
 
 **Correlation ids.** `metadata.correlation_id` is the `correlationid` header. A published message
 takes it from its own `correlationid` header, else from the envelope's `correlation_id` function,

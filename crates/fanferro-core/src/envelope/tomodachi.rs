@@ -67,7 +67,12 @@ const PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
 const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Largest data a compressed message may expand to (guards against decompression bombs).
-const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+///
+/// zlib expands data up to about 1000 times, so a message within SNS's 256 KiB could expand to
+/// over 200 MiB, and a consumer holds the data of every message in flight (Python reads a copy).
+/// tomodachi compresses data of 60,000 bytes or more, which within that size is JSON or
+/// protobuf data of a few MiB at most.
+const MAX_DECOMPRESSED_SIZE: usize = 16 * 1024 * 1024;
 
 /// zlib level of `zlib.compress()` in Python, which tomodachi uses.
 const COMPRESSION_LEVEL: u8 = 6;
@@ -275,14 +280,19 @@ fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 fn zlib_decompress(data: &[u8], format: &str) -> Result<Bytes> {
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_DECOMPRESSED_SIZE).map(Bytes::from).map_err(
-        |err| match err.status {
+    // The output buffer grows by doubling: give back what it has to spare.
+    let shrunk = |mut data: Vec<u8>| {
+        data.shrink_to_fit();
+        Bytes::from(data)
+    };
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, MAX_DECOMPRESSED_SIZE).map(shrunk).map_err(|err| {
+        match err.status {
             miniz_oxide::inflate::TINFLStatus::HasMoreOutput => Error::Envelope(format!(
                 "compressed data of a {format} message expands to more than {MAX_DECOMPRESSED_SIZE} bytes"
             )),
             status => Error::Envelope(format!("invalid compressed data in a {format} message ({status:?})")),
-        },
-    )
+        }
+    })
 }
 
 /// The fields of an incoming message besides its data.
