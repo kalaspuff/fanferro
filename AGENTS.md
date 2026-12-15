@@ -143,6 +143,10 @@ protocol issue), fix, keep the test.
   rules). A decoder or parser of received data gets a property there: any input is refused
   without a panic, and what is written reads back. CI runs 256 cases each; search longer with
   `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
+  Python's are in `tests/unit/test_properties_*.py` (hypothesis: codecs, matchers and routing,
+  option validation, stats), a few hundred examples each (about 5 s in all); search longer with
+  `FANFERRO_HYPOTHESIS_SCALE=50 uv run pytest tests/unit -k properties -n 4`. Keep what they find
+  as example-based regression tests too.
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
   answers of calls that applied), and checks the invariants: no message lost, no duplicate a lapsed

@@ -1,4 +1,5 @@
-"""Message types shared by integration and e2e tests (the flow helpers are in ``fanferro.testing``)."""
+"""Message types shared by integration and e2e tests (the flow helpers are in ``fanferro.testing``),
+and the example count of property tests."""
 
 from __future__ import annotations
 
@@ -20,3 +21,11 @@ class OrderCreated(pydantic.BaseModel):
 class OrderCancelled:
     order_id: int
     reason: str = ""
+
+
+def examples(count: int) -> int:
+    """How many examples a hypothesis property tries: ``count``, times ``FANFERRO_HYPOTHESIS_SCALE``
+    (default 1) to search longer locally."""
+    import os
+
+    return count * max(1, int(os.environ.get("FANFERRO_HYPOTHESIS_SCALE", "1")))
