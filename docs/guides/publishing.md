@@ -84,7 +84,8 @@ publishing the same message again within five minutes is a no-op.
 
 SQS accepts up to 1 MiB (less when the queue's `MaximumMessageSize` is lower); SNS 256 KiB by
 default (topics can raise it with `TopicAttributes(max_message_size=...)`). Larger messages fail
-with `MessageTooLargeError` unless [large payload offloading](large-payloads.md) is enabled.
+with `MessageTooLargeError` unless [large payload offloading](large-payloads.md) is enabled, and
+offloaded payloads over `LargePayloads.max_bytes` (64 MiB by default) fail the same way.
 
 ## Prepared messages
 
