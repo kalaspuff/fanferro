@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check reference wheels wheels-fast clean
+.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check audit reference wheels wheels-fast clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -47,6 +47,12 @@ e2e-rust:  ## Rust end-to-end tests (needs FANFERRO_TEST_ENDPOINT_URL)
 
 docs-check:  ## Code/docs consistency checks
 	uv run python scripts/check_consistency.py
+
+audit:  ## Known vulnerabilities in the locked Rust and Python dependencies (needs cargo-audit: cargo install cargo-audit --locked)
+	cargo audit --deny unsound --deny yanked
+	@mkdir -p target
+	uv export --format requirements-txt --frozen --all-extras --all-groups --no-emit-project --quiet -o target/audit-requirements.txt
+	uvx pip-audit==2.10.1 --strict --disable-pip --require-hashes -r target/audit-requirements.txt
 
 reference:  ## Regenerate generated reference docs
 	uv run python scripts/generate_reference.py

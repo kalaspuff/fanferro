@@ -89,6 +89,43 @@ jobs:
       - if: failure()
         run: cat ministack.log
 
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # A pull request's merge commit and its base, to see what the pull request changes.
+          fetch-depth: 2
+      # Only for pull requests that change a lock file (and on demand): a newly published advisory
+      # must not fail unrelated pull requests. audit.yml audits main every week.
+      - name: Did the locked dependencies change?
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qxE 'Cargo\.lock|uv\.lock|Makefile'; then
+            echo "audit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "audit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.changes.outputs.audit == 'true'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - if: steps.changes.outputs.audit == 'true'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-audit
+      - if: steps.changes.outputs.audit == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - if: steps.changes.outputs.audit == 'true'
+        run: make audit
+
   python:
     name: Python ${{ matrix.python }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -225,7 +262,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, rust, python, uvloop, other-platforms, package]
+    needs: [lint, rust, audit, python, uvloop, other-platforms, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
