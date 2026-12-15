@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from fanferro import __version__
 from fanferro._core import event_kinds, reserved_attributes
+from fanferro._utils import printable
 
 if TYPE_CHECKING:
     from fanferro._core import AttributeValue
@@ -94,23 +95,26 @@ def _peeked_json(message: PeekedMessage) -> dict[str, Any]:
 
 
 def _print_peeked(message: PeekedMessage) -> None:
+    # Everything but the counts is the sender's to write (the body, fanferro.dead-letter): escaped,
+    # so that escape sequences cannot retitle, clear or recolour the terminal, or forge lines.
     info = message.dead_letter_info
-    print(message.sqs_message_id)
+    print(printable(message.sqs_message_id))
     sent = message.sent_at.isoformat() if message.sent_at else "?"
     print(f"  sent at:       {sent} (received {message.receive_count} times)")
     if message.group_id:
-        print(f"  group:         {message.group_id}")
-    print(f"  source:        {message.source or '(unknown)'}")
+        print(f"  group:         {printable(message.group_id)}")
+    print(f"  source:        {printable(message.source or '(unknown)')}")
     if info is not None:
-        print(f"  reason:        {info.reason}")
+        print(f"  reason:        {printable(info.reason)}")
         if info.error_type:
-            print(f"  error:         {info.error_type}: {info.error_message or ''}")
+            error = f"{info.error_type}: {info.error_message or ''}"
+            print(f"  error:         {printable(error)}")
     else:
         print("  reason:        (not dead-lettered by fanferro)")
     if message.requeued_attempts:
         print(f"  requeued:      {message.requeued_attempts} attempts")
     preview = message.body if len(message.body) <= _PREVIEW else message.body[:_PREVIEW] + "..."
-    print(f"  body:          {preview}")
+    print(f"  body:          {printable(preview)}")
 
 
 def _failure_json(failure: RedriveFailure) -> dict[str, Any]:
@@ -168,13 +172,17 @@ async def _dlq(args: argparse.Namespace) -> int:
         else:
             print(f"moved {result.moved} message(s)")
             for url, count in result.destinations.items():
-                print(f"  {count:>6} to {url}")
+                print(f"  {count:>6} to {printable(url)}")
             for failure in result.not_moved:
-                print(f"not moved: {failure.sqs_message_id}: {type(failure.error).__name__}: {failure.error}")
+                print(
+                    printable(f"not moved: {failure.sqs_message_id}: {type(failure.error).__name__}: {failure.error}")
+                )
             for failure in result.not_deleted:
                 print(
-                    f"moved but not deleted (now in both queues): {failure.sqs_message_id}: "
-                    f"{type(failure.error).__name__}: {failure.error}"
+                    printable(
+                        f"moved but not deleted (now in both queues): {failure.sqs_message_id}: "
+                        f"{type(failure.error).__name__}: {failure.error}"
+                    )
                 )
         return 0 if result.ok else 1
     finally:
