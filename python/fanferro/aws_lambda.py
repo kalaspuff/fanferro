@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from fanferro.matchers import Matcher, MessagePredicate
     from fanferro.middleware import ConsumeMiddleware
     from fanferro.policies import DeadLetterPolicy, RetryPolicy
-    from fanferro.routing import BatchHandler, Handler
+    from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, RouteDecorator
 
 __all__ = ["LambdaContext", "SqsEventHandler", "sqs_handler"]
 
@@ -112,9 +112,31 @@ class SqsEventHandler:
     @overload
     def route[H: Handler](self, handler: H, /) -> H: ...
     @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: Batch,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> BatchRouteDecorator[T]: ...
+    @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: None = None,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> RouteDecorator[T]: ...
+    @overload
     def route[H: BatchHandler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: Batch,
@@ -125,7 +147,7 @@ class SqsEventHandler:
     @overload
     def route[H: Handler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: None = None,

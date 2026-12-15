@@ -8,7 +8,7 @@ checks that the decorators registered what they decorated.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, assert_type
@@ -154,3 +154,43 @@ async def test_client_on_keeps_hook_types() -> None:
         assert seen == [event]
     finally:
         await client.close()
+
+
+@dataclass
+class ExpressOrderPlaced(OrderPlaced):
+    express: bool = True
+
+
+async def test_typed_routes_take_handlers_of_their_type() -> None:
+    # route(MessageType) takes a handler of the type, of a supertype or of its messages (type
+    # checkers reject others); the decorated handler keeps its argument type.
+    router = fanferro.Router()
+    order = ExpressOrderPlaced("1")
+
+    @router.route(ExpressOrderPlaced)
+    async def exact(order: ExpressOrderPlaced) -> None: ...
+
+    @router.route(ExpressOrderPlaced)
+    async def supertype(order: OrderPlaced) -> None: ...
+
+    @router.route(ExpressOrderPlaced)
+    async def message(message: fanferro.Message[OrderPlaced]) -> None: ...
+
+    @router.route(ExpressOrderPlaced, name="any")
+    async def anything(message: fanferro.Message[Any]) -> None: ...
+
+    @router.route(ExpressOrderPlaced, batch=fanferro.Batch())
+    async def messages(messages: Sequence[fanferro.Message[OrderPlaced]]) -> fanferro.BatchResult | None: ...
+
+    @router.route(ExpressOrderPlaced, batch=fanferro.Batch())
+    async def bodies(orders: list[ExpressOrderPlaced]) -> None: ...
+
+    assert_type(returns(exact)(order), None)
+    assert_type(returns(supertype)(order), None)
+    assert_type(returns(message)(build_message(order)), None)
+    assert_type(returns(anything)(build_message(order)), None)
+    assert_type(returns(messages)([build_message(order)]), fanferro.BatchResult | None)
+    assert_type(returns(bodies)([order]), None)
+    await exact(order)
+    await supertype(order)
+    assert [route.pass_message for route in router.routes] == [False, False, True, True, True, False]

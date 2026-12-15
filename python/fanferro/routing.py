@@ -40,7 +40,7 @@ import itertools
 import typing
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, Protocol, overload
 
 from fanferro._utils import is_async_callable
 from fanferro.batching import Batch
@@ -52,13 +52,46 @@ if TYPE_CHECKING:
     from fanferro.batching import BatchResult
     from fanferro.message_types import MessageTypes
 
-__all__ = ["BatchHandler", "Handler", "Route", "Router"]
+__all__ = ["BatchHandler", "BatchRouteDecorator", "Handler", "Route", "RouteDecorator", "Router"]
 
 type Handler = Callable[..., Awaitable[None]]
 """An async callable taking a :class:`Message` or a decoded body."""
 
 type BatchHandler = Callable[..., Awaitable[BatchResult | None]]
 """An async callable taking a list of :class:`Message` objects or decoded bodies (a batch route)."""
+
+
+class RouteDecorator[T](Protocol):
+    """What ``route(MessageType)`` returns: a decorator taking a handler of ``MessageType``.
+
+    The handler takes a ``Message[MessageType]`` (or a message of a supertype, such as
+    ``Message[Any]``) or the body alone (``MessageType`` or a supertype); type checkers reject a
+    handler of another type. The handler is returned unchanged; type checkers see it as a callable
+    of its first parameter (called positionally).
+    """
+
+    @overload
+    def __call__[R: Awaitable[None]](self, handler: Callable[[Message[T]], R], /) -> Callable[[Message[T]], R]: ...
+    @overload
+    def __call__[R: Awaitable[None]](self, handler: Callable[[T], R], /) -> Callable[[T], R]: ...
+
+
+class BatchRouteDecorator[T](Protocol):
+    """What ``route(MessageType, batch=...)`` returns: a decorator taking a batch handler of ``MessageType``.
+
+    The handler takes a ``list[Message[MessageType]]`` or a list of bodies (``list[MessageType]``),
+    or a ``Sequence`` of either, and returns a :class:`~fanferro.BatchResult` or ``None``.
+    """
+
+    @overload
+    def __call__[R: Awaitable[BatchResult | None]](
+        self, handler: Callable[[list[Message[T]]], R], /
+    ) -> Callable[[list[Message[T]]], R]: ...
+    @overload
+    def __call__[R: Awaitable[BatchResult | None]](
+        self, handler: Callable[[list[T]], R], /
+    ) -> Callable[[list[T]], R]: ...
+
 
 _counter = itertools.count()
 
@@ -288,9 +321,31 @@ class Router:
     @overload
     def route[H: Handler](self, handler: H, /) -> H: ...
     @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: Batch,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> BatchRouteDecorator[T]: ...
+    @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: None = None,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> RouteDecorator[T]: ...
+    @overload
     def route[H: BatchHandler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: Batch,
@@ -301,7 +356,7 @@ class Router:
     @overload
     def route[H: Handler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: None = None,
