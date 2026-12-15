@@ -10,7 +10,8 @@ and every example in a docstring of `python/fanferro` (an indented block after a
   come from `scripts/snippet_prelude.pyi`; snippets with a top-level `await` are checked as the
   body of an `async def`.
 * ```` ```python run ````: also run, on the memory broker, by `tests/unit/test_snippets.py`: it
-  must be complete (no prelude), and `test_*` coroutine functions it defines are called too.
+  must be complete but for the message classes (and `fanferro`) that `scripts/snippet_prelude.py`
+  provides at run time, and `test_*` coroutine functions it defines are called too.
 * ```` ```python fragment ````: only compiled, for code that deliberately can't type-check (it
   shows a mistake, or leaves out what it can't know); say why next to the block.
 
