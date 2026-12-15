@@ -401,7 +401,8 @@ async def dispatch(
 
         result = await dispatch(router, build_message(OrderCreated(id=1), attempt=3))
         assert result.outcome == "retried"
-        assert result.calls == [("nack", {"delay": 4.0})]
+        [(call, arguments)] = result.calls
+        assert call == "nack" and 2.0 <= arguments["delay"] <= 4.0  # attempt 3's backoff, jittered
 
     Args:
         target: A :class:`~fanferro.Consumer` (its client, queue, policies and middleware apply;
@@ -676,8 +677,10 @@ async def drain(
     ``message.type`` and ``message.attributes``. Useful to assert on what reached a queue, a
     dead-letter queue included::
 
-        dead = await drain(orders.dead_letter_queue)
+        assert queue.dead_letter_queue is not None
+        dead = await drain(queue.dead_letter_queue)
         assert [m.json() for m in dead] == [{"id": 1}]
+        assert dead[0].dead_letter_info is not None
         assert dead[0].dead_letter_info.reason == "retries exhausted"
 
     Args:
@@ -908,7 +911,7 @@ async def peek(queue: Queue) -> list[QueuedMessage]:
     Messages that were deleted (acked, dead-lettered) are gone::
 
         await consumer.run_until_idle()
-        [retried] = await peek(orders)
+        [retried] = await peek(queue)
         assert retried.in_flight and retried.receive_count == 1
 
     Raises:

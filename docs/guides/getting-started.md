@@ -36,7 +36,9 @@ billing = client.queue(
     dead_letter=fanferro.DeadLetterQueue("billing-dlq", max_receive_count=5),
     provisioning=fanferro.Provisioning.ensure(),
 )
-client.subscription(orders, billing)            # SNS → SQS, raw delivery, queue policy managed
+client.subscription(                            # SNS → SQS, raw delivery, queue policy managed
+    orders, billing, provisioning=fanferro.Provisioning.ensure()
+)
 
 consumer = client.consumer(billing, concurrency=20)
 

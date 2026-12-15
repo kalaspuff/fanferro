@@ -50,7 +50,8 @@ concurrently, up to 8 at a time, and then the subscriptions, so a service's star
 round trips rather than for every call in turn. A dead-letter queue comes with the report of the
 queue that provisioned it, without being looked up again. Subscriptions of the same queue (or
 dead-letter queue) run one after another, in declaration order. When a resource raises, the others
-still finish first; the error of the first such resource in declaration order is raised. Events of
+of its round still finish first; the error of the first such resource in declaration order is
+raised (when a bucket, topic or queue raises, the subscriptions are not provisioned). Events of
 different resources may arrive in any order.
 
 A subscription rewrites the policy of its queue (and of its own dead-letter queue)
@@ -138,8 +139,12 @@ key or `SqsManagedEncryption()`. The in-memory broker drops such deliveries too.
 | Lookup and verify | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ListQueueTags`, `sns:GetTopicAttributes`, `sns:ListTagsForResource`, `sns:ListSubscriptionsByTopic`, `sns:GetSubscriptionAttributes`, `sts:GetCallerIdentity` (unless `account_id` is set) |
 | Create / update | `sqs:CreateQueue`, `sqs:SetQueueAttributes`, `sqs:TagQueue`, `sns:CreateTopic`, `sns:SetTopicAttributes`, `sns:TagResource`, `sns:Subscribe`, `sns:SetSubscriptionAttributes` |
 | Large payloads | `s3:PutObject` (publisher), `s3:GetObject` (consumer, unless presigned URLs), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS |
+| Payload bucket (`LargePayloads(create_bucket=True)`) | `s3:ListBucket` (`HeadBucket`), `s3:CreateBucket`, `s3:GetBucketLocation` (asked when `HeadBucket` is denied) |
+| Confirm subscriptions (`auto_confirm_subscriptions=True`) | `sns:ConfirmSubscription` |
+| Teardown helpers | `sqs:DeleteQueue`, `sqs:PurgeQueue`, `sns:DeleteTopic`, `sns:Unsubscribe` |
 
-With `Provisioning.assume()` only the data-plane actions are needed. When several environments
-share an account, `Client(queue_prefix=..., topic_prefix=...)` names their resources apart and
-lets a policy grant one environment's resources only: see
+With `Provisioning.assume()` only the data-plane actions are needed (and `sts:GetCallerIdentity`
+unless `account_id` is set). When several environments share an account,
+`Client(queue_prefix=..., topic_prefix=...)` names their resources apart and lets a policy grant
+one environment's resources only: see
 [Deployment → Several environments in one AWS account](deployment.md#several-environments-in-one-aws-account).

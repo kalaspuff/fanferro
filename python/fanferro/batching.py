@@ -79,11 +79,13 @@ class BatchResult:
 
     Example::
 
-        result = fanferro.BatchResult()
-        for message, outcome in zip(messages, await api.index([m.body for m in messages])):
-            if not outcome.ok:
-                result.fail(message, ValueError(outcome.reason))
-        return result
+        @consumer.route(OrderPlaced, batch=fanferro.Batch(max_size=100))
+        async def index(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.BatchResult:
+            result = fanferro.BatchResult()
+            for message, outcome in zip(messages, await api.index([m.body for m in messages])):
+                if not outcome.ok:
+                    result.fail(message, ValueError(outcome.reason))
+            return result
     """
 
     __slots__ = ("_failures",)

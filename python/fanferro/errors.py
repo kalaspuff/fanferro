@@ -7,7 +7,9 @@ re-exported here, the module they name as theirs (``fanferro.errors.AccessDenied
 are raised by the Python layer. Errors pickle with their attributes, leaving out values that do not
 pickle (``None``), and copy with all of them.
 
-Hierarchy::
+Hierarchy:
+
+.. code-block:: text
 
     FanferroError
     ├── ConfigurationError (also a ValueError)
