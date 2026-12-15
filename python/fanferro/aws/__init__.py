@@ -63,11 +63,10 @@ and resources.
 The classes are frozen dataclasses with the fields AWS documents, in snake case; fields AWS leaves
 out are ``None`` (or empty), and fields it adds later are ignored (``message.json()`` has the whole
 document). They encode back into AWS's documents, so tests can publish them or pass them to
-``fanferro.testing.build_message()``. The notifications AWS sends to SNS and SQS (S3, SES, CloudWatch
-alarms, Auto Scaling, Lambda records) are published as AWS sends them with the ``AwsNotifications``
-envelope; the classes of EventBridge events hold only the event's ``detail``, which that envelope
-does not wrap in an event: publish those with the default envelope (whose ``fanferro.type``
-attribute routes them).
+``fanferro.testing.build_message()``. The ``AwsNotifications`` envelope publishes them as AWS sends
+them: the notifications AWS sends to SNS and SQS (S3, SES, CloudWatch alarms, Auto Scaling, Lambda
+records) as they are, and the classes of EventBridge events, which hold the event's ``detail``,
+wrapped in an EventBridge event of their type.
 """
 
 from __future__ import annotations
