@@ -31,3 +31,4 @@ wheelhouse/
 
 # Local emulator state
 .ministack/
+.venv-*/

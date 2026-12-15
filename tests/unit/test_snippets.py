@@ -121,7 +121,8 @@ def test_markdown_blocks_and_their_modes(tmp_path: Path, monkeypatch: pytest.Mon
     document = tmp_path / "guide.md"
     document.write_text(
         "Text\n\n```python\nchecked = 1\n```\n\n```python run\nran = 2\n```\n\n"
-        "* item\n\n  ```python fragment\n  shown = 3\n  ```\n\n```bash\nnot_python\n```\n"
+        "* item\n\n  ```python fragment\n  shown = 3\n  ```\n\n```bash\nnot_python\n```\n",
+        encoding="utf-8",
     )
     found = list(check_snippets.markdown_snippets(document))
     assert [(snippet.line, snippet.mode, snippet.code) for snippet in found] == [
@@ -129,7 +130,7 @@ def test_markdown_blocks_and_their_modes(tmp_path: Path, monkeypatch: pytest.Mon
         (8, "run", "ran = 2\n"),
         (14, "fragment", "shown = 3\n"),
     ]
-    document.write_text("```python runnable\nx = 1\n```\n")
+    document.write_text("```python runnable\nx = 1\n```\n", encoding="utf-8")
     with pytest.raises(ValueError, match="unknown snippet mode 'runnable'"):
         list(check_snippets.markdown_snippets(document))
 
@@ -140,7 +141,8 @@ def test_docstring_examples_and_their_modes(tmp_path: Path, monkeypatch: pytest.
     module.write_text(
         '"""A module.\n\nExample::\n\n    checked = 1\n\n.. snippet: fragment\n\nOther::\n\n'
         '    shown = 2\n\n.. code-block:: text\n\n    not python\n"""\n\n\n'
-        'def f() -> None:\n    """Runs.\n\n    .. snippet: run\n\n    Example::\n\n        ran = 3\n    """\n'
+        'def f() -> None:\n    """Runs.\n\n    .. snippet: run\n\n    Example::\n\n        ran = 3\n    """\n',
+        encoding="utf-8",
     )
     found = list(check_snippets.docstring_snippets(module))
     assert [(snippet.line, snippet.mode, snippet.code) for snippet in found] == [

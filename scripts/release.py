@@ -71,7 +71,7 @@ def github_token() -> str | None:
     if token := os.environ.get("GITHUB_TOKEN"):
         return token
     try:
-        result = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=False)
+        result = subprocess.run(["gh", "auth", "token"], capture_output=True, encoding="utf-8", check=False)
     except OSError:
         return None
     if result.returncode != 0:
@@ -88,7 +88,7 @@ def generated_section(version: str) -> str:
         cwd=ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
     )
     if result.returncode != 0:
         hint = "" if "GITHUB_TOKEN" in env else " (set GITHUB_TOKEN: unauthenticated GitHub API use is rate limited)"
@@ -182,7 +182,7 @@ def main() -> int:
     if not args.skip_changelog:
         update_changelog(new)
     if args.github_output:
-        with args.github_output.open("a") as output:
+        with args.github_output.open("a", encoding="utf-8") as output:
             output.write(f"version={new}\n")
     print(f"prepared release {new} (was {old})")
     return 0

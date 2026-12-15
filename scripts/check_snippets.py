@@ -374,7 +374,7 @@ def _venv_python() -> str:
 
 
 def _run(command: list[str], cwd: Path) -> str:
-    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True, check=False)
+    result = subprocess.run(command, cwd=cwd, capture_output=True, encoding="utf-8", check=False)
     if not result.stdout.strip() and result.returncode:
         raise SystemExit(f"{command[0]} failed:\n{result.stderr}")
     return result.stdout
@@ -389,7 +389,7 @@ def _tool(name: str) -> str:
 
 def run_pyright(directory: Path) -> Iterator[tuple[str, int, str]]:
     config = {**PYRIGHT_CONFIG, "pythonPath": _venv_python()}
-    (directory / "pyrightconfig.json").write_text(json.dumps(config))
+    (directory / "pyrightconfig.json").write_text(json.dumps(config), encoding="utf-8")
     output = _run([_tool("pyright"), "--outputjson"], directory)
     report = json.loads(output[output.index("{") :])
     for diagnostic in report["generalDiagnostics"]:
@@ -401,7 +401,7 @@ def run_pyright(directory: Path) -> Iterator[tuple[str, int, str]]:
 
 
 def run_mypy(directory: Path) -> Iterator[tuple[str, int, str]]:
-    (directory / "mypy.ini").write_text(MYPY_CONFIG)
+    (directory / "mypy.ini").write_text(MYPY_CONFIG, encoding="utf-8")
     files = sorted(path.name for path in directory.glob("snippet_*.py"))
     output = _run(
         [
@@ -423,7 +423,7 @@ def run_mypy(directory: Path) -> Iterator[tuple[str, int, str]]:
 
 def run_pyrefly(directory: Path) -> Iterator[tuple[str, int, str]]:
     (directory / "pyrefly.toml").write_text(
-        PYREFLY_CONFIG + f"python-interpreter-path = {json.dumps(_venv_python())}\n"
+        PYREFLY_CONFIG + f"python-interpreter-path = {json.dumps(_venv_python())}\n", encoding="utf-8"
     )
     output = _run([_tool("pyrefly"), "check", "--output-format", "json", "--summary=none"], directory)
     report = json.loads(output[output.index("{") :])
@@ -434,7 +434,7 @@ def run_pyrefly(directory: Path) -> Iterator[tuple[str, int, str]]:
 
 
 def run_ty(directory: Path) -> Iterator[tuple[str, int, str]]:
-    (directory / "ty.toml").write_text(TY_CONFIG)
+    (directory / "ty.toml").write_text(TY_CONFIG, encoding="utf-8")
     output = _run(
         [_tool("ty"), "check", "--python", _venv_python(), "--output-format", "concise", "--no-progress", "."],
         directory,

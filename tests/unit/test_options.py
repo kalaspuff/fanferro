@@ -86,7 +86,7 @@ def test_type_checkers_check_options(tmp_path: Path) -> None:
         ],
         cwd=tmp_path,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         check=False,
         timeout=120,
     )

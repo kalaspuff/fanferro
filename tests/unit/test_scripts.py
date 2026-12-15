@@ -80,7 +80,7 @@ def test_benchmark_runs() -> None:
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPTS / "benchmark.py"), "-n", "30", "--json"],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
         check=False,
     )
@@ -100,7 +100,7 @@ def test_benchmark_runs_with_large_offloaded_bodies() -> None:
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPTS / "benchmark.py"), *command],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
         check=False,
     )
@@ -112,7 +112,7 @@ def test_benchmark_runs_with_large_offloaded_bodies() -> None:
 def test_benchmark_runs_one_telemetry_configuration() -> None:
     command = [sys.executable, "-I", str(SCRIPTS / "benchmark.py"), "-n", "30", "--json"]
     command += ["--scenarios", "publish", "--telemetry", "disabled"]
-    result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=120, check=False)
     assert result.returncode == 0, result.stderr
     rows = [json.loads(line) for line in result.stdout.splitlines()]
     assert [(row["scenario"], row["telemetry"]) for row in rows] == [("publish", "disabled")]
@@ -120,7 +120,11 @@ def test_benchmark_runs_one_telemetry_configuration() -> None:
 
 def test_wheel_smoke_test_passes() -> None:
     result = subprocess.run(
-        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")], capture_output=True, text=True, timeout=120, check=False
+        [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     assert " OK on " in result.stdout
@@ -133,7 +137,7 @@ def test_backend_probe_runs_and_compares(tmp_path: Path) -> None:
     outputs = [tmp_path / "first.json", tmp_path / "second.json"]
     for output in outputs:
         command = [sys.executable, "-I", probe, "run", "--target", "memory", "--out", str(output), *only]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=120, check=False)
         assert result.returncode == 0, result.stdout + result.stderr
     record = json.loads(outputs[0].read_text(encoding="utf-8"))
     assert sorted(record["scenarios"]) == sorted(scenarios)
@@ -157,10 +161,10 @@ def test_backend_probe_runs_and_compares(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="needs bash")
 def test_aws_cli_probe_is_valid_shell() -> None:
     script = str(SCRIPTS / "probe_aws_cli.sh")
-    result = subprocess.run(["bash", "-n", script], capture_output=True, text=True, timeout=30, check=False)
+    result = subprocess.run(["bash", "-n", script], capture_output=True, encoding="utf-8", timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     if shutil.which("shellcheck"):
-        result = subprocess.run(["shellcheck", script], capture_output=True, text=True, timeout=60, check=False)
+        result = subprocess.run(["shellcheck", script], capture_output=True, encoding="utf-8", timeout=60, check=False)
         assert result.returncode == 0, result.stdout
 
 
@@ -186,9 +190,9 @@ def test_release_dates_a_hand_written_section(tmp_path: Path, monkeypatch: pytes
     release = load("release")
     changelog = tmp_path / "CHANGELOG.md"
     monkeypatch.setattr(release, "CHANGELOG", changelog)
-    changelog.write_text(CHANGELOG.format(unreleased=unreleased))
+    changelog.write_text(CHANGELOG.format(unreleased=unreleased), encoding="utf-8")
     release.update_changelog("0.2.0", generated="unused")
-    text = changelog.read_text()
+    text = changelog.read_text(encoding="utf-8")
     assert "## [0.2.0] - Unreleased" not in text
     assert "## [Unreleased]\n\n## [0.2.0] - 2" in text
     notes = load("release_notes").section(text, "0.2.0")
@@ -202,9 +206,9 @@ def test_release_inserts_the_generated_section(
     release = load("release")
     changelog = tmp_path / "CHANGELOG.md"
     monkeypatch.setattr(release, "CHANGELOG", changelog)
-    changelog.write_text(CHANGELOG.format(unreleased=unreleased).replace("0.2.0", "0.1.1"))
+    changelog.write_text(CHANGELOG.format(unreleased=unreleased).replace("0.2.0", "0.1.1"), encoding="utf-8")
     release.update_changelog("0.3.0", generated="## [0.3.0] - 2026-10-11\n\n### Features\n\n- Thing")
-    text = changelog.read_text()
+    text = changelog.read_text(encoding="utf-8")
     assert text.index("## [Unreleased]") < text.index("## [0.3.0] - 2026-10-11") < text.index("## [0.1.1]")
     notes = load("release_notes").section(text, "0.3.0")
     expected = "### Features\n\n- Thing"
@@ -226,14 +230,14 @@ def test_release_merges_hand_written_entries_with_generated_ones(
         "### Behaviour changes\n\n- Changed.\n\n### Bug fixes\n\n"
         "- **consumer:** Fixed, as described by hand (#8)\n- Also fixed by hand (#9)\n"
     )
-    changelog.write_text(CHANGELOG.format(unreleased=unreleased).replace("0.2.0", "0.1.1"))
+    changelog.write_text(CHANGELOG.format(unreleased=unreleased).replace("0.2.0", "0.1.1"), encoding="utf-8")
     generated = (
         "## [0.3.0] - 2026-10-11\n\n### Features\n\n- Thing (#7)\n\n### Bug fixes\n\n"
         "- **consumer:** Fixed (#8)\n- Also fixed (#9)\n- Another fix (#10) (#10)\n\n"
         "### Documentation\n\n- Docs for the fix (#9)"
     )
     release.update_changelog("0.3.0", generated=generated)
-    notes = load("release_notes").section(changelog.read_text(), "0.3.0")
+    notes = load("release_notes").section(changelog.read_text(encoding="utf-8"), "0.3.0")
     assert notes == (
         "### Behaviour changes\n\n- Changed.\n\n### Bug fixes\n\n"
         "- **consumer:** Fixed, as described by hand (#8)\n- Also fixed by hand (#9)\n- Another fix (#10) (#10)\n\n"
@@ -330,13 +334,13 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
         }
     ]
     path = tmp_path / "context.json"
-    path.write_text(json.dumps(context))
+    path.write_text(json.dumps(context), encoding="utf-8")
     result = subprocess.run(
         ["uvx", load("release").GIT_CLIFF, "--config", "cliff.toml", "--from-context", str(path), "--strip", "all"],
         cwd=SCRIPTS.parent,
         check=True,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
     )
     assert result.stdout.strip().partition("\n")[2].strip() == (
         "### Features\n\n- Add the other thing (#7)\n- Pushed directly\n\n### Bug fixes\n\n- Fix the thing (#5)"
@@ -344,6 +348,7 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
 
 
 def test_release_notes_of_the_current_version_exist() -> None:
-    version = tomllib.loads((SCRIPTS.parent / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    notes = load("release_notes").section((SCRIPTS.parent / "CHANGELOG.md").read_text(), version)
+    cargo = tomllib.loads((SCRIPTS.parent / "Cargo.toml").read_text(encoding="utf-8"))
+    version = cargo["workspace"]["package"]["version"]
+    notes = load("release_notes").section((SCRIPTS.parent / "CHANGELOG.md").read_text(encoding="utf-8"), version)
     assert notes, f"CHANGELOG.md needs a section for {version}"

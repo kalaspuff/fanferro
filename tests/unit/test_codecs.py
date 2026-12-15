@@ -190,7 +190,7 @@ def test_containers_of_dataclasses_without_pydantic() -> None:
         print("pydantic" in sys.modules)
     """
     result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=60, check=False
+        [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, encoding="utf-8", timeout=60, check=False
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
