@@ -136,6 +136,11 @@ protocol issue), fix, keep the test.
 
 * Rust unit tests live next to the code (`#[cfg(test)] mod tests;`). Use the in-memory broker and
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
+* Property-based tests: Rust's in `crates/fanferro-core/src/properties/` (proptest: every envelope,
+  the transport, SNS notifications, claim-check pointers, filter policies, text and attribute
+  rules). A decoder or parser of received data gets a property there: any input is refused
+  without a panic, and what is written reads back. CI runs 256 cases each; search longer with
+  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not
