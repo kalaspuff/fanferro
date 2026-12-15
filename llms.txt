@@ -1,10 +1,11 @@
 # fanferro
 
 > fanferro is an asyncio Python library (Rust core) for Amazon SNS + SQS: publishing with
-> CloudEvents envelopes and pluggable codecs, consumers with routing, retries, dead-letter queues,
+> pluggable codecs and envelopes (raw by default, CloudEvents, tomodachi's), consumers with
+> routing, batch handlers, retries, dead-letter queues,
 > visibility heartbeats and graceful shutdown, FIFO ordering, large payloads via S3 claim checks,
-> declarative provisioning, transactional outbox, idempotency, OpenTelemetry, and an in-memory
-> broker for tests.
+> declarative provisioning, transactional outbox, idempotency, OpenTelemetry, typed events of AWS
+> services, AWS Lambda handlers, and an in-memory broker for tests.
 
 Usage guide for AI agents (also `fanferro guide`): python/fanferro/AGENT_GUIDE.md
 
@@ -17,10 +18,12 @@ Usage guide for AI agents (also `fanferro guide`): python/fanferro/AGENT_GUIDE.m
 - [Provisioning](docs/guides/provisioning.md)
 - [Message formats](docs/guides/message-formats.md)
 - [Large payloads](docs/guides/large-payloads.md)
+- [Notifications and events of AWS services](docs/guides/aws-notifications.md)
 - [Observability](docs/guides/observability.md)
 - [Patterns: outbox, inbox, fan-out, versioning](docs/guides/patterns.md)
 - [Testing](docs/guides/testing.md)
 - [Deployment](docs/guides/deployment.md)
+- [Type checkers](docs/guides/type-checkers.md)
 - [Configuration reference](docs/reference/configuration.md)
 - [Events](docs/reference/events.md) · [Attributes](docs/reference/attributes.md) · [Errors](docs/reference/errors.md)
 
