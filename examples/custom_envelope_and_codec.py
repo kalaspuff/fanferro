@@ -12,7 +12,7 @@ import csv
 import dataclasses
 import io
 import json
-from typing import Any
+from typing import Any, cast
 
 import fanferro
 from examples._common import make_client, unique
@@ -30,11 +30,12 @@ class LegacyEnvelope:
 
     def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
         try:
-            document = json.loads(wire.body)
+            document: dict[str, Any] | object = json.loads(wire.body)
         except ValueError:
             return None
         if not isinstance(document, dict) or "event" not in document:
             return None  # not ours: the next envelope gets a chance
+        document = cast("dict[str, Any]", document)
         return fanferro.Payload(
             json.dumps(document["payload"]),
             message_type=document["event"],
@@ -55,7 +56,9 @@ class CsvCodec:
     name = "csv"
 
     def can_encode(self, value: object) -> bool:
-        return isinstance(value, list) and bool(value) and all(isinstance(item, Row) for item in value)
+        if not isinstance(value, list) or not value:
+            return False
+        return all(isinstance(item, Row) for item in cast("list[object]", value))
 
     def encode(self, value: Any) -> EncodedBody:
         buffer = io.StringIO()

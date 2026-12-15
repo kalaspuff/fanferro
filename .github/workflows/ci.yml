@@ -41,6 +41,13 @@ jobs:
       - run: uv run ruff format --check python tests examples scripts
       - run: uv run ruff check python tests examples scripts
       - run: uv run pyrefly check
+      # What applications see of fanferro: tests/typing and examples under each type checker
+      # (docs/guides/type-checkers.md; configured in pyproject.toml).
+      - run: uv run pyrefly check --enabled-ignores pyrefly --error unused-ignore tests/typing
+      - run: uv run pyright
+      - run: uv run pyright --verifytypes fanferro --ignoreexternal
+      - run: uv run mypy
+      - run: uv run ty check
       - run: uv run python scripts/check_consistency.py
       - name: Lint workflows
         run: uvx --from actionlint-py actionlint

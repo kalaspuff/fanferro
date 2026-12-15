@@ -125,6 +125,12 @@ TypedDict in `fanferro.options` (`TopicPublishOptions`, `QueuePublishOptions`, `
 options, and options shared by several calls can be typed with them
 (`worker: fanferro.ConsumerOptions = {"concurrency": 20}`, then `client.consumer(q, h, **worker)`).
 
+Type checkers: fanferro is tested with pyright (strict), mypy (`--strict`), ty and pyrefly.
+`@consumer.route(OrderPlaced)` takes handlers of `OrderPlaced` or `Message[OrderPlaced]` (or a
+supertype, `Message[Any]`) and type checkers reject others; the decorated handler is a positional
+callable to them (`await on_order(order)` in tests). Install stubs of message classes' packages
+(`types-protobuf`). Details: `docs/guides/type-checkers.md`.
+
 Consumer options: `concurrency`, `prefetch`, `batch_size`, `min_receive_batch`,
 `receive_batch_wait`, `wait_time`, `pollers`, `max_pollers`, `rate_limit`, `visibility_timeout`,
 `heartbeat`, `retry`, `dead_letter`, `shutdown`, `handler_timeout`, `ordering`, `strict_ordering`,

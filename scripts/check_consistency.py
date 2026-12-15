@@ -272,6 +272,37 @@ def submodules_typed() -> Iterator[str]:
         yield "python/fanferro/__init__.py must define __getattr__ under `if not TYPE_CHECKING:`"
 
 
+TYPE_CHECKS = (
+    "uv run pyrefly check --enabled-ignores pyrefly --error unused-ignore tests/typing",
+    "uv run pyright",
+    "uv run pyright --verifytypes fanferro --ignoreexternal",
+    "uv run mypy",
+    "uv run ty check",
+)
+"""What applications see of fanferro, under each type checker (docs/guides/type-checkers.md)."""
+
+
+@check
+def type_checkers_run() -> Iterator[str]:
+    # The Makefile, CI and AGENTS.md run the same type checks, and the guide names the versions pinned.
+    makefile, workflow, agents = read("Makefile"), read(".github/workflows/ci.yml"), read("AGENTS.md")
+    for command in TYPE_CHECKS:
+        if f"\t{command}\n" not in makefile:
+            yield f"Makefile's typecheck target does not run `{command}`"
+        if f"- run: {command}\n" not in workflow:
+            yield f".github/workflows/ci.yml's lint job does not run `{command}`"
+        if f"`{command}`" not in agents:
+            yield f"AGENTS.md's command table does not mention `{command}`"
+    guide = read("docs/guides/type-checkers.md")
+    lint = tomllib.loads(read("pyproject.toml"))["dependency-groups"]["lint"]
+    for checker in ("pyright", "mypy", "ty"):
+        pins = [item.removeprefix(f"{checker}==") for item in lint if item.startswith(f"{checker}==")]
+        if not pins:
+            yield f"pyproject.toml's lint group must pin {checker} (`{checker}==<version>`)"
+        elif f"{checker}]" not in guide or f" {pins[0]}" not in guide:
+            yield f"docs/guides/type-checkers.md must name {checker} {pins[0]}, the version CI pins"
+
+
 @check
 def examples_listed() -> Iterator[str]:
     readme = read("examples/README.md")

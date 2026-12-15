@@ -21,7 +21,8 @@ python/fanferro/               Python API (client, resources, consumer, routing,
 python/fanferro/_core.pyi      Type stubs of the native module - keep in sync with crates/fanferro-py
 python/fanferro/AGENT_GUIDE.md Usage guide shipped in the wheel (`fanferro guide`)
 tests/unit|integration|e2e     pytest suites (integration runs on the memory broker AND MiniStack)
-tests/typing/                  typing tests: assert_type checks of the public API (pyrefly checks them)
+tests/typing/                  typing tests: assert_type checks of the public API and misuse every type
+                               checker must reject (pyright, mypy, ty and pyrefly check them)
 examples/                      Runnable examples (executed by tests/unit/test_examples.py)
 docs/                          Guides, reference (events/attributes generated), ADRs
 skills/fanferro/SKILL.md       Skill for agents of applications using fanferro (copy into a project)
@@ -47,7 +48,8 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Rust tests | `cargo test --workspace` |
 | Rust e2e against an emulator | `FANFERRO_TEST_ENDPOINT_URL=http://localhost:4566 cargo test -p fanferro-core --test aws_emulator` |
 | Lint/format Python | `uv run ruff check --fix python tests examples scripts && uv run ruff format python tests examples scripts` |
-| Type check Python | `uv run pyrefly check` |
+| Type check Python | `uv run pyrefly check` (the repository) |
+| Type check what applications see (tests/typing, examples) | `make typecheck`: also `uv run pyright`, `uv run pyright --verifytypes fanferro --ignoreexternal`, `uv run mypy`, `uv run ty check` and `uv run pyrefly check --enabled-ignores pyrefly --error unused-ignore tests/typing` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
 | Regenerate event/attribute reference | `uv run python scripts/generate_reference.py` |
@@ -71,7 +73,7 @@ on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
    fail fast before the network, no I/O on import, graceful shutdown, cheap events, fork safety,
    clean interpreter exit).
 3. **Every behaviour change ships with tests, docs and a changelog-worthy commit message.**
-   CI enforces formatting, lint, types (pyrefly), clippy `-D warnings`, tests on Python 3.12-3.15,
+   CI enforces formatting, lint, types (pyrefly; pyright, mypy and ty over `tests/typing` and `examples`), clippy `-D warnings`, tests on Python 3.12-3.15,
    and `scripts/check_consistency.py`.
 4. **Both backends.** A new SQS/SNS/S3 operation must be implemented in `backend/aws` *and*
    `backend/memory` and tested against both (integration tests are parametrized).
@@ -109,6 +111,14 @@ Use the matching checklist; the skills in `.claude/skills/` walk through them in
 
 **New native API**: Rust binding + `python/fanferro/_core.pyi` (CI compares names and methods) +
 Python wrapper + tests.
+
+**New or changed public API (types)**: applications check fanferro with pyright, mypy, ty and
+pyrefly (docs/guides/type-checkers.md), so annotate every public attribute, parameter and return
+(`pyright --verifytypes` must stay at 100%, without `Any` where a real type exists), add
+`assert_type` checks to `tests/typing/`, and a line to `tests/typing/test_misuse.py` for misuse
+every checker must reject (with each checker's ignore comment and error code); `make typecheck`
+runs all four. Keyword options live in `fanferro.options`: regenerate its closed stub
+`options.pyi` with `uv run python scripts/generate_reference.py`.
 
 **New backend operation**: trait method in `backend/mod.rs`, AWS adapter (map errors with
 `map_sdk_error`), memory adapter (realistic semantics and error codes), tests in

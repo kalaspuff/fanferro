@@ -1,0 +1,71 @@
+"""Misuse that every type checker must reject.
+
+Each line below carries the error code each checker reports for it: ``# type: ignore[...]`` for
+mypy, then pyright's, ty's and pyrefly's own comments. The checkers run with unused ignores as
+errors (pyproject.toml, ``make typecheck``), so a line that stops being an error fails CI, and
+each one reads only its own comments. The functions are never called: pytest only imports them.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import fanferro
+
+
+@dataclass
+class OrderPlaced:
+    order_id: str
+
+
+@dataclass
+class OrderShipped:
+    order_id: str
+
+
+async def misspelt_or_misplaced_options(client: fanferro.Client, topic: fanferro.Topic, queue: fanferro.Queue) -> None:
+    await topic.publish(OrderPlaced("1"), dely=3)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+    await topic.publish(OrderPlaced("1"), delay=3)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+    await queue.send(OrderPlaced("1"), sns_subject="x")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+    client.consumer(queue, concurency=3)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+    worker: fanferro.ConsumerOptions = {"concurency": 3}  # type: ignore[typeddict-unknown-key]  # pyright: ignore[reportAssignmentType]  # ty: ignore[unknown-typed-dict-constructor-key]  # pyrefly: ignore[bad-typed-dict-key]
+    client.subscription(topic, queue, filter_polcy={})  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+    print(worker)
+
+
+async def mistyped_values(client: fanferro.Client, queue: fanferro.Queue, consumer: fanferro.Consumer) -> None:
+    await queue.send(OrderPlaced("1"), attributes={"x": object()})  # type: ignore[dict-item]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-assignment]
+    fanferro.RetryPolicy(max_attempts="3")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    await consumer.stop(drain_timeout="5")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    client.queue("q", large_payloads="bucket")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    fanferro.Payload(b"{}").replace(mesage_type="x")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+
+
+def handlers_of_another_type(consumer: fanferro.Consumer) -> None:
+    @consumer.route(OrderPlaced)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    async def shipped(order: OrderShipped) -> None: ...
+
+    @consumer.route(OrderPlaced)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    async def shipped_message(message: fanferro.Message[OrderShipped]) -> None: ...
+
+    @consumer.route(OrderPlaced, batch=fanferro.Batch())  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    async def shipped_batch(orders: list[OrderShipped]) -> None: ...
+
+
+def handlers_that_are_not_async_or_return_values(client: fanferro.Client, consumer: fanferro.Consumer) -> None:
+    @consumer.route(OrderPlaced)  # type: ignore[arg-type, type-var]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    def sync(order: OrderPlaced) -> None: ...
+
+    @consumer.route  # type: ignore[type-var]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    def sync_typed(order: OrderPlaced) -> None: ...
+
+    @consumer.route(OrderPlaced, batch=fanferro.Batch())  # type: ignore[arg-type, type-var]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    async def counting(orders: list[OrderPlaced]) -> int:
+        return len(orders)
+
+    @client.on("message.*")  # type: ignore[type-var]  # pyright: ignore[reportArgumentType, reportUntypedFunctionDecorator]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-specialization]
+    def hook(event: int) -> None: ...
+
+
+def test_misuse_is_only_checked() -> None:
+    assert callable(misspelt_or_misplaced_options)

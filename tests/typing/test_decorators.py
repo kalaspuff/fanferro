@@ -1,8 +1,8 @@
 """The decorators of fanferro return the functions they decorate with their own types.
 
-Type checkers check the ``assert_type`` calls here (see ``test_api.py``): a decorator that erased
-a handler to ``Any`` or ``(...) -> Awaitable[None]`` would fail them. pytest runs them too, and
-checks that the decorators registered what they decorated.
+pyright, mypy, ty and pyrefly check the ``assert_type`` calls here (see ``test_api.py``): a
+decorator that erased a handler to ``Any`` or ``(...) -> Awaitable[None]`` would fail them. pytest
+runs them too, and checks that the decorators registered what they decorated.
 """
 
 from __future__ import annotations
@@ -163,7 +163,7 @@ class ExpressOrderPlaced(OrderPlaced):
 
 async def test_typed_routes_take_handlers_of_their_type() -> None:
     # route(MessageType) takes a handler of the type, of a supertype or of its messages (type
-    # checkers reject others); the decorated handler keeps its argument type.
+    # checkers reject others, see test_misuse.py); the decorated handler keeps its argument type.
     router = fanferro.Router()
     order = ExpressOrderPlaced("1")
 

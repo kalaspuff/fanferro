@@ -253,6 +253,7 @@ into and encodes from your own models:
   ordering.
 * [Testing](docs/guides/testing.md) · [Deployment](docs/guides/deployment.md): in-memory
   broker, MiniStack, production setup.
+* [Type checkers](docs/guides/type-checkers.md): tested with pyright, mypy, ty and pyrefly.
 * [Examples](examples/README.md): runnable examples for every feature.
 * [Reference](docs/reference/configuration.md): configuration,
   [events](docs/reference/events.md), [attributes](docs/reference/attributes.md),

@@ -13,6 +13,8 @@
 * [Testing](guides/testing.md) - in-memory broker, handler unit tests, MiniStack
 * [Deployment](guides/deployment.md) - permissions, environments sharing an account, graceful
   shutdown, processes, tuning
+* [Type checkers](guides/type-checkers.md) - pyright, mypy, ty and pyrefly: what is tested and
+  how the checkers differ
 
 Reference: [configuration](reference/configuration.md) · [events](reference/events.md) ·
 [attributes](reference/attributes.md) · [errors](reference/errors.md)

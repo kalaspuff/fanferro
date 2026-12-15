@@ -33,7 +33,8 @@ async def main() -> list[str]:
     async with client:
         await queue.send(timestamp_pb2.Timestamp(seconds=1_700_000_000))
         document = struct_pb2.Struct()
-        document.update({"sensor": "t-1", "celsius": 21.5})
+        document["sensor"] = "t-1"
+        document["celsius"] = 21.5
         await queue.send(document)
         await consumer.run_until_idle(timeout=30)
 
