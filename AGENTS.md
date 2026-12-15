@@ -195,7 +195,8 @@ purpose ```` ```python fragment ```` with a sentence saying why.
   is created → `release.yml` builds wheels (Linux x86_64/aarch64 glibc+musl, macOS, Windows) and the
   sdist, smoke-tests them, waits for CI on the tagged commit, creates the GitHub release with the
   changelog section as notes, and publishes to PyPI (trusted publishing). The release PR runs the
-  same builds and smoke tests first. See `.claude/skills/fanferro-release`.
+  same builds and smoke tests first (when it is opened with the `RELEASE_TOKEN` secret, which lets
+  it start workflows). See `.claude/skills/fanferro-release`.
 
 ## Things to avoid
 

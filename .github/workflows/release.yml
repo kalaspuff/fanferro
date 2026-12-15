@@ -8,6 +8,8 @@ name: Release
 # On pull requests that change the version or the build (release PRs from prepare-release.yml change
 # Cargo.toml), it builds and smoke-tests every artifact without publishing anything, so that a build
 # that only fails with the release's profile, targets or runners fails before the tag exists.
+# Release PRs trigger workflows only when prepare-release.yml opens them with the RELEASE_TOKEN
+# secret: pull requests opened with the workflow token start none.
 on:
   push:
     tags: ["v*.*.*"]

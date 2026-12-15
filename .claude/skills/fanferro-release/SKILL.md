@@ -19,8 +19,9 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
    the last tag (hand-written notes under `[Unreleased]` move into it; a hand-written entry that
    names its pull request, `(#58)`, replaces the generated one, and the rest of a generated group
    joins the hand-written group of the same heading). It opens the PR
-   `chore(release): v0.2.0` from the branch `release/v0.2.0`. Besides CI, the PR runs the build
-   and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
+   `chore(release): v0.2.0` from the branch `release/v0.2.0`. With the `RELEASE_TOKEN` secret
+   (see the setup below; without it the release PR runs no workflows at all, and the release is
+   first built after tagging), the PR runs CI and the build and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
    is published), and checks that the branch matches the version and that `CHANGELOG.md` has its
    section: merge only when they pass, since a tag can't be moved or reused. `release.yml` builds
    on every pull request that changes `Cargo.toml`, `Cargo.lock`, `pyproject.toml`,
@@ -58,7 +59,9 @@ To rebuild or retry a release for an existing tag: Actions → Release → Run w
 - GitHub: create the environment `pypi` (optionally restricted to tags `v*` and required
   reviewers), then set the repository variable `PUBLISH_TO_PYPI=true`.
 - Optional: a `RELEASE_TOKEN` secret (fine-grained PAT or GitHub App token with contents and pull
-  request write access) so release PRs trigger CI; without it the PR has no checks.
+  request write access) so release PRs trigger CI and `release.yml`'s builds; without it the PR
+  has no checks, and a build that fails only with the release settings is first found after
+  tagging.
 - Allow only squash merges, with the PR title as the commit title (Settings → General → Pull
   Requests: disable merge commits and rebase merging; default squash message "Pull request title
   and description"; automatically delete head branches). PR titles become commit messages and
