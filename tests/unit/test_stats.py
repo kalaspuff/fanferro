@@ -206,3 +206,16 @@ def test_client_health_aggregates_consumers() -> None:
     assert broken.problems() == ("consumer a is stopped",)
     assert not broken.healthy()
     assert json.loads(json.dumps(broken.as_dict()))["consumers"]["a"]["state"] == "stopped"
+
+
+def test_snapshots_with_read_only_mappings_convert_to_dicts() -> None:
+    # The consumers fields take any Mapping, but as_dict() (dataclasses.asdict) rebuilt mappings with
+    # their own type: a MappingProxyType raised TypeError.
+    from types import MappingProxyType
+
+    health = fanferro.ClientHealth(consumers=MappingProxyType({"a": _health(name="a")}))
+    assert health.as_dict() == {"consumers": {"a": _health(name="a").as_dict()}}
+    metrics = testing.memory_client().metrics()
+    metrics = dataclasses.replace(metrics, consumers=MappingProxyType({}))
+    assert metrics.as_dict() == {"client": metrics.client.as_dict(), "consumers": {}}
+    assert type(metrics.as_dict()["consumers"]) is dict
