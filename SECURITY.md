@@ -28,5 +28,9 @@ During 0.x only the latest minor release receives fixes.
   HTTP error messages. `Credentials.__repr__` hides the secret key.
 * **Queue policies**: subscriptions add a statement allowing only the subscribed topic (`aws:SourceArn`)
   to send to the queue.
+* **Dead-letter redrive**: `redrive()` and `fanferro dlq redrive` move a message back to the queue
+  SQS recorded as its source, or to the `source` of its `fanferro.dead-letter` attribute only when
+  that queue's `RedrivePolicy` names the dead-letter queue, since the sender of a message can set
+  its attributes.
 * **Untrusted input**: message bodies are parsed by the configured codecs; prefer validating codecs
   (pydantic, msgspec) for messages from other trust domains.
