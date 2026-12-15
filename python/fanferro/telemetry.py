@@ -165,7 +165,7 @@ class TelemetryRuntime:
     """The live telemetry objects of a client (internal)."""
 
     def __init__(self, config: Telemetry | None, version: str) -> None:
-        self.config = config or Telemetry()
+        self.config: Telemetry = config or Telemetry()
         self._otel = _import_otel()
         self._version = version
         self._tracer: Any = None
@@ -537,5 +537,5 @@ class TelemetryRuntime:
         span.set_attribute("error.type", _error_type(error) or "")
 
 
-monotonic = time.perf_counter
+monotonic: Callable[[], float] = time.perf_counter
 """Monotonic clock used for durations."""

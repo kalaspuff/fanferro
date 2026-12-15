@@ -356,7 +356,7 @@ class EventDispatcher:
         self._config = config or LoggingConfig()
         self._hooks: list[tuple[list[str], EventHook]] = []
         self._tasks: set[asyncio.Task[None]] = set()
-        self.hooks_skipped = 0
+        self.hooks_skipped: int = 0
         """Async hook calls skipped because :attr:`max_pending_hooks` were running (in total)."""
         self._unreported_skips = 0
         self._logging_failed = False

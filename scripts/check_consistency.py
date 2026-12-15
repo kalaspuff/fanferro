@@ -48,6 +48,8 @@ def generated_references() -> Iterator[str]:
         yield "docs/reference/events.md is stale: run `uv run python scripts/generate_reference.py`"
     if read("docs/reference/attributes.md") != generate_reference.render_attributes():
         yield "docs/reference/attributes.md is stale: run `uv run python scripts/generate_reference.py`"
+    if read("python/fanferro/options.pyi") != generate_reference.render_options_stub():
+        yield "python/fanferro/options.pyi is stale: run `uv run python scripts/generate_reference.py`"
 
 
 @check

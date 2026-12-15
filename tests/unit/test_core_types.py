@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import ast
 import copy
 import datetime
 import pickle
 import sys
 import traceback
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -150,6 +152,37 @@ def test_error_hierarchy() -> None:
     assert issubclass(fanferro.ProvisioningError, fanferro.FanferroError)
     assert issubclass(fanferro.HandlerTimeoutError, TimeoutError)
     assert fanferro.FanferroError.retryable is False
+
+
+@pytest.mark.parametrize("error_type", NATIVE_ERRORS, ids=lambda error_type: error_type.__name__)
+def test_native_errors_created_in_python_have_the_declared_attributes(error_type: type[Exception]) -> None:
+    # The stub declares these attributes on every instance: an application's tests raise errors such
+    # as ThrottledError("slow down") themselves, and Error::NotFound becomes a ResourceNotFoundError
+    # without the details of an AWS call.
+    error = error_type("boom")
+    stub = ast.parse((Path(fanferro.__file__).parent / "_core.pyi").read_text())
+    declared = {
+        node.name: [ast.unparse(item.target) for item in node.body if isinstance(item, ast.AnnAssign)]
+        for node in stub.body
+        if isinstance(node, ast.ClassDef)
+    }
+    for cls in type(error).__mro__:
+        for name in declared.get(cls.__name__, []):
+            assert hasattr(error, name), f"{error_type.__name__}().{name}"
+
+
+def test_python_created_errors_keep_the_classification_of_their_class() -> None:
+    throttled = fanferro.ThrottledError("slow down")
+    assert (throttled.retryable, throttled.kind, throttled.category, throttled.code) == (
+        True,
+        "throttling",
+        "throttling",
+        None,
+    )
+    missing = fanferro.ResourceNotFoundError("gone")
+    assert (missing.retryable, missing.kind, missing.request_id) == (False, "not_found", None)
+    assert fanferro.TransportError("reset").retryable
+    assert fanferro.MessageTooLargeError("big").size == 0
 
 
 def test_native_errors_are_exported_by_the_errors_module() -> None:

@@ -30,7 +30,7 @@ from fanferro.provisioning import (
     TopicAttributes,
     attributes_to_aws,
 )
-from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic
+from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
 from fanferro.routing import Router
 from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics, ConsumerHealth
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
@@ -227,9 +227,9 @@ class Client:
         app_name: str | None = None,
         auto_provision: bool = True,
     ) -> None:
-        self.queue_prefix = _checked_prefix("queue_prefix", "queue", queue_prefix)
-        self.topic_prefix = _checked_prefix("topic_prefix", "topic", topic_prefix)
-        self.bucket_prefix = _checked_bucket_prefix(bucket_prefix)
+        self.queue_prefix: str = _checked_prefix("queue_prefix", "queue", queue_prefix)
+        self.topic_prefix: str = _checked_prefix("topic_prefix", "topic", topic_prefix)
+        self.bucket_prefix: str = _checked_bucket_prefix(bucket_prefix)
         if large_payloads is not None:
             large_payloads.bucket_name(self.bucket_prefix)  # fail fast on a name S3 rejects
         _register_fork_hook()
@@ -241,16 +241,17 @@ class Client:
         self.source = source
         self.envelope: Envelope = envelope or Raw()
         self.accept_envelopes: tuple[Envelope, ...] | None = as_tuple(accept_envelopes)
+        self.codecs: CodecRegistry
         if isinstance(codecs, CodecRegistry):
             self.codecs = codecs
         else:
             self.codecs = CodecRegistry(codecs) if codecs is not None else CodecRegistry()
-        self.types = MessageTypes(self.codecs, naming)
+        self.types: MessageTypes = MessageTypes(self.codecs, naming)
         self.large_payloads = large_payloads
-        self.payload_fetch = payload_fetch or PayloadFetch()
-        self.provisioning = provisioning or Provisioning()
-        self.aws_retry = aws_retry or AwsRetry()
-        self.timeouts = timeouts or Timeouts()
+        self.payload_fetch: PayloadFetch = payload_fetch or PayloadFetch()
+        self.provisioning: Provisioning = provisioning or Provisioning()
+        self.aws_retry: AwsRetry = aws_retry or AwsRetry()
+        self.timeouts: Timeouts = timeouts or Timeouts()
         self.publish_retry_attempts = publish_retry_attempts
         self.verify_md5 = verify_md5
         self.split_batches_by_trace_header = split_batches_by_trace_header
@@ -260,7 +261,7 @@ class Client:
         self.event_buffer = event_buffer
         self.app_name = app_name
         self.auto_provision = auto_provision
-        self.events = EventDispatcher(logging)
+        self.events: EventDispatcher = EventDispatcher(logging)
         self.events.on_change(self._update_event_filter)
         self._telemetry = TelemetryRuntime(telemetry, _core.__version__)
         self._core_client: CoreClient | None = None
@@ -452,7 +453,7 @@ class Client:
         tags: Mapping[str, str] | None = None,
         provisioning: Provisioning | None = None,
         envelope: Envelope | None = None,
-        large_payloads: LargePayloads | Any | None = _UNSET,
+        large_payloads: LargePayloads | _Unset | None = _UNSET,
         group_id: GroupId | None = None,
         codec: Codec | str | None = None,
     ) -> Topic:
@@ -523,7 +524,7 @@ class Client:
         dead_letter: DeadLetterQueue | None = None,
         provisioning: Provisioning | None = None,
         envelope: Envelope | None = None,
-        large_payloads: LargePayloads | Any | None = _UNSET,
+        large_payloads: LargePayloads | _Unset | None = _UNSET,
         group_id: GroupId | None = None,
         codec: Codec | str | None = None,
     ) -> Queue:

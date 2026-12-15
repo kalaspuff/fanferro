@@ -1,6 +1,6 @@
-"""Regenerates docs/reference/events.md and docs/reference/attributes.md from the code.
+"""Regenerates docs/reference/events.md, docs/reference/attributes.md and python/fanferro/options.pyi.
 
-Run after adding an event kind or a reserved attribute:
+Run after adding an event kind, a reserved attribute or an option to ``fanferro.options``:
 
     uv run python scripts/generate_reference.py
 
@@ -9,6 +9,7 @@ Run after adding an event kind or a reserved attribute:
 
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from fanferro import _core
 ROOT = Path(__file__).resolve().parents[1]
 EVENTS = ROOT / "docs" / "reference" / "events.md"
 ATTRIBUTES = ROOT / "docs" / "reference" / "attributes.md"
+OPTIONS = ROOT / "python" / "fanferro" / "options.py"
+OPTIONS_STUB = ROOT / "python" / "fanferro" / "options.pyi"
 
 ATTRIBUTE_DESCRIPTIONS = {
     "content-type": (
@@ -101,6 +104,53 @@ def render_attributes() -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_options_stub() -> str:
+    """``options.pyi``: the TypedDicts of ``options.py``, closed (PEP 728) and without inheritance.
+
+    ``typing.TypedDict`` takes ``closed=True`` only from Python 3.15 on, so ``options.py`` cannot
+    declare it; type checkers read the stub instead. Closed TypedDicts make every checker (ty too,
+    which treats ``**options: Unpack[...]`` of an open TypedDict as taking any keyword) report a
+    misspelt option. A closed TypedDict cannot be extended, so each class lists its base's keys.
+    """
+    source = OPTIONS.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imports: list[str] = []
+    exported: list[str] = []
+    classes: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "TYPE_CHECKING":
+            imports.extend(ast.unparse(statement) for statement in node.body)
+        elif isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == "__all__":
+            exported = ast.literal_eval(node.value)
+        elif isinstance(node, ast.ClassDef):
+            fields = [line for base in node.bases for line in classes.get(ast.unparse(base), [])]
+            fields += [
+                f"{ast.unparse(item.target)}: {ast.get_source_segment(source, item.annotation)}"
+                for item in node.body
+                if isinstance(item, ast.AnnAssign)
+            ]
+            classes[node.name] = fields
+    typing = "from typing import Any, Literal, TypedDict"
+    lines = [
+        "# Generated from options.py by scripts/generate_reference.py: do not edit.",
+        "#",
+        "# Type checkers read these declarations instead of options.py, which documents the options. The",
+        "# TypedDicts are closed (PEP 728), which typing.TypedDict accepts at runtime only from Python 3.15",
+        "# on, so that every type checker reports an option that does not exist.",
+        "",
+        *sorted([*(line for line in imports if not line.startswith("from fanferro")), typing]),
+        "",
+        *(line for line in imports if line.startswith("from fanferro")),
+        "",
+        "__all__ = [",
+        *(f'    "{name}",' for name in exported),
+        "]",
+    ]
+    for name, fields in classes.items():
+        lines += ["", f"class {name}(TypedDict, total=False, closed=True):", *(f"    {field}" for field in fields)]
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     missing = set(_core.reserved_attributes()) - set(ATTRIBUTE_DESCRIPTIONS)
     if missing:
@@ -108,7 +158,9 @@ def main() -> int:
         return 1
     EVENTS.write_text(render_events())
     ATTRIBUTES.write_text(render_attributes())
-    print(f"wrote {EVENTS.relative_to(ROOT)} and {ATTRIBUTES.relative_to(ROOT)}")
+    OPTIONS_STUB.write_text(render_options_stub())
+    written = ", ".join(str(path.relative_to(ROOT)) for path in (EVENTS, ATTRIBUTES, OPTIONS_STUB))
+    print(f"wrote {written}")
     return 0
 
 

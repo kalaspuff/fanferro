@@ -403,7 +403,7 @@ class OutboxRelay:
         self.client = client
         self.store = store
         self.batch_size = batch_size
-        self.poll_interval = seconds(poll_interval, "poll_interval")
+        self.poll_interval: float = seconds(poll_interval, "poll_interval")
         self.max_attempts = max_attempts
         self._stopped = asyncio.Event()
         self._warned_store = False

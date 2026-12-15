@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import enum
 import time
 from collections.abc import Callable, Iterable, Mapping
-from typing import TYPE_CHECKING, Any, Literal, Unpack
+from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
     AttributeValue,
@@ -64,7 +65,17 @@ if TYPE_CHECKING:
 
 __all__ = ["Queue", "Subscription", "Topic"]
 
-_UNSET: Any = object()
+
+class _Unset(enum.Enum):
+    """Marks an option left unset where ``None`` is a setting of its own (``large_payloads=None``)."""
+
+    UNSET = "unset"
+
+    def __repr__(self) -> str:
+        return "<unset>"
+
+
+_UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
 _MAX_ATTRIBUTES = 10
 """Message attributes SQS and SNS accept per message."""
@@ -156,6 +167,11 @@ class _Resource:
         initial, maximum = _RETRY_AFTER_FAILURE
         self._retry_at = time.monotonic() + min(maximum, initial * 2 ** (self._failures - 1))
 
+    def _record(self, report: ProvisioningReport) -> None:
+        # Assigned here, not in the subclasses: an attribute assigned in a subclass is a declaration
+        # of its own there, which type checkers may infer differently (pyright --verifytypes).
+        self.last_report = report
+
     def _reset(self) -> None:
         self._info = None
         self._failures = 0
@@ -172,7 +188,7 @@ class _Destination(_Resource):
         provisioning: Provisioning | None,
         *,
         envelope: Envelope | None,
-        large_payloads: LargePayloads | Any | None,
+        large_payloads: LargePayloads | _Unset | None,
         group_id: GroupId | None,
         codec: Codec | str | None,
     ) -> None:
@@ -553,7 +569,7 @@ class Topic(_Destination):
         tags: Mapping[str, str] | None = None,
         provisioning: Provisioning | None = None,
         envelope: Envelope | None = None,
-        large_payloads: LargePayloads | Any | None = _UNSET,
+        large_payloads: LargePayloads | _Unset | None = _UNSET,
         group_id: GroupId | None = None,
         codec: Codec | str | None = None,
     ) -> None:
@@ -567,8 +583,8 @@ class Topic(_Destination):
             codec=codec,
         )
         self._arn = arn
-        self.attributes = attributes_to_aws(attributes)
-        self.tags = dict(tags or {})
+        self.attributes: dict[str, str] = attributes_to_aws(attributes)
+        self.tags: dict[str, str] = dict(tags or {})
 
     def _spec(self) -> dict[str, Any]:
         return {
@@ -594,7 +610,7 @@ class Topic(_Destination):
 
     async def _provision(self) -> TopicInfo | None:
         report = await self._client._ensure("topic", self._spec())
-        self.last_report = report
+        self._record(report)
         return await self._client._settle_report(report, self.provisioning)  # type: ignore[return-value]
 
     async def resolve(self, *, force: bool = False) -> TopicInfo:
@@ -713,7 +729,7 @@ class Queue(_Destination):
         dead_letter: DeadLetterQueue | None = None,
         provisioning: Provisioning | None = None,
         envelope: Envelope | None = None,
-        large_payloads: LargePayloads | Any | None = _UNSET,
+        large_payloads: LargePayloads | _Unset | None = _UNSET,
         group_id: GroupId | None = None,
         codec: Codec | str | None = None,
     ) -> None:
@@ -728,8 +744,8 @@ class Queue(_Destination):
         )
         self._url = url
         self.owner_account_id = owner_account_id
-        self.attributes = attributes_to_aws(attributes)
-        self.tags = dict(tags or {})
+        self.attributes: dict[str, str] = attributes_to_aws(attributes)
+        self.tags: dict[str, str] = dict(tags or {})
         self.dead_letter = dead_letter
         self._dead_letter_queue: Queue | None = None
         if dead_letter is not None:
@@ -796,7 +812,7 @@ class Queue(_Destination):
 
     async def _provision(self) -> QueueInfo | None:
         report = await self._client._ensure("queue", self._spec())
-        self.last_report = report
+        self._record(report)
         if report.dead_letter is not None and self._dead_letter_queue is not None:
             await self._dead_letter_queue._adopt(report.dead_letter)
         return await self._client._settle_report(report, self.provisioning)  # type: ignore[return-value]
@@ -807,7 +823,7 @@ class Queue(_Destination):
         The outcome is what a forced resolution of this queue would have given: the report, a
         :class:`ResourceUnavailableError` when the failure mode let it pass, or the error raised.
         """
-        self.last_report = report
+        self._record(report)
         if report.dead_letter is not None and self._dead_letter_queue is not None:
             await self._dead_letter_queue._adopt(report.dead_letter)
         # A failure leaves this queue's own retry back-off alone: the next use of it looks it up again.
@@ -1079,7 +1095,7 @@ class Subscription(_Resource):
         self.topic = topic
         self.queue = queue
         self.raw_message_delivery = raw_message_delivery
-        self.filter_policy = dict(filter_policy) if filter_policy is not None else None
+        self.filter_policy: dict[str, Any] | None = dict(filter_policy) if filter_policy is not None else None
         self.filter_policy_scope = filter_policy_scope
         self.dead_letter_queue = dead_letter_queue
         self.manage_queue_policy = manage_queue_policy
@@ -1123,7 +1139,7 @@ class Subscription(_Resource):
         }
         async with self._client._queue_policy_turn(queue.arn, dead_letter.arn if dead_letter else None):
             report = await self._client._ensure("subscription", spec)
-        self.last_report = report
+        self._record(report)
         return await self._client._settle_report(report, self.provisioning)  # type: ignore[return-value]
 
     async def resolve(self, *, force: bool = False) -> SubscriptionInfo:
