@@ -113,6 +113,19 @@ def as_matcher(value: Matcher | MessagePredicate) -> Matcher:
 def _coerce_equal(left: Any, right: Any) -> bool:
     if left is MISSING:
         return False
+    try:
+        return _equal(left, right)
+    except (ArithmeticError, ValueError):  # a signaling NaN equals nothing; nor does an int too long for str()
+        return False
+
+
+def _equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        # A boolean equals its text ("true", as boolean attributes are sent), not the number 1
+        # (or 0), which Python's True == 1 would make it.
+        return (
+            isinstance(left, str | bool) and isinstance(right, str | bool) and str(left).lower() == str(right).lower()
+        )
     if left == right:
         return True
     numeric = (int, float, Decimal)
@@ -125,12 +138,11 @@ def _coerce_equal(left: Any, right: Any) -> bool:
         # By value, as the ordering comparisons: Number attributes are Decimals, and
         # Decimal("0.1") == 0.1 is false in Python (the float is not exactly 0.1).
         return bool(_number(left) == _number(right))
-    if isinstance(left, str) and isinstance(right, numeric) and not isinstance(right, bool):
-        return left == str(right)
-    if isinstance(right, str) and isinstance(left, numeric) and not isinstance(left, bool):
-        return str(left) == right
-    if isinstance(left, bool) or isinstance(right, bool):
-        return str(left).lower() == str(right).lower()
+    if isinstance(left, str) and isinstance(right, numeric):
+        # By text, or by value like the ordering comparisons: "1.0" == 1, as "1.0" <= 1 <= "1.0".
+        return left == str(right) or bool(_number(left) == _number(right))
+    if isinstance(right, str) and isinstance(left, numeric):
+        return str(left) == right or bool(_number(left) == _number(right))
     return False
 
 
@@ -147,8 +159,8 @@ def _number(value: Any) -> Any:
 
 def _compare(op: Callable[[Any, Any], bool]) -> Callable[[Any, Any], bool]:
     def compare(left: Any, right: Any) -> bool:
-        if left is MISSING or left is None:
-            return False
+        if left is MISSING or left is None or isinstance(left, bool) != isinstance(right, bool):
+            return False  # booleans order only among themselves: True is not the number 1
         try:
             return bool(op(_number(left), _number(right)))
         except (TypeError, ArithmeticError):  # incomparable types, NaN (decimal.InvalidOperation)
@@ -223,7 +235,7 @@ class Field:
         def test(value: Any) -> bool:
             try:
                 return value is not MISSING and value is not None and item in value
-            except TypeError:
+            except (TypeError, ValueError, ArithmeticError):  # `300 in b"..."`, signaling NaNs
                 return False
 
         return self._matcher(test, f"contains {item!r}")
