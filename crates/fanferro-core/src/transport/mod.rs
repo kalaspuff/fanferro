@@ -111,12 +111,21 @@ pub struct Transport {
 }
 
 impl Transport {
-    /// Creates a transport; validates the offload settings.
+    /// Creates a transport; validates the offload settings, and adds their bucket to
+    /// [`FetchSettings::own_buckets`] (which pointers may name without
+    /// [`FetchSettings::allowed_buckets`]).
     pub fn new(backend: Backend, offload: Option<OffloadSettings>, fetch: FetchSettings) -> Result<Self> {
         if let Some(settings) = &offload {
             settings.validate()?;
+            fetch.own_buckets.add(&settings.bucket);
         }
         Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch) })
+    }
+
+    /// Allows pointers to name `bucket` when [`FetchSettings::allowed_buckets`] is empty: a bucket
+    /// that a destination of the client offloads payloads to.
+    pub fn add_own_bucket(&self, bucket: &str) {
+        self.fetch.own_buckets.add(bucket);
     }
 
     /// The offload settings, if offloading is enabled.
@@ -129,7 +138,8 @@ impl Transport {
         &self.fetch
     }
 
-    /// Returns a copy with different offload settings (per-destination overrides).
+    /// Returns a copy with different offload settings (per-destination overrides), which shares
+    /// the [`FetchSettings::own_buckets`] of this one.
     pub fn with_offload(&self, offload: Option<OffloadSettings>) -> Result<Self> {
         Self::new(self.backend.clone(), offload, (*self.fetch).clone())
     }
@@ -448,7 +458,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_extended_client_pointers_are_resolved() {
-        let (transport, backend) = transport(None);
+        let (transport, backend) = transport(Some(offload(1000, PointerFormat::AwsExtended)));
         backend.objects.create_bucket("payloads").await.unwrap();
         let options = PutOptions::default();
         backend.objects.put_object("payloads", "legacy", Bytes::from_static(b"{\"n\":1}"), &options).await.unwrap();
@@ -471,6 +481,62 @@ mod tests {
         let mut attributes = MessageAttributes::new();
         attributes.insert(reserved::ENCODING.into(), AttributeValue::string("base64"));
         assert!(transport.decode(Bytes::from_static(b"!!!"), attributes).await.is_err());
+    }
+
+    /// A crafted pointer names a bucket and key: by default, consumers read and delete objects only
+    /// in the bucket they offload to themselves, not in any bucket their credentials allow.
+    #[tokio::test]
+    async fn pointers_name_only_the_offload_bucket_by_default() {
+        let options = PutOptions::default();
+        let pointer = |bucket: &str| PayloadPointer {
+            bucket: Some(bucket.into()),
+            key: Some("k".into()),
+            format: PointerFormat::AwsExtended,
+            ..PayloadPointer::default()
+        };
+        let body = |bucket: &str| Bytes::from(pointer(bucket).to_body().unwrap());
+        let attributes =
+            || -> MessageAttributes { [(reserved::EXTENDED_PAYLOAD_SIZE.into(), AttributeValue::number("4"))].into() };
+        for offload_settings in [None, Some(offload(10, PointerFormat::Fanferro))] {
+            let (transport, backend) = transport(offload_settings.clone());
+            for bucket in ["payloads", "records"] {
+                backend.objects.create_bucket(bucket).await.unwrap();
+                backend.objects.put_object(bucket, "k", Bytes::from_static(b"data"), &options).await.unwrap();
+            }
+            let error = transport.decode(body("records"), attributes()).await.unwrap_err();
+            assert!(error.to_string().contains("refusing to read a payload from bucket \"records\""), "{error}");
+            let error = transport.delete_payload(&pointer("records")).await.unwrap_err();
+            assert!(error.to_string().contains("refusing to delete a payload from bucket \"records\""), "{error}");
+            assert_eq!(&backend.objects.get_object("records", "k", 100).await.unwrap()[..], b"data");
+            if offload_settings.is_some() {
+                let decoded = transport.decode(body("payloads"), attributes()).await.unwrap();
+                assert_eq!(&decoded.wire.body[..], b"data");
+            } else {
+                let error = transport.decode(body("payloads"), attributes()).await.unwrap_err();
+                assert!(error.to_string().contains("allowed_buckets"), "{error}");
+            }
+        }
+
+        // The buckets of destinations count too, once known (their transports share the set).
+        let (transport, backend) = transport(None);
+        backend.objects.create_bucket("records").await.unwrap();
+        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options).await.unwrap();
+        assert!(transport.decode(body("records"), attributes()).await.is_err());
+        let destination = transport.with_offload(Some(offload(10, PointerFormat::Fanferro))).unwrap();
+        assert!(transport.decode(body("records"), attributes()).await.is_err());
+        transport.add_own_bucket("records");
+        assert_eq!(&transport.decode(body("records"), attributes()).await.unwrap().wire.body[..], b"data");
+        assert!(destination.fetch_settings().own_buckets.contains("payloads"));
+        assert!(transport.fetch_settings().own_buckets.contains("payloads"), "shared with the destination's");
+
+        // "*" allows any bucket the credentials allow, as an empty list did.
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        let fetch = FetchSettings { allowed_buckets: vec!["*".into()], ..FetchSettings::default() };
+        let transport = Transport::new(backend.clone(), None, fetch).unwrap();
+        backend.objects.create_bucket("records").await.unwrap();
+        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options).await.unwrap();
+        assert_eq!(&transport.decode(body("records"), attributes()).await.unwrap().wire.body[..], b"data");
+        transport.delete_payload(&pointer("records")).await.unwrap();
     }
 
     #[tokio::test]

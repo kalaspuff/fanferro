@@ -60,11 +60,17 @@ their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers
 * `allow_http`: plain `http://` URLs (an `http://` `endpoint_url` needs no such permission).
 * `allowed_buckets`: the buckets (their names in S3, with any `bucket_prefix`) that pointers with a
   bucket and key may name, to read payloads from and, with `delete_offloaded_payloads=True`, to
-  delete them from. By default any bucket the consumer's credentials allow: grant consumers
-  `s3:GetObject` (and `s3:DeleteObject`) on the payload buckets only, or list them here, so that a
-  crafted pointer cannot have a consumer read or delete other objects. A pointer can carry a URL
-  as well as a bucket and key that were never read, so deletes are checked on their own: the
-  consumer refuses to delete in another bucket and emits `consumer.error`.
+  delete them from; `["*"]` allows any bucket the consumer's credentials allow. By default, the
+  buckets the client offloads payloads to itself: the bucket of its `large_payloads` and those of
+  its topics and queues. A consumer of messages that other services offload, without
+  `large_payloads` of its own or with another bucket, lists their buckets here. A pointer is part
+  of the message, so whoever can send to the queue chooses the bucket and key it names: without
+  the list, a crafted pointer could have a consumer read (or delete) any object its credentials
+  reach. Messages whose pointer names another bucket fail to decode (`message.decode_failed`) and
+  are dead-lettered. A pointer can carry a URL as well as a bucket and key that were never read,
+  so deletes are checked on their own: the consumer refuses to delete in another bucket and emits
+  `consumer.error`. Grant consumers `s3:GetObject` (and `s3:DeleteObject`) on the payload buckets
+  only, too.
 * `verify_checksum`: the size and SHA-256 recorded in the pointer are checked (on by default).
 
 A pointer whose payload is fetched by URL must record its SHA-256, which fanferro writes in every

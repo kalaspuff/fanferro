@@ -139,11 +139,12 @@ async def test_large_payloads_use_the_prefixed_bucket(client_factory: ClientFact
         shared.bucket,
     ]
     assert bodies == [[{"n": 0}], [{"n": 1}], [{"n": 2}]]
-    # A consumer without the prefix reads the payload from the bucket its pointer names.
+    # A consumer without the prefix reads the payload from the bucket its pointer names, when it
+    # allows that bucket.
     publisher = client_factory(
         **STAGING, bucket_prefix="staging-", large_payloads=fanferro.LargePayloads(bucket, always=True)
     )
-    plain = client_factory()
+    plain = client_factory(payload_fetch=fanferro.PayloadFetch(allowed_buckets=[f"staging-{bucket}"]))
     async with publisher, plain:
         await publisher.queue(base).send({"n": 3})
         messages = await drain(plain.queue(f"staging-{base}"))

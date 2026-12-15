@@ -261,9 +261,11 @@ transparently. Add an S3 lifecycle rule on the prefix (expiring well after the q
 period). `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
 whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3
-endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read any bucket a
-pointer names that their credentials allow: grant them `s3:GetObject` on the payload bucket only,
-or set `PayloadFetch(allowed_buckets=[...])`.
+endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read (or delete)
+payloads only in the buckets their client offloads to itself (its `large_payloads` and those of
+its topics and queues): a consumer of payloads that other services offload sets
+`PayloadFetch(allowed_buckets=["their-bucket"])` (`["*"]` for any bucket), or their messages fail
+to decode. Grant consumers `s3:GetObject` on the payload buckets only.
 
 ## Transactional outbox
 
