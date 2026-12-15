@@ -99,14 +99,15 @@ jobs:
           persist-credentials: false
           # A pull request's merge commit and its base, to see what the pull request changes.
           fetch-depth: 2
-      # Only for pull requests that change a lock file (and on demand): a newly published advisory
-      # must not fail unrelated pull requests. audit.yml audits main every week.
+      # Only for pull requests that change a lock file, and for runs started by hand: a newly
+      # published advisory must not fail unrelated pull requests or pushes to main, which audit.yml
+      # audits every week.
       - name: Did the locked dependencies change?
         id: changes
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" != pull_request ] || git diff --name-only HEAD^1 HEAD | grep -qxE 'Cargo\.lock|uv\.lock|Makefile'; then
+          if [ "$EVENT" = workflow_dispatch ] || { [ "$EVENT" = pull_request ] && git diff --name-only HEAD^1 HEAD | grep -qxE 'Cargo\.lock|uv\.lock|Makefile'; }; then
             echo "audit=true" >> "$GITHUB_OUTPUT"
           else
             echo "audit=false" >> "$GITHUB_OUTPUT"
