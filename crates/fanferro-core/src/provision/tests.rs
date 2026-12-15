@@ -643,3 +643,129 @@ mod retries {
         assert!(retried(&client).is_empty());
     }
 }
+
+/// Creates topics and queues for the subscription policy tests; returns the subscribe helper.
+async fn topic_and_queue(client: &Client, topic: &str, queue: &str) -> (TopicInfo, QueueInfo) {
+    let topic = client
+        .ensure_topic(&TopicSpec { name: Some(topic.into()), policy: create(), ..TopicSpec::default() })
+        .await
+        .unwrap()
+        .resource
+        .unwrap();
+    let queue = client
+        .ensure_queue(&QueueSpec { name: Some(queue.into()), policy: create(), ..QueueSpec::default() })
+        .await
+        .unwrap()
+        .resource
+        .unwrap();
+    (topic, queue)
+}
+
+/// Subscribes `queue` to `topic` (with a subscription dead-letter queue), managing the policies.
+async fn subscribe(client: &Client, topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> String {
+    let mut attributes = attrs(&[("RawMessageDelivery", "true")]);
+    if let Some(dead_letter) = dead_letter {
+        attributes.insert("RedrivePolicy".into(), format!(r#"{{"deadLetterTargetArn":"{}"}}"#, dead_letter.arn));
+    }
+    let spec = SubscriptionSpec {
+        topic_arn: topic.arn.clone(),
+        queue_arn: queue.arn.clone(),
+        queue_url: queue.url.clone(),
+        attributes,
+        manage_queue_policy: true,
+        dead_letter_queue_url: dead_letter.map(|queue| queue.url.clone()),
+        dead_letter_queue_arn: dead_letter.map(|queue| queue.arn.clone()),
+        policy: create(),
+    };
+    client.ensure_subscription(&spec).await.unwrap().resource.unwrap().arn
+}
+
+/// Whether the policy of `queue` lets `topic` send to it.
+async fn allows(client: &Client, queue: &QueueInfo, topic: &TopicInfo) -> bool {
+    let attributes = client.queue_attributes(&queue.url).await.unwrap();
+    attributes
+        .get("Policy")
+        .and_then(|policy| serde_json::from_str::<serde_json::Value>(policy).ok())
+        .is_some_and(|policy| policy_doc::allows_topic(&policy, &queue.arn, &topic.arn))
+}
+
+#[tokio::test]
+async fn deleting_a_subscription_revokes_its_queue_policy_statements() {
+    let client = client();
+    client.events().set_enabled(&[EventKind::ResourcePolicyUpdated]);
+    let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+    let (audit, dead_letter) = topic_and_queue(&client, "audit", "listener-dlq").await;
+    let subscription = subscribe(&client, &events, &queue, Some(&dead_letter)).await;
+    subscribe(&client, &audit, &queue, None).await;
+    assert!(allows(&client, &queue, &events).await && allows(&client, &dead_letter, &events).await);
+
+    // The other topic's statement stays; the subscription's go from the queue and its DLQ.
+    let revoked = client.delete_subscription(&subscription, Some(&SubscriptionTargets::default())).await.unwrap();
+    assert_eq!(revoked, [queue.arn.clone(), dead_letter.arn.clone()]);
+    assert!(!allows(&client, &queue, &events).await && !allows(&client, &dead_letter, &events).await);
+    assert!(allows(&client, &queue, &audit).await);
+    assert!(client.backend().sns.list_subscriptions_by_topic(&events.arn).await.unwrap().is_empty());
+    // A policy left without statements is removed.
+    assert!(!client.queue_attributes(&dead_letter.url).await.unwrap().contains_key("Policy"));
+    let events_emitted = client.events().drain(100);
+    assert!(events_emitted.iter().any(|e| e.kind == EventKind::ResourcePolicyUpdated
+        && e.fields.get("revoked") == Some(&crate::events::FieldValue::Bool(true))));
+
+    // Without revoke_queue_policy (manage_queue_policy=False), the policies are not touched.
+    let subscription = subscribe(&client, &events, &queue, None).await;
+    assert!(client.delete_subscription(&subscription, None).await.unwrap().is_empty());
+    assert!(allows(&client, &queue, &events).await);
+}
+
+#[tokio::test]
+async fn statements_stay_while_another_subscription_of_the_topic_delivers_to_the_queue() {
+    let client = client();
+    let (events, first) = topic_and_queue(&client, "events", "first").await;
+    let (_, second) = topic_and_queue(&client, "events", "second").await;
+    let (_, shared_dlq) = topic_and_queue(&client, "events", "shared-dlq").await;
+    let one = subscribe(&client, &events, &first, Some(&shared_dlq)).await;
+    let two = subscribe(&client, &events, &second, Some(&shared_dlq)).await;
+
+    // The other subscription still sends undeliverable messages to the shared DLQ.
+    assert_eq!(
+        client.delete_subscription(&one, Some(&SubscriptionTargets::default())).await.unwrap(),
+        [first.arn.as_str()]
+    );
+    assert!(!allows(&client, &first, &events).await);
+    assert!(allows(&client, &shared_dlq, &events).await && allows(&client, &second, &events).await);
+    assert_eq!(
+        client.delete_subscription(&two, Some(&SubscriptionTargets::default())).await.unwrap(),
+        [second.arn.clone(), shared_dlq.arn.clone()]
+    );
+
+    // A subscription already gone (a retry after the statements could not be removed): SNS no
+    // longer knows its topic and queues, the caller's are revoked.
+    let three = subscribe(&client, &events, &first, None).await;
+    client.unsubscribe(&three).await.unwrap();
+    assert!(client.delete_subscription(&three, Some(&SubscriptionTargets::default())).await.unwrap().is_empty());
+    assert!(allows(&client, &first, &events).await);
+    let known = SubscriptionTargets { topic_arn: events.arn.clone(), queue_arns: vec![first.arn.clone()] };
+    assert_eq!(client.delete_subscription(&three, Some(&known)).await.unwrap(), [first.arn.as_str()]);
+    assert!(!allows(&client, &first, &events).await);
+}
+
+#[tokio::test]
+async fn statements_of_topics_that_no_longer_deliver_are_pruned() {
+    let client = client();
+    let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+    let (audit, _) = topic_and_queue(&client, "audit", "unused").await;
+    let (orders, _) = topic_and_queue(&client, "orders", "unused").await;
+    let kept = subscribe(&client, &events, &queue, None).await;
+    let unsubscribed = subscribe(&client, &audit, &queue, None).await;
+    subscribe(&client, &orders, &queue, None).await;
+    // Removed without fanferro's delete (another tool, or a subscription no longer declared), and
+    // a topic deleted with its subscriptions.
+    client.unsubscribe(&unsubscribed).await.unwrap();
+    client.delete_topic(&orders.arn).await.unwrap();
+
+    let pruned = client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap();
+    assert_eq!(pruned, [audit.arn.clone(), orders.arn.clone()]);
+    assert!(allows(&client, &queue, &events).await, "{kept} still delivers");
+    assert!(!allows(&client, &queue, &audit).await && !allows(&client, &queue, &orders).await);
+    assert!(client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap().is_empty());
+}
