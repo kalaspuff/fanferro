@@ -196,6 +196,27 @@ _ENGINE_INSTRUMENTS: tuple[tuple[str, str, str, str], ...] = (
     ("pollers", "gauge", "{poller}", "Receive loops running."),
 )
 
+# The observable instruments of the counters and gauges the Python consumer keeps itself
+# (fanferro.stats.ConsumerStats): (field, instrument name after "fanferro.consumer.", "counter" or
+# "gauge", unit, description). decode_failures is exported as message_decode_failures, since it
+# counts envelope and codec failures besides the engine's transport ones (decode_failures).
+_CONSUMER_INSTRUMENTS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("active", "active", "gauge", "{message}", "Messages being processed by handlers."),
+    ("duplicates", "duplicates", "counter", "{message}", "Messages skipped as duplicates by the idempotency store."),
+    ("unroutable", "unroutable", "counter", "{message}", "Messages no route matched."),
+    (
+        "decode_failures",
+        "message_decode_failures",
+        "counter",
+        "{message}",
+        "Messages whose envelope, transport or codec could not decode them.",
+    ),
+)
+
+# The numeric fields of ConsumerStats that have no instrument of their own: messaging.process.duration
+# records each message's processing (with error.type when the handler raised).
+_CONSUMER_STATS_RECORDED: tuple[str, ...] = ("processed", "failed", "handler_seconds")
+
 # The observable instruments of the client's counters (fanferro.stats.ClientCounters): (field, unit,
 # description).
 _CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
@@ -301,7 +322,7 @@ class TelemetryRuntime:
         }
         observation = metrics.Observation
 
-        def consumer_callback(metric: str) -> Callable[[Any], list[Any]]:
+        def consumer_callback(stat: str, *, engine: bool) -> Callable[[Any], list[Any]]:
             def callback(_options: Any) -> list[Any]:
                 observations = []
                 for consumer in list(self._consumers):
@@ -313,7 +334,7 @@ class TelemetryRuntime:
                         continue  # not started yet: nothing to report
                     observations.append(
                         observation(
-                            getattr(stats.engine, metric),
+                            getattr(stats.engine if engine else stats, stat),
                             {"messaging.destination.name": consumer.queue_name, "messaging.system": "aws_sqs"},
                         )
                     )
@@ -321,11 +342,14 @@ class TelemetryRuntime:
 
             return callback
 
-        for metric, kind, unit, description in _ENGINE_INSTRUMENTS:
+        consumer_instruments = [
+            (metric, metric, kind, unit, description, True) for metric, kind, unit, description in _ENGINE_INSTRUMENTS
+        ] + [(*instrument, False) for instrument in _CONSUMER_INSTRUMENTS]
+        for stat, metric, kind, unit, description, engine in consumer_instruments:
             create = meter.create_observable_counter if kind == "counter" else meter.create_observable_up_down_counter
             create(
                 f"fanferro.consumer.{metric}",
-                callbacks=[consumer_callback(metric)],
+                callbacks=[consumer_callback(stat, engine=engine)],
                 unit=unit,
                 description=description,
             )
