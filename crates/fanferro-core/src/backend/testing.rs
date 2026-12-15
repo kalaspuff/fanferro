@@ -19,6 +19,7 @@ use crate::error::{AwsError, AwsErrorKind, Result};
 pub(crate) struct Overlap {
     active: AtomicUsize,
     peak: AtomicUsize,
+    next_delay: parking_lot::Mutex<Option<Duration>>,
 }
 
 impl Overlap {
@@ -27,7 +28,13 @@ impl Overlap {
         self.peak.swap(0, Ordering::SeqCst)
     }
 
+    /// Makes the next call take `delay` instead of the usual delay (a stuck connection, a large upload).
+    pub(crate) fn delay_next(&self, delay: Duration) {
+        *self.next_delay.lock() = Some(delay);
+    }
+
     async fn around<T>(&self, delay: Duration, call: impl Future<Output = T>) -> T {
+        let delay = self.next_delay.lock().take().unwrap_or(delay);
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(active, Ordering::SeqCst);
         tokio::time::sleep(delay).await;
