@@ -1134,13 +1134,12 @@ impl ConsumerEngine {
                     );
                     command.urgent = true;
                     if queue.push(command).is_ok() {
-                        self.inner.metrics.messages_released.inc();
                         replies.push(receiver);
                     }
                 }
             }
             for receiver in replies {
-                let _ = receiver.await;
+                self.inner.metrics.count_release(matches!(receiver.await, Ok(Ok(()))));
             }
         }
         if let Some(queue) = self.inner.settle_queue() {

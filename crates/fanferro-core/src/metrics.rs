@@ -123,14 +123,22 @@ metric_set! {
         ack_failures: Counter,
         /// Messages whose visibility was changed for a retry.
         messages_retried: Counter,
+        /// Retries whose visibility change failed (the message becomes visible again when its
+        /// visibility timeout runs out instead).
+        retry_failures: Counter,
         /// Messages re-enqueued as new messages.
         messages_requeued: Counter,
+        /// Requeues that failed (the copy could not be sent, or the original not deleted).
+        requeue_failures: Counter,
         /// Messages forwarded to the dead-letter queue.
         messages_dead_lettered: Counter,
         /// Dead-letter forwards that failed.
         dead_letter_failures: Counter,
-        /// Messages released (made visible) without processing.
+        /// Messages released (made visible again) without processing: releases that succeeded.
         messages_released: Counter,
+        /// Releases that failed (the message becomes visible again when its visibility timeout
+        /// runs out instead).
+        release_failures: Counter,
         /// Messages that failed transport decoding.
         decode_failures: Counter,
         /// Offloaded payloads fetched.
@@ -154,6 +162,14 @@ metric_set! {
         buffered: Gauge,
         /// Receive loops running (`pollers`, plus extra ones while receives come back full).
         pollers: Gauge,
+    }
+}
+
+impl ConsumerMetrics {
+    /// Counts a release that SQS answered: `messages_released` when it succeeded,
+    /// `release_failures` otherwise.
+    pub(crate) fn count_release(&self, released: bool) {
+        if released { self.messages_released.inc() } else { self.release_failures.inc() }
     }
 }
 

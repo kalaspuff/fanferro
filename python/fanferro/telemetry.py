@@ -161,6 +161,51 @@ def _error_type(error: BaseException | None) -> str | None:
     return None if error is None else f"{type(error).__module__}.{type(error).__qualname__}"
 
 
+# The observable instruments of each consumer's engine statistics (fanferro.stats.EngineStats):
+# (field, "counter" or "gauge" (an up-down counter), unit, description). Every numeric field of
+# EngineStats has one (tests/integration/test_telemetry.py checks it).
+_ENGINE_INSTRUMENTS: tuple[tuple[str, str, str, str], ...] = (
+    ("leases", "gauge", "{message}", "Messages whose lease the consumer holds."),
+    ("available_permits", "gauge", "{message}", "Free in-flight slots (of max_in_flight)."),
+    ("receive_requests", "counter", "{request}", "ReceiveMessage calls."),
+    ("empty_receives", "counter", "{request}", "ReceiveMessage calls that returned nothing."),
+    ("receive_errors", "counter", "{request}", "ReceiveMessage calls that failed."),
+    ("delete_requests", "counter", "{request}", "DeleteMessageBatch calls made to settle messages."),
+    ("visibility_requests", "counter", "{request}", "ChangeMessageVisibilityBatch calls made to settle messages."),
+    ("messages_received", "counter", "{message}", "Messages received."),
+    ("messages_acked", "counter", "{message}", "Messages deleted after processing."),
+    ("ack_failures", "counter", "{message}", "Deletes that failed (the message may be redelivered)."),
+    ("messages_retried", "counter", "{message}", "Messages scheduled for retry."),
+    ("retry_failures", "counter", "{message}", "Retries whose visibility change failed."),
+    ("messages_requeued", "counter", "{message}", "Messages re-enqueued."),
+    ("requeue_failures", "counter", "{message}", "Requeues that failed."),
+    ("messages_dead_lettered", "counter", "{message}", "Messages forwarded to a dead-letter queue."),
+    ("dead_letter_failures", "counter", "{message}", "Dead-letter forwards that failed."),
+    ("messages_released", "counter", "{message}", "Messages released without processing."),
+    ("release_failures", "counter", "{message}", "Releases that failed."),
+    ("decode_failures", "counter", "{message}", "Messages that could not be decoded."),
+    ("payloads_fetched", "counter", "{message}", "Offloaded payloads downloaded."),
+    ("lease_extensions", "counter", "{message}", "Visibility extensions."),
+    ("lease_extension_failures", "counter", "{message}", "Failed visibility extensions."),
+    ("leases_lost", "counter", "{message}", "Leases whose receipt handle became invalid."),
+    ("leases_lapsed", "counter", "{message}", "Leases whose visibility ran out while they were held."),
+    ("leases_expired", "counter", "{message}", "Leases that reached the maximum lease duration."),
+    ("in_flight", "gauge", "{message}", "Messages leased (buffered, processing or settling)."),
+    ("settling", "gauge", "{message}", "Messages whose settlement (delete, retry, dead-letter) is in progress."),
+    ("buffered", "gauge", "{message}", "Messages waiting for a free handler slot."),
+    ("pollers", "gauge", "{poller}", "Receive loops running."),
+)
+
+# The observable instruments of the client's counters (fanferro.stats.ClientCounters): (field, unit,
+# description).
+_CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
+    ("payloads_offloaded", "{payload}", "Payloads offloaded to external storage."),
+    ("publish_retries", "{message}", "Batch entries retried after partial failures."),
+    ("bytes_published", "By", "Encoded bytes published (body plus attributes)."),
+    ("bytes_offloaded", "By", "Bytes offloaded to external storage."),
+)
+
+
 class TelemetryRuntime:
     """The live telemetry objects of a client (internal)."""
 
@@ -276,35 +321,12 @@ class TelemetryRuntime:
 
             return callback
 
-        for metric, description in (
-            ("messages_acked", "Messages deleted after processing."),
-            ("messages_retried", "Messages scheduled for retry."),
-            ("messages_requeued", "Messages re-enqueued."),
-            ("messages_dead_lettered", "Messages forwarded to a dead-letter queue."),
-            ("messages_released", "Messages released without processing."),
-            ("receive_errors", "Failed receive calls."),
-            ("lease_extensions", "Visibility extensions."),
-            ("lease_extension_failures", "Failed visibility extensions."),
-            ("leases_lost", "Leases whose receipt handle became invalid."),
-            ("leases_lapsed", "Leases whose visibility ran out while they were held."),
-            ("decode_failures", "Messages that could not be decoded."),
-            ("payloads_fetched", "Offloaded payloads downloaded."),
-        ):
-            meter.create_observable_counter(
+        for metric, kind, unit, description in _ENGINE_INSTRUMENTS:
+            create = meter.create_observable_counter if kind == "counter" else meter.create_observable_up_down_counter
+            create(
                 f"fanferro.consumer.{metric}",
                 callbacks=[consumer_callback(metric)],
-                unit="{message}",
-                description=description,
-            )
-        for metric, description in (
-            ("in_flight", "Messages leased (buffered, processing or settling)."),
-            ("buffered", "Messages waiting for a free handler slot."),
-            ("settling", "Messages whose settlement (delete, retry, dead-letter) is in progress."),
-        ):
-            meter.create_observable_up_down_counter(
-                f"fanferro.consumer.{metric}",
-                callbacks=[consumer_callback(metric)],
-                unit="{message}",
+                unit=unit,
                 description=description,
             )
 
@@ -319,8 +341,10 @@ class TelemetryRuntime:
 
             return callback
 
-        for metric in ("payloads_offloaded", "publish_retries", "bytes_published"):
-            meter.create_observable_counter(f"fanferro.client.{metric}", callbacks=[client_callback(metric)])
+        for metric, unit, description in _CLIENT_INSTRUMENTS:
+            meter.create_observable_counter(
+                f"fanferro.client.{metric}", callbacks=[client_callback(metric)], unit=unit, description=description
+            )
 
     def watch_consumer(self, consumer: Any) -> None:
         """Exposes a consumer's statistics through observable instruments."""

@@ -7,7 +7,8 @@ use bytes::Bytes;
 use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::testing::{
-    FailingVisibility, SlowBatches, SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility,
+    DeleteFailure, FailingDeletes, FailingVisibility, SlowBatches, SlowDownloads, SlowReceives, SlowSettlements,
+    StuckVisibility,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -1032,6 +1033,74 @@ async fn nack_release_and_extend() {
     assert_eq!(engine.stats().metrics["messages_retried"], 1);
     assert_eq!(engine.stats().metrics["messages_released"], 1);
     engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_retries_releases_and_requeues_are_counted() {
+    // Visibility changes are denied, and so is the first delete (of the requeued original).
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let denied = Arc::new(FailingVisibility::new(backend.sqs.clone()));
+    backend.sqs = Arc::new(FailingDeletes::new(denied, [DeleteFailure::Denied]));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    for i in 0..5 {
+        fx.send(&format!("m{i}")).await;
+    }
+    let engine = fx.engine(|c| {
+        c.heartbeat.enabled = false;
+        c.max_in_flight = 5;
+    });
+    let mut deliveries = collect(&engine, 5).await;
+    // Nothing is received again (released messages, the requeued copy).
+    engine.stop_receiving(false).await;
+    deliveries.sort_by_key(body);
+    let mut deliveries = deliveries.into_iter();
+    let mut next = || deliveries.next().unwrap();
+    next().lease.nack(Duration::from_secs(5)).await.unwrap_err();
+    next().lease.release().await.unwrap_err();
+    next().lease.requeue(None, 2).await.unwrap_err();
+    drop(next()); // released in the background
+    let unsettled = next(); // released by close()
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    engine.close(true).await;
+    drop(unsettled);
+    let metrics = engine.stats().metrics;
+    for (counter, count) in [
+        ("retry_failures", 1),
+        ("release_failures", 3),
+        ("requeue_failures", 1),
+        ("messages_retried", 0),
+        ("messages_released", 0),
+        ("messages_requeued", 0),
+    ] {
+        assert_eq!(metrics[counter], count, "{counter}: {metrics:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn releases_are_counted_when_they_happened() {
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send("dropped").await;
+    fx.send("unsettled").await;
+    let engine = fx.engine(|c| {
+        c.heartbeat.enabled = false;
+        c.max_in_flight = 2;
+    });
+    let mut deliveries = collect(&engine, 2).await;
+    engine.stop_receiving(false).await;
+    drop(deliveries.pop());
+    // Counted once the settle loop's call returned, not when the release was queued.
+    assert_eq!(engine.stats().metrics["messages_released"], 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(engine.stats().metrics["messages_released"], 1);
+    engine.close(true).await;
+    drop(deliveries);
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["messages_released"], 2, "{metrics:?}");
+    assert_eq!(metrics["release_failures"], 0, "{metrics:?}");
+    assert!(fx.stored().iter().all(|message| !message.in_flight));
 }
 
 #[tokio::test(start_paused = true)]
