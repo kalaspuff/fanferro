@@ -64,7 +64,7 @@ strip = "symbols"
 # config-settings-package): as fast as the release profile at run time (opt-level 3, so benchmarks
 # from the source tree hold), rebuilt incrementally in seconds after a change, and with symbols
 # for backtraces, gdb and perf (CARGO_PROFILE_EDITABLE_DEBUG=line-tables-only adds file and line
-# numbers). Wheels never use it.
+# numbers). Published wheels and builds from the sdist don't use it.
 [profile.editable]
 inherits = "release"
 incremental = true

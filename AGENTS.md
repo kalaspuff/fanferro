@@ -64,7 +64,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (see
 `[tool.uv] cache-keys`), with Cargo's `editable` profile (incremental, unstripped, optimized like
-`release`; wheels never use it): a fresh build takes about two minutes, a rebuild after a small
+`release`; published wheels don't use it): a fresh build takes about two minutes, a rebuild after a small
 change a few seconds. The pytest fixture starts MiniStack
 on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
 

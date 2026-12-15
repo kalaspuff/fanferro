@@ -176,9 +176,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
       - name: Build and smoke-test a wheel from the sdist
+        # --no-config: in the checkout, uv would apply pyproject.toml's [tool.uv] settings, whose
+        # config-settings-package builds with the editable profile; users build the release profile.
         run: |
           uv venv --python 3.12 smoke
-          uv pip install --python smoke dist/*.tar.gz
+          uv pip install --no-config --python smoke dist/*.tar.gz
           smoke/bin/python -I scripts/smoke_test.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
