@@ -521,9 +521,10 @@ class Consumer:
         if wait_time > 20:
             raise ConfigurationError(f"wait_time must be between 0 and 20 seconds, got {wait_time}")
         visibility_timeout = optional_seconds(visibility_timeout, "visibility_timeout")
-        if visibility_timeout is not None and visibility_timeout > 43200:
+        if visibility_timeout is not None and not 0 < visibility_timeout <= 43200:
+            # 0 would leave received messages visible to every other receive.
             raise ConfigurationError(
-                f"visibility_timeout must be between 0 and 43200 seconds, got {visibility_timeout}"
+                f"visibility_timeout must be more than 0 and at most 43200 seconds, got {visibility_timeout}"
             )
         handler_timeout = optional_seconds(handler_timeout, "handler_timeout")
         if handler_timeout is not None and handler_timeout <= 0:
@@ -851,7 +852,7 @@ class Consumer:
         info = await self.queue.resolve()
         await client._provision_subscriptions_for(self.queue)
         self._dead_letter_url = await self._resolve_dead_letter_url(info)
-        visibility = self.visibility_timeout or info.visibility_timeout or 30
+        visibility = self.visibility_timeout if self.visibility_timeout is not None else info.visibility_timeout or 30
         self._fit_batches()
         heartbeat: dict[str, Any]
         if self.heartbeat is False or external:
@@ -967,7 +968,7 @@ class Consumer:
                 "RetryPolicy(strategy='requeue') on a FIFO queue sends a failed message behind the rest of its "
                 "message group, which then loses its order; strategy='visibility' keeps the group waiting instead",
             )
-        visibility = self.visibility_timeout or info.visibility_timeout
+        visibility = self.visibility_timeout if self.visibility_timeout is not None else info.visibility_timeout
         if self.heartbeat is False and self.handler_timeout and visibility and self.handler_timeout > visibility:
             self._emit(
                 EventKind.CONFIG_WARNING,

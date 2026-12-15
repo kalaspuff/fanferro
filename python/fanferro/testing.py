@@ -70,6 +70,7 @@ from fanferro.messages import (
     PreparedMessage,
     to_attribute_value,
 )
+from fanferro.policies import DeadLetterPolicy, RetryPolicy
 from fanferro.provisioning import Provisioning
 from fanferro.routing import Router
 
@@ -701,9 +702,21 @@ async def drain(
     async def collect(message: Message[bytes]) -> None:
         received.append(message)
 
-    consumer = client.consumer(queue, collect, wait_time=1, name=f"drain-{queue.name}")
+    # Every message reaches the handler, also one received more often than retries allow (a
+    # message SQS's redrive moved keeps its receive count), and nothing is ever dead-lettered.
+    consumer = client.consumer(
+        queue,
+        collect,
+        wait_time=1,
+        name=f"drain-{queue.name}",
+        retry=RetryPolicy(max_attempts=None),
+        dead_letter=DeadLetterPolicy(on_exhausted="leave", on_decode_error="leave", on_unroutable="leave"),
+    )
     quiet = idle_for if idle_for is not None else (0.3 if client.broker is not None else 1.0)
-    await consumer.run_until_idle(idle_for=quiet, timeout=timeout, pending=pending)
+    try:
+        await consumer.run_until_idle(idle_for=quiet, timeout=timeout, pending=pending)
+    finally:
+        client._forget(consumer)
     return received
 
 

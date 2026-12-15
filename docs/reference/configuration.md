@@ -108,7 +108,7 @@ created.
 | `pollers` | `1` | Receive loops that always run |
 | `max_pollers` | `None` | Most receive loops at once (`pollers` to 64; `None`: one per batch of `concurrency + prefetch`, rounded up, at least `pollers`); extra loops run while receives come back full and a batch of slots is free |
 | `rate_limit` | `None` | `RateLimit(per_second, burst)` or messages per second |
-| `visibility_timeout` | queue attribute | Visibility timeout in seconds applied on receive (0-43200) |
+| `visibility_timeout` | queue attribute (30 when it is 0) | Visibility timeout in seconds applied on receive (more than 0, at most 43200) |
 | `heartbeat` | `True` | `Heartbeat(...)`, `True` (defaults) or `False` |
 | `retry` | `RetryPolicy()` | Retry policy |
 | `dead_letter` | `DeadLetterPolicy()` | Dead-letter policy |
