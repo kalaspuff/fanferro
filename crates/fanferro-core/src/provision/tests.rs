@@ -452,9 +452,34 @@ async fn read_only_subscription_reports_missing_policy() {
 #[tokio::test]
 async fn buckets() {
     let client = client();
-    assert_eq!(client.ensure_bucket("b", false).await.unwrap().status, ProvisionStatus::Missing);
-    assert_eq!(client.ensure_bucket("b", true).await.unwrap().status, ProvisionStatus::Created);
-    assert_eq!(client.ensure_bucket("b", false).await.unwrap().status, ProvisionStatus::Found);
+    assert_eq!(client.ensure_bucket("b", false, None).await.unwrap().status, ProvisionStatus::Missing);
+    assert_eq!(client.ensure_bucket("b", true, None).await.unwrap().status, ProvisionStatus::Created);
+    assert_eq!(client.ensure_bucket("b", false, None).await.unwrap().status, ProvisionStatus::Found);
+}
+
+#[tokio::test]
+async fn buckets_of_other_accounts_fail() {
+    // A payload bucket name that another account registered must not be reported as existing:
+    // the client would offload bodies to it.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    broker.create_bucket_owned_by("taken", "111111111111");
+    for create in [false, true] {
+        let report = client.ensure_bucket("taken", create, None).await.unwrap();
+        assert_eq!(report.status, ProvisionStatus::Failed);
+        let error = report.error.unwrap().to_string();
+        assert!(error.contains("to be owned by account 000000000000"), "{error}");
+        assert!(error.contains("LargePayloads.bucket_owner"), "{error}");
+    }
+    // Configured as the other account's bucket, it is found; one that is missing is not created
+    // for that account.
+    let report = client.ensure_bucket("taken", true, Some("111111111111")).await.unwrap();
+    assert_eq!(report.status, ProvisionStatus::Found);
+    let report = client.ensure_bucket("missing", true, Some("111111111111")).await.unwrap();
+    assert_eq!(report.status, ProvisionStatus::Failed);
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("cannot be created for account 111111111111"), "{error}");
+    assert_eq!(broker.resource_counts().buckets, 1);
 }
 
 #[tokio::test]

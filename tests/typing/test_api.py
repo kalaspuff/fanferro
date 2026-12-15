@@ -69,7 +69,8 @@ def test_declarations_have_their_types() -> None:
         credentials=fanferro.Credentials("test", "test"),
         logging=fanferro.LoggingConfig(levels={"message.processed": logging.INFO}, disabled=["receive.*"]),
         telemetry=fanferro.Telemetry(),
-        large_payloads=fanferro.LargePayloads(bucket="payloads", reference="both"),
+        large_payloads=fanferro.LargePayloads(bucket="payloads", reference="both", bucket_owner="111122223333"),
+        payload_fetch=fanferro.PayloadFetch(allowed_buckets=["theirs"], bucket_owners={"theirs": "111122223333"}),
         envelope=CloudEvents(),
     )
     topic = client.topic("billing-events", provisioning=fanferro.Provisioning.ensure())

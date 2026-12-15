@@ -54,20 +54,27 @@ impl SlowUploads {
 
 #[async_trait]
 impl ObjectStoreApi for SlowUploads {
-    async fn put_object(&self, bucket: &str, key: &str, data: Bytes, options: &PutOptions) -> Result<()> {
-        self.puts.around(self.delay, self.inner.put_object(bucket, key, data, options)).await
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        self.puts.around(self.delay, self.inner.put_object(bucket, key, data, options, owner)).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize) -> Result<Bytes> {
-        self.inner.get_object(bucket, key, max_bytes).await
+    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
+        self.inner.get_object(bucket, key, max_bytes, owner).await
     }
-    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
-        self.inner.delete_object(bucket, key).await
+    async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
+        self.inner.delete_object(bucket, key, owner).await
     }
     async fn presign_get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<String> {
         self.inner.presign_get(bucket, key, ttl).await
     }
-    async fn bucket_exists(&self, bucket: &str) -> Result<bool> {
-        self.inner.bucket_exists(bucket).await
+    async fn bucket_exists(&self, bucket: &str, owner: Option<&str>) -> Result<bool> {
+        self.inner.bucket_exists(bucket, owner).await
     }
     async fn create_bucket(&self, bucket: &str) -> Result<()> {
         self.inner.create_bucket(bucket).await
@@ -91,20 +98,27 @@ impl SlowDownloads {
 
 #[async_trait]
 impl ObjectStoreApi for SlowDownloads {
-    async fn put_object(&self, bucket: &str, key: &str, data: Bytes, options: &PutOptions) -> Result<()> {
-        self.inner.put_object(bucket, key, data, options).await
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        self.inner.put_object(bucket, key, data, options, owner).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize) -> Result<Bytes> {
-        self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes)).await
+    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
+        self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes, owner)).await
     }
-    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
-        self.inner.delete_object(bucket, key).await
+    async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
+        self.inner.delete_object(bucket, key, owner).await
     }
     async fn presign_get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<String> {
         self.inner.presign_get(bucket, key, ttl).await
     }
-    async fn bucket_exists(&self, bucket: &str) -> Result<bool> {
-        self.inner.bucket_exists(bucket).await
+    async fn bucket_exists(&self, bucket: &str, owner: Option<&str>) -> Result<bool> {
+        self.inner.bucket_exists(bucket, owner).await
     }
     async fn create_bucket(&self, bucket: &str) -> Result<()> {
         self.inner.create_bucket(bucket).await

@@ -1750,6 +1750,7 @@ async fn unwraps_sns_notifications_and_resolves_claim_checks() {
         format: PointerFormat::Fanferro,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     };
     let fx = fixture(ClientConfig { offload: Some(offload), ..ClientConfig::default() }).await;
     let backend = fx.client.backend().clone();
@@ -1798,6 +1799,7 @@ async fn slow_download_fixture() -> (Fixture, Arc<SlowDownloads>) {
         format: PointerFormat::Fanferro,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     };
     let client =
         Client::with_backend(backend, ClientConfig { offload: Some(offload), ..ClientConfig::default() }).unwrap();

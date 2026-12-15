@@ -21,7 +21,11 @@ During 0.x only the latest minor release receives fixes.
   consumers read (and, with `delete_offloaded_payloads=True`, delete) payloads only in the buckets
   their client offloads to itself, or those listed in `PayloadFetch.allowed_buckets`, so that a
   crafted message cannot have them read or delete other objects. Grant consumers `s3:GetObject`
-  (and `s3:DeleteObject`) on the payload buckets only, too.
+  (and `s3:DeleteObject`) on the payload buckets only, too. Every S3 call for a payload names the
+  account that must own the bucket (`ExpectedBucketOwner`: the client's own account, unless
+  `LargePayloads.bucket_owner` or `PayloadFetch.bucket_owners` names another), so a payload bucket
+  name that another account registered (after the bucket was deleted, or before it was created)
+  fails instead of receiving or serving message bodies.
 * **Integrity**: offloaded payloads are verified against the size and SHA-256 recorded in the pointer;
   SQS MD5 digests of message bodies and attributes are verified.
 * **Secrets**: fanferro never logs message bodies or credentials. Decode errors, which are logged

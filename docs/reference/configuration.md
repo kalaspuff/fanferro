@@ -187,12 +187,15 @@ Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Hea
 `LargePayloads`: `bucket`, `prefix` (`"fanferro/"`), `threshold` (262144), `always` (`False`),
 `reference` (`"s3"`), `presign_ttl` (24 hours), `format` (`"fanferro"`), `encryption` (`None`),
 `bucket_key` (`True`), `storage_class` (`None`), `create_bucket` (`False`), `prefixed` (`True`:
-the client's `bucket_prefix` applies; `False` for a bucket shared by environments).
+the client's `bucket_prefix` applies; `False` for a bucket shared by environments), `bucket_owner`
+(`None`: the client's own account; the 12-digit account id sent as S3's `ExpectedBucketOwner`).
 
 `PayloadFetch`: `max_bytes` (64 MiB), `prefer` (`"s3"`), `allowed_url_hosts` (S3 endpoints; the
 `endpoint_url`'s scheme, host and port are allowed either way), `allow_http` (`False`),
 `allowed_buckets` (the buckets the client offloads to itself, from its `large_payloads` and
-those of its topics and queues; `["*"]` for any; also limits `delete_offloaded_payloads`), `verify_checksum` (`True`).
+those of its topics and queues; `["*"]` for any; also limits `delete_offloaded_payloads`),
+`bucket_owners` (`{}`: bucket name to the 12-digit account id that owns it, for buckets of other
+accounts; any other must belong to the client's account), `verify_checksum` (`True`).
 
 `Telemetry`: `tracing` (`True`), `metrics` (`True`), `propagation` (`Propagation()`),
 `consumer_span_parent` (`"child"`), `tracer_provider`, `meter_provider`.

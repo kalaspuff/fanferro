@@ -17,8 +17,14 @@
 //! server-side request forgery through crafted messages; reading and deleting by bucket and key
 //! is restricted to [`FetchSettings::allowed_buckets`] (by default the bucket the client offloads
 //! to). Downloads are capped at [`FetchSettings::max_bytes`].
+//!
+//! Every S3 call for a payload names the account that must own its bucket (S3's
+//! `ExpectedBucketOwner`): the client's own account unless configured otherwise
+//! ([`OffloadSettings::bucket_owner`], [`FetchSettings::bucket_owners`]). Bucket names are global,
+//! so a payload bucket that was deleted, or never created, could be registered by another account,
+//! which would then receive the bodies offloaded to it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,6 +136,9 @@ pub struct OffloadSettings {
     /// S3 storage class.
     #[serde(default)]
     pub storage_class: Option<String>,
+    /// Account id that must own the bucket; `None` means the client's own account.
+    #[serde(default)]
+    pub bucket_owner: Option<String>,
 }
 
 impl OffloadSettings {
@@ -143,6 +152,9 @@ impl OffloadSettings {
         }
         if self.format == PointerFormat::AwsExtended && self.reference != ReferenceMode::S3 {
             return Err(Error::config("the aws_extended pointer format only supports reference='s3'"));
+        }
+        if let Some(owner) = &self.bucket_owner {
+            validate_account_id(owner, "bucket_owner")?;
         }
         let ttl = duration_from_secs(self.presign_ttl, "presign_ttl")?;
         if ttl.is_zero() || ttl > Duration::from_secs(7 * 24 * 3600) {
@@ -201,6 +213,10 @@ pub struct FetchSettings {
     pub prefer: FetchPreference,
     /// Verify size and SHA-256 when the pointer records them.
     pub verify_checksum: bool,
+    /// The accounts that own buckets of other accounts that pointers may name (bucket name to
+    /// account id). Any other bucket must belong to the client's own account (or to the
+    /// `bucket_owner` of the offload settings that use it).
+    pub bucket_owners: BTreeMap<String, String>,
     /// The buckets the client offloads payloads to itself (its own offload settings and those of
     /// its destinations), which pointers may name when [`allowed_buckets`](Self::allowed_buckets)
     /// is empty. Shared by the copies of the settings: [`Transport::new`](super::Transport::new)
@@ -209,21 +225,28 @@ pub struct FetchSettings {
     pub own_buckets: OwnBuckets,
 }
 
-/// The set of buckets a client offloads payloads to, shared by the transports of its destinations.
+/// The set of buckets a client offloads payloads to, with the owners their settings configure,
+/// shared by the transports of its destinations.
 #[derive(Clone, Debug, Default)]
-pub struct OwnBuckets(Arc<RwLock<BTreeSet<String>>>);
+pub struct OwnBuckets(Arc<RwLock<BTreeMap<String, Option<String>>>>);
 
 impl OwnBuckets {
-    /// Adds a bucket.
-    pub fn add(&self, bucket: &str) {
-        if !self.contains(bucket) {
-            self.0.write().insert(bucket.to_string());
+    /// Adds a bucket, with the account that owns it when that is not the client's own.
+    pub fn add(&self, bucket: &str, owner: Option<&str>) {
+        let owner = owner.map(str::to_string);
+        if self.0.read().get(bucket) != Some(&owner) {
+            self.0.write().insert(bucket.to_string(), owner);
         }
     }
 
     /// Whether `bucket` is one of them.
     pub fn contains(&self, bucket: &str) -> bool {
-        self.0.read().contains(bucket)
+        self.0.read().contains_key(bucket)
+    }
+
+    /// The owner configured for `bucket`, if it is one of them and has one.
+    pub fn owner(&self, bucket: &str) -> Option<String> {
+        self.0.read().get(bucket).cloned().flatten()
     }
 
     /// Whether there are none.
@@ -241,9 +264,59 @@ impl Default for FetchSettings {
             allowed_buckets: Vec::new(),
             prefer: FetchPreference::S3,
             verify_checksum: true,
+            bucket_owners: BTreeMap::new(),
             own_buckets: OwnBuckets::default(),
         }
     }
+}
+
+impl FetchSettings {
+    /// Validates the settings.
+    pub fn validate(&self) -> Result<()> {
+        for (bucket, owner) in &self.bucket_owners {
+            validate_account_id(owner, &format!("bucket_owners[{bucket:?}]"))?;
+        }
+        Ok(())
+    }
+
+    /// The account configured to own `bucket` (`None`: the client's own account).
+    fn owner_of(&self, bucket: &str) -> Option<String> {
+        self.bucket_owners.get(bucket).cloned().or_else(|| self.own_buckets.owner(bucket))
+    }
+}
+
+/// Rejects an account id that is not 12 digits (S3 answers `InvalidBucketOwnerAWSAccountID`).
+fn validate_account_id(value: &str, name: &str) -> Result<()> {
+    if value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(())
+    } else {
+        Err(Error::config(format!("{name} must be a 12-digit AWS account id, got {value:?}")))
+    }
+}
+
+/// The account that must own a payload bucket: `configured`, or the client's own account.
+pub async fn expected_owner(backend: &Backend, configured: Option<String>) -> Result<String> {
+    match configured {
+        Some(owner) => Ok(owner),
+        None => backend.identity.account_id().await,
+    }
+}
+
+/// Adds to an S3 error that denied access to `bucket` that its owner was checked, which is the
+/// likely reason when the bucket belongs to another account; `setting` is the option that names
+/// another owner.
+pub fn explain_owner_denied(error: Error, bucket: &str, owner: &str, setting: &str) -> Error {
+    let Error::Aws(mut aws) = error else { return error };
+    if aws.kind != crate::error::AwsErrorKind::AccessDenied || aws.status.is_none() {
+        return Error::Aws(aws);
+    }
+    let detail = aws.message.take().unwrap_or_else(|| "Access Denied".into());
+    aws.message = Some(format!(
+        "{detail} (fanferro expects bucket {bucket:?} to be owned by account {owner}: if another account owns it, \
+         one that may have registered its name, make sure that account is yours before you set {setting} to it; \
+         otherwise the credentials lack permission)"
+    ));
+    Error::Aws(aws)
 }
 
 /// A reference to an offloaded payload.
@@ -362,7 +435,12 @@ pub async fn offload(
     // retries of the same bytes keep writing the same object.
     let key = format!("{}{}/{}", settings.key_prefix, message_id, sha256);
     let size = data.len() as u64;
-    backend.objects.put_object(&settings.bucket, &key, data, &settings.put_options(sha256.clone())).await?;
+    let owner = expected_owner(backend, settings.bucket_owner.clone()).await?;
+    backend
+        .objects
+        .put_object(&settings.bucket, &key, data, &settings.put_options(sha256.clone()), Some(&owner))
+        .await
+        .map_err(|err| explain_owner_denied(err, &settings.bucket, &owner, "LargePayloads.bucket_owner"))?;
     let url = match settings.reference {
         ReferenceMode::S3 => None,
         ReferenceMode::Url | ReferenceMode::Both => Some(
@@ -394,7 +472,7 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             FetchPreference::S3 if has_s3 => {
                 let (Some(bucket), Some(key)) = (&pointer.bucket, &pointer.key) else { continue };
                 match check_bucket_allowed(bucket, settings, "read") {
-                    Ok(()) => backend.objects.get_object(bucket, key, settings.max_bytes).await,
+                    Ok(()) => get_object(backend, settings, bucket, key).await,
                     Err(err) => Err(err),
                 }
             }
@@ -420,6 +498,27 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
     Err(missing_object
         .or(last_error)
         .unwrap_or_else(|| Error::Payload("claim check pointer has neither bucket/key nor url".into())))
+}
+
+/// `GetObject` of a payload in a bucket the settings allow, checking its owner.
+async fn get_object(backend: &Backend, settings: &FetchSettings, bucket: &str, key: &str) -> Result<Bytes> {
+    let owner = expected_owner(backend, settings.owner_of(bucket)).await?;
+    backend
+        .objects
+        .get_object(bucket, key, settings.max_bytes, Some(&owner))
+        .await
+        .map_err(|err| explain_owner_denied(err, bucket, &owner, "PayloadFetch.bucket_owners"))
+}
+
+/// `DeleteObject` of a payload in a bucket the settings allow, checking its owner.
+pub async fn delete_object(backend: &Backend, settings: &FetchSettings, bucket: &str, key: &str) -> Result<()> {
+    check_bucket_allowed(bucket, settings, "delete")?;
+    let owner = expected_owner(backend, settings.owner_of(bucket)).await?;
+    backend
+        .objects
+        .delete_object(bucket, key, Some(&owner))
+        .await
+        .map_err(|err| explain_owner_denied(err, bucket, &owner, "PayloadFetch.bucket_owners"))
 }
 
 /// Whether S3 answered that the payload object does not exist (deleted, or expired by a lifecycle
@@ -662,6 +761,7 @@ mod tests {
             format: PointerFormat::Fanferro,
             encryption: EncryptionSettings::BucketDefault,
             storage_class: None,
+            bucket_owner: None,
         }
     }
 
@@ -744,7 +844,7 @@ mod tests {
         backend.objects.create_bucket("b").await.unwrap();
         let pointer = offload(&backend, &settings("b"), "m1", Bytes::from_static(b"payload")).await.unwrap();
         assert!(pointer.url.is_some());
-        backend.objects.delete_object("b", pointer.key.as_deref().unwrap()).await.unwrap();
+        backend.objects.delete_object("b", pointer.key.as_deref().unwrap(), None).await.unwrap();
         for prefer in [FetchPreference::S3, FetchPreference::Url] {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
@@ -924,7 +1024,7 @@ mod tests {
         let error = fetch(&backend, &FetchSettings::default(), &s3_only).await.unwrap_err();
         assert!(error.to_string().contains("the client offloads no payloads itself"), "{error}");
         let own = FetchSettings::default();
-        own.own_buckets.add("b");
+        own.own_buckets.add("b", None);
         assert_eq!(&fetch(&backend, &own, &s3_only).await.unwrap()[..], b"payload");
         let any = FetchSettings { allowed_buckets: vec![ALL_BUCKETS.into()], ..FetchSettings::default() };
         assert_eq!(&fetch(&backend, &any, &s3_only).await.unwrap()[..], b"payload");
