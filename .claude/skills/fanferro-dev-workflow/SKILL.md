@@ -13,6 +13,8 @@ description: Default workflow for any change to the fanferro library (Rust core,
      (`MemoryBroker::new(...).backend()`) and `#[tokio::test(start_paused = true)]` for timing.
    - Python behaviour: `tests/integration/...` with the `client_factory` fixture (runs on memory and
      MiniStack), or `tests/unit/...` for pure logic.
+   - Code that reads received data (envelopes, the transport, parsers): a property next to the
+     others in `crates/fanferro-core/src/properties/` (proptest), besides the example test.
 3. **Implement** following the surrounding style (docstrings, typed, small functions, clear errors).
    Rust: no `unsafe`, no locks across `.await`, map AWS errors with `map_sdk_error`.
    Python: PEP 695 generics, `from __future__ import annotations`, no new required dependencies.

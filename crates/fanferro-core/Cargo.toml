@@ -44,6 +44,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+proptest = { version = "1.9", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
 

@@ -41,6 +41,11 @@ pub use tomodachi::{
 use crate::error::{Error, Result};
 use crate::types::attributes::validate_attribute_name;
 use crate::types::{AttributeValue, HeaderValue, Headers, MessageAttributes, Payload, WireMessage, reserved};
+#[cfg(test)]
+pub(crate) use aws::{
+    eventbridge::message_type as eventbridge_message_type, parse_timestamp as aws_parse_timestamp,
+    snake_case as aws_snake_case,
+};
 
 /// Message type used when a payload has none (CloudEvents requires a type).
 pub const DEFAULT_MESSAGE_TYPE: &str = "message";
