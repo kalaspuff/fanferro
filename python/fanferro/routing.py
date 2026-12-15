@@ -23,7 +23,7 @@ Example::
 
 
     @router.default
-    async def unknown(message: fanferro.Message) -> None: ...
+    async def unknown(message: fanferro.Message[bytes]) -> None: ...
 
 A route with ``batch=Batch(...)`` calls its handler with a list of messages (``list[Message[T]]``)
 or bodies (``list[T]``) instead (see :mod:`fanferro.batching`)::

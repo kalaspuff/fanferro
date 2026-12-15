@@ -14,9 +14,10 @@ the parent as itself, with its attributes (see the [error reference](../referenc
 
 Orchestrators send SIGTERM and kill after a grace period (ECS: 30 s by default, Kubernetes:
 `terminationGracePeriodSeconds`, 30 s by default). `consumer.run()` / `client.run()` handle
-SIGTERM: stop receiving, let the last long poll finish (≤ `wait_time`), drain handlers, release
-the rest. Make sure `ShutdownPolicy.drain_timeout` + `cancel_timeout` (and `wait_time`) fit in
-the grace period:
+SIGTERM (and SIGINT): stop receiving (the long poll in flight is aborted; with
+`ShutdownPolicy(abort_receives=False)` it may finish instead, ≤ `wait_time`), drain handlers,
+release the rest; a second signal skips the drain. Make sure `ShutdownPolicy.drain_timeout` +
+`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))
@@ -35,7 +36,7 @@ health = client.health()            # fanferro.ClientHealth; consumer.health() i
 health.healthy()                    # liveness: restart the process while this stays False
 health.ready()                      # readiness: running, not paused, healthy
 health.problems()                   # why not, e.g. ("consumer orders has received nothing from queue orders for 75 s: 9 receives failed (last: ResourceNotFoundError AWS.SimpleQueueService.NonExistentQueue)",)
-health.consumers["orders"].last_error   # fanferro.ReceiveFailure: error_type, category, code, retryable, at
+health.consumers["orders"].last_error   # fanferro.ReceiveFailure: error_type, category, code, message, retryable, at
 json.dumps(health.as_dict())        # times as ISO 8601 strings
 ```
 
@@ -217,9 +218,9 @@ audit = client.topic("shared-audit", prefixed=False)  # shared by all environmen
   those of topics and queues; `LargePayloads(..., prefixed=False)` opts a shared bucket out (then
   give each environment its own key prefix: `prefix=f"{env}/fanferro/"`). S3 bucket names are
   global and stricter than queue names: the prefix may only contain lowercase letters, digits,
-  `-` and `.`, and the bucket name, prefix included, is checked against the 63 characters S3
-  allows when it is declared. Consumers download a payload from the bucket its pointer names, so
-  they read it whatever their own prefix.
+  `-` and `.` and must start with a letter or a digit, and the bucket name, prefix included, is
+  checked against the 63 characters S3 allows when it is declared. Consumers download a payload
+  from the bucket its pointer names, so they read it whatever their own prefix.
 
 The prefix also scopes IAM permissions to one environment. A role for staging (account
 `123456789012`) that publishes, consumes and looks resources up:
@@ -301,14 +302,15 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
   with its dead-letter queue (`DeadLetterPolicy(queue=...)`, the declaration's, or the redrive
   policy's target). Without `queue=`, the handler takes the queue each record names
   (`eventSourceARN`): a declared queue of that name, or the queue as it exists.
-* Keep `RetryPolicy.max_attempts` below the redrive policy's `maxReceiveCount`, as for consumers,
+* Keep `RetryPolicy.max_attempts` at most the redrive policy's `maxReceiveCount`, as for consumers,
   and the queue's visibility timeout at least six times the function timeout (AWS's advice:
   Lambda may retry an invocation of a batch that is still invisible).
 * Besides what the event source mapping needs (`sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:GetQueueAttributes`), the function's role needs `sqs:GetQueueUrl` (queue resolution, unless
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
   backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue`),
-  `s3:GetObject` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues.
+  `s3:GetObject` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
+  `kms:GenerateDataKey` for those it sends to).
 * Test functions with `fanferro.testing.invoke_sqs_handler(handler, queue)`, which receives a
   batch, invokes the handler and deletes what it did not report, like the event source mapping
   (see [testing](testing.md#lambda-functions) and `examples/lambda_function.py`).

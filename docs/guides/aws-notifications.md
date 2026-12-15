@@ -85,7 +85,8 @@ Frozen dataclasses with the fields AWS documents, in snake case. Fields AWS leav
   `size`, `etag`, `version_id`, `sequencer`), `principal_id`, `source_ip_address`, `request_id`,
   `configuration_id`, `restore` (`ObjectRestore:Completed`). `record.sequence` orders the events of
   one key: the greater happened later.
-* `SesBounceNotification.bounce`: `bounce_type` (`permanent`, `transient`), `bounce_sub_type`,
+* `SesBounceNotification.bounce`: `bounce_type` (`Permanent`, `Transient`, `Undetermined`;
+  `permanent` and `transient` read it), `bounce_sub_type`,
   `bounced_recipients` (`email_address`, `action`, `status`, `diagnostic_code`), `timestamp`,
   `feedback_id`, `reporting_mta`, `remote_mta_ip`.
 * `SesComplaintNotification.complaint`: `complained_recipients` (`email_address`),
@@ -175,7 +176,7 @@ default route, that acknowledges it.
 @consumer.route
 async def on_terminating(action: aws.AutoScalingLifecycleAction) -> None:
     if action.terminating:
-        await drain(action.ec2_instance_id)
+        await drain_instance(action.ec2_instance_id)
         await autoscaling.complete_lifecycle_action(
             LifecycleHookName=action.lifecycle_hook_name,
             AutoScalingGroupName=action.auto_scaling_group_name,
@@ -233,7 +234,8 @@ with `aws.LambdaDeadLetter.of(message)`:
 @consumer.route("aws.lambda.dead_letter")
 async def on_failed_upload(message: fanferro.Message[aws.S3Event]) -> None:
     failure = aws.LambdaDeadLetter.of(message)  # request_id, error_code, error_message
-    await report(failure.error_message, message.body.records)
+    if failure is not None:  # None only for messages that are not Lambda's dead letters
+        await report(failure.error_message, message.body.records)
 ```
 
 ## Setting up the subscription
@@ -253,7 +255,10 @@ client.subscription("bucket-events", "uploads")
 The classes encode back into AWS's documents. `fanferro.testing.build_message()` and
 `fanferro.testing.dispatch()` take them like any body, and publishing one with the
 `AwsNotifications` envelope sends it as AWS does (the document, without attributes), so the
-consumer under test recognises it:
+consumer under test recognises it. That holds for the notifications AWS sends to SNS and SQS (S3,
+SES, CloudWatch alarms, Auto Scaling, Lambda records); the classes of EventBridge events are the
+event's `detail` only, which the envelope does not wrap in an event: publish those with the
+default envelope (`Raw`, whose `fanferro.type` attribute routes them) or pass them to `dispatch()`.
 
 ```python
 event = aws.S3Event.from_json(json.loads(path.read_text()))  # a notification captured from S3

@@ -10,12 +10,12 @@ A message passes through two independent layers:
 Built in, tried in this order: protobuf messages, pydantic models (and `list[Model]`, discriminated
 unions, `TypedDict` through `TypeAdapter`; bodies use field names unless the model serializes by
 alias or `PydanticCodec(by_alias=True)`, and decoding accepts names and aliases with pydantic 2.11
-or later), `msgspec.Struct`, the S3 and SES notifications of `fanferro.aws` ([AWS
-notifications](aws-notifications.md)), dataclasses (nested, typed: enums, datetimes, UUIDs, Decimals,
-optionals, literals of values or enum members, `type` aliases, generic dataclasses, named tuples
-from objects or arrays, `TypedDict` fields, bare `tuple` and `set`, dicts with int, float, bool or
-enum keys...), `bytes`, `str`, JSON data. Library codecs only activate when the library is imported by
-your application.
+or later), `msgspec.Struct`, the notifications and events of AWS services in `fanferro.aws` (S3,
+SES, CloudWatch, Auto Scaling, Lambda, EventBridge; [AWS notifications](aws-notifications.md)),
+dataclasses (nested, typed: enums, datetimes, UUIDs, Decimals, optionals, literals of values or
+enum members, `type` aliases, generic dataclasses, named tuples from objects or arrays, `TypedDict`
+fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...), `bytes`, `str`, JSON
+data. Library codecs only activate when the library is imported by your application.
 
 Decoding is driven by the handler's annotation: `Message[Order]` decodes into `Order` with the
 first codec that supports that type and the message's content type. Protobuf classes accept both
@@ -30,10 +30,12 @@ Custom codec:
 class AvroCodec:
     name = "avro"
     def can_encode(self, value: object) -> bool: return isinstance(value, AvroRecord)
-    def encode(self, value) -> fanferro.codecs.EncodedBody: return EncodedBody(value.serialize(), "avro/binary")
-    def can_decode(self, target, content_type) -> bool: return isinstance(target, type) and issubclass(target, AvroRecord)
-    def decode(self, data, target, content_type): return target.deserialize(data)
-    def type_name(self, target) -> str | None: return getattr(target, "SCHEMA_NAME", None)
+    def encode(self, value: AvroRecord) -> EncodedBody: return EncodedBody(value.serialize(), "avro/binary")
+    def can_decode(self, target: object, content_type: str | None) -> bool:
+        return isinstance(target, type) and issubclass(target, AvroRecord)
+    def decode(self, data: bytes, target: type[AvroRecord], content_type: str | None) -> AvroRecord:
+        return target.deserialize(data)
+    def type_name(self, target: object) -> str | None: return getattr(target, "SCHEMA_NAME", None)
 
 client = fanferro.Client(codecs=fanferro.CodecRegistry([AvroCodec(), *fanferro.codecs.default_codecs()]))
 # or: client.codecs.register(AvroCodec())
@@ -59,13 +61,13 @@ crossing service boundaries.
 | `envelopes.Raw()` (default) | the payload bytes (e.g. the JSON document) | `fanferro.id`, `fanferro.type` (typed messages), `content-type` (non-JSON payloads) |
 | `envelopes.CloudEvents()` | CloudEvents 1.0 JSON; JSON data embedded verbatim | `content-type`, `fanferro.type` |
 | `envelopes.CloudEventsProtobuf()` | CloudEvents 1.0 protobuf (base64 on the wire) | `content-type`, `fanferro.type`, `fanferro.encoding` |
-| `envelopes.AwsNotifications()` | the document of an AWS service's notification (S3 events, SES email; see [AWS notifications](aws-notifications.md)) | none |
+| `envelopes.AwsNotifications()` | the document of an AWS service's notification (S3 events, SES email, CloudWatch alarms...) or an EventBridge event, whose `detail` becomes the payload (see [AWS notifications](aws-notifications.md)) | none |
 | `envelopes.compat.TomodachiJSON()`, `TomodachiProtobuf()` | tomodachi's envelopes (see [tomodachi services](#tomodachi-services)) | `fanferro.type` |
 
 ```python
 client = fanferro.Client(envelope=fanferro.envelopes.CloudEvents())                  # publish default
 queue = client.queue("legacy", envelope=fanferro.envelopes.Raw(type_attribute=None))  # per destination
-await queue.send(obj, envelope=fanferro.envelopes.CloudEventsProtobuf())             # per message
+await queue.send(order, envelope=fanferro.envelopes.CloudEventsProtobuf())           # per message
 client = fanferro.Client(accept_envelopes=[MyEnvelope(), *fanferro.envelopes.default_envelopes()])
 ```
 
@@ -82,13 +84,16 @@ SQS sent timestamp). `Raw(implicit_content_type=None)` writes every content type
 all (message ids then fall back to the SQS message id).
 
 **CloudEvents** makes messages self-describing (id, type, source, time, subject, headers as
-extension attributes, trace context via the distributed tracing extension) and interoperable with
-CloudEvents SDKs, at the cost of a larger body and an extra attribute.
+extension attributes, trace context via the distributed tracing extension when
+`Propagation.inject` includes `Carrier.ENVELOPE`) and interoperable with CloudEvents SDKs, at the
+cost of a larger body (it takes as many attributes as `Raw`: `content-type` and `fanferro.type`
+instead of `fanferro.id` and `fanferro.type`).
 
 Consumers try envelopes in order (default: CloudEvents JSON, CloudEvents protobuf, AWS
 notifications, raw), so a queue can receive a mix of formats, including CloudEvents from fanferro
-0.1 producers and the notifications of S3 and SES, which get a message type (`aws.s3.event`,
-`aws.ses.bounce`...) and decode into the classes of `fanferro.aws` ([AWS
+0.1 producers and the notifications and EventBridge events of AWS services, which get a message
+type (`aws.s3.event`, `aws.ses.bounce`, `aws.ecs.task_state_change`...) and decode into the classes
+of `fanferro.aws` or of your own ([AWS
 notifications](aws-notifications.md)). CloudEvents
 are recognised by their `content-type` attribute or, without it, a `specversion` key (except in
 messages with the raw envelope's `fanferro.id` attribute, whose body may be a relayed event); `Raw`
@@ -184,12 +189,12 @@ reach the default route. `message.id` is the `message_uuid` without the service 
 default the message's source, and `service_uuid`, default a UUID per process like a tomodachi
 service's), `message_uuid` (the service uuid, `.` and the fanferro message id, so a fanferro
 consumer reads the same id back), the topic without the client's `topic_prefix` in
-`metadata.topic`, and data of 60,000 bytes or more compressed like tomodachi does
-(`compress_threshold`, `None` to never compress). Messages sent to a queue are wrapped in the
-document tomodachi's consumer expects there. The type is promoted to `fanferro.type`
-(`type_attribute`) for fanferro consumers and SNS filter policies; tomodachi ignores the
-attribute. `TomodachiJSON` refuses binary payloads and `TomodachiProtobuf` JSON and text ones
-(`EnvelopeError`), so a message is not published in a form the other side cannot parse.
+`metadata.topic`, and data compressed like tomodachi does: JSON of 60,000 bytes or more, protobuf
+data of more than 60,000 bytes (`compress_threshold`, `None` to never compress). Messages sent to
+a queue are wrapped in the document tomodachi's consumer expects there. The type is promoted to
+`fanferro.type` (`type_attribute`) for fanferro consumers and SNS filter policies; tomodachi
+ignores the attribute. `TomodachiJSON` refuses binary payloads and `TomodachiProtobuf` JSON and
+text ones (`EnvelopeError`), so a message is not published in a form the other side cannot parse.
 
 * tomodachi reads the body of SNS notifications: queues tomodachi subscribes to a topic have no raw
   message delivery, and a queue fanferro subscribes on a tomodachi service's behalf must have none

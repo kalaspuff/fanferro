@@ -115,9 +115,11 @@ next message on.
 With an OpenTelemetry `MeterProvider`, fanferro records the messaging semantic convention metrics
 `messaging.client.sent.messages`, `messaging.client.operation.duration`,
 `messaging.client.consumed.messages`, `messaging.process.duration`, and observable
-`fanferro.consumer.*` instruments (acked, retried, requeued, dead_lettered, released,
-receive_errors, lease_extensions, leases_lost, decode_failures, payloads_fetched, in_flight,
-buffered, settling) plus `fanferro.client.*` counters.
+`fanferro.consumer.*` instruments (counters `messages_acked`, `messages_retried`,
+`messages_requeued`, `messages_dead_lettered`, `messages_released`, `receive_errors`,
+`lease_extensions`, `lease_extension_failures`, `leases_lost`, `decode_failures`,
+`payloads_fetched`; up-down counters `in_flight`, `buffered`, `settling`) plus `fanferro.client.*`
+counters (`payloads_offloaded`, `publish_retries`, `bytes_published`).
 
 The same numbers are available on demand without OpenTelemetry:
 

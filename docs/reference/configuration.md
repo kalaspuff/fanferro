@@ -24,7 +24,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `account_id` | STS lookup | Account id used to derive topic ARNs and assumed queue URLs |
 | `queue_prefix` | `""` | Prepended to every queue name, dead-letter queues included (e.g. `"staging-"`); see [Deployment → Several environments in one AWS account](../guides/deployment.md#several-environments-in-one-aws-account) |
 | `topic_prefix` | `""` | Prepended to every topic name |
-| `bucket_prefix` | `""` | Prepended to the bucket of every `LargePayloads`, the client's and those of topics and queues (lowercase letters, digits, `-`, `.`) |
+| `bucket_prefix` | `""` | Prepended to the bucket of every `LargePayloads`, the client's and those of topics and queues (lowercase letters, digits, `-`, `.`; starting with a letter or digit) |
 | `source` | `"fanferro"` | CloudEvents `source` of published messages (e.g. `urn:service:orders`) |
 | `envelope` | `Raw()` | Envelope for publishing (`CloudEvents()` for CloudEvents) |
 | `accept_envelopes` | CloudEvents, CloudEventsProtobuf, AwsNotifications, Raw | Envelopes consumers try, in order (add `envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`/`MetadataProtobuf(name)` before Raw for [tomodachi services](../guides/message-formats.md#tomodachi-services)) |
@@ -103,10 +103,10 @@ created.
 | `prefetch` | `min(batch_size, concurrency) × pollers` | Extra messages leased ahead (a receive batch per poller; by default each extra receive loop adds one batch while it runs); at least the largest `Batch.max_size` of the batch routes when not set |
 | `batch_size` | `10` | Messages per receive call (1-10) |
 | `min_receive_batch` | `batch_size` (FIFO: 1) | Free slots a poller waits for before receiving (1 to `batch_size`) |
-| `receive_batch_wait` | `0.1` | Seconds a poller waits for `min_receive_batch` free slots before receiving fewer |
+| `receive_batch_wait` | `0.1` | Seconds a poller waits for `min_receive_batch` free slots before receiving fewer (0-20) |
 | `wait_time` | `20` | Long polling wait in seconds (0-20; fractions round up; `0` short-polls, pausing a second while the queue is empty) |
 | `pollers` | `1` | Receive loops that always run |
-| `max_pollers` | `None` | Most receive loops at once (`pollers` to 64; `None`: one per full batch of `concurrency + prefetch`); extra loops run while receives come back full and a batch of slots is free |
+| `max_pollers` | `None` | Most receive loops at once (`pollers` to 64; `None`: one per batch of `concurrency + prefetch`, rounded up, at least `pollers`); extra loops run while receives come back full and a batch of slots is free |
 | `rate_limit` | `None` | `RateLimit(per_second, burst)` or messages per second |
 | `visibility_timeout` | queue attribute | Visibility timeout in seconds applied on receive (0-43200) |
 | `heartbeat` | `True` | `Heartbeat(...)`, `True` (defaults) or `False` |
@@ -151,16 +151,17 @@ constructors `exponential()`, `constant()`, `immediate()`.
 `on_decode_error` / `on_unroutable` (`"dead_letter"`; or `"retry"`, `"discard"`, `"leave"`),
 `on_missing_queue` (`"leave"`), `include_error` (`True`).
 
-`DeadLetterQueue`: `name` (without the prefix), `max_receive_count` (5), `attributes` (14 days of
-retention), `tags` (`{}`), `provisioning` (the queue's), `prefixed` (`True`: the client's
+`DeadLetterQueue`: `name` (without the prefix), `max_receive_count` (5; 1-1000), `attributes` (14
+days of retention), `tags` (`{}`), `provisioning` (the queue's), `prefixed` (`True`: the client's
 `queue_prefix` applies). Queues may share one; its first declaration sets its attributes.
 
 `ShutdownPolicy`: `drain_timeout` (30.0; `None` = wait forever), `cancel_timeout` (10.0),
 `progress_interval` (5.0), `release_unfinished` (`True`), `release_prefetched` (`True`),
 `abort_receives` (`True`).
 
-`Heartbeat`: `interval`, `extend_by`, `max_duration` (defaults derived from the visibility timeout;
-at most 12 hours).
+`Heartbeat`: `interval` (a third of the visibility timeout; must be shorter than it), `extend_by`
+(the visibility timeout; at most 12 hours), `max_duration` (12 hours after the receive, which is
+also its maximum).
 
 `RateLimit`: `per_second`, `burst`.
 
@@ -171,11 +172,13 @@ at most 12 hours).
 (100,000; `None` for no bound; beyond it the oldest completed keys are forgotten first).
 
 Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Heartbeat`,
-`Batch.max_wait`), in
+`Batch.max_wait`), in `AwsRetry`, `Timeouts` and `LargePayloads.presign_ttl`, in
 `Retry(delay=...)`, `Requeue(delay=...)`, `message.retry()`, `message.requeue()`,
 `message.extend()`, `consumer.stop()` and `run_until_idle()`, `IdempotencyMiddleware`,
-`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)` and a publish's `delay` are seconds or a `timedelta`;
-the policies and `OutgoingMessage` keep them as float seconds.
+`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)`,
+`sqs_handler(timeout_margin=)` and a publish's `delay` are seconds or a `timedelta`; `Backoff`,
+`ShutdownPolicy`, `Batch` and `OutgoingMessage` keep them as float seconds, `Heartbeat`, `AwsRetry`,
+`Timeouts` and `LargePayloads` as given.
 
 `Provisioning`: `lookup` (`True`), `verify` (`True`), `create` (`False`), `update` (`False`),
 `on_missing` (`"raise"`), `on_drift` (`"log"`), `on_error` (`"raise"`); presets `existing()`,

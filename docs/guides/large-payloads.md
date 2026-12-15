@@ -39,7 +39,8 @@ message with more fails before anything is uploaded.
   IAM role on EC2, ECS, EKS or Lambda) also stops working when those credentials expire, often
   within hours: choose `presign_ttl` for how long messages may wait, and `reference="both"` when
   consumers can read the bucket.
-* `reference="both"`: consumers use `PayloadFetch(prefer="s3")` and fall back to the URL.
+* `reference="both"`: consumers try the method `PayloadFetch(prefer=...)` names first (`"s3"` by
+  default, else `"url"`) and fall back to the other.
 
 ## Safety
 

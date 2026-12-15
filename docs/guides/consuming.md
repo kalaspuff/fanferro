@@ -61,10 +61,10 @@ async def placed(order: OrderPlaced) -> None: ...
 async def placed_v2(order: OrderPlacedV2) -> None: ...
 
 @router.route("orders.cancelled")                            # by type name
-async def cancelled(message: fanferro.Message[dict]) -> None: ...
+async def cancelled(message: fanferro.Message[dict[str, Any]]) -> None: ...
 
 @router.route(when=(m.attribute("tenant") == "acme") & m.body("order.express").exists())
-async def express(message: fanferro.Message[dict]) -> None: ...
+async def express(message: fanferro.Message[dict[str, Any]]) -> None: ...
 
 @router.default                                               # anything else
 async def other(message: fanferro.Message[bytes]) -> None: ...
@@ -81,7 +81,8 @@ with a single handler uses it as the default route, so it receives everything.
 Matchers (all in `fanferro.matchers`): `attribute(name)`, `header(name)` (falls back to attributes),
 `body("dotted.path.0.field")` (JSON bodies), `message_type()`, `content_type()`, `source()`,
 `subject()`, `envelope()`, `topic()` (ARN, or the AWS name with `==`, `!=` and `.is_in()`: `== orders.name`
-when the client has a `topic_prefix`), `group_id()`; comparisons `==`, `!=`, `<`, `<=`, `>`,
+when the client has a `topic_prefix`; only wrapped SNS deliveries carry the topic, see
+[SNS subscriptions](#sns-subscriptions)), `group_id()`; comparisons `==`, `!=`, `<`, `<=`, `>`,
 `>=`, `.is_in()`, `.exists()`, `.missing()`, `.startswith()`, `.endswith()`, `.contains()`,
 `.matches(regex)`, `.test(fn)`; combine with `&`, `|`, `~` (parenthesize comparisons:
 `(m.topic() == "orders") | ...`). Python's `and`, `or` and `not` raise `TypeError` on matchers
@@ -208,7 +209,8 @@ messages per call instead of whatever single slot just became free. FIFO queues 
 one slot is free (waiting would hold back message groups). The default `prefetch` leases one more
 batch per poller (at most `concurrency` messages), so the next receive overlaps with the handlers.
 
-The engine never leases more than `concurrency + prefetch` unsettled messages. A message gives
+The engine never leases more than `concurrency + prefetch` unsettled messages (with the default
+`prefetch`, plus one batch for each extra receive loop while it runs). A message gives
 its slot back as soon as its settlement starts (the handler returned or raised), so receiving and
 the next handlers do not wait for delete round trips; settlements in progress are bounded
 separately. `consumer.pause()` / `resume()` stop and restart receiving without affecting
@@ -300,7 +302,7 @@ starting, it stops the consumer once it started. `client.close()` stops all cons
 ## Consume middleware
 
 ```python
-async def timing(message: fanferro.Message, call_next: fanferro.HandlerNext) -> None:
+async def timing(message: fanferro.Message[Any], call_next: fanferro.HandlerNext) -> None:
     started = time.perf_counter()
     try:
         await call_next(message)
