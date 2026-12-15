@@ -5,7 +5,8 @@
 //! due meanwhile (a lease with an extension in flight is skipped until the call ended). A lease
 //! whose extension failed is retried after a delay that grows with its consecutive failures when
 //! retrying soon cannot help (throttling, access denied, a deleted queue), and each round reports
-//! its failures in one `lease.extension_failed` event.
+//! its failures in one `lease.extension_failed` event. A lease whose visibility ran out meanwhile
+//! is reported once (`lease.lapsed`) and still extended: see `LeaseEntry::lapse`.
 //!
 //! Leases are extended while they are buffered or processed, and while their settlement deletes
 //! the message (an ack, a dead-letter forward or a requeue: see `LeaseEntry::deleting`), not
@@ -146,10 +147,11 @@ fn start_round(inner: &Arc<EngineInner>) -> Option<impl Future<Output = RoundRep
     // Batch calls of up to ten leases, each with the token its leases keep while it is in flight.
     let mut chunks: Vec<(CancellationToken, Vec<Due>)> = Vec::new();
     let mut expired = Vec::new();
+    let mut lapsed = Vec::new();
     {
         let mut leases = inner.leases.lock();
         for (id, lease) in leases.iter_mut() {
-            if !is_protected(lease) || lease.extending.is_some() || lease.next_heartbeat > now {
+            if !is_protected(lease) {
                 continue;
             }
             let hard_cap =
@@ -161,8 +163,17 @@ fn start_round(inner: &Arc<EngineInner>) -> Option<impl Future<Output = RoundRep
                 continue;
             }
             if remaining.is_zero() {
+                // Its visibility runs out now by design (a settlement after it reports the lapse).
                 lease.status = LeaseStatus::Expired;
                 expired.push(lease.message.clone());
+                continue;
+            }
+            // Extensions failed (or took) until the visibility ran out: report it, and keep
+            // extending, since the message may not have been received by anyone else yet.
+            if let Some(overdue) = lease.lapse(now) {
+                lapsed.push((lease.message.clone(), overdue));
+            }
+            if lease.extending.is_some() || lease.next_heartbeat > now {
                 continue;
             }
             if chunks.last().is_none_or(|(_, chunk)| chunk.len() == MAX_BATCH_ENTRIES) {
@@ -176,6 +187,9 @@ fn start_round(inner: &Arc<EngineInner>) -> Option<impl Future<Output = RoundRep
                 timeout: inner.settings.extend_by.min(remaining),
             });
         }
+    }
+    for (message, overdue) in lapsed {
+        inner.report_lapse(&message, overdue);
     }
     for message in expired {
         inner.metrics.leases_expired.inc();

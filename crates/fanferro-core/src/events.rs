@@ -123,6 +123,7 @@ event_kinds! {
     LeaseExtended => ("lease.extended", Debug, "Message visibility was extended by the heartbeat."),
     LeaseExtensionFailed => ("lease.extension_failed", Warning, "Extending message visibility failed."),
     LeaseLost => ("lease.lost", Warning, "The receipt handle became invalid; the message may be processed twice."),
+    LeaseLapsed => ("lease.lapsed", Warning, "The visibility ran out before the message was settled; the message may be processed twice."),
     LeaseExpired => ("lease.expired", Warning, "The maximum lease duration was reached; heartbeats stopped."),
     SubscriptionConfirmed => ("sns.subscription_confirmed", Info, "An SNS subscription confirmation was confirmed automatically."),
     HookFailed => ("hook.failed", Error, "An event hook or middleware raised an exception."),

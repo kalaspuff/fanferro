@@ -286,6 +286,7 @@ class TelemetryRuntime:
             ("lease_extensions", "Visibility extensions."),
             ("lease_extension_failures", "Failed visibility extensions."),
             ("leases_lost", "Leases whose receipt handle became invalid."),
+            ("leases_lapsed", "Leases whose visibility ran out while they were held."),
             ("decode_failures", "Messages that could not be decoded."),
             ("payloads_fetched", "Offloaded payloads downloaded."),
         ):

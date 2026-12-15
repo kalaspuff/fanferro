@@ -123,7 +123,7 @@ With an OpenTelemetry `MeterProvider`, fanferro records the messaging semantic c
 `messaging.client.consumed.messages`, `messaging.process.duration`, and observable
 `fanferro.consumer.*` instruments (counters `messages_acked`, `messages_retried`,
 `messages_requeued`, `messages_dead_lettered`, `messages_released`, `receive_errors`,
-`lease_extensions`, `lease_extension_failures`, `leases_lost`, `decode_failures`,
+`lease_extensions`, `lease_extension_failures`, `leases_lost`, `leases_lapsed`, `decode_failures`,
 `payloads_fetched`; up-down counters `in_flight`, `buffered`, `settling`) plus `fanferro.client.*`
 counters (`payloads_offloaded`, `publish_retries`, `bytes_published`).
 

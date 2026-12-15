@@ -616,7 +616,85 @@ async fn denied_extensions_back_off_and_are_reported_once_per_round() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].message.contains("sqs:ChangeMessageVisibility"));
     assert_eq!(engine.stats().metrics["lease_extension_failures"], i64::try_from(calls * 10).unwrap());
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 0, "60 s of visibility were not used up");
     ack_all(deliveries).await;
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_whose_visibility_ran_out_while_extensions_failed_is_reported_once() {
+    // Extensions fail for 5 s, past the 3 s of visibility: another consumer may have received the
+    // message meanwhile, which a standard queue does not tell (it keeps accepting the handle).
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let start = tokio::time::Instant::now();
+    let failing = Arc::new(
+        FailingVisibility::new(backend.sqs.clone())
+            .with_error(AwsErrorKind::Transient, "InternalError")
+            .until(start + Duration::from_secs(5)),
+    );
+    backend.sqs = failing.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.client.events().set_enabled(&[EventKind::LeaseLapsed]);
+    fx.send("slow").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 3.0;
+        c.heartbeat.interval = Some(1.0);
+        c.max_in_flight = 1;
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["leases_lapsed"], 1);
+    assert!(metrics["lease_extension_failures"] >= 3, "{metrics:?}");
+    // Heartbeats went on, and extend the lease again since the outage ended.
+    assert!(metrics["lease_extensions"] >= 3, "{metrics:?}");
+    assert_eq!(delivery.lease.status(), LeaseStatus::Buffered);
+    assert!(delivery.lease.remaining_visibility() > Duration::ZERO);
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, EventKind::LeaseLapsed);
+    assert_eq!(
+        events[0].fields.get("sqs_message_id"),
+        Some(&FieldValue::from(delivery.lease.message().message_id.as_str()))
+    );
+    // Its settlement does not report it again.
+    delivery.lease.ack().await.unwrap();
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 1);
+    assert!(fx.client.events().drain(10).is_empty());
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_settlement_after_the_visibility_ran_out_reports_a_lapse() {
+    // Without heartbeats, the visibility timeout is all a handler has: an ack after it ran out
+    // succeeds on a standard queue, but the message may have been received again meanwhile.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::LeaseLapsed]);
+    fx.send("in time").await;
+    fx.send("late").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 2.0;
+        c.heartbeat.enabled = false;
+        c.max_in_flight = 2;
+    });
+    let mut deliveries = collect(&engine, 2).await;
+    let late = deliveries.pop().unwrap();
+    let in_time = deliveries.pop().unwrap();
+    in_time.lease.ack().await.unwrap();
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 0);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    late.lease.ack().await.unwrap();
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 1);
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, EventKind::LeaseLapsed);
+    let Some(FieldValue::Float(overdue)) = events[0].fields.get("overdue_seconds") else {
+        panic!("{events:?}");
+    };
+    assert!((0.5..=1.5).contains(overdue), "{overdue}");
     engine.close(true).await;
 }
 
