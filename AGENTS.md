@@ -94,6 +94,8 @@ Use the matching checklist; the skills in `.claude/skills/` walk through them in
 - [ ] Rust config field (serde, `deny_unknown_fields`) + validation, if the core needs it
 - [ ] `to_core()` mapping and tests for both
 - [ ] `docs/reference/configuration.md` (CI checks every parameter/field is listed) and the guide
+- [ ] keyword options: their TypedDict in `fanferro.options`, then `uv run python scripts/generate_reference.py`
+  (regenerates the closed stub `options.pyi` that type checkers read)
 - [ ] `python/fanferro/AGENT_GUIDE.md` if it changes how applications should be written
 
 **New event kind**:

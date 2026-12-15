@@ -3,11 +3,12 @@
 
 import datetime
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from decimal import Decimal
 from typing import Any, Literal, final
 
 __version__: str
 
-type AttributeInput = AttributeValue | str | bytes | bytearray | memoryview | int | float | bool | Any
+type AttributeInput = AttributeValue | str | bytes | bytearray | memoryview | int | float | Decimal | bool
 type HeaderValue = str | int | bool
 
 class FanferroError(Exception):
@@ -46,7 +47,7 @@ class AttributeValue:
     @staticmethod
     def string(value: str) -> AttributeValue: ...
     @staticmethod
-    def number(value: float | str | Any) -> AttributeValue: ...
+    def number(value: float | str | Decimal) -> AttributeValue: ...
     @staticmethod
     def binary(value: bytes | bytearray | memoryview) -> AttributeValue: ...
     @property
@@ -91,7 +92,19 @@ class Payload:
     def data_schema(self) -> str | None: ...
     @property
     def headers(self) -> dict[str, HeaderValue]: ...
-    def replace(self, **changes: Any) -> Payload: ...
+    def replace(
+        self,
+        *,
+        data: bytes | str = ...,
+        content_type: str | None = ...,
+        message_type: str | None = ...,
+        id: str | None = ...,
+        time: datetime.datetime | float | None = ...,
+        source: str | None = ...,
+        subject: str | None = ...,
+        data_schema: str | None = ...,
+        headers: Mapping[str, HeaderValue] | None = ...,
+    ) -> Payload: ...
     def __eq__(self, other: object) -> bool: ...
 
 @final

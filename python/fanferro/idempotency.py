@@ -200,9 +200,9 @@ class IdempotencyMiddleware:
     ) -> None:
         self.store = store
         self.key = key
-        self.ttl = seconds(ttl, "ttl")
-        self.lock_ttl = seconds(lock_ttl, "lock_ttl")
-        self.retry_delay = seconds(retry_delay, "retry_delay")
+        self.ttl: float = seconds(ttl, "ttl")
+        self.lock_ttl: float = seconds(lock_ttl, "lock_ttl")
+        self.retry_delay: float = seconds(retry_delay, "retry_delay")
 
     async def __call__(self, message: Message[Any], call_next: HandlerNext) -> None:
         """Runs the handler unless the message was already processed."""

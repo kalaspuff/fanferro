@@ -13,9 +13,13 @@ description: Add or change a configuration option of the fanferro Client, a reso
    (`ConsumerConfig::validate`, `OffloadSettings::validate`, ...) and map it in the Python
    `to_core()`/config dict (`Consumer._start`, `Client._client_config`, `Client._aws_config`).
    Durations cross the boundary as float seconds.
-3. **Behaviour + tests.** Unit test validation; integration test the effect (both backends).
-4. **Docs.** Add a row to `docs/reference/configuration.md` - CI fails if any parameter or field is
+3. **Keyword options.** A consumer, client, subscription, provisioning or publish option is also a
+   key of its TypedDict in `python/fanferro/options.py` (`check_consistency.py` compares them).
+   Then run `uv run python scripts/generate_reference.py`: it regenerates `options.pyi`, the closed
+   TypedDicts type checkers read (so that ty reports misspelt options too).
+4. **Behaviour + tests.** Unit test validation; integration test the effect (both backends).
+5. **Docs.** Add a row to `docs/reference/configuration.md` - CI fails if any parameter or field is
    missing there. Update the guide that explains the feature and, if it changes recommended usage,
    `python/fanferro/AGENT_GUIDE.md`.
-5. **Defaults are API.** Changing a default is a behaviour change: note it in the commit message
+6. **Defaults are API.** Changing a default is a behaviour change: note it in the commit message
    (`feat!:` if it can break applications) and consider an ADR.

@@ -202,5 +202,34 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         class.setattr("category", "fanferro")?;
         m.add(name, class)?;
     }
+    set_class_defaults(py)
+}
+
+/// Gives the classes the attributes their instances carry (`python/fanferro/_core.pyi` declares them),
+/// so that errors raised without them (`Error::NotFound`, which is no AWS call) or created in Python
+/// (an application's tests raising `ThrottledError("...")`) still have every one.
+fn set_class_defaults(py: Python<'_>) -> PyResult<()> {
+    let too_large = py.get_type::<MessageTooLargeError>();
+    too_large.setattr("size", 0)?;
+    too_large.setattr("limit", 0)?;
+    too_large.setattr("category", "message_too_large")?;
+    let aws = py.get_type::<AwsError>();
+    for (name, value) in [("service", ""), ("operation", ""), ("kind", "service"), ("category", "service")] {
+        aws.setattr(name, value)?;
+    }
+    for name in ["code", "aws_message", "request_id", "status"] {
+        aws.setattr(name, py.None())?;
+    }
+    for (class, kind) in [
+        (py.get_type::<ResourceNotFoundError>(), AwsErrorKind::NotFound),
+        (py.get_type::<AccessDeniedError>(), AwsErrorKind::AccessDenied),
+        (py.get_type::<ThrottledError>(), AwsErrorKind::Throttling),
+    ] {
+        class.setattr("kind", kind.as_str())?;
+        class.setattr("category", kind.as_str())?;
+        class.setattr("retryable", kind.is_retryable())?;
+    }
+    // Http, Timeout and Checksum errors, all retryable.
+    py.get_type::<TransportError>().setattr("retryable", true)?;
     Ok(())
 }

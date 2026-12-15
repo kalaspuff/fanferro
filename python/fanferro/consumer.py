@@ -29,6 +29,7 @@ import functools
 import signal
 import time
 from collections import deque
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
 
 from fanferro._core import (
@@ -539,11 +540,11 @@ class Consumer:
         self._client = client
         self.queue = queue
         self.router = router
-        self.name = name or queue.name
+        self.name: str = name or queue.name
         self.concurrency = concurrency
         # One receive batch per poller ahead of the handlers (the next receive overlaps with them),
         # but not more than the handlers can take at once; extra receive loops bring one each too.
-        self.prefetch = min(batch_size, concurrency) * pollers if prefetch is None else prefetch
+        self.prefetch: int = min(batch_size, concurrency) * pollers if prefetch is None else prefetch
         # Without an explicit prefetch, a start raises it to the largest batch of the batch routes.
         self._default_prefetch = self.prefetch if prefetch is None else None
         self._extra_poller_slots = min(batch_size, concurrency) if prefetch is None else 0
@@ -553,12 +554,12 @@ class Consumer:
         self.wait_time = wait_time
         self.pollers = pollers
         self.max_pollers = max_pollers
-        self.rate_limit = RateLimit(rate_limit) if isinstance(rate_limit, int | float) else rate_limit
+        self.rate_limit: RateLimit | None = RateLimit(rate_limit) if isinstance(rate_limit, int | float) else rate_limit
         self.visibility_timeout = visibility_timeout
         self.heartbeat = heartbeat
-        self.retry_policy = retry or RetryPolicy()
-        self.dead_letter_policy = dead_letter or DeadLetterPolicy()
-        self.shutdown_policy = shutdown or ShutdownPolicy()
+        self.retry_policy: RetryPolicy = retry or RetryPolicy()
+        self.dead_letter_policy: DeadLetterPolicy = dead_letter or DeadLetterPolicy()
+        self.shutdown_policy: ShutdownPolicy = shutdown or ShutdownPolicy()
         self.handler_timeout = handler_timeout
         self.ordering = ordering
         self.strict_ordering = strict_ordering
@@ -1065,7 +1066,9 @@ class Consumer:
         finally:
             await self.stop()
 
-    async def stop(self, *, drain_timeout: Duration | Any | None = ..., abort_receives: bool | None = None) -> None:
+    async def stop(
+        self, *, drain_timeout: Duration | EllipsisType | None = ..., abort_receives: bool | None = None
+    ) -> None:
         """Gracefully stops the consumer (see :class:`~fanferro.ShutdownPolicy`).
 
         A consumer that is starting is stopped as soon as its start completed. While a stop is in
@@ -1077,7 +1080,7 @@ class Consumer:
                 waits forever).
             abort_receives: Overrides the policy's ``abort_receives``.
         """
-        if drain_timeout is not ...:
+        if not isinstance(drain_timeout, EllipsisType):
             drain_timeout = optional_seconds(drain_timeout, "drain_timeout")
         if self._state == "starting" and self._starting is not None:
             await asyncio.shield(self._starting)
@@ -1091,10 +1094,10 @@ class Consumer:
         # Shielded: a cancelled caller must not interrupt the shutdown (it releases messages).
         await asyncio.shield(self._stopped)
 
-    def _begin_stop(self, drain_timeout: float | Any | None, abort_receives: bool | None) -> None:
+    def _begin_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         """Moves to ``stopping`` at once (later requests see it) and runs the shutdown as a task."""
         policy = self.shutdown_policy
-        timeout = policy.drain_timeout if drain_timeout is ... else drain_timeout
+        timeout = policy.drain_timeout if isinstance(drain_timeout, EllipsisType) else drain_timeout
         self._drain_deadline = None if timeout is None else time.monotonic() + timeout
         self._hurry = asyncio.Event()
         self._aborting = policy.abort_receives if abort_receives is None else abort_receives
@@ -1105,11 +1108,11 @@ class Consumer:
             self._stop_event.set()
         self._stopped = asyncio.ensure_future(self._stop())
 
-    def _hurry_stop(self, drain_timeout: float | Any | None, abort_receives: bool | None) -> None:
+    def _hurry_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         """Applies a later stop request to the stop in progress: an earlier deadline, an aborted poll."""
         if self._state != "stopping":
             return
-        if drain_timeout is not ... and drain_timeout is not None:
+        if isinstance(drain_timeout, float | int):
             deadline = time.monotonic() + drain_timeout
             if self._drain_deadline is None or deadline < self._drain_deadline:
                 self._drain_deadline = deadline

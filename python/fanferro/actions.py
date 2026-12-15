@@ -31,7 +31,7 @@ class Retry(HandlerAction):
 
     def __init__(self, reason: str = "retry requested", *, delay: Duration | None = None) -> None:
         super().__init__(reason)
-        self.delay = optional_seconds(delay, "delay")
+        self.delay: float | None = optional_seconds(delay, "delay")
 
 
 class Requeue(HandlerAction):
@@ -39,7 +39,7 @@ class Requeue(HandlerAction):
 
     def __init__(self, reason: str = "requeue requested", *, delay: Duration | None = None) -> None:
         super().__init__(reason)
-        self.delay = optional_seconds(delay, "delay")
+        self.delay: float | None = optional_seconds(delay, "delay")
 
 
 class Reject(HandlerAction):

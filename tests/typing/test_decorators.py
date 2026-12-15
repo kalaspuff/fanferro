@@ -1,14 +1,14 @@
 """The decorators of fanferro return the functions they decorate with their own types.
 
-pyrefly checks the ``assert_type`` calls here (CI runs it over ``tests``): a decorator that erased a
-handler to ``Any`` or ``(...) -> Awaitable[None]`` would fail them. pytest runs them too, and checks
-that the decorators registered what they decorated.
+Type checkers check the ``assert_type`` calls here (see ``test_api.py``): a decorator that erased
+a handler to ``Any`` or ``(...) -> Awaitable[None]`` would fail them. pytest runs them too, and
+checks that the decorators registered what they decorated.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, assert_type
@@ -16,6 +16,8 @@ from typing import Any, assert_type
 import fanferro
 import fanferro.aws_lambda
 from fanferro.testing import build_message, memory_client
+
+from .helpers import returns
 
 
 @dataclass
@@ -36,15 +38,12 @@ async def test_router_decorators_keep_handler_types() -> None:
     @router.default
     async def fallback(message: fanferro.Message[Any]) -> None: ...
 
-    call = on_order(OrderPlaced("1"))
-    assert_type(call, Coroutine[Any, Any, None])
-    await call
-    call = on_message(message)
-    assert_type(call, Coroutine[Any, Any, None])
-    await call
-    call = fallback(message)
-    assert_type(call, Coroutine[Any, Any, None])
-    await call
+    assert_type(returns(on_order)(OrderPlaced("1")), None)
+    await on_order(OrderPlaced("1"))
+    assert_type(returns(on_message)(message), None)
+    await on_message(message)
+    assert_type(returns(fallback)(message), None)
+    await fallback(message)
     assert [route.handler for route in router.routes] == [on_order, on_message, fallback]
 
 
@@ -63,15 +62,12 @@ async def test_consumer_decorators_keep_handler_types() -> None:
         @consumer.default
         async def fallback(message: fanferro.Message[Any]) -> None: ...
 
-        call = on_order(OrderPlaced("1"))
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
-        call = on_message(message)
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
-        call = fallback(message)
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
+        assert_type(returns(on_order)(OrderPlaced("1")), None)
+        await on_order(OrderPlaced("1"))
+        assert_type(returns(on_message)(message), None)
+        await on_message(message)
+        assert_type(returns(fallback)(message), None)
+        await fallback(message)
         routes = consumer.router.routes
         assert [route.handler for route in routes] == [on_order, on_message, fallback]
         assert (routes[0].name, routes[0].priority) == ("orders", 1)
@@ -92,12 +88,10 @@ async def test_lambda_handler_decorators_keep_handler_types() -> None:
         @handler.default
         async def fallback(message: fanferro.Message[Any]) -> None: ...
 
-        call = on_order(OrderPlaced("1"))
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
-        call = fallback(message)
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
+        assert_type(returns(on_order)(OrderPlaced("1")), None)
+        await on_order(OrderPlaced("1"))
+        assert_type(returns(fallback)(message), None)
+        await fallback(message)
         assert [route.handler for route in handler.router.routes] == [on_order, fallback]
     finally:
         await client.close()
@@ -123,15 +117,12 @@ async def test_batch_route_decorators_keep_handler_types() -> None:
         async def results(messages: list[fanferro.Message[Any]]) -> fanferro.BatchResult:
             return fanferro.BatchResult()
 
-        call = store([OrderPlaced("1")])
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
-        returned = partial([])
-        assert_type(returned, Coroutine[Any, Any, fanferro.BatchResult | None])
-        assert len(await returned or fanferro.BatchResult()) == 1
-        result = results([message])
-        assert_type(result, Coroutine[Any, Any, fanferro.BatchResult])
-        await result
+        assert_type(returns(store)([OrderPlaced("1")]), None)
+        await store([OrderPlaced("1")])
+        assert_type(returns(partial)([]), fanferro.BatchResult | None)
+        assert len(await partial([]) or fanferro.BatchResult()) == 1
+        assert_type(returns(results)([message]), fanferro.BatchResult)
+        await results([message])
         assert [route.batch for route in router.routes] == [batch]
         assert consumer.router.routes[0].handler == partial
         assert handler.router.routes[0].handler == results
@@ -155,9 +146,8 @@ async def test_client_on_keeps_hook_types() -> None:
 
         unsubscribe = client.on("publish.*", seen.append)
 
-        call = alert(event)
-        assert_type(call, Coroutine[Any, Any, None])
-        await call
+        assert_type(returns(alert)(event), None)
+        await alert(event)
         assert_type(count(event), int)
         assert_type(unsubscribe, Callable[[], None])
         unsubscribe()

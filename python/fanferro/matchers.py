@@ -22,7 +22,7 @@ import operator
 import re
 from collections.abc import Callable
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from fanferro.errors import DecodeError
 
@@ -161,7 +161,7 @@ class Field:
     """A message field; comparisons produce :class:`Matcher` objects."""
 
     __slots__ = ("_description", "_getter")
-    __hash__ = None  # type: ignore[assignment] - == builds matchers
+    __hash__: ClassVar[None] = None  # type: ignore[assignment] - == builds matchers
 
     def __init__(self, getter: Callable[[Message[Any]], Any], description: str) -> None:
         self._getter = getter

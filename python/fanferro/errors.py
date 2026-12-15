@@ -101,7 +101,7 @@ class ProvisioningError(FanferroError):
     available as :attr:`report`.
     """
 
-    retryable = False
+    retryable: bool = False
 
     def __init__(self, message: str, report: ProvisioningReport) -> None:
         super().__init__(message)
@@ -116,13 +116,13 @@ class ResourceUnavailableError(FanferroError):
     fanferro retries resolution on later use, so this error clears once the resource exists.
     """
 
-    retryable = True
+    retryable: bool = True
 
 
 class CodecError(FanferroError):
     """A message body could not be encoded or decoded."""
 
-    retryable = False
+    retryable: bool = False
 
 
 class EncodeError(CodecError):
@@ -136,7 +136,7 @@ class DecodeError(CodecError):
 class RoutingError(FanferroError):
     """Invalid routing configuration (for example a handler signature that cannot be resolved)."""
 
-    retryable = False
+    retryable: bool = False
 
 
 class BatchPublishError(FanferroError):
@@ -148,19 +148,19 @@ class BatchPublishError(FanferroError):
     def __init__(self, message: str, result: BatchPublishResult) -> None:
         super().__init__(message)
         self.result = result
-        self.retryable = all(getattr(failure.error, "retryable", False) for failure in result.failed)
+        self.retryable: bool = all(getattr(failure.error, "retryable", False) for failure in result.failed)
 
 
 class HandlerTimeoutError(FanferroError, TimeoutError):
     """A handler exceeded the consumer's ``handler_timeout``."""
 
-    retryable = True
+    retryable: bool = True
 
 
 class ConsumerStateError(FanferroError):
     """An operation is not valid in the consumer's current state (e.g. starting it twice)."""
 
-    retryable = False
+    retryable: bool = False
 
 
 class BatchItemFailedError(FanferroError):
@@ -170,7 +170,7 @@ class BatchItemFailedError(FanferroError):
     applies to it like to any handler error (it is retried by default).
     """
 
-    retryable = True
+    retryable: bool = True
 
 
 class BatchItemFailuresError(FanferroError):
@@ -181,7 +181,7 @@ class BatchItemFailuresError(FanferroError):
     are the SQS message ids of the records that failed.
     """
 
-    retryable = True
+    retryable: bool = True
 
     def __init__(self, message: str, item_identifiers: list[str]) -> None:
         super().__init__(message)
