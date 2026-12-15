@@ -42,7 +42,7 @@ create_exception!(
     fanferro.errors,
     MessageTooLargeError,
     ValidationError,
-    "The encoded message exceeds the destination limit and offloading is disabled."
+    "The encoded message exceeds the destination limit and offloading is disabled, or its payload exceeds LargePayloads.max_bytes."
 );
 create_exception!(fanferro.errors, AwsError, FanferroError, "An AWS (or emulator) API call failed.");
 create_exception!(
@@ -140,7 +140,7 @@ pub fn to_py_err_with(py: Python<'_>, error: &Error) -> PyErr {
     let err = match error {
         Error::Config(_) => ConfigurationError::new_err(message),
         Error::Validation(_) => ValidationError::new_err(message),
-        Error::MessageTooLarge { .. } => MessageTooLargeError::new_err(message),
+        Error::MessageTooLarge { .. } | Error::PayloadTooLarge { .. } => MessageTooLargeError::new_err(message),
         Error::NotFound { .. } => ResourceNotFoundError::new_err(message),
         Error::Aws(aws) => match aws.kind {
             AwsErrorKind::NotFound => ResourceNotFoundError::new_err(message),
@@ -161,6 +161,10 @@ pub fn to_py_err_with(py: Python<'_>, error: &Error) -> PyErr {
     let _ = value.setattr("category", error.category());
     match error {
         Error::MessageTooLarge { size, limit } => {
+            let _ = value.setattr("size", *size);
+            let _ = value.setattr("limit", *limit);
+        }
+        Error::PayloadTooLarge { size, limit } => {
             let _ = value.setattr("size", *size);
             let _ = value.setattr("limit", *limit);
         }

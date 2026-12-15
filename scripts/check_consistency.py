@@ -56,6 +56,16 @@ def generated_references() -> Iterator[str]:
             "python/fanferro/telemetry.py: _ENGINE_INSTRUMENTS must list the fields of fanferro.stats.EngineStats "
             "after state and paused, in order"
         )
+    consumer_fields = {
+        field.name for field in dataclasses.fields(stats.ConsumerStats) if field.type in ("int", "float", int, float)
+    }
+    exported = {instrument[0] for instrument in telemetry._CONSUMER_INSTRUMENTS}
+    if consumer_fields != exported | set(telemetry._CONSUMER_STATS_RECORDED):
+        yield (
+            "python/fanferro/telemetry.py: every number of fanferro.stats.ConsumerStats needs an entry in "
+            f"_CONSUMER_INSTRUMENTS or _CONSUMER_STATS_RECORDED (missing: "
+            f"{sorted(consumer_fields - exported - set(telemetry._CONSUMER_STATS_RECORDED))})"
+        )
     if read("python/fanferro/options.pyi") != generate_reference.render_options_stub():
         yield "python/fanferro/options.pyi is stale: run `uv run python scripts/generate_reference.py`"
 

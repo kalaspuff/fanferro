@@ -123,7 +123,10 @@ With an OpenTelemetry `MeterProvider`, fanferro records the messaging semantic c
 `messaging.client.consumed.messages` and `messaging.process.duration`, and observes every counter and
 gauge of each consumer's `consumer.stats().engine` as a `fanferro.consumer.<field>` instrument
 (attributes `messaging.system` and `messaging.destination.name`; calls in `{request}`, messages in
-`{message}`), plus `fanferro.client.*` counters for payloads, retries and bytes. The
+`{message}`), the consumer's own `consumer.stats()` counters `fanferro.consumer.duplicates`,
+`fanferro.consumer.unroutable` and `fanferro.consumer.message_decode_failures` (envelope, transport
+and codec failures) and its `fanferro.consumer.active` gauge (messages in handlers), plus
+`fanferro.client.*` counters for payloads, retries and bytes. The
 [metric reference](../reference/metrics.md) lists them all. The ones to alert on:
 
 - `ack_failures`, `dead_letter_failures`, `requeue_failures`: a delete failed, so the message comes
@@ -132,8 +135,10 @@ gauge of each consumer's `consumer.stats().engine` as a `fanferro.consumer.<fiel
 - `leases_lost` and `leases_lapsed`: a message may be processed twice (its receipt handle became
   invalid, or its visibility ran out while it was held: `lease.lost` and `lease.lapsed` events say
   which message).
-- `lease_extension_failures`, `receive_errors`: SQS calls failing; `in_flight`, `buffered` and
-  `available_permits` show how full the consumer is.
+- `lease_extension_failures`, `receive_errors`: SQS calls failing; `in_flight`, `buffered`,
+  `active` and `available_permits` show how full the consumer is.
+- `unroutable` and `message_decode_failures`: messages the application cannot handle (a producer
+  sends a type no route takes, or a body that does not decode), which `DeadLetterPolicy` settles.
 
 `messages_released` counts the releases SQS confirmed (messages handed back unprocessed), not the
 ones attempted.

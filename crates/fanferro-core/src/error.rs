@@ -171,6 +171,17 @@ pub enum Error {
         /// The applicable limit.
         limit: usize,
     },
+    /// A payload to offload is larger than the offload settings allow (`max_bytes`): refused
+    /// before anything is uploaded.
+    #[error(
+        "payload too large to offload: {size} bytes exceeds the limit of {limit} bytes (LargePayloads.max_bytes; consumers refuse payloads over PayloadFetch.max_bytes, 64 MiB by default): raise both to send bigger payloads"
+    )]
+    PayloadTooLarge {
+        /// Payload size in bytes.
+        size: u64,
+        /// The limit (`max_bytes`, or S3's 5 GiB maximum).
+        limit: u64,
+    },
     /// A resource could not be found during lookup.
     #[error("{resource} not found: {name}")]
     NotFound {
@@ -240,7 +251,7 @@ impl Error {
         match self {
             Self::Config(_) => "config",
             Self::Validation(_) => "validation",
-            Self::MessageTooLarge { .. } => "message_too_large",
+            Self::MessageTooLarge { .. } | Self::PayloadTooLarge { .. } => "message_too_large",
             Self::NotFound { .. } => "not_found",
             Self::Aws(err) => err.kind.as_str(),
             Self::Payload(_) => "payload",

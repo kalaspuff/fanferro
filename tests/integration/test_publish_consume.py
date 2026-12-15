@@ -504,6 +504,26 @@ async def test_large_payloads(client_factory: ClientFactory, name: Any) -> None:
     assert len(offloaded) == 1
 
 
+async def test_payloads_over_max_bytes_are_refused_before_upload(client_factory: ClientFactory, name: Any) -> None:
+    # Producers offloaded payloads of any size, which consumers then refused (PayloadFetch.max_bytes).
+    client = client_factory(
+        large_payloads=fanferro.LargePayloads(name("payloads"), threshold=2048, max_bytes=10_000, create_bucket=True)
+    )
+    queue = client.queue(name("capped"))
+    too_big, fits = b"x" * 10_001, b"y" * 10_000
+    async with client:
+        with pytest.raises(fanferro.MessageTooLargeError, match=r"LargePayloads\.max_bytes") as raised:
+            await queue.send(too_big)
+        assert (raised.value.size, raised.value.limit) == (10_001, 10_000)
+        assert client.metrics().client.payloads_offloaded == 0, "nothing was uploaded"
+        result = await queue.send_batch([too_big, fits], raise_on_failure=False)
+        assert [failure.index for failure in result.failed] == [0]
+        assert isinstance(result.failed[0].error, fanferro.MessageTooLargeError)
+        assert client.metrics().client.payloads_offloaded == 1
+        received = await drain(queue)
+    assert [message.body for message in received] == [fits]
+
+
 async def test_published_bodies_are_released_once_sent(client_factory: ClientFactory, name: Any) -> None:
     # Bodies given as bytes are shared with the native message, not copied; a publish holds them
     # until it is done (and releases them on the event loop's thread).
