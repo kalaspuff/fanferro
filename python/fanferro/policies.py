@@ -222,7 +222,7 @@ class ShutdownPolicy:
         interval = seconds(progress_interval, "progress_interval")
         if interval <= 0:
             raise ConfigurationError(f"progress_interval must be positive, got {progress_interval!r}")
-        object.__setattr__(self, "drain_timeout", seconds(drain_timeout, "drain_timeout"))
+        object.__setattr__(self, "drain_timeout", optional_seconds(drain_timeout, "drain_timeout"))
         object.__setattr__(self, "cancel_timeout", seconds(cancel_timeout, "cancel_timeout"))
         object.__setattr__(self, "progress_interval", interval)
         object.__setattr__(self, "release_unfinished", release_unfinished)

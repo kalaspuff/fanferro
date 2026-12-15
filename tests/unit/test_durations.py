@@ -158,3 +158,37 @@ async def test_run_until_idle_takes_timedelta(memory_client: fanferro.Client) ->
     assert handled == [{"a": 1}]
     with pytest.raises(ValueError, match="idle_for"):
         await consumer.run_until_idle(idle_for=timedelta(seconds=-1))
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: fanferro.Backoff(initial=10**400),
+        lambda: fanferro.ShutdownPolicy(cancel_timeout=10**400),
+        lambda: fanferro.OutgoingMessage({"a": 1}, delay=10**400),
+        lambda: fanferro.testing.memory_client().consumer("durations", _noop, wait_time=10**400),
+        lambda: fanferro.QueueAttributes(visibility_timeout=float("inf")).to_aws(),
+        lambda: fanferro.QueueAttributes(delay=10**400).to_aws(),
+    ],
+)
+def test_durations_too_large_for_a_float_raise_configuration_errors(make: Any) -> None:
+    # float() of an integer of more than about 300 digits raised OverflowError, as did round() of
+    # an infinite queue attribute.
+    with pytest.raises(fanferro.ConfigurationError, match="seconds"):
+        make()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: fanferro.Backoff(initial=None),  # type: ignore[arg-type]
+        lambda: fanferro.Backoff(maximum=None),  # type: ignore[arg-type]
+        lambda: fanferro.ShutdownPolicy(cancel_timeout=None),  # type: ignore[arg-type]
+        lambda: fanferro.AwsRetry(initial_backoff=None),  # type: ignore[arg-type]
+        lambda: fanferro.testing.memory_client().consumer("durations", _noop, wait_time=None),  # type: ignore[arg-type]
+    ],
+)
+def test_durations_without_a_none_meaning_refuse_none(make: Any) -> None:
+    # Backoff(initial=None) was accepted, and failed with a TypeError only when a message was retried.
+    with pytest.raises(TypeError, match="must be a number of seconds or a timedelta, got NoneType"):
+        make()

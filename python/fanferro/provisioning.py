@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, Unpack
@@ -292,7 +293,10 @@ def _bool(value: bool) -> str:
 
 
 def _seconds_attribute(value: Duration, name: str) -> str:
-    return str(round(seconds(value, name)))
+    result = seconds(value, name)
+    if math.isinf(result):
+        raise ConfigurationError(f"{name} must be a finite number of seconds, got {value!r}")
+    return str(round(result))
 
 
 @dataclass(frozen=True, slots=True)
