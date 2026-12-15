@@ -168,7 +168,7 @@ impl OffloadSettings {
             Some(0) => return Err(Error::config("large payload max_bytes must be positive")),
             Some(max_bytes) if max_bytes > S3_MAX_PUT_OBJECT_BYTES => {
                 return Err(Error::config(format!(
-                    "large payload max_bytes must be at most {S3_MAX_PUT_OBJECT_BYTES} (5 GiB, the most S3 stores                      with one upload), got {max_bytes}"
+                    "large payload max_bytes must be at most {S3_MAX_PUT_OBJECT_BYTES} (5 GiB, the most S3 stores with one upload), got {max_bytes}"
                 )));
             }
             _ => {}

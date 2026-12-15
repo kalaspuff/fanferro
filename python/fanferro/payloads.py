@@ -39,9 +39,9 @@ if TYPE_CHECKING:
 __all__ = ["LargePayloads", "PayloadFetch"]
 
 _MAX_BUCKET_NAME = 63
+"""Maximum length of S3 bucket names."""
 _S3_MAX_PUT_OBJECT_BYTES = 5 * 1024**3
 """The largest object S3 stores with one ``PutObject``: the limit of offloaded payloads."""
-"""Maximum length of S3 bucket names."""
 
 
 @dataclass(frozen=True, slots=True)
