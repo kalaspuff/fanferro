@@ -240,6 +240,18 @@ def test_plain_values(registry: CodecRegistry) -> None:
         registry.decode(b"\xff", str, "text/plain")
 
 
+def test_plain_numbers_decode_into_their_types(registry: CodecRegistry) -> None:
+    # The JSON codec returned true for int (bool is an int in Python) and the int 3 for float,
+    # where the dataclass codec refuses the one and converts the other.
+    assert type(registry.decode(b"3", float, "application/json")) is float
+    assert type(registry.decode(b"3", int, "application/json")) is int
+    for data, target in ((b"true", int), (b"false", float), (b"1", bool)):
+        with pytest.raises(fanferro.DecodeError, match=f"expected {target.__name__}, got"):
+            registry.decode(data, target, "application/json")
+    with pytest.raises(fanferro.DecodeError, match="too large for a float"):
+        registry.decode(b"1" + b"0" * 400, float, "application/json")
+
+
 def test_no_codec(registry: CodecRegistry) -> None:
     class Opaque:
         pass

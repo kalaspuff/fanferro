@@ -90,9 +90,17 @@ class JsonCodec(SettingsEquality):
             raise DecodeError(f"expected a JSON object, got {type(value).__name__}")
         if expected in (list, Sequence) and not isinstance(value, list):
             raise DecodeError(f"expected a JSON array, got {type(value).__name__}")
-        int_as_float = expected is float and isinstance(value, int) and not isinstance(value, bool)
-        if expected in (str, int, float, bool) and not isinstance(value, expected) and not int_as_float:
-            raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
+        if expected in (str, int, float, bool):
+            # A bool is an int in Python: true is not an int here, as in the dataclass codec.
+            if isinstance(value, bool) != (expected is bool):
+                raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
+            if expected is float and isinstance(value, int):
+                try:
+                    return float(value)
+                except OverflowError:  # an integer of more than about 300 digits
+                    raise DecodeError("the number is too large for a float") from None
+            if not isinstance(value, expected):
+                raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
         return value
 
     def type_name(self, target: Any) -> str | None:
