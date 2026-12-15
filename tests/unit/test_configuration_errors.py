@@ -140,3 +140,19 @@ async def test_settling_twice_raises_lease_error() -> None:
     assert issubclass(fanferro.LeaseError, fanferro.FanferroError)
     with pytest.raises(fanferro.LeaseError):
         await message.extend(30)
+
+
+async def test_event_buffers_beyond_the_channel_bound_raise_configuration_error() -> None:
+    # The Rust core's event channel panicked, which reached Python as pyo3's PanicException.
+    client = memory_client(event_buffer=2**62)
+    with pytest.raises(fanferro.ConfigurationError, match="event_buffer must be at most"):
+        await client.connect()
+
+
+async def test_in_flight_limits_beyond_the_engines_bound_raise_configuration_error() -> None:
+    # The engine's semaphores panicked (PanicException) for concurrency + prefetch beyond them.
+    client = memory_client()
+    consumer = client.consumer("invalid", _noop, concurrency=2**62, wait_time=0)
+    with pytest.raises(fanferro.ConfigurationError, match=r"max_in_flight \(concurrency \+ prefetch\) must be at most"):
+        await consumer.start()
+    await client.close()

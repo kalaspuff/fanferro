@@ -15,6 +15,11 @@ const MAX_POLLERS: usize = 64;
 /// Maximum visibility timeout SQS allows.
 pub const MAX_VISIBILITY: Duration = Duration::from_secs(12 * 3600);
 
+/// Most messages a consumer holds in flight (`max_in_flight`), and four times as many settling:
+/// far more than SQS lets a queue have in flight (120,000), and few enough for the engine's
+/// semaphores, which panic beyond their bound.
+pub const MAX_IN_FLIGHT: usize = 10_000_000;
+
 fn d10() -> usize {
     10
 }
@@ -232,8 +237,19 @@ impl ConsumerConfig {
         if self.max_in_flight == 0 {
             return Err(Error::config("max_in_flight must be at least 1"));
         }
+        if self.max_in_flight > MAX_IN_FLIGHT {
+            return Err(Error::config(format!(
+                "max_in_flight (concurrency + prefetch) must be at most {MAX_IN_FLIGHT}, got {}",
+                self.max_in_flight
+            )));
+        }
         if self.max_settling == Some(0) {
             return Err(Error::config("max_settling must be at least 1"));
+        }
+        if let Some(max) = self.max_settling
+            && max > 4 * MAX_IN_FLIGHT
+        {
+            return Err(Error::config(format!("max_settling must be at most {}, got {max}", 4 * MAX_IN_FLIGHT)));
         }
         if !(1..=10).contains(&self.batch_size) {
             return Err(Error::config("batch_size must be between 1 and 10"));
@@ -465,6 +481,11 @@ mod tests {
         let base = ConsumerConfig::new("u");
         assert!(ConsumerConfig { max_in_flight: 0, ..base.clone() }.validate().is_err());
         assert!(ConsumerConfig { max_settling: Some(0), ..base.clone() }.validate().is_err());
+        // Tokio's semaphores panicked beyond their bound (a PanicException in Python).
+        assert!(ConsumerConfig { max_in_flight: MAX_IN_FLIGHT, ..base.clone() }.validate().is_ok());
+        assert!(ConsumerConfig { max_in_flight: MAX_IN_FLIGHT + 1, ..base.clone() }.validate().is_err());
+        assert!(ConsumerConfig { max_in_flight: usize::MAX, ..base.clone() }.validate().is_err());
+        assert!(ConsumerConfig { max_settling: Some(usize::MAX), ..base.clone() }.validate().is_err());
         assert!(ConsumerConfig { batch_size: 11, ..base.clone() }.validate().is_err());
         assert!(ConsumerConfig { wait_time: 21.0, ..base.clone() }.validate().is_err());
         assert!(ConsumerConfig { pollers: 0, ..base.clone() }.validate().is_err());
