@@ -32,7 +32,7 @@ scripts/                       check_consistency.py, check_snippets.py (the docs
                                smoke_test.py (run against every built wheel), benchmark.py,
                                probe_backends.py and probe_aws_cli.sh (real AWS vs MiniStack, LocalStack
                                and memory)
-.github/workflows/             ci.yml, prepare-release.yml, tag-release.yml, release.yml, pr-title.yml
+.github/workflows/             ci.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml, pr-title.yml
 ```
 
 ## Setup and commands
