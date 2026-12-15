@@ -260,7 +260,8 @@ pub struct ReceiveHealth {
     pub last_error: Option<ReceiveFailure>,
     /// Messages released because the certificate of their SNS signature could not be fetched
     /// (a network failure, a timeout, an error of the SNS endpoint) since a signature was last
-    /// checked.
+    /// checked; the run also ends when no fetch failed for 6 minutes (longer than a released
+    /// message takes to come back).
     pub sns_certificate_failures: u32,
     /// When the current run of [`Self::sns_certificate_failures`] started.
     pub sns_certificate_failing_since: Option<OffsetDateTime>,
@@ -300,6 +301,17 @@ struct CertificateHealth {
     last_error: Option<ReceiveFailure>,
     /// When the current run of failures was last reported with an event.
     reported_at: Option<Instant>,
+    /// When a fetch last failed.
+    failed_at: Option<Instant>,
+}
+
+impl CertificateHealth {
+    /// Whether a run of failures is going on: a fetch failed within the time a released message
+    /// takes to come back. A run also ends without a message that verifies, when the messages it
+    /// released were dead-lettered or deleted and none came since.
+    fn failing(&self) -> bool {
+        self.consecutive_failures > 0 && self.failed_at.is_some_and(|at| at.elapsed() <= SNS_CERTIFICATE_RUN_TIMEOUT)
+    }
 }
 
 /// The delay before a message whose SNS signing certificate could not be fetched is received
@@ -308,6 +320,9 @@ const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// How often a run of SNS certificate failures is reported with an event.
 const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// How long after the last failed fetch a run of SNS certificate failures ends without a message
+/// that verifies: a message it released comes back within [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
+const SNS_CERTIFICATE_RUN_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// The host of a URL, for events.
 fn url_host(url: &str) -> Option<String> {
@@ -739,6 +754,13 @@ impl EngineInner {
         let (failures, report) = {
             let mut health = self.health.lock();
             let state = &mut health.sns_certificates;
+            if !state.failing() {
+                // A new run of failures.
+                state.consecutive_failures = 0;
+                state.failing_since = None;
+                state.reported_at = None;
+            }
+            state.failed_at = Some(Instant::now());
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
             state.failing_since.get_or_insert(now);
             state.last_error = Some(ReceiveFailure { error: error.clone(), at: now });
@@ -1287,14 +1309,19 @@ impl ConsumerEngine {
     /// since and the latest one. Readiness and liveness probes build on it.
     pub fn receive_health(&self) -> ReceiveHealth {
         let health = self.inner.health.lock();
+        let certificates_failing = health.sns_certificates.failing();
         let receive_gap = if self.inner.settings.external { Duration::ZERO } else { health.gap(Instant::now()) };
         ReceiveHealth {
             last_receive_at: health.last_success,
             receive_gap,
             consecutive_failures: health.consecutive_failures,
             last_error: health.last_error.clone(),
-            sns_certificate_failures: health.sns_certificates.consecutive_failures,
-            sns_certificate_failing_since: health.sns_certificates.failing_since,
+            sns_certificate_failures: if certificates_failing {
+                health.sns_certificates.consecutive_failures
+            } else {
+                0
+            },
+            sns_certificate_failing_since: health.sns_certificates.failing_since.filter(|_| certificates_failing),
             last_sns_certificate_error: health.sns_certificates.last_error.clone(),
         }
     }

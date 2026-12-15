@@ -346,6 +346,8 @@ class ConsumerHealth(_HealthSnapshot):
         sns_certificate_failures: Messages released because the certificate of their SNS signature
             could not be fetched (a network failure, a timeout, an error of the SNS endpoint: see
             :class:`~fanferro.Client` ``verify_sns_signatures``) since a signature was last checked.
+            The run also ends when no fetch failed for 6 minutes, longer than a released message
+            takes to come back (the messages were dead-lettered or deleted, and no other came).
         sns_certificate_failing_since: When the current run of :attr:`sns_certificate_failures`
             started (UTC; ``None`` while there is none).
         last_sns_certificate_error: The latest failed fetch of an SNS signing certificate, also after

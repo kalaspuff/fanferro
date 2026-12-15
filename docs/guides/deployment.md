@@ -52,7 +52,8 @@ A consumer is **healthy** while it is starting, running or stopping and, while i
 * it could fetch the certificate SNS signs notifications with within `max_receive_gap`, while
   messages wrapped by SNS arrive (see [Network access](#network-access)); the run of failures is
   `sns_certificate_failures`, since `sns_certificate_failing_since`, and the latest failure
-  `last_sns_certificate_error`.
+  `last_sns_certificate_error`. The run ends when a signature is checked again, or when no fetch
+  failed for 6 minutes (the released messages were dead-lettered or deleted).
 
 A consumer that was never started, or has stopped, is not healthy. A paused or stopping consumer is
 healthy but not **ready**. Both limits are arguments of `healthy()`, `ready()` and `problems()`.

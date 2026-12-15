@@ -2352,3 +2352,32 @@ async fn messages_whose_sns_certificate_cannot_be_fetched_are_released_and_retri
     deliveries[0].lease.ack().await.unwrap();
     engine.close(true).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn certificate_failures_end_when_no_message_fails_for_a_while() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.http = Arc::new(UnreachableAtFirst { inner: backend.http.clone(), failures: AtomicU64::new(u64::MAX) });
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send(&signed(
+        r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}"#,
+    ))
+    .await;
+    let engine = fx.engine(|_| {});
+    assert!(collect_within(&engine, 1, Duration::from_secs(5)).await.is_empty());
+    assert_eq!(engine.receive_health().sns_certificate_failures, 1);
+
+    // The message is dead-lettered or deleted elsewhere, and no SNS message comes since: the run
+    // ends once a released message would have come back.
+    fx.client.backend().sqs.purge_queue(&fx.url).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(engine.receive_health().sns_certificate_failures, 1, "a released message may still come back");
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let health = engine.receive_health();
+    assert_eq!(health.sns_certificate_failures, 0);
+    assert!(health.sns_certificate_failing_since.is_none());
+    assert!(health.last_sns_certificate_error.is_some(), "the latest failure is kept");
+    engine.close(true).await;
+}
