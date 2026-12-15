@@ -60,6 +60,17 @@ is resolved: by `client.provision()`, `subscription.resolve()`, a consumer start
 resolving late subscriptions. Two at once could otherwise drop the statement the other has just
 added, and SNS would silently drop that topic's messages.
 
+`subscription.delete()` unsubscribes and, with `manage_queue_policy`, removes the statements that
+subscribing added for its topic, from its queue and its dead-letter queue, unless another
+subscription of that topic still delivers to the queue (as its endpoint or its dead-letter queue):
+a topic the application stopped listening to cannot deliver to the queue again if someone
+subscribes the queue to it once more (the owner of a topic in another account can, and
+`auto_confirm_subscriptions` would confirm it). Provisioning keeps the statements of subscriptions
+that are no longer declared, since another process may own them; `await
+queue.prune_topic_permissions()` removes those whose topic SNS no longer lists a subscription to
+the queue for (no longer declared, removed by another tool, or of a deleted topic) and returns
+their topic ARNs. Statements the application wrote itself are never touched.
+
 ## Policies
 
 | Preset | lookup | verify | create | update |
@@ -141,7 +152,7 @@ key or `SqsManagedEncryption()`. The in-memory broker drops such deliveries too.
 | Large payloads | `s3:PutObject` (publisher), `s3:GetObject` (consumer, unless presigned URLs), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS |
 | Payload bucket (`LargePayloads(create_bucket=True)`) | `s3:ListBucket` (`HeadBucket`), `s3:CreateBucket`, `s3:GetBucketLocation` (asked when `HeadBucket` is denied) |
 | Confirm subscriptions (`auto_confirm_subscriptions=True`) | `sns:ConfirmSubscription` |
-| Teardown helpers | `sqs:DeleteQueue`, `sqs:PurgeQueue`, `sns:DeleteTopic`, `sns:Unsubscribe` |
+| Teardown helpers | `sqs:DeleteQueue`, `sqs:PurgeQueue`, `sns:DeleteTopic`, `sns:Unsubscribe`; `subscription.delete()` with `manage_queue_policy` and `queue.prune_topic_permissions()` also `sns:GetSubscriptionAttributes`, `sns:ListSubscriptionsByTopic`, `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:SetQueueAttributes` |
 
 With `Provisioning.assume()` only the data-plane actions are needed (and `sts:GetCallerIdentity`
 unless `account_id` is set). When several environments share an account,

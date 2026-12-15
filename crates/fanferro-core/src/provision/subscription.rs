@@ -7,6 +7,7 @@ use crate::backend::StringMap;
 use crate::client::Client;
 use crate::error::{Error, ResourceKind, Result};
 use crate::events::{Event, EventKind};
+use crate::types::arn::Arn;
 
 /// A resolved subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,4 +225,186 @@ impl Client {
         }
         Ok(attributes)
     }
+
+    /// Deletes a subscription. With `revoke`, also removes the statements fanferro added for its
+    /// topic to the policies of its queue and of its dead-letter queue, from each queue that no
+    /// other subscription of the topic still delivers to (as its endpoint or its dead-letter
+    /// queue). The topic and queues are those SNS reports for the subscription, or those of
+    /// `revoke` when SNS no longer knows it (a retry after the statements could not be removed).
+    /// Returns the ARNs of the queues whose statement was removed.
+    ///
+    /// Callers that also add statements (subscribing) must not rewrite the same queue policies
+    /// meanwhile: each change reads and writes the whole policy.
+    pub async fn delete_subscription(
+        &self,
+        subscription_arn: &str,
+        revoke: Option<&SubscriptionTargets>,
+    ) -> Result<Vec<String>> {
+        let Some(known) = revoke else {
+            self.unsubscribe(subscription_arn).await?;
+            return Ok(Vec::new());
+        };
+        let targets = match self.backend().sns.get_subscription_attributes(subscription_arn).await {
+            Ok(attributes) => match (attributes.get("TopicArn"), attributes.get("Protocol").map(String::as_str)) {
+                (Some(topic_arn), Some("sqs")) => SubscriptionTargets {
+                    topic_arn: topic_arn.clone(),
+                    queue_arns: attributes
+                        .get("Endpoint")
+                        .cloned()
+                        .into_iter()
+                        .chain(redrive_target(&attributes))
+                        .collect(),
+                },
+                _ => SubscriptionTargets::default(),
+            },
+            // Already gone (deleted before, by whoever): the caller says what it had.
+            Err(err) if err.is_not_found() => known.clone(),
+            Err(err) => return Err(err),
+        };
+        self.unsubscribe(subscription_arn).await?;
+        let mut queues = targets.queue_arns.clone();
+        queues.dedup();
+        let mut revoked = Vec::new();
+        for queue_arn in queues.iter().filter(|queue| !targets.topic_arn.is_empty() && !queue.is_empty()) {
+            match self.revoke_unused_permission(queue_arn, None, &targets.topic_arn, Some(subscription_arn)).await {
+                Ok(true) => revoked.push(queue_arn.clone()),
+                Ok(false) => {}
+                Err(err) => {
+                    let note = format!(
+                        "unsubscribed {subscription_arn}, but the statement that lets {} send to {queue_arn} was not \
+                         removed: delete the subscription again, or call prune_topic_permissions() on the queue",
+                        targets.topic_arn
+                    );
+                    return Err(with_note(err, &note));
+                }
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Removes the statements fanferro added to a queue's policy for topics that no longer deliver
+    /// to it: topics without a subscription whose endpoint or dead-letter queue is the queue (or
+    /// that no longer exist). A topic whose subscriptions cannot be listed (another account's,
+    /// without `sns:ListSubscriptionsByTopic`) keeps its statement, with a `config.warning`.
+    /// Returns the ARNs of the topics whose statements were removed.
+    pub async fn prune_topic_permissions(&self, queue_url: &str, queue_arn: &str) -> Result<Vec<String>> {
+        let attributes = self.queue_attributes(queue_url).await?;
+        let topics = attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy)).unwrap_or_default();
+        let mut revoked = Vec::new();
+        for topic_arn in topics {
+            if self.revoke_unused_permission(queue_arn, Some(queue_url), &topic_arn, None).await? {
+                revoked.push(topic_arn);
+            }
+        }
+        Ok(revoked)
+    }
+
+    /// Removes the statement of `topic_arn` from the policy of `queue_arn` unless a subscription of
+    /// the topic other than `excluding` delivers to the queue; whether it removed one.
+    async fn revoke_unused_permission(
+        &self,
+        queue_arn: &str,
+        queue_url: Option<&str>,
+        topic_arn: &str,
+        excluding: Option<&str>,
+    ) -> Result<bool> {
+        match self.topic_delivers_to(topic_arn, queue_arn, excluding).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(false),
+            Err(err) => {
+                self.inner.events.emit(EventKind::ConfigWarning, || {
+                    Event::new(
+                        EventKind::ConfigWarning,
+                        format!(
+                            "kept the statement that lets {topic_arn} send to {queue_arn}: the topic's subscriptions \
+                             could not be listed to tell whether another one still delivers to the queue ({err})"
+                        ),
+                    )
+                    .field("queue", queue_arn)
+                    .field("topic", topic_arn)
+                });
+                return Ok(false);
+            }
+        }
+        let queue_url = match queue_url {
+            Some(url) => url.to_string(),
+            None => {
+                let arn = Arn::parse(queue_arn)?;
+                match self.backend().sqs.get_queue_url(arn.resource_name(), Some(&arn.account)).await {
+                    Ok(url) => url,
+                    // A queue that no longer exists has no policy left to change.
+                    Err(err) if err.is_not_found() => return Ok(false),
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+        let attributes = match self.queue_attributes(&queue_url).await {
+            Ok(attributes) => attributes,
+            Err(err) if err.is_not_found() => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let Some(policy) =
+            attributes.get("Policy").and_then(|policy| policy_doc::without_topic_permission(policy, topic_arn))
+        else {
+            return Ok(false);
+        };
+        let update = StringMap::from([("Policy".to_string(), policy)]);
+        self.backend().sqs.set_queue_attributes(&queue_url, &update).await?;
+        self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
+            e.field("topic_arn", topic_arn).field("revoked", true)
+        });
+        Ok(true)
+    }
+
+    /// Whether a subscription of `topic_arn` other than `excluding` delivers to `queue_arn`, as
+    /// its endpoint or its dead-letter queue. A topic that no longer exists delivers nowhere.
+    async fn topic_delivers_to(&self, topic_arn: &str, queue_arn: &str, excluding: Option<&str>) -> Result<bool> {
+        let subscriptions = match self.backend().sns.list_subscriptions_by_topic(topic_arn).await {
+            Ok(subscriptions) => subscriptions,
+            Err(err) if err.is_not_found() => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let others: Vec<_> = subscriptions
+            .into_iter()
+            .filter(|s| s.protocol == "sqs" && Some(s.subscription_arn.as_str()) != excluding)
+            .collect();
+        if others.iter().any(|s| s.endpoint == queue_arn) {
+            return Ok(true);
+        }
+        for subscription in others.iter().filter(|s| s.subscription_arn.starts_with("arn:")) {
+            match self.backend().sns.get_subscription_attributes(&subscription.subscription_arn).await {
+                Ok(attributes) if redrive_target(&attributes).as_deref() == Some(queue_arn) => return Ok(true),
+                Ok(_) => {}
+                Err(err) if err.is_not_found() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Adds `note` in front of the message of an AWS error (others are returned as they are).
+fn with_note(error: Error, note: &str) -> Error {
+    let Error::Aws(mut aws) = error else { return error };
+    aws.message = Some(match aws.message.take() {
+        Some(message) => format!("{note} ({message})"),
+        None => note.to_string(),
+    });
+    Error::Aws(aws)
+}
+
+/// The topic and queues of a subscription whose queue-policy statements to revoke.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubscriptionTargets {
+    /// The topic.
+    pub topic_arn: String,
+    /// The subscribed queue and the subscription's dead-letter queue, if any.
+    pub queue_arns: Vec<String>,
+}
+
+/// The dead-letter queue of a subscription's `RedrivePolicy`, if it has one.
+fn redrive_target(attributes: &StringMap) -> Option<String> {
+    let policy = serde_json::from_str::<serde_json::Value>(attributes.get("RedrivePolicy")?).ok()?;
+    policy.get("deadLetterTargetArn")?.as_str().map(str::to_string)
 }
