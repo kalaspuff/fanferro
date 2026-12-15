@@ -34,9 +34,13 @@ jobs:
               | .[] | sort_by(.created_at) | .[:-1][] | "\(.id)\t\(.key)"' caches.json
             # tags: release runs restore nothing from them.
             jq -r '.[] | select(.ref | startswith("refs/tags/")) | "\(.id)\t\(.key)"' caches.json
-            # pull requests that are closed or merged.
+            # pull requests that are closed or merged (a failed lookup deletes nothing).
             for number in $(jq -r '.[] | .ref | capture("^refs/pull/(?<n>[0-9]+)/merge$").n' caches.json | sort -u); do
-              if [ "$(gh pr view "$number" --repo "$REPO" --json state --jq .state)" != OPEN ]; then
+              if ! state=$(gh pr view "$number" --repo "$REPO" --json state --jq .state); then
+                echo "::warning::could not look up pull request #$number; keeping its caches" >&2
+                continue
+              fi
+              if [ "$state" = CLOSED ] || [ "$state" = MERGED ]; then
                 jq -r --arg ref "refs/pull/$number/merge" '.[] | select(.ref == $ref) | "\(.id)\t\(.key)"' caches.json
               fi
             done
