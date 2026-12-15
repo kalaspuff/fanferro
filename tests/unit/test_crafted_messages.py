@@ -21,6 +21,7 @@ DEEP = b"[" * 100_000 + b"]" * 100_000
 class Item:
     payload: Any = None
     span: datetime.timedelta | None = None
+    ratio: float | None = None
     blob: bytes | None = None
 
 
@@ -33,6 +34,9 @@ class Item:
         (DEEP, fanferro.aws.S3Event),
         (b'{"span": 1e400}', Item),
         (b'{"span": "1e400"}', Item),
+        (b'{"span": 1' + b"0" * 400 + b"}", Item),
+        (b'{"ratio": 1' + b"0" * 400 + b"}", Item),
+        (b'{"Threshold": 1' + b"0" * 400 + b"}", fanferro.aws.CloudWatchAlarmTrigger),
         (b'{"blob": [256]}', Item),
         (b'{"blob": [-1]}', Item),
         (b'{"blob": ["x"]}', Item),

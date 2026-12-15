@@ -457,7 +457,10 @@ def _class_converter(target: type) -> _Converter:
 
         def convert_float(value: Any, path: _Path) -> Any:
             if isinstance(value, int | float) and not isinstance(value, bool):
-                return float(value)
+                try:
+                    return float(value)
+                except OverflowError:  # an integer of more than about 300 digits
+                    raise DecodeError(f"{_render(path)}: the number is too large for a float") from None
             raise DecodeError(f"{_render(path)}: expected a number, got {type(value).__name__}")
 
         return convert_float

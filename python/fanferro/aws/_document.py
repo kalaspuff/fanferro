@@ -142,7 +142,10 @@ def _convert(value: Any, hint: Any, path: tuple[str, ...]) -> Any:
             return value.lower() == "true"
     elif hint is float:
         if isinstance(value, int | float) and not isinstance(value, bool):
-            return float(value)
+            try:
+                return float(value)
+            except OverflowError:  # an integer of more than about 300 digits
+                raise DecodeError(f"{_render(path)}: the number is too large for a float") from None
         if isinstance(value, str):
             try:
                 return float(value)
