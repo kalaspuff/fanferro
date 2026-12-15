@@ -13,7 +13,7 @@ from fanferro.errors import ConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-__all__ = ["LoopLocal", "maybe_await", "optional_seconds", "seconds"]
+__all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds"]
 
 type Duration = float | int | timedelta
 
@@ -35,6 +35,12 @@ def seconds(value: Duration, name: str) -> float:
     if result < 0 or result != result:  # negative or NaN
         raise ConfigurationError(f"{name} must be a non-negative number of seconds, got {value!r}")
     return result
+
+
+def check_choice(value: object, name: str, choices: tuple[object, ...]) -> None:
+    """Rejects a value of a ``Literal`` option that is not one of its ``choices``."""
+    if value not in choices:
+        raise ConfigurationError(f"{name} must be one of {', '.join(map(repr, choices))}; got {value!r}")
 
 
 def optional_seconds(value: Duration | None, name: str) -> float | None:

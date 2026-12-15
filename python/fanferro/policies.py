@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from fanferro._utils import Duration, optional_seconds, seconds
+from fanferro._utils import Duration, check_choice, optional_seconds, seconds
 from fanferro.errors import ConfigurationError
 
 __all__ = [
@@ -128,8 +128,12 @@ class RetryPolicy:
     dead_letter_unknown: bool = False
 
     def __post_init__(self) -> None:
-        if self.max_attempts is not None and self.max_attempts < 1:
-            raise ConfigurationError("max_attempts must be at least 1 (or None)")
+        if self.max_attempts is not None:
+            if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
+                raise TypeError(f"max_attempts must be an integer or None, got {type(self.max_attempts).__name__}")
+            if self.max_attempts < 1:
+                raise ConfigurationError("max_attempts must be at least 1 (or None)")
+        check_choice(self.strategy, "strategy", ("visibility", "requeue"))
 
     def decide(self, error: BaseException) -> Literal["retry", "dead_letter", "discard"]:
         """Classifies an error raised by a handler."""
@@ -151,6 +155,8 @@ class RetryPolicy:
 type FailureAction = Literal["dead_letter", "retry", "discard", "leave"]
 """What to do with a message: forward to the dead-letter queue, retry with backoff, delete it, or
 leave it (its visibility times out and SQS redrive applies)."""
+
+_FAILURE_ACTIONS: tuple[FailureAction, ...] = ("dead_letter", "retry", "discard", "leave")
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +182,12 @@ class DeadLetterPolicy:
     on_unroutable: FailureAction = "dead_letter"
     on_missing_queue: Literal["retry", "leave", "discard"] = "leave"
     include_error: bool = True
+
+    def __post_init__(self) -> None:
+        # Any other value fell through to "leave": on_exhausted="dead-letter" left messages to SQS.
+        for name in ("on_exhausted", "on_decode_error", "on_unroutable"):
+            check_choice(getattr(self, name), name, _FAILURE_ACTIONS)
+        check_choice(self.on_missing_queue, "on_missing_queue", ("retry", "leave", "discard"))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -274,7 +286,12 @@ class RateLimit:
     burst: int | None = None
 
     def __post_init__(self) -> None:
-        if self.per_second <= 0:
-            raise ConfigurationError("per_second must be positive")
-        if self.burst is not None and self.burst < 1:
-            raise ConfigurationError("burst must be at least 1")
+        if isinstance(self.per_second, bool) or not isinstance(self.per_second, int | float):
+            raise TypeError(f"per_second must be a number, got {type(self.per_second).__name__}")
+        if not 0 < self.per_second < math.inf:  # also NaN
+            raise ConfigurationError(f"per_second must be positive and finite, got {self.per_second!r}")
+        if self.burst is not None:
+            if isinstance(self.burst, bool) or not isinstance(self.burst, int):
+                raise TypeError(f"burst must be an integer or None, got {type(self.burst).__name__}")
+            if self.burst < 1:
+                raise ConfigurationError("burst must be at least 1")

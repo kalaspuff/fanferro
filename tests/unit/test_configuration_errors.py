@@ -35,11 +35,20 @@ INVALID: dict[str, Callable[[], object]] = {
     "consumer max_pollers": _consumer(pollers=2, max_pollers=1),
     "consumer settle_linger": _consumer(settle_linger=2),
     "consumer max_receive_failures": _consumer(max_receive_failures=0),
+    "consumer ordering": _consumer(ordering="FIFO"),
     "Backoff": lambda: fanferro.Backoff(multiplier=0.5),
     "RetryPolicy": lambda: fanferro.RetryPolicy(max_attempts=0),
+    "RetryPolicy strategy": lambda: fanferro.RetryPolicy(strategy="requeues"),  # type: ignore[arg-type]
+    "DeadLetterPolicy on_exhausted": lambda: fanferro.DeadLetterPolicy(on_exhausted="dead-letter"),  # type: ignore[arg-type]
+    "DeadLetterPolicy on_decode_error": lambda: fanferro.DeadLetterPolicy(on_decode_error="drop"),  # type: ignore[arg-type]
+    "DeadLetterPolicy on_unroutable": lambda: fanferro.DeadLetterPolicy(on_unroutable="ignore"),  # type: ignore[arg-type]
+    "DeadLetterPolicy on_missing_queue": lambda: fanferro.DeadLetterPolicy(on_missing_queue="dead_letter"),  # type: ignore[arg-type]
     "ShutdownPolicy": lambda: fanferro.ShutdownPolicy(progress_interval=0),
     "RateLimit per_second": lambda: fanferro.RateLimit(0),
     "RateLimit burst": lambda: fanferro.RateLimit(10, burst=0),
+    "RateLimit NaN": lambda: fanferro.RateLimit(float("nan")),
+    "RateLimit infinite": lambda: fanferro.RateLimit(float("inf")),
+    "consumer rate_limit NaN": _consumer(rate_limit=float("nan")),
     "Heartbeat": lambda: fanferro.Heartbeat(interval=-1),
     "DeadLetterQueue": lambda: fanferro.DeadLetterQueue("dlq", max_receive_count=0),
     "LargePayloads bucket": lambda: fanferro.LargePayloads(""),
@@ -68,6 +77,28 @@ def test_invalid_options_raise_configuration_error(create: Callable[[], object])
     assert isinstance(caught.value, fanferro.FanferroError)
     assert isinstance(caught.value, ValueError), "`except ValueError` keeps catching invalid options"
     assert caught.value.retryable is False
+
+
+WRONG_TYPES: dict[str, Callable[[], object]] = {
+    "RetryPolicy max_attempts": lambda: fanferro.RetryPolicy(max_attempts=2.5),  # type: ignore[arg-type]
+    "RetryPolicy max_attempts bool": lambda: fanferro.RetryPolicy(max_attempts=True),
+    "RateLimit per_second": lambda: fanferro.RateLimit("10"),  # type: ignore[arg-type]
+    "RateLimit burst": lambda: fanferro.RateLimit(10, burst=2.5),  # type: ignore[arg-type]
+    "consumer rate_limit": _consumer(rate_limit="10"),  # type: ignore[arg-type]
+    "consumer rate_limit bool": _consumer(rate_limit=True),
+    "consumer concurrency": _consumer(concurrency=2.5),
+    "consumer max_receive_failures": _consumer(max_receive_failures=float("nan")),
+    "consumer prefetch": _consumer(prefetch="10"),
+}
+
+
+@pytest.mark.parametrize("create", WRONG_TYPES.values(), ids=WRONG_TYPES.keys())
+def test_options_of_the_wrong_type_raise_type_error(create: Callable[[], object]) -> None:
+    # Accepted until they were used: a rate limit of "10" failed with AttributeError when the
+    # consumer started, a fractional max_attempts was compared as it was, and a consumer with
+    # max_receive_failures=nan never stopped.
+    with pytest.raises(TypeError):
+        create()
 
 
 def test_configuration_error_is_a_value_error_that_pickles() -> None:
