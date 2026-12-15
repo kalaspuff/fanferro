@@ -48,6 +48,9 @@ jobs:
       - run: uv run pyright --verifytypes fanferro --ignoreexternal
       - run: uv run mypy
       - run: uv run ty check
+      # The Python code of the README, the guides, the usage guide and the skill, and the examples
+      # in docstrings, under each type checker (tests/unit/test_snippets.py compiles and runs them).
+      - run: uv run python scripts/check_snippets.py
       - run: uv run python scripts/check_consistency.py
       - name: Lint workflows
         run: uvx --from actionlint-py actionlint

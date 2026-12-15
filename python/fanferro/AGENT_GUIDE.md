@@ -52,7 +52,7 @@ compact reference for writing applications with it. Print it with `fanferro guid
 
 ## Minimal service
 
-```python
+```python run
 import asyncio
 
 from pydantic import BaseModel
@@ -352,7 +352,7 @@ async def test_flow() -> None:
 A Lambda function with an SQS event source mapping uses the consumer's routing and policies through
 `fanferro.aws_lambda.sqs_handler`; create the client, the router and the handler at module level:
 
-```python
+```python run
 client = fanferro.Client(source="urn:service:billing")
 payments = client.queue("payments", dead_letter=fanferro.DeadLetterQueue("payments-dlq"))
 router = fanferro.Router()

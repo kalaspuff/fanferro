@@ -23,6 +23,8 @@
   attributes, group id) for assertions.
 * :func:`peek` - what a queue of the in-memory broker holds, without receiving it.
 
+.. snippet: run
+
 Example::
 
     async def test_order_flow() -> None:

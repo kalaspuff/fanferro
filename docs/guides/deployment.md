@@ -267,7 +267,7 @@ offloaded payloads downloaded, base64 undone, envelopes unwrapped; then the atte
 routing, codecs, middleware, the handler, and the retry and dead-letter policies), concurrently up
 to `concurrency` (FIFO queues: in order per message group).
 
-```python
+```python run
 import fanferro
 
 client = fanferro.Client(source="urn:service:billing")    # at module level: reused while warm
