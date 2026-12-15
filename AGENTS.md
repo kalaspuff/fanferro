@@ -59,7 +59,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Throughput per message (wall and CPU time) | `uv run python scripts/benchmark.py` (`--endpoint` for MiniStack) |
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
-| Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+| Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |
 | Run MiniStack manually | `uv run ministack` (port 4566) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (see

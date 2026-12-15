@@ -17,19 +17,23 @@ permissions:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - id: release
         env:
           # git-cliff looks up pull requests on the GitHub API; unauthenticated, runners share a
           # limit of 60 requests an hour per IP address, and git-cliff panics once it runs out.
           GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-project scripts/release.py "${{ inputs.version }}" --github-output "$GITHUB_OUTPUT"
-      - uses: peter-evans/create-pull-request@v8
+          VERSION: ${{ inputs.version }}
+        run: uv run --no-project scripts/release.py "$VERSION" --github-output "$GITHUB_OUTPUT"
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           # PRs opened with the workflow token do not trigger CI. Add a RELEASE_TOKEN secret
           # (fine-grained PAT or GitHub App token: contents + pull requests write) to get checks.
