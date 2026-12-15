@@ -143,6 +143,34 @@ jobs:
           name: coverage
           path: coverage.xml
 
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        # The exact release (1.99.0 for "1.99"): rustup resolves "1.99" to the latest 1.99.x, which
+        # would hide a locked dependency that needs a later patch release (#163).
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['rust-version'])")
+          case "$version" in *.*.*) ;; *) version="$version.0" ;; esac
+          echo "toolchain=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # rust-cache keys on the default toolchain, which rust-toolchain.toml makes stable.
+          key: rust-${{ steps.msrv.outputs.toolchain }}
+      # `cargo +<version>`: rust-toolchain.toml would otherwise pick stable.
+      - run: cargo "+$TOOLCHAIN" check --workspace --all-targets --locked
+        env:
+          TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
+
   uvloop:
     name: Python 3.12 on uvloop
     runs-on: ubuntu-latest
@@ -250,7 +278,7 @@ jobs:
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, rust, python, uvloop, other-platforms, package]
+    needs: [lint, rust, msrv, python, uvloop, other-platforms, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
