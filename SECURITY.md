@@ -33,4 +33,8 @@ During 0.x only the latest minor release receives fixes.
   that queue's `RedrivePolicy` names the dead-letter queue, since the sender of a message can set
   its attributes.
 * **Untrusted input**: message bodies are parsed by the configured codecs; prefer validating codecs
-  (pydantic, msgspec) for messages from other trust domains.
+  (pydantic, msgspec) for messages from other trust domains. Whatever a body holds (nesting too deep
+  to parse, numbers out of range, invalid bytes), the built-in codecs, `message.json()` and body
+  matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
+  a negative `fanferro.attempt` counts as 0, cached decoders are capped per content type, and
+  idempotency keys of ids longer than 200 characters are their SHA-256.

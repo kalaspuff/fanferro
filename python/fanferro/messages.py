@@ -151,7 +151,7 @@ class DeadLetterInfo:
         """Parses the attribute's JSON document (``None`` when it is not one fanferro wrote)."""
         try:
             document = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         if not isinstance(document, dict) or not isinstance(document.get("reason"), str):
             return None
@@ -163,7 +163,7 @@ class DeadLetterInfo:
         def int_of(key: str) -> int | None:
             try:
                 return int(document[key])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):  # OverflowError: Infinity
                 return None
 
         try:
@@ -501,7 +501,9 @@ class Message[T]:
         previous = 0
         if requeued is not None:
             try:
-                previous = int(str(requeued.value))
+                # Never below 0: senders can set the attribute, and a negative count would keep a
+                # failing message from ever running out of attempts.
+                previous = max(0, int(str(requeued.value)))
             except ValueError:
                 previous = 0
         return max(1, previous + self.receive_count - self._handed_back)

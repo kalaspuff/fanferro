@@ -515,13 +515,16 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
             return uuid.UUID(str(value))
         if target is decimal.Decimal:
             return decimal.Decimal(str(value))
-    except (TypeError, ValueError, decimal.InvalidOperation) as error:
+    except (TypeError, ValueError, OverflowError, decimal.InvalidOperation) as error:
         raise DecodeError(f"{path}: cannot convert {value!r} to {target.__name__}: {error}") from error
     if target is bytes:
         if isinstance(value, str):
             return value.encode()
         if isinstance(value, list):
-            return bytes(value)
+            try:
+                return bytes(value)
+            except (TypeError, ValueError):
+                raise DecodeError(f"{path}: expected a list of byte values (0-255)") from None
     expected: Any = target
     if isinstance(value, expected):
         return value

@@ -111,11 +111,16 @@ _NOT_UTF8_LEADS = frozenset({0x00, 0xEF, 0xFE, 0xFF})
 def loads_json(data: bytes | bytearray | str) -> Any:
     """``json.loads(data)``, without its encoding detection when that would choose UTF-8 anyway.
 
-    Same results and errors as ``json.loads`` for every input.
+    Same results and errors as ``json.loads`` for every input, except that documents nested too
+    deeply to parse raise ``ValueError`` (``json.loads`` raises ``RecursionError``), like other
+    invalid documents: a message's sender chooses its nesting.
     """
-    if type(data) is bytes and len(data) > 1 and data[0] not in _NOT_UTF8_LEADS and data[1]:
-        return json.loads(data.decode("utf-8", "surrogatepass"))
-    return json.loads(data)
+    try:
+        if type(data) is bytes and len(data) > 1 and data[0] not in _NOT_UTF8_LEADS and data[1]:
+            return json.loads(data.decode("utf-8", "surrogatepass"))
+        return json.loads(data)
+    except RecursionError:
+        raise ValueError("the document is nested too deeply") from None
 
 
 def referenced_types(target: Any) -> list[Any]:

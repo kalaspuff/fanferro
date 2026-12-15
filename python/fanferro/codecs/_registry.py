@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 __all__ = ["CodecRegistry", "default_codecs"]
 
+_MAX_CACHED_DECODERS = 1024
+"""Entries of a registry's decoder cache, keyed by target and media type, before it starts over."""
+
 
 _BUILTIN_CODECS: frozenset[type] = frozenset(
     {ProtobufCodec, PydanticCodec, MsgspecCodec, AwsNotificationCodec, DataclassCodec, BytesCodec, TextCodec, JsonCodec}
@@ -136,6 +139,9 @@ class CodecRegistry:
         for codec in self._codecs:
             if codec.can_decode(target, content_type):
                 if key is not None:
+                    if len(self._decoders) >= _MAX_CACHED_DECODERS:
+                        # Content types are the sender's to choose: don't keep one entry per value.
+                        self._decoders.clear()
                     self._decoders[key] = codec
                 return codec
         raise DecodeError(

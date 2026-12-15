@@ -152,7 +152,10 @@ def _convert(value: Any, hint: Any, path: tuple[str, ...]) -> Any:
         if isinstance(value, int) and not isinstance(value, bool):
             return value
         if isinstance(value, str) and _INTEGER.fullmatch(value.strip()):
-            return int(value)
+            try:
+                return int(value)
+            except ValueError:  # more digits than Python converts (sys.get_int_max_str_digits())
+                raise DecodeError(f"{_render(path)}: the integer has too many digits") from None
     elif hint is str:
         if isinstance(value, str):
             return value
