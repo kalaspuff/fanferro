@@ -467,7 +467,7 @@ def reference_convert(value: Any, target: Any, path: str = "$") -> Any:
     return value
 
 
-def _reference_convert_class(value: Any, target: type, path: str) -> Any:
+def _reference_convert_class(value: Any, target: type[object], path: str) -> Any:
     if dataclasses.is_dataclass(target):
         if not isinstance(value, dict):
             raise DecodeError(f"{path}: expected an object for {target.__name__}, got {type(value).__name__}")
