@@ -144,9 +144,12 @@ class PayloadFetch:
         allowed_buckets: Buckets (their names in S3, with any ``bucket_prefix``) that pointers with
             a bucket and key may name: consumers read payloads only from these, and
             ``delete_offloaded_payloads`` deletes objects only in these (a pointer whose payload
-            came from its URL names a bucket and key that were not read). Empty means any bucket
-            the credentials allow: a crafted message can then have the consumer read (and, with
-            ``delete_offloaded_payloads``, delete) objects of other buckets it has access to.
+            came from its URL names a bucket and key that were not read). ``["*"]`` allows any
+            bucket the credentials allow. Empty (the default) means the buckets the client
+            offloads payloads to itself: the bucket of its ``large_payloads`` and those of its
+            topics and queues. A pointer is part of the message, so whoever can send to the queue
+            chooses the bucket and key; list the buckets of other services that offload payloads
+            to your queues here.
         verify_checksum: Verify the recorded size and SHA-256.
     """
 

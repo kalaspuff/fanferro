@@ -14,13 +14,16 @@
 //!
 //! Fetching by URL is restricted to an allow-list of hosts (S3 endpoints and the configured
 //! custom endpoint by default) and to pointers that record the payload's SHA-256, to prevent
-//! server-side request forgery through crafted messages; reading by bucket and key can be
-//! restricted to [`FetchSettings::allowed_buckets`]. Downloads are capped at
-//! [`FetchSettings::max_bytes`].
+//! server-side request forgery through crafted messages; reading and deleting by bucket and key
+//! is restricted to [`FetchSettings::allowed_buckets`] (by default the bucket the client offloads
+//! to). Downloads are capped at [`FetchSettings::max_bytes`].
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -188,14 +191,45 @@ pub struct FetchSettings {
     pub allowed_url_hosts: Vec<String>,
     /// Allow plain `http://` URLs (always allowed for an `http://` custom endpoint).
     pub allow_http: bool,
-    /// Buckets that S3 pointers may name (exact names), to read their payloads and to delete them
-    /// ([`Transport::delete_payload`](super::Transport::delete_payload)). Empty means any bucket,
-    /// as far as the credentials allow.
+    /// Buckets that S3 pointers may name (exact names, or `*` for any bucket the credentials
+    /// allow), to read their payloads and to delete them
+    /// ([`Transport::delete_payload`](super::Transport::delete_payload)). Empty means the
+    /// [`own_buckets`](Self::own_buckets): a pointer is part of the message, so a crafted one
+    /// could otherwise name any object the consumer's credentials can read or delete.
     pub allowed_buckets: Vec<String>,
     /// Preferred retrieval method.
     pub prefer: FetchPreference,
     /// Verify size and SHA-256 when the pointer records them.
     pub verify_checksum: bool,
+    /// The buckets the client offloads payloads to itself (its own offload settings and those of
+    /// its destinations), which pointers may name when [`allowed_buckets`](Self::allowed_buckets)
+    /// is empty. Shared by the copies of the settings: [`Transport::new`](super::Transport::new)
+    /// adds the bucket of its offload settings.
+    #[serde(skip)]
+    pub own_buckets: OwnBuckets,
+}
+
+/// The set of buckets a client offloads payloads to, shared by the transports of its destinations.
+#[derive(Clone, Debug, Default)]
+pub struct OwnBuckets(Arc<RwLock<BTreeSet<String>>>);
+
+impl OwnBuckets {
+    /// Adds a bucket.
+    pub fn add(&self, bucket: &str) {
+        if !self.contains(bucket) {
+            self.0.write().insert(bucket.to_string());
+        }
+    }
+
+    /// Whether `bucket` is one of them.
+    pub fn contains(&self, bucket: &str) -> bool {
+        self.0.read().contains(bucket)
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.0.read().is_empty()
+    }
 }
 
 impl Default for FetchSettings {
@@ -207,6 +241,7 @@ impl Default for FetchSettings {
             allowed_buckets: Vec::new(),
             prefer: FetchPreference::S3,
             verify_checksum: true,
+            own_buckets: OwnBuckets::default(),
         }
     }
 }
@@ -443,18 +478,31 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// Rejects S3 pointers to a bucket outside [`FetchSettings::allowed_buckets`], when it is set;
-/// `operation` (`read`, `delete`) is what the error says was refused.
+/// Rejects S3 pointers to a bucket outside [`FetchSettings::allowed_buckets`] (`*` allows any), or
+/// outside [`FetchSettings::own_buckets`] when that is empty; `operation` (`read`, `delete`) is
+/// what the error says was refused.
 pub fn check_bucket_allowed(bucket: &str, settings: &FetchSettings, operation: &str) -> Result<()> {
-    if settings.allowed_buckets.is_empty() || settings.allowed_buckets.iter().any(|allowed| allowed == bucket) {
-        Ok(())
+    let allowed = if settings.allowed_buckets.is_empty() {
+        settings.own_buckets.contains(bucket)
     } else {
-        Err(Error::Payload(format!(
-            "refusing to {operation} a payload from bucket {bucket:?}: not in the allowed bucket list (configure \
-             allowed_buckets)"
-        )))
+        settings.allowed_buckets.iter().any(|allowed| allowed == ALL_BUCKETS || allowed == bucket)
+    };
+    if allowed {
+        return Ok(());
     }
+    let reason = match (settings.allowed_buckets.is_empty(), settings.own_buckets.is_empty()) {
+        (false, _) => "not in the allowed bucket list",
+        (true, false) => "not a bucket the client offloads payloads to, which are the only ones allowed by default",
+        (true, true) => "the client offloads no payloads itself, so no bucket is allowed by default",
+    };
+    Err(Error::Payload(format!(
+        "refusing to {operation} a payload from bucket {bucket:?}: {reason} (configure allowed_buckets with the \
+         buckets of the publishers, or [\"*\"] for any bucket the credentials allow)"
+    )))
 }
+
+/// The entry of [`FetchSettings::allowed_buckets`] that allows any bucket.
+pub const ALL_BUCKETS: &str = "*";
 
 /// Rejects fetching by URL a pointer that does not record the payload's SHA-256.
 ///
@@ -598,6 +646,11 @@ mod tests {
     use super::*;
     use crate::backend::memory::MemoryBroker;
 
+    /// Fetch settings that allow the bucket the tests offload to.
+    fn fetch_settings() -> FetchSettings {
+        FetchSettings { allowed_buckets: vec!["b".into()], ..FetchSettings::default() }
+    }
+
     fn settings(bucket: &str) -> OffloadSettings {
         OffloadSettings {
             bucket: bucket.into(),
@@ -658,18 +711,15 @@ mod tests {
         assert_eq!(pointer.key, Some(format!("p/m1/{sha256}")));
         assert_eq!(pointer.sha256, Some(sha256));
         assert!(pointer.url.as_deref().unwrap().starts_with("memory://"));
-        let fetched = fetch(&backend, &FetchSettings::default(), &pointer).await.unwrap();
+        let fetched = fetch(&backend, &fetch_settings(), &pointer).await.unwrap();
         assert_eq!(&fetched[..], b"payload");
-        let by_url = FetchSettings { prefer: FetchPreference::Url, ..FetchSettings::default() };
+        let by_url = FetchSettings { prefer: FetchPreference::Url, ..fetch_settings() };
         assert_eq!(&fetch(&backend, &by_url, &pointer).await.unwrap()[..], b"payload");
 
         let tampered = PayloadPointer { sha256: Some("00".into()), ..pointer.clone() };
-        assert!(matches!(fetch(&backend, &FetchSettings::default(), &tampered).await, Err(Error::PayloadIntegrity(_))));
+        assert!(matches!(fetch(&backend, &fetch_settings(), &tampered).await, Err(Error::PayloadIntegrity(_))));
         let wrong_size = PayloadPointer { size: Some(1), ..pointer };
-        assert!(matches!(
-            fetch(&backend, &FetchSettings::default(), &wrong_size).await,
-            Err(Error::PayloadIntegrity(_))
-        ));
+        assert!(matches!(fetch(&backend, &fetch_settings(), &wrong_size).await, Err(Error::PayloadIntegrity(_))));
     }
 
     #[tokio::test]
@@ -682,9 +732,9 @@ mod tests {
         assert_eq!(sha256_hex(&data).await.unwrap(), sha256);
         let pointer = offload(&backend, &settings("b"), "big", data.clone()).await.unwrap();
         assert_eq!(pointer.sha256.as_deref(), Some(sha256.as_str()));
-        assert_eq!(fetch(&backend, &FetchSettings::default(), &pointer).await.unwrap(), data);
+        assert_eq!(fetch(&backend, &fetch_settings(), &pointer).await.unwrap(), data);
         let tampered = PayloadPointer { sha256: Some(hex::encode(Sha256::digest(b"other"))), ..pointer };
-        assert!(matches!(fetch(&backend, &FetchSettings::default(), &tampered).await, Err(Error::PayloadIntegrity(_))));
+        assert!(matches!(fetch(&backend, &fetch_settings(), &tampered).await, Err(Error::PayloadIntegrity(_))));
     }
 
     #[tokio::test]
@@ -696,8 +746,7 @@ mod tests {
         assert!(pointer.url.is_some());
         backend.objects.delete_object("b", pointer.key.as_deref().unwrap()).await.unwrap();
         for prefer in [FetchPreference::S3, FetchPreference::Url] {
-            let error =
-                fetch(&backend, &FetchSettings { prefer, ..FetchSettings::default() }, &pointer).await.unwrap_err();
+            let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
         }
     }
@@ -708,7 +757,7 @@ mod tests {
         let mut backend = broker.backend();
         backend.kind = BackendKind::Aws;
         backend.endpoint_url = Some("http://localhost:4566".into());
-        let defaults = FetchSettings::default();
+        let defaults = fetch_settings();
         assert!(
             check_url_allowed("https://bucket.s3.eu-west-1.amazonaws.com/k?X-Amz-Signature=1", &defaults, &backend)
                 .is_ok()
@@ -719,7 +768,7 @@ mod tests {
         assert!(check_url_allowed("http://bucket.s3.amazonaws.com/k", &defaults, &backend).is_err());
         assert!(check_url_allowed("file:///etc/passwd", &defaults, &backend).is_err());
         assert!(check_url_allowed("memory://s3/b/k", &defaults, &backend).is_err());
-        let custom = FetchSettings { allowed_url_hosts: vec!["*.example.com".into()], ..FetchSettings::default() };
+        let custom = FetchSettings { allowed_url_hosts: vec!["*.example.com".into()], ..fetch_settings() };
         assert!(check_url_allowed("https://cdn.example.com/x", &custom, &backend).is_ok());
         assert!(check_url_allowed("https://bucket.s3.amazonaws.com/k", &custom, &backend).is_err());
         // Presigned URLs of the client's own partition, whichever it is.
@@ -737,7 +786,7 @@ mod tests {
     fn only_s3_endpoints_are_allowed_by_default() {
         let mut backend = MemoryBroker::new("us-east-1", "000000000000").backend();
         backend.kind = BackendKind::Aws;
-        let defaults = FetchSettings::default();
+        let defaults = fetch_settings();
         for host in [
             "s3.amazonaws.com",
             "bucket.s3.amazonaws.com",
@@ -809,7 +858,7 @@ mod tests {
         let mut backend = MemoryBroker::new("us-east-1", "000000000000").backend();
         backend.kind = BackendKind::Aws;
         backend.endpoint_url = Some("http://localhost:4566".into());
-        let defaults = FetchSettings::default();
+        let defaults = fetch_settings();
         assert!(check_url_allowed("http://localhost:4566/bucket/k", &defaults, &backend).is_ok());
         assert!(check_url_allowed("http://LOCALHOST:4566/bucket/k", &defaults, &backend).is_ok());
         for url in
@@ -821,7 +870,7 @@ mod tests {
         // allow_http does not open other ports of the endpoint's host.
         let error = check_url_allowed("http://localhost:6379/", &defaults, &backend).unwrap_err();
         assert!(error.to_string().contains("over http:// from localhost:6379"), "{error}");
-        let http = FetchSettings { allow_http: true, ..FetchSettings::default() };
+        let http = FetchSettings { allow_http: true, ..fetch_settings() };
         assert!(check_url_allowed("http://localhost:6379/", &http, &backend).is_err());
         // A default port is the same port, written or not.
         backend.endpoint_url = Some("https://s3.example.internal".into());
@@ -829,7 +878,7 @@ mod tests {
         assert!(check_url_allowed("https://s3.example.internal:8443/bucket/k", &defaults, &backend).is_err());
         assert!(check_url_allowed("http://s3.example.internal/bucket/k", &defaults, &backend).is_err());
         // And with allowed_url_hosts, the endpoint stays allowed.
-        let custom = FetchSettings { allowed_url_hosts: vec!["cdn.example.com".into()], ..FetchSettings::default() };
+        let custom = FetchSettings { allowed_url_hosts: vec!["cdn.example.com".into()], ..fetch_settings() };
         assert!(check_url_allowed("https://s3.example.internal/bucket/k", &custom, &backend).is_ok());
     }
 
@@ -839,20 +888,20 @@ mod tests {
         let backend = broker.backend();
         backend.objects.create_bucket("b").await.unwrap();
         let pointer = offload(&backend, &settings("b"), "m1", Bytes::from_static(b"payload")).await.unwrap();
-        let by_url = FetchSettings { prefer: FetchPreference::Url, ..FetchSettings::default() };
+        let by_url = FetchSettings { prefer: FetchPreference::Url, ..fetch_settings() };
         let url_only = PayloadPointer { bucket: None, key: None, ..pointer.clone() };
         assert_eq!(&fetch(&backend, &by_url, &url_only).await.unwrap()[..], b"payload");
 
         let unchecked = PayloadPointer { sha256: None, ..url_only };
-        for settings in [by_url.clone(), FetchSettings::default(), FetchSettings { verify_checksum: false, ..by_url }] {
+        for settings in [by_url.clone(), fetch_settings(), FetchSettings { verify_checksum: false, ..by_url }] {
             let error = fetch(&backend, &settings, &unchecked).await.unwrap_err();
             assert!(error.to_string().contains("without a sha256"), "{error}");
         }
         // Bucket and key are still read without one (the extended clients' pointers have none).
         let s3_only = PayloadPointer { sha256: None, url: None, ..pointer.clone() };
-        assert_eq!(&fetch(&backend, &FetchSettings::default(), &s3_only).await.unwrap()[..], b"payload");
+        assert_eq!(&fetch(&backend, &fetch_settings(), &s3_only).await.unwrap()[..], b"payload");
         let both = PayloadPointer { sha256: None, ..pointer };
-        assert_eq!(&fetch(&backend, &FetchSettings::default(), &both).await.unwrap()[..], b"payload");
+        assert_eq!(&fetch(&backend, &fetch_settings(), &both).await.unwrap()[..], b"payload");
     }
 
     #[tokio::test]
@@ -863,12 +912,21 @@ mod tests {
         let pointer = offload(&backend, &settings("b"), "m1", Bytes::from_static(b"payload")).await.unwrap();
         let s3_only = PayloadPointer { url: None, ..pointer.clone() };
 
-        let allowed = FetchSettings { allowed_buckets: vec!["other".into(), "b".into()], ..FetchSettings::default() };
+        let allowed = FetchSettings { allowed_buckets: vec!["other".into(), "b".into()], ..fetch_settings() };
         assert_eq!(&fetch(&backend, &allowed, &s3_only).await.unwrap()[..], b"payload");
-        let others = FetchSettings { allowed_buckets: vec!["other".into()], ..FetchSettings::default() };
+        let others = FetchSettings { allowed_buckets: vec!["other".into()], ..fetch_settings() };
         let error = fetch(&backend, &others, &s3_only).await.unwrap_err();
         assert!(error.to_string().contains("refusing to read a payload from bucket \"b\""), "{error}");
         // The URL is checked on its own: a pointer with both falls back to it.
         assert_eq!(&fetch(&backend, &others, &pointer).await.unwrap()[..], b"payload");
+        // No allowed bucket (a transport without offload settings of its own) allows none, and
+        // "*" any.
+        let error = fetch(&backend, &FetchSettings::default(), &s3_only).await.unwrap_err();
+        assert!(error.to_string().contains("the client offloads no payloads itself"), "{error}");
+        let own = FetchSettings::default();
+        own.own_buckets.add("b");
+        assert_eq!(&fetch(&backend, &own, &s3_only).await.unwrap()[..], b"payload");
+        let any = FetchSettings { allowed_buckets: vec![ALL_BUCKETS.into()], ..FetchSettings::default() };
+        assert_eq!(&fetch(&backend, &any, &s3_only).await.unwrap()[..], b"payload");
     }
 }

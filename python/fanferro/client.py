@@ -312,6 +312,8 @@ class Client:
                     core = CoreClient.memory(self.broker, self._client_config())
                 else:
                     core = await CoreClient.connect(self._aws_config(), self._client_config())
+                for destination in [*self._topics.values(), *self._queues.values()]:
+                    destination._add_own_payload_bucket(core)
                 self._core_client = core
                 self._update_event_filter()
                 self._telemetry.watch_client(core.metrics)

@@ -54,7 +54,7 @@ from fanferro.stats import QueueCounts
 from fanferro.telemetry import monotonic
 
 if TYPE_CHECKING:
-    from fanferro._core import WireMessage
+    from fanferro._core import CoreClient, WireMessage
     from fanferro.client import Client
     from fanferro.codecs import Codec
     from fanferro.consumer import Consumer
@@ -203,6 +203,8 @@ class _Destination(_Resource):
         self._codec = codec
         self._transport: Transport | None = None
         self._destination_cache: tuple[Any, dict[str, Any]] | None = None
+        if client._core_client is not None:
+            self._add_own_payload_bucket(client._core_client)
         self._native_destination_cache: tuple[Mapping[str, Any], Any] | None = None
         self._pending_subscriptions: list[Subscription] = []
         """Subscriptions of this topic declared after the client provisioned, resolved before publishing."""
@@ -263,6 +265,14 @@ class _Destination(_Resource):
         if own is not None and own[1] is destination:
             self._native_destination_cache = (destination, native)
         return native
+
+    def _add_own_payload_bucket(self, core: CoreClient) -> None:
+        """Allows the client's consumers to read payloads in this destination's own bucket.
+
+        As they do in the client's bucket, while ``PayloadFetch.allowed_buckets`` is unset.
+        """
+        if self._large_payloads is not _UNSET and self._large_payloads is not None:
+            core.add_own_payload_bucket(self._large_payloads.bucket_name(self._client.bucket_prefix))
 
     async def _transport_for(self) -> Transport | None:
         if self._large_payloads is _UNSET:
