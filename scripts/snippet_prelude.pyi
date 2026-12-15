@@ -156,6 +156,7 @@ path: pathlib.Path
 event: InvoicePaid
 receipts: fanferro.Topic
 audit: list[fanferro.Event]
+s3_notification: dict[str, Any]
 OUR_ACCOUNT: str
 
 class MyEnvelope:

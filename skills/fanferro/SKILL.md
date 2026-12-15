@@ -11,7 +11,8 @@ Before writing code, read the full usage guide that ships with the installed ver
 uv run fanferro guide        # or: python -m fanferro guide
 ```
 
-It is authoritative for the installed version (this skill only summarizes it). Also useful:
+It is authoritative for the installed version (this skill only summarizes it), and every option is
+described in the installed docstrings (`help(fanferro.Consumer)`, `help(fanferro.RetryPolicy)`...). Also useful:
 `fanferro events` (event kinds), `fanferro attributes` (reserved message attributes),
 `fanferro dlq stats|peek|redrive --queue-url URL` (inspect a dead-letter queue, move its messages back;
 in code: `await dlq.peek()`, `await dlq.redrive()`).
@@ -21,9 +22,14 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
-4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`.
-5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`), and non-blocking.
-6. Return to ack; raise to retry; `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop.
+4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,
+   and ≥ twice it on FIFO queues (the FIFO default is 20).
+5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`: the inbox pattern in the
+   handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer), and
+   non-blocking. Dependencies go in through closures: `consumer.route(T)(make_handler(db))`.
+6. Return to ack; raise to retry; `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop (logged as a
+   warning: return for routine skips). Bodies that do not decode and messages no route matches (untyped ones
+   included) are dead-lettered too (`DeadLetterPolicy`).
    Bulk work (inserts, indexing, batch APIs): a batch route, `@consumer.route(T, batch=fanferro.Batch(max_size=100, max_wait=0.5))`
    on `async def h(messages: list[fanferro.Message[T]])`; return `fanferro.BatchResult(failed=...)` to fail
    only some messages, never buffer messages yourself with `auto_ack=False`.
@@ -49,7 +55,11 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
    `testing.peek(queue)` (in-memory queue contents, nothing received); handler unit tests with
    `fanferro.testing.build_message(obj, attempt=..., topic=...)`, routers and outcomes with
    `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`).
-   Lambda functions: `fanferro.testing.invoke_sqs_handler(handler, queue)`.
+   Lambda functions: build the handler in a function of the client, and test it with `memory_client()` and
+   `fanferro.testing.invoke_sqs_handler(handler, queue)`. Fast retries in tests:
+   `RetryPolicy(backoff=fanferro.Backoff.immediate())` (delays are whole seconds). AWS notifications as AWS
+   sends them: `queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (plain `send()` adds
+   `fanferro.id`/`fanferro.type`, and they are no longer recognised).
 10. Environments sharing an AWS account: `fanferro.Client(queue_prefix=f"{env}-", topic_prefix=f"{env}-")`,
     never hand-built `f"{env}-..."` names. Write names without the prefix everywhere (strings passed to
     `subscription`/`consumer`/`DeadLetterQueue` get it too); `prefixed=False` for shared resources, passed
@@ -67,7 +77,7 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 ## Skeleton
 
 ```python
-client = fanferro.Client(source="urn:service:<name>")
+client = fanferro.Client(source="urn:service:<name>", provisioning=fanferro.Provisioning.existing())  # or ensure()
 topic = client.topic("<domain>-events")
 queue = client.queue("<service>-<purpose>", dead_letter=fanferro.DeadLetterQueue("<service>-<purpose>-dlq"))
 client.subscription(topic, queue, filter_policy={"fanferro.type": ["<domain>.<event>.v1"]})

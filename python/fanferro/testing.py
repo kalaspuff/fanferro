@@ -110,15 +110,23 @@ __all__ = [
 def memory_client(**options: Unpack[ClientOptions]) -> Client:
     """A client backed by an in-memory broker; resources are created on demand by default.
 
+    With a provisioning policy that creates resources (the default), entering the client also
+    creates the buckets of its ``large_payloads`` and those of its topics and queues, as if each set
+    ``create_bucket`` (in production, the bucket is usually managed as infrastructure as code).
+
     Args:
         **options: Any :class:`fanferro.Client` option (:class:`fanferro.ClientOptions`):
-            ``broker`` shares a broker between clients (default: a new one), ``provisioning``
-            defaults to :meth:`Provisioning.ensure` and ``region`` to ``"us-east-1"``.
+            ``broker`` shares a broker between clients (default: a new one; clients of one broker
+            see the same queues, topics and buckets, like the services of one AWS account),
+            ``provisioning`` defaults to :meth:`Provisioning.ensure` and ``region`` to
+            ``"us-east-1"``.
     """
-    options.setdefault("provisioning", Provisioning.ensure())
+    provisioning = options.setdefault("provisioning", Provisioning.ensure())
     options.setdefault("region", "us-east-1")
     broker = options.pop("broker", None)
-    return Client(broker=broker if broker is not None else MemoryBroker(), **options)
+    client = Client(broker=broker if broker is not None else MemoryBroker(), **options)
+    client._create_payload_buckets = provisioning is not None and provisioning.create
+    return client
 
 
 @dataclass

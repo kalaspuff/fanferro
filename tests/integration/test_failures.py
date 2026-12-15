@@ -562,6 +562,62 @@ async def test_fifo_hand_backs_do_not_use_up_retries(client_factory: ClientFacto
     assert len(dead) == 1
 
 
+async def test_fifo_dead_letter_queues_leave_room_for_hand_backs_by_default(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    """With the default maxReceiveCount, messages behind one that uses up its attempts are still
+    processed: SQS does not move them to the dead-letter queue for the receives of their hand-backs."""
+    client = client_factory()
+    base = name("room")
+    queue = client.queue(f"{base}.fifo", dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq.fifo"))
+    processed: list[int] = []
+    consumer = client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.immediate()))
+    warnings: list[fanferro.Event] = []
+    client.on("config.warning", warnings.append)
+
+    @consumer.route(OrderCreated)
+    async def handle(order: OrderCreated) -> None:
+        if order.order_id < 2:
+            raise ConnectionError("downstream unavailable")
+        processed.append(order.order_id)
+
+    async with client:
+        info = await queue.resolve()
+        assert info.redrive_policy is not None
+        assert int(info.redrive_policy["maxReceiveCount"]) == 20
+        await queue.send_batch(
+            [fanferro.OutgoingMessage(body=OrderCreated(order_id=i), group_id="g") for i in range(4)]
+        )
+        await consume_until(consumer, lambda: consumer.stats().processed == 2, timeout=60)
+        assert queue.dead_letter_queue is not None
+        dead = await drain(queue.dead_letter_queue)
+    assert processed == [2, 3]
+    # Both failing messages were dead-lettered by fanferro, after their attempts, with its details.
+    assert sorted(message.json()["order_id"] for message in dead) == [0, 1]
+    assert all(message.dead_letter_info is not None for message in dead)
+    assert not [event for event in warnings if "maxReceiveCount" in event.message]
+
+
+async def test_a_fifo_max_receive_count_below_twice_max_attempts_warns(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    base = name("tight")
+    queue = memory_client.queue(
+        f"{base}.fifo", dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq.fifo", max_receive_count=5)
+    )
+    warnings: list[fanferro.Event] = []
+    memory_client.on("config.warning", warnings.append)
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None: ...
+
+    async with memory_client:
+        await consumer.start()
+        await consumer.stop()
+    assert any("at least 10" in event.message for event in warnings), [event.message for event in warnings]
+
+
 class _RejectedDelete:
     """A delivery whose delete SQS rejects: the message comes back (at once here, instead of after
     its visibility timeout), and an awaited ack raises."""
@@ -856,3 +912,24 @@ async def test_an_unawaited_fifo_retry_keeps_the_group_in_order(client_factory: 
         await consume_until(consumer, lambda: len(seen) == 4)
         assert await queue.approximate_count() == fanferro.QueueCounts(visible=0, in_flight=0, delayed=0)
     assert seen == [0, 0, 1, 2]
+
+
+async def test_an_untyped_message_that_no_route_matches_says_why(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("untyped"))
+    events: list[fanferro.Event] = []
+    memory_client.on("message.unroutable", events.append)
+    discard = fanferro.DeadLetterPolicy(on_unroutable="discard")
+    consumer = memory_client.consumer(queue, wait_time=1, dead_letter=discard)
+
+    @consumer.route(OrderCreated)
+    async def handle(order: OrderCreated) -> None:
+        raise AssertionError("must not be called")
+
+    async with memory_client:
+        await queue.send({"order_id": 1})  # no type: an application that forgot to name it
+        await queue.send({"order_id": 2}, type="unknown.type")
+        await consume_until(consumer, lambda: len(events) == 2)
+    texts = {event.fields.get("message_type"): event.message for event in events}
+    assert "has no type" in texts[None]
+    assert "when= routes and the default route" in texts[None]
+    assert texts["unknown.type"] == "no route matched the message"

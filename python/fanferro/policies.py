@@ -38,7 +38,10 @@ __all__ = [
 class Backoff:
     """Retry delays: ``initial * multiplier ** (attempt - 1)``, capped at ``maximum``.
 
-    Delays are given in seconds or as a ``timedelta`` and kept as float seconds.
+    Delays are given in seconds or as a ``timedelta`` and kept as float seconds. SQS takes
+    visibility timeouts and message delays in whole seconds, so a retry waits at least the delay
+    rounded up to a whole second (0.05 s waits a second): tests that should retry at once use
+    :meth:`immediate`.
 
     Attributes:
         initial: Delay before the first retry (seconds).

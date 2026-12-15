@@ -279,6 +279,8 @@ class Client:
         self._entered = False
         self._provisioned = False
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
+        self._create_payload_buckets = False
+        """Create every large payload bucket while provisioning, as if it set ``create_bucket`` (memory clients)."""
 
     # -- connection ------------------------------------------------------------------------
 
@@ -430,7 +432,10 @@ class Client:
             pass
 
     async def _pump(self) -> None:
-        core = await self._core()
+        try:
+            core = await self._core()
+        except Exception:  # noqa: BLE001 - the operation that needs the connection raises the error
+            return
         current = asyncio.current_task()
         refreshed = monotonic()
         try:
@@ -685,7 +690,9 @@ class Client:
         Without arguments, provisions everything declared on the client (topics, queues with their
         dead-letter queues, subscriptions, and the large payload buckets whose settings set
         ``create_bucket``: the client's and those of topics and queues). Given resources, it
-        provisions those and the buckets of the given topics and queues. Errors are raised according
+        provisions those and the buckets of the given topics and queues. A
+        :func:`~fanferro.testing.memory_client` whose provisioning policy creates resources creates
+        every large payload bucket, as if each set ``create_bucket``. Errors are raised according
         to each resource's failure modes; resources configured to only log failures are reported as
         exceptions in the returned list.
 
@@ -704,7 +711,9 @@ class Client:
         settings += [target.large_payloads for target in targets if isinstance(target, Topic | Queue)]
         # Each bucket once, in declaration order (several resources may share one).
         buckets = dict.fromkeys(
-            s.bucket_name(self.bucket_prefix) for s in settings if s is not None and s.create_bucket
+            s.bucket_name(self.bucket_prefix)
+            for s in settings
+            if s is not None and (s.create_bucket or self._create_payload_buckets)
         )
         limit = asyncio.Semaphore(_PROVISION_CONCURRENCY)
 

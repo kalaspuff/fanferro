@@ -341,3 +341,34 @@ async def test_peek_needs_the_memory_broker() -> None:
     client = fanferro.Client(endpoint_url="http://localhost:1", region="us-east-1")
     with pytest.raises(TypeError, match="memory_client"):
         await peek(client.queue("elsewhere"))
+
+
+async def test_memory_clients_create_the_buckets_of_large_payloads() -> None:
+    """Large messages of a memory client are offloaded without creating the bucket by hand."""
+    client = memory_client(large_payloads=fanferro.LargePayloads(bucket="payloads"))
+    documents = client.topic("documents", large_payloads=fanferro.LargePayloads(bucket="documents"))
+    queue = client.queue("indexer")
+    client.subscription(documents, queue)
+    async with client:
+        offloaded = await documents.publish({"text": "x" * 300_000})
+        assert offloaded.offloaded is not None
+        assert (await queue.send({"text": "y" * 300_000})).offloaded is not None
+        bodies = [message.json() for message in await drain(queue)]
+    assert sorted(len(body["text"]) for body in bodies) == [300_000, 300_000]
+
+
+async def test_memory_clients_that_create_nothing_leave_buckets_alone() -> None:
+    broker = fanferro.testing.MemoryBroker()
+    owner = memory_client(broker=broker)
+    owner.queue("jobs")
+    async with owner:
+        pass
+    client = memory_client(
+        broker=broker,
+        provisioning=fanferro.Provisioning.existing(),
+        large_payloads=fanferro.LargePayloads(bucket="payloads"),
+    )
+    jobs = client.queue("jobs")
+    async with client:
+        with pytest.raises(fanferro.FanferroError, match="NoSuchBucket"):
+            await jobs.send({"text": "y" * 300_000})

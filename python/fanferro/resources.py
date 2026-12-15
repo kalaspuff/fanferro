@@ -816,7 +816,7 @@ class Queue(_Destination):
         if self.dead_letter is not None and self._dead_letter_queue is not None:
             spec["dead_letter"] = {
                 "queue": self._dead_letter_queue._spec(),
-                "max_receive_count": self.dead_letter.max_receive_count,
+                "max_receive_count": self.dead_letter.resolved_max_receive_count,
             }
         return spec
 

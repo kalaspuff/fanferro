@@ -419,6 +419,12 @@ class TopicAttributes:
         return out
 
 
+_MAX_RECEIVE_COUNT = 5
+"""Default ``maxReceiveCount`` of a standard queue's redrive policy (``RetryPolicy.max_attempts``' default)."""
+
+_FIFO_MAX_RECEIVE_COUNT = 20
+"""Default ``maxReceiveCount`` of a FIFO queue's redrive policy (room for receives of handed-back messages)."""
+
 DEFAULT_DEAD_LETTER_ATTRIBUTES = QueueAttributes(message_retention=timedelta(days=14))
 """The attributes of a :class:`DeadLetterQueue` that sets none: messages are kept for 14 days."""
 
@@ -430,7 +436,10 @@ class DeadLetterQueue:
     Attributes:
         name: Dead-letter queue name without the client's ``queue_prefix`` (FIFO queues need a
             FIFO dead-letter queue).
-        max_receive_count: Receives after which SQS moves a message to the dead-letter queue.
+        max_receive_count: Receives after which SQS moves a message to the dead-letter queue
+            (1-1000). Unset: 5 for a standard queue and 20 for a FIFO queue, where SQS also counts
+            the receives of messages a consumer hands back unprocessed while an earlier message of
+            their group is retried (see :attr:`resolved_max_receive_count`).
         attributes: Attributes of the dead-letter queue (default: a 14-day ``message_retention``).
         tags: Tags of the dead-letter queue.
         provisioning: Policy for the dead-letter queue (defaults to the queue's policy).
@@ -442,15 +451,29 @@ class DeadLetterQueue:
     """
 
     name: str
-    max_receive_count: int = 5
+    max_receive_count: int | None = None
     attributes: QueueAttributes | Mapping[str, str] | None = DEFAULT_DEAD_LETTER_ATTRIBUTES
     tags: Mapping[str, str] = field(default_factory=dict)
     provisioning: Provisioning | None = None
     prefixed: bool = True
 
     def __post_init__(self) -> None:
-        if not 1 <= self.max_receive_count <= 1000:
-            raise ConfigurationError("max_receive_count must be between 1 and 1000")
+        if self.max_receive_count is not None and not 1 <= self.max_receive_count <= 1000:
+            raise ConfigurationError("max_receive_count must be between 1 and 1000 (or None for the default)")
+
+    @property
+    def resolved_max_receive_count(self) -> int:
+        """``max_receive_count``, or its default: 5, or 20 when the dead-letter queue is FIFO.
+
+        On a FIFO queue a message that waits behind an earlier message of its group is received,
+        and handed back unprocessed, each time that message is retried: one message that uses up
+        ``RetryPolicy.max_attempts`` (5 by default) adds up to ``max_attempts - 1`` receives to each
+        message behind it before they get their own attempts. 20 leaves room for three such
+        messages in a row.
+        """
+        if self.max_receive_count is not None:
+            return self.max_receive_count
+        return _FIFO_MAX_RECEIVE_COUNT if self.name.endswith(".fifo") else _MAX_RECEIVE_COUNT
 
 
 def attributes_to_aws(attributes: QueueAttributes | TopicAttributes | Mapping[str, str] | None) -> dict[str, str]:
