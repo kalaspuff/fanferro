@@ -518,6 +518,65 @@ async def test_a_copy_whose_offloaded_payload_was_deleted_is_skipped_as_a_duplic
     assert duplicates[0].fields["reason"] == "payload_deleted"
 
 
+async def test_consumers_read_payloads_only_from_their_own_bucket_by_default(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # A pointer is part of the message: consumers read the bucket and key it names with their own
+    # credentials, and without allowed_buckets any bucket they could read, or with
+    # delete_offloaded_payloads delete in. Now only their own large_payloads bucket is allowed.
+    bucket = name("payloads")
+    publisher = client_factory(
+        large_payloads=fanferro.LargePayloads(bucket, threshold=1024, reference="s3", create_bucket=True)
+    )
+    unconfigured = client_factory()
+    other_bucket = client_factory(large_payloads=fanferro.LargePayloads(name("other-payloads"), threshold=1024))
+    allowed = client_factory(payload_fetch=fanferro.PayloadFetch(allowed_buckets=[bucket]))
+    any_bucket = client_factory(payload_fetch=fanferro.PayloadFetch(allowed_buckets=["*"]))
+    same_bucket = client_factory(large_payloads=fanferro.LargePayloads(bucket, threshold=1024))
+    big = {"blob": "x" * 5000}
+    async with publisher, unconfigured, other_bucket, allowed, any_bucket, same_bucket:
+        for index, client in enumerate([unconfigured, other_bucket]):
+            queue_name = name(f"refused-{index}")
+            await publisher.queue(queue_name).send(big)
+            failures: list[fanferro.Event] = []
+            client.on("message.decode_failed", failures.append)
+            processed: list[Any] = []
+
+            async def handle(message: fanferro.Message[Any], processed: list[Any] = processed) -> None:
+                processed.append(message.json())
+
+            consumer = client.consumer(client.queue(queue_name), handle, wait_time=1)
+            await consume_until(consumer, lambda failures=failures: len(failures) == 1)
+            assert processed == []
+            message = str(failures[0].error.message)  # type: ignore[union-attr]
+            assert f'refusing to read a payload from bucket "{bucket}"' in message, message
+        for index, client in enumerate([allowed, any_bucket, same_bucket]):
+            queue_name = name(f"allowed-{index}")
+            await publisher.queue(queue_name).send(big)
+            received = await drain(client.queue(queue_name))
+            assert [message.json() for message in received] == [big]
+
+
+async def test_consumers_read_payloads_from_the_buckets_of_their_destinations(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # A worker that only consumes a queue declared with a bucket of its own reads its payloads,
+    # also when it declares the queue after connecting.
+    payloads = fanferro.LargePayloads(name("queue-payloads"), always=True, create_bucket=True)
+    queue_name = name("jobs")
+    publisher = client_factory()
+    before, after = client_factory(), client_factory()
+    before_queue = before.queue(queue_name, large_payloads=payloads)
+    async with publisher, before, after:
+        queue = publisher.queue(queue_name, large_payloads=payloads)
+        await publisher.provision(queue)
+        await after.connect()
+        after_queue = after.queue(queue_name, large_payloads=payloads)
+        for consumer_queue in [before_queue, after_queue]:
+            assert (await queue.send({"n": 1})).offloaded is not None
+            assert [message.json() for message in await drain(consumer_queue)] == [{"n": 1}]
+
+
 async def test_payloads_outside_the_allowed_buckets_are_not_deleted(client_factory: ClientFactory, name: Any) -> None:
     # With delete_offloaded_payloads, the consumer deleted the bucket and key a pointer names even
     # when allowed_buckets refused to read from it and the payload came from the pointer's URL: a

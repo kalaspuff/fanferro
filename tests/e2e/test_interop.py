@@ -136,7 +136,7 @@ async def test_legacy_aws_extended_client_pointers(ministack_endpoint: str, aws:
     # The legacy marker was read, but its pointer class refused: such messages were dead-lettered.
     bucket = name("legacy-extended")
     aws["s3"].create_bucket(Bucket=bucket)
-    client = emulator_client(ministack_endpoint)
+    client = emulator_client(ministack_endpoint, payload_fetch=fanferro.PayloadFetch(allowed_buckets=[bucket]))
     queue = client.queue(name("legacy-extended-queue"))
     big = {"data": "z" * 5000}
     async with client:

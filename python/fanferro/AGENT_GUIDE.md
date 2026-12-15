@@ -114,7 +114,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Route | `fanferro.Router()`, `router.route(Type, when=matchers..., priority=...)`, `router.default` |
 | Batch handler | `@consumer.route(Type, batch=fanferro.Batch(max_size=100, max_wait=0.5))` on `async def h(messages: list[fanferro.Message[Type]]) -> fanferro.BatchResult \| None` (return `None` = ack all, raise = retry all, `BatchResult(failed=...)` = fail some) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
-| Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`), `await dlq.redrive(max_per_second=50)` back to each message's source with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
+| Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
 | Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed`, `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
 | Health checks | `client.health().healthy()` (liveness), `.ready()` (readiness), `.problems()` (why not); `consumer.health().last_error`, `.receive_gap`; `max_receive_failures=N` makes `run()` raise a receive error that is not retryable instead of retrying forever |
 | Test | `fanferro.testing.memory_client()`, `fanferro.testing.build_message(obj)`, `consumer.run_until_idle(pending=True)` (also waits for retries and delays), `testing.drain(queue)`, `testing.consume_until(consumer, cond)`, `testing.wait_for(cond)`, `testing.record_published(client)`, `testing.peek(queue)` |
@@ -266,9 +266,11 @@ lifecycle rule on the prefix (expiring well after the queue's retention period).
 `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
 whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3
-endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read any bucket a
-pointer names that their credentials allow: grant them `s3:GetObject` on the payload bucket only,
-or set `PayloadFetch(allowed_buckets=[...])`.
+endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read (or delete)
+payloads only in the buckets their client offloads to itself (its `large_payloads` and those of
+its topics and queues): a consumer of payloads that other services offload sets
+`PayloadFetch(allowed_buckets=["their-bucket"])` (`["*"]` for any bucket), or their messages fail
+to decode. Grant consumers `s3:GetObject` on the payload buckets only.
 
 ## Transactional outbox
 

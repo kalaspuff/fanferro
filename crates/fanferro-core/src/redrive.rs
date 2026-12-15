@@ -5,9 +5,11 @@
 //! taking them away from the queue for longer than the call.
 //!
 //! [`Client::redrive`] moves messages of a dead-letter queue back to the queue they came from
-//! (the `source` of fanferro's `fanferro.dead-letter` attribute, or the
-//! `DeadLetterQueueSourceArn` SQS sets when its redrive policy moved the message) or to another
-//! queue. Each message is sent with its body and attributes unchanged except for
+//! (the `DeadLetterQueueSourceArn` SQS sets when its redrive policy moved the message, or the
+//! `source` of fanferro's `fanferro.dead-letter` attribute) or to another queue. Whoever sends a
+//! message can set its attributes, `fanferro.dead-letter` too, so a recorded `source` is used only
+//! when that queue's `RedrivePolicy` names the dead-letter queue: a crafted message cannot have a
+//! redrive send it, with the operator's credentials, to any queue they may send to. Each message is sent with its body and attributes unchanged except for
 //! `fanferro.dead-letter`, and by default `fanferro.attempt`, which `RetryPolicy(strategy="requeue")`
 //! counts attempts with: a redriven message starts with a fresh retry budget. It is deleted from
 //! the dead-letter queue only once the send succeeded. Messages that cannot be moved (no known
@@ -129,17 +131,36 @@ pub struct RedriveReport {
     pub not_deleted: Vec<NotMoved>,
 }
 
-/// The queue a dead-lettered message came from: the `source` fanferro recorded, or the queue
-/// SQS's redrive policy moved it from.
+/// The queue a dead-lettered message came from: the queue SQS's redrive policy moved it from, or
+/// the `source` fanferro recorded.
 pub fn dead_letter_source(message: &ReceivedMessage) -> Option<String> {
-    let recorded = message
+    dead_letter_origin(message).map(|origin| origin.queue)
+}
+
+/// Where a dead-lettered message came from, and who says so.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeadLetterOrigin {
+    /// The source queue (an ARN, or a URL that fanferro recorded without knowing the ARN).
+    pub queue: String,
+    /// Whether SQS recorded it (`DeadLetterQueueSourceArn`), rather than the `fanferro.dead-letter`
+    /// attribute, which the sender of the message may have set.
+    pub by_sqs: bool,
+}
+
+/// Where a dead-lettered message came from: SQS's `DeadLetterQueueSourceArn` first (only SQS sets
+/// it), then the `source` of `fanferro.dead-letter`.
+pub fn dead_letter_origin(message: &ReceivedMessage) -> Option<DeadLetterOrigin> {
+    if let Some(queue) = message.system.dead_letter_queue_source_arn.clone().filter(|queue| !queue.is_empty()) {
+        return Some(DeadLetterOrigin { queue, by_sqs: true });
+    }
+    message
         .attributes
         .get(reserved::DEAD_LETTER)
         .and_then(|value| value.as_text())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
         .and_then(|info| info.get("source").and_then(|source| source.as_str()).map(str::to_owned))
-        .filter(|source| !source.is_empty());
-    recorded.or_else(|| message.system.dead_letter_queue_source_arn.clone())
+        .filter(|source| !source.is_empty())
+        .map(|queue| DeadLetterOrigin { queue, by_sqs: false })
 }
 
 impl Client {
@@ -209,7 +230,9 @@ struct Redrive<'a> {
     /// Messages left in the queue during this run: their latest receipt handle by message id.
     held: HashMap<String, String>,
     /// Queue URLs of sources, by source (or why the source cannot be used).
-    urls: HashMap<String, std::result::Result<String, Error>>,
+    urls: HashMap<DeadLetterOrigin, std::result::Result<String, Error>>,
+    /// The ARN of the dead-letter queue, once read (recorded sources are checked against it).
+    arn: Option<std::result::Result<String, Error>>,
     /// FIFO message groups (by destination) with a message that was not moved: later messages of
     /// the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(String, String)>,
@@ -226,6 +249,7 @@ impl<'a> Redrive<'a> {
             report: RedriveReport::default(),
             held: HashMap::new(),
             urls: HashMap::new(),
+            arn: None,
             blocked_groups: HashSet::new(),
             started: Instant::now(),
             sent: 0,
@@ -272,16 +296,21 @@ impl<'a> Redrive<'a> {
         if let Some(to) = &self.options.to {
             return Ok(to.clone());
         }
-        let Some(source) = dead_letter_source(message) else {
+        let Some(origin) = dead_letter_origin(message) else {
             return Err(Error::validation(
                 "the message records no source queue (no fanferro.dead-letter attribute or DeadLetterQueueSourceArn); redrive it to a queue of your choice",
             ));
         };
-        if let Some(url) = self.urls.get(&source) {
+        if let Some(url) = self.urls.get(&origin) {
             return url.clone();
         }
-        let url = self.source_url(&source).await;
-        self.urls.insert(source, url.clone());
+        let mut url = self.source_url(&origin.queue).await;
+        if let Ok(source_url) = &url
+            && !origin.by_sqs
+        {
+            url = self.check_recorded_source(&origin.queue, source_url).await.map(|()| source_url.clone());
+        }
+        self.urls.insert(origin, url.clone());
         url
     }
 
@@ -294,6 +323,37 @@ impl<'a> Redrive<'a> {
             return Err(Error::validation(format!("the source {source:?} is not an SQS queue")));
         }
         self.client.backend().sqs.get_queue_url(arn.resource_name(), Some(&arn.account)).await
+    }
+
+    /// Accepts a source recorded in `fanferro.dead-letter` only when its `RedrivePolicy` names
+    /// this dead-letter queue: the attribute is the sender's to set, so it could otherwise name any
+    /// queue the operator may send to.
+    async fn check_recorded_source(&mut self, source: &str, source_url: &str) -> Result<()> {
+        let sqs = &self.client.backend().sqs;
+        let dead_letter_arn = match &self.arn {
+            Some(arn) => arn.clone()?,
+            None => {
+                let arn = sqs.get_queue_attributes(self.queue_url).await.and_then(|attributes| {
+                    attributes.get("QueueArn").cloned().ok_or_else(|| Error::validation("the queue has no QueueArn"))
+                });
+                self.arn = Some(arn.clone());
+                arn?
+            }
+        };
+        let attributes = sqs.get_queue_attributes(source_url).await?;
+        let target = attributes
+            .get("RedrivePolicy")
+            .and_then(|policy| serde_json::from_str::<serde_json::Value>(policy).ok())
+            .and_then(|policy| policy.get("deadLetterTargetArn").and_then(|arn| arn.as_str()).map(str::to_owned));
+        if target.as_deref() == Some(dead_letter_arn.as_str()) {
+            return Ok(());
+        }
+        Err(Error::validation(format!(
+            "the source {source:?} recorded in fanferro.dead-letter does not dead-letter to this queue (its \
+             RedrivePolicy names {}): the sender of a message can set that attribute, so it is not trusted; \
+             redrive the message to a queue of your choice",
+            target.map_or_else(|| "none".to_owned(), |arn| format!("{arn:?}"))
+        )))
     }
 
     async fn move_batch(&mut self, messages: Vec<ReceivedMessage>) {
