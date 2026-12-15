@@ -17,6 +17,7 @@ lint:  ## Format check and lint (Rust + Python)
 	uv run ruff format --check python tests examples scripts
 	uv run ruff check python tests examples scripts
 	uvx --from actionlint-py actionlint
+	uvx zizmor@1.33.1 .github/workflows
 
 fmt:  ## Format and auto-fix
 	cargo fmt --all

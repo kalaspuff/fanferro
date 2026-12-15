@@ -1,0 +1,14 @@
+# zizmor (`make lint`, CI's lint job) audits the workflows for risky patterns.
+rules:
+  artipacked:
+    ignore:
+      # These two push with the checkout's credentials: tag-release.yml the release tag (git push),
+      # prepare-release.yml the release branch (peter-evans/create-pull-request). Neither uploads
+      # artifacts or runs code of a pull request.
+      - tag-release.yml
+      - prepare-release.yml
+  superfluous-actions:
+    ignore:
+      # action-gh-release (pinned by commit) also updates the release and replaces its files when
+      # a tag is released again (release.yml's workflow_dispatch), which `gh release create` doesn't.
+      - release.yml
