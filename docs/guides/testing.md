@@ -125,9 +125,11 @@ nothing.
 
 `queue.send()` and `topic.publish()` add fanferro's attributes (`fanferro.id`, `fanferro.type` for
 typed bodies). AWS notifications (S3, SES, EventBridge) are recognised only on messages without
-attributes of their own, so put them on a queue as AWS sends them with the `AwsNotifications`
-envelope; a body that does not decode needs its content type, or bytes go as
-`application/octet-stream`:
+those two, so put them on a queue as AWS sends them with the `AwsNotifications` envelope (the body
+as a `dict`, or its JSON text). A client with telemetry still adds trace context attributes, and the
+consumer's span then joins the test's trace: send them from a second client of the same broker with
+`telemetry=fanferro.Telemetry.disabled()` where a test checks traces. A body that does not decode
+needs its content type, or bytes go as `application/octet-stream`:
 
 ```python
 await queue.send(s3_notification, envelope=fanferro.envelopes.AwsNotifications())  # aws.s3.event

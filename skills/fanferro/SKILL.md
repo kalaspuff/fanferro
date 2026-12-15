@@ -59,7 +59,7 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
    `fanferro.testing.invoke_sqs_handler(handler, queue)`. Fast retries in tests:
    `RetryPolicy(backoff=fanferro.Backoff.immediate())` (delays are whole seconds). AWS notifications as AWS
    sends them: `queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (plain `send()` adds
-   fanferro attributes, and they are no longer recognised).
+   `fanferro.id`/`fanferro.type`, and they are no longer recognised).
 10. Environments sharing an AWS account: `fanferro.Client(queue_prefix=f"{env}-", topic_prefix=f"{env}-")`,
     never hand-built `f"{env}-..."` names. Write names without the prefix everywhere (strings passed to
     `subscription`/`consumer`/`DeadLetterQueue` get it too); `prefixed=False` for shared resources, passed

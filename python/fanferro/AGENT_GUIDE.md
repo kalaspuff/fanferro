@@ -118,6 +118,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Consume | `consumer = client.consumer(queue, ...)`, `@consumer.route(Type)`, `await consumer.run()` |
 | Route | `fanferro.Router()`, `router.route(Type, when=matchers..., priority=...)`, `router.default` |
 | Batch handler | `@consumer.route(Type, batch=fanferro.Batch(max_size=100, max_wait=0.5))` on `async def h(messages: list[fanferro.Message[Type]]) -> fanferro.BatchResult \| None` (return `None` = ack all, raise = retry all, `BatchResult(failed=...)` = fail some) |
+| Type names | `client.types.name_of(InvoicePaid)` (`"billing.invoice_paid.v1"`, for filter policies) |
 | Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
 | Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
@@ -432,7 +433,7 @@ async def test_flow() -> None:
         with record_published(client) as published:  # what the flow publishes
             await topic.publish(event)
             await consumer.run_until_idle(pending=True)  # retries and delays included
-        assert published.bodies(receipts) == [ReceiptSent(invoice_id="i")]
+        assert published.bodies(receipts) == [ReceiptSent(invoice_id="i")]  # .to(receipts): messages
         assert queue.dead_letter_queue is not None
         assert await drain(queue.dead_letter_queue) == []  # receives and acks; message.json()
         # consume_until(consumer, lambda: len(seen) == 2), wait_for(cond), peek(queue): no receive
@@ -443,9 +444,11 @@ async def test_flow() -> None:
 * Retries in tests: `RetryPolicy(backoff=fanferro.Backoff.immediate())`. Delays are whole seconds
   (SQS's visibility timeouts are), so `Backoff.constant(0.1)` still waits a second per retry.
 * Messages as others send them: `queue.send()` adds fanferro's attributes (`fanferro.id`,
-  `fanferro.type`), and AWS notifications are recognised only without attributes of their own, so
-  put S3, SES or EventBridge bodies on a queue with
-  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())`. A body that does not
+  `fanferro.type`), and AWS notifications are recognised only without them, so put S3, SES or
+  EventBridge bodies (a `dict` or JSON text) on a queue with
+  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (from a client with
+  `telemetry=fanferro.Telemetry.disabled()` on the same broker where a test checks traces: trace
+  attributes would put the consumer's span under the test's `send` span). A body that does not
   decode: `await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")`
   (bytes are sent as `application/octet-stream` otherwise).
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
