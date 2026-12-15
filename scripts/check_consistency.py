@@ -321,6 +321,29 @@ def type_checkers_run() -> Iterator[str]:
             yield f"docs/guides/type-checkers.md must name {checker} {pins[0]}, the version CI pins"
 
 
+def workflow_jobs(text: str) -> dict[str, str]:
+    """The jobs of a GitHub workflow: id -> its lines (jobs are indented by two spaces)."""
+    body = text.split("\njobs:\n", 1)[1]
+    parts = re.split(r"^  ([a-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+@check
+def workflow_jobs_guarded() -> Iterator[str]:
+    # ci-ok is the check the "main branch" ruleset requires: a job missing from its needs is not
+    # required. A job without timeout-minutes runs for GitHub's default of six hours when it hangs.
+    for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        jobs = workflow_jobs(path.read_text(encoding="utf-8"))
+        for job, lines in jobs.items():
+            if "\n    timeout-minutes: " not in f"\n{lines}":
+                yield f".github/workflows/{path.name}: job {job} does not set timeout-minutes"
+        if path.name == "ci.yml":
+            needs = re.search(r"^    needs: \[(.*)\]$", jobs.get("ci-ok", ""), flags=re.MULTILINE)
+            listed = {name.strip() for name in needs.group(1).split(",")} if needs else set()
+            for job in sorted(set(jobs) - listed - {"ci-ok"}):
+                yield f".github/workflows/ci.yml: the ci-ok job's needs do not list job {job}"
+
+
 @check
 def examples_listed() -> Iterator[str]:
     readme = read("examples/README.md")
