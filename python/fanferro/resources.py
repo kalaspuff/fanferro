@@ -1054,6 +1054,27 @@ class Queue(_Destination):
         core = await self._client._core()
         await core.purge_queue(info.url)
 
+    async def prune_topic_permissions(self) -> list[str]:
+        """Removes the statements fanferro added to the queue's policy for topics that no longer deliver to it.
+
+        Subscribing a queue adds a statement that lets the topic send to it (``manage_queue_policy``).
+        :meth:`Subscription.delete` removes it; this removes those left behind by subscriptions
+        deleted otherwise (no longer declared, removed by another tool, or of a deleted topic). A
+        statement stays while SNS lists a subscription of its topic whose endpoint or dead-letter
+        queue is this queue, whoever declared it; one whose topic's subscriptions cannot be listed
+        (another account's topic) stays too, with a ``config.warning`` event. Statements the
+        application wrote itself are not touched.
+
+        Returns:
+            The ARNs of the topics whose statements were removed.
+        """
+        info = await self.resolve()
+        core = await self._client._core()
+        async with self._client._queue_policy_turn(info.arn):
+            revoked = await core.prune_topic_permissions(info.url, info.arn)
+        self._client._drain_core_events()
+        return revoked
+
     async def delete(self) -> None:
         """Deletes the queue (teardown/tests). The dead-letter queue is not deleted."""
         info = await self.resolve()
@@ -1161,6 +1182,10 @@ class Subscription(_Resource):
     async def delete(self) -> None:
         """Removes the subscription (teardown/tests).
 
+        With ``manage_queue_policy``, also removes the statements that subscribing added to the
+        policies of the queue and of the subscription's dead-letter queue, from each queue that no
+        other subscription of the topic still delivers to.
+
         Raises:
             ConfigurationError: The subscription is assumed (``Provisioning.assume()``), so its ARN
                 is unknown.
@@ -1172,9 +1197,22 @@ class Subscription(_Resource):
                 "subscription declared with a provisioning policy that looks it up, such as Provisioning.existing()"
             )
         core = await self._client._core()
-        await core.unsubscribe(info.arn)
+        dead_letter = _redrive_target(info.attributes)
+        async with self._client._queue_policy_turn(info.queue_arn, dead_letter):
+            await core.delete_subscription(info.arn, self.manage_queue_policy)
         self._reset()
         self._client._drain_core_events()
 
     def __repr__(self) -> str:
         return f"Subscription({self.topic.name!r} -> {self.queue.name!r})"
+
+
+def _redrive_target(attributes: Mapping[str, str]) -> str | None:
+    """The dead-letter queue ARN of a subscription's ``RedrivePolicy``, if it has one."""
+    import json
+
+    try:
+        target = json.loads(attributes.get("RedrivePolicy") or "{}").get("deadLetterTargetArn")
+    except (ValueError, AttributeError):
+        return None
+    return target if isinstance(target, str) else None

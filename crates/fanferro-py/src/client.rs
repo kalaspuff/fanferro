@@ -592,6 +592,30 @@ impl PyCoreClient {
         future_into_py(py, async move { client.unsubscribe(&arn).await })
     }
 
+    /// Removes a subscription and, with `revoke_queue_policy`, the statements fanferro added for
+    /// its topic to its queues' policies (awaitable list of the queue ARNs whose statement went).
+    fn delete_subscription<'py>(
+        &self,
+        py: Python<'py>,
+        arn: String,
+        revoke_queue_policy: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        future_into_py(py, async move { client.delete_subscription(&arn, revoke_queue_policy).await })
+    }
+
+    /// Removes the statements fanferro added to a queue's policy for topics that no longer deliver
+    /// to it (awaitable list of their ARNs).
+    fn prune_topic_permissions<'py>(
+        &self,
+        py: Python<'py>,
+        queue_url: String,
+        queue_arn: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        future_into_py(py, async move { client.prune_topic_permissions(&queue_url, &queue_arn).await })
+    }
+
     /// Deletes all messages of a queue.
     fn purge_queue<'py>(&self, py: Python<'py>, url: String) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
