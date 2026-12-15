@@ -1088,6 +1088,25 @@ async fn a_retry_whose_answer_was_lost_is_not_sent_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_extension_whose_answer_was_lost_is_sent_again() {
+    // Unlike a release, an extension keeps the message held: sending it again is safe.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let lost = Arc::new(LostVisibilityAnswers::new(backend.sqs.clone(), 1));
+    backend.sqs = lost.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("m").await;
+    let engine = fx.engine(|c| c.heartbeat.enabled = false);
+    let delivery = collect(&engine, 1).await.pop().unwrap();
+    delivery.lease.extend(Duration::from_secs(120)).await.unwrap();
+    assert_eq!(lost.calls.load(Ordering::SeqCst), 2);
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_retries_releases_and_requeues_are_counted() {
     // Visibility changes are denied, and so is the first delete (of the requeued original).
     let broker = MemoryBroker::new("us-east-1", "000000000000");
