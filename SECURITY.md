@@ -38,3 +38,9 @@ During 0.x only the latest minor release receives fixes.
   matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
   a negative `fanferro.attempt` counts as 0, cached decoders are capped per content type, and
   idempotency keys of ids longer than 200 characters are their SHA-256.
+* **Message metadata is not authenticated**: types, ids, sources, the topic of an SNS notification
+  (`message.topic_arn`, `m.topic()`; fanferro does not verify SNS signatures) and the shape of AWS
+  notifications are what the sender wrote. Bodies shaped like SNS notifications are unwrapped only
+  when they arrive without SQS message attributes of their own, as SNS delivers them, so that they
+  cannot replace the attributes SNS filter policies matched. The queue policy, which says who may
+  send to a queue, is the trust boundary.
