@@ -7,8 +7,8 @@ use bytes::Bytes;
 use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, SlowBatches, SlowDownloads, SlowReceives, SlowSettlements,
-    StuckVisibility,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, SlowBatches, SlowDownloads, SlowReceives,
+    SlowSettlements, StuckVisibility,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -1032,6 +1032,58 @@ async fn nack_release_and_extend() {
     third.lease.ack().await.unwrap();
     assert_eq!(engine.stats().metrics["messages_retried"], 1);
     assert_eq!(engine.stats().metrics["messages_released"], 1);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_release_whose_answer_was_lost_is_not_sent_again() {
+    // The release reaches SQS, but its answer is lost. Sent again, it would make the message visible
+    // once more after it was received again: a standard queue takes the earlier receipt handle.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let lost = Arc::new(LostVisibilityAnswers::new(backend.sqs.clone(), 1));
+    backend.sqs = lost.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("m").await;
+    let engine = fx.engine(|c| c.heartbeat.enabled = false);
+    let first = collect(&engine, 1).await.pop().unwrap();
+    let error = first.lease.release().await.unwrap_err();
+    assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::Network), "{error:?}");
+    assert_eq!(lost.calls.load(Ordering::SeqCst), 1, "a release that may have reached SQS is not sent again");
+    assert_eq!(engine.stats().metrics["release_failures"], 1);
+
+    // It did reach SQS: the message comes back, and stays with its new holder.
+    let again = collect(&engine, 1).await.pop().unwrap();
+    assert_eq!(body(&again), "m");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(engine.next_batch(1, Duration::from_secs(1)).await.is_empty(), "received while held");
+    assert!(fx.stored()[0].in_flight);
+    again.lease.ack().await.unwrap();
+    assert_eq!(lost.calls.load(Ordering::SeqCst), 1);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_whose_answer_was_lost_is_not_sent_again() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let lost = Arc::new(LostVisibilityAnswers::new(backend.sqs.clone(), 1));
+    backend.sqs = lost.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("m").await;
+    let engine = fx.engine(|c| c.heartbeat.enabled = false);
+    let first = collect(&engine, 1).await.pop().unwrap();
+    first.lease.nack(Duration::from_millis(50)).await.unwrap_err();
+    assert_eq!(lost.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.stats().metrics["retry_failures"], 1);
+    let again = collect(&engine, 1).await.pop().unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(engine.next_batch(1, Duration::from_secs(1)).await.is_empty(), "received while held");
+    again.lease.ack().await.unwrap();
     engine.close(true).await;
 }
 

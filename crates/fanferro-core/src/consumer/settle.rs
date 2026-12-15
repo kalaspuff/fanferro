@@ -186,6 +186,19 @@ fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
     Error::from(error)
 }
 
+/// Whether a failed call may have reached SQS and been applied: it timed out, its connection
+/// failed, or SQS answered with a server error. Only throttling says for sure that it was not.
+///
+/// A visibility change is not sent again after such a failure: a retry or release that was applied
+/// made the message visible, another receive may have taken it since (with a new receipt handle),
+/// and a standard queue still takes the earlier handle, so sending the change again would make the
+/// message visible while its new holder processes it. Left alone, the message comes back when its
+/// visibility runs out (heartbeats do not extend retried and released leases). Deletes are sent
+/// again: deleting twice changes nothing.
+fn may_have_applied(error: &Error) -> bool {
+    error.aws().is_none_or(|aws| aws.kind != crate::error::AwsErrorKind::Throttling)
+}
+
 fn reply(command: SettleCommand, result: Result<()>) {
     if let Some(reply) = command.reply {
         reply.send(result);
@@ -287,7 +300,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                 }
                 pending = retry_later;
             }
-            Err(error) if error.is_retryable() && !last_attempt => {}
+            Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {}
             Err(error) => {
                 for command in pending {
                     reply(command, Err(error.clone()));
