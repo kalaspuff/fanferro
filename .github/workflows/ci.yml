@@ -166,6 +166,7 @@ jobs:
         with:
           # rust-cache keys on the default toolchain, which rust-toolchain.toml makes stable.
           key: rust-${{ steps.msrv.outputs.toolchain }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # `cargo +<version>`: rust-toolchain.toml would otherwise pick stable.
       - run: cargo "+$TOOLCHAIN" check --workspace --all-targets --locked
         env:
