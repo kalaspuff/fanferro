@@ -33,7 +33,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from fanferro._utils import is_async_callable
+from fanferro._utils import is_async_callable, printable
 from fanferro.errors import ConfigurationError
 
 __all__ = [
@@ -451,6 +451,8 @@ class EventDispatcher:
                 text = event.message
             if event.error is not None and event.exception is None:
                 text = f"{text}: {event.error.message}"
+            if self._config.formatter is None:
+                text = printable(text)
         except Exception:  # a broken formatter must never break message processing  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             text = event.message
         exc_info = event.exception if self._config.include_tracebacks and event.exception is not None else None

@@ -47,9 +47,12 @@ await topic.publish(
 )
 ```
 
-At most **10 attributes** per message, including fanferro's (`content-type`, `fanferro.type`, and
-`traceparent` when propagating trace context through attributes). Names starting with
-`fanferro.` are reserved. Violations raise `ValidationError` before any network call.
+At most **10 attributes** per message, including fanferro's (`fanferro.id` with the default raw
+envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
+is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
+offloaded payload). Names starting with `fanferro.` are reserved. Violations raise
+`ValidationError` before any network call. Trace context attributes (`traceparent`, `tracestate`)
+are only added as far as the limit leaves room.
 
 ## Batches
 
@@ -78,9 +81,9 @@ publishing the same message again within five minutes is a no-op.
 
 ## Size limits
 
-SQS accepts up to 1 MiB; SNS 256 KiB by default (topics can raise it with
-`TopicAttributes(max_message_size=...)`). Larger messages fail with `MessageTooLargeError` unless
-[large payload offloading](large-payloads.md) is enabled.
+SQS accepts up to 1 MiB (less when the queue's `MaximumMessageSize` is lower); SNS 256 KiB by
+default (topics can raise it with `TopicAttributes(max_message_size=...)`). Larger messages fail
+with `MessageTooLargeError` unless [large payload offloading](large-payloads.md) is enabled.
 
 ## Prepared messages
 

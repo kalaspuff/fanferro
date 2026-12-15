@@ -21,24 +21,26 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
-4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` > `RetryPolicy.max_attempts`.
+4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`.
 5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`), and non-blocking.
 6. Return to ack; raise to retry; `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop.
    Bulk work (inserts, indexing, batch APIs): a batch route, `@consumer.route(T, batch=fanferro.Batch(max_size=100, max_wait=0.5))`
    on `async def h(messages: list[fanferro.Message[T]])`; return `fanferro.BatchResult(failed=...)` to fail
    only some messages, never buffer messages yourself with `auto_ack=False`.
 7. Business events from DB writes go through the transactional outbox (`topic.prepare()` + `fanferro.outbox.OutboxRelay`).
-8. ≤ 10 message attributes (fanferro uses 1-2, +1-2 for tracing); `fanferro.*` names are reserved.
+8. ≤ 10 message attributes (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,
+   +1-2 for tracing); `fanferro.*` names are reserved.
    Messages are raw JSON bodies by default; opt into CloudEvents with
    `Client(envelope=fanferro.envelopes.CloudEvents())`. tomodachi services: envelopes
    `fanferro.envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`, or `MetadataProtobuf(name)`
    for a protobuf data + metadata envelope of their own (also in `accept_envelopes`, before `Raw`);
    the tomodachi topic is the message type. S3 events and SES bounces, complaints
    and deliveries are recognised by default: annotate handlers with `fanferro.aws.S3Event`,
-   `SesBounceNotification`, `SesComplaintNotification`, `SesDeliveryNotification`. EventBridge
-   events: the body is the `detail`; type `aws.<service>.<event>`, or the `detail-type` for other
-   sources. Typed: `ScheduledEvent`, `EcsTaskStateChange`, `StepFunctionsExecutionStatusChange`,
-   EC2 Spot/state events, `AutoScalingLifecycleAction`, `HealthEvent`, `CloudWatchAlarm`,
+   `SesBounceNotification`, `SesComplaintNotification`, `SesDeliveryNotification` (other SES
+   events: `SesNotification`). EventBridge events: the body is the `detail`; type
+   `aws.<service>.<event>`, or the `detail-type` for other sources. Typed: `S3ObjectEvent`,
+   `ScheduledEvent`, `EcsTaskStateChange`, `StepFunctionsExecutionStatusChange`, EC2
+   Spot/rebalance/state events, `AutoScalingLifecycleAction`, `HealthEvent`, `CloudWatchAlarm`,
    `CloudWatchAlarmStateChange`, `LambdaInvocationRecord`; Lambda dead letters are
    `aws.lambda.dead_letter`.
 9. Tests: `fanferro.testing.memory_client()` + `consumer.run_until_idle(pending=True)` (waits for

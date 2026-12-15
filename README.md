@@ -54,10 +54,10 @@ uv add "fanferro[all]"            # + pydantic, protobuf, msgspec, opentelemetry
 
 ## Message types
 
-Every message carries a type name (the `fanferro.type` attribute, and `type` in CloudEvents):
-consumers route on it, and SNS filter policies can match it. Without a decorator it is the
-class name (for protobuf messages, their full protobuf name); give classes that cross service
-boundaries an explicit, versioned name instead:
+Messages of your classes carry a type name (the `fanferro.type` attribute, and `type` in
+CloudEvents): consumers route on it, and SNS filter policies can match it. Without a
+decorator it is the class name (for protobuf messages, their full protobuf name); give
+classes that cross service boundaries an explicit, versioned name instead:
 
 ```python
 @fanferro.message_type("checkout.order_placed.v1")
@@ -139,7 +139,7 @@ async def main() -> None:
 ```
 
 Also typed: SES complaints and deliveries, CloudWatch alarms, Lambda destination records and
-dead letters, and EventBridge events (decoded into your own class, or typed for scheduled
+dead letters, and EventBridge events (decoded into your own class, or typed for S3, scheduled
 rules, ECS tasks, Step Functions, EC2, Auto Scaling and AWS Health):
 [Notifications and events of AWS services](docs/guides/aws-notifications.md).
 

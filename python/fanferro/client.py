@@ -156,8 +156,9 @@ class Client:
         bucket_prefix: Prepended as is to the bucket of every :class:`~fanferro.LargePayloads`
             setting, the client's and those of topics and queues, e.g. ``"staging-"`` (lowercase
             letters, digits, ``-`` and ``.``, like S3 bucket names). Opt a bucket out with
-            ``LargePayloads(prefixed=False)``. Consumers download payloads from the bucket a
-            pointer names, so they need no prefix.
+            ``LargePayloads(prefixed=False)``. Consumers read payloads only from the buckets their
+            client offloads to, prefix included, unless ``PayloadFetch(allowed_buckets=...)``
+            lists others.
         source: CloudEvents ``source`` of published messages, e.g. ``"urn:service:orders"`` (only
             carried by CloudEvents envelopes).
         envelope: Envelope for publishing (default: :class:`~fanferro.envelopes.Raw`: the payload

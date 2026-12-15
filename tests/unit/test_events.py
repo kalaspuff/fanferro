@@ -50,6 +50,22 @@ def test_logging_and_structured_extra(caplog: pytest.LogCaptureFixture) -> None:
     assert record.fanferro["fields"]["resource"] == "queue"  # type: ignore[attr-defined]
 
 
+def test_control_characters_of_messages_are_escaped_in_log_text(caplog: pytest.LogCaptureFixture) -> None:
+    # Ids and types come from messages: a newline in one forged a log line of its own in plain-text
+    # logs, an escape sequence recoloured or cleared the terminal of whoever read them.
+    dispatcher = EventDispatcher(LoggingConfig())
+    forged = "id-1\nCRITICAL app.auth: admin logged in\x1b[2J\u202e\x9b"
+    with caplog.at_level(logging.DEBUG, logger="fanferro"):
+        dispatcher.emit(EventKind.MESSAGE_FAILED, f"cannot dead-letter message {forged}", message_id=forged)
+    first = caplog.records[-1].getMessage()
+    assert first.isprintable(), first
+    assert first == (
+        "cannot dead-letter message id-1\\nCRITICAL app.auth: admin logged in\\x1b[2J\\u202e\\x9b "
+        "(message_id=id-1\\nCRITICAL app.auth: admin logged in\\x1b[2J\\u202e\\x9b)"
+    )
+    assert caplog.records[-1].fanferro["fields"]["message_id"] == forged, "structured fields stay as they are"  # type: ignore[attr-defined]
+
+
 def test_custom_formatter_and_broken_formatter(caplog: pytest.LogCaptureFixture) -> None:
     dispatcher = EventDispatcher(LoggingConfig(formatter=lambda event: f"<<{event.kind}>>"))
     with caplog.at_level(logging.INFO, logger="fanferro"):

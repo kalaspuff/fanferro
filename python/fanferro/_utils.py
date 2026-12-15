@@ -48,6 +48,18 @@ async def maybe_await[T](value: T | Awaitable[T]) -> T:
     return value
 
 
+def printable(text: str) -> str:
+    r"""``text`` with its unprintable characters escaped (``\n``, ``\x1b``, ``\u202e``).
+
+    For text that messages' senders chose (ids, types, keys, error messages) on its way to logs and
+    terminals: a newline would forge a log line of its own in plain-text logs, an escape sequence
+    would recolour or clear the terminal of whoever reads them.
+    """
+    if text.isprintable():
+        return text
+    return "".join(char if char.isprintable() else char.encode("unicode_escape").decode("ascii") for char in text)
+
+
 def is_async_callable(function: Callable[..., Any]) -> bool:
     """Whether calling ``function`` returns a coroutine (functions, methods, callables, partials)."""
     while hasattr(function, "func"):  # functools.partial

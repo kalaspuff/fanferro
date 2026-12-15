@@ -29,7 +29,7 @@ pub const CLOUDEVENTS_JSON_CONTENT_TYPE: &str = "application/cloudevents+json";
 const CORE_ATTRIBUTES: &[&str] =
     &["specversion", "id", "source", "type", "datacontenttype", "dataschema", "subject", "time", "data", "data_base64"];
 
-/// The CloudEvents structured JSON envelope (fanferro's default).
+/// The CloudEvents structured JSON envelope (the first one consumers try by default).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CloudEventsJson {
     /// Write `content-type: application/cloudevents+json` as a message attribute.

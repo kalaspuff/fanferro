@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar, Literal, Self
 from urllib.parse import quote_plus, unquote_plus
 
+from fanferro._utils import printable
 from fanferro.errors import DecodeError
 
 _METADATA = "fanferro.aws"
@@ -87,7 +88,7 @@ def _fields(cls: type) -> tuple[tuple[str, _Key, Any, bool], ...]:
 
 
 def _render(path: tuple[str, ...]) -> str:
-    return ".".join(path) or "document"
+    return printable(".".join(path)) or "document"
 
 
 def _parse[T](cls: type[T], document: Any, path: tuple[str, ...]) -> T:
@@ -164,7 +165,12 @@ def _convert(value: Any, hint: Any, path: tuple[str, ...]) -> Any:
             return value
         if isinstance(value, int | float) and not isinstance(value, bool):
             return str(value)
-    raise DecodeError(f"{_render(path)}: expected {getattr(hint, '__name__', hint)}, got {value!r}")
+    raise DecodeError(f"{_render(path)}: expected {getattr(hint, '__name__', hint)}, got {_kind(value)}")
+
+
+def _kind(value: Any) -> str:
+    """What a value of a document is, for errors: its type, never the value (personal data, maybe)."""
+    return "null" if value is None else f"a {type(value).__name__} value"
 
 
 def _time(value: Any, path: tuple[str, ...]) -> datetime:
@@ -173,7 +179,7 @@ def _time(value: Any, path: tuple[str, ...]) -> datetime:
         try:
             return datetime.fromtimestamp(value / 1000, UTC)
         except (OverflowError, OSError, ValueError):  # out of range, or NaN
-            raise DecodeError(f"{_render(path)}: expected a time, got {value!r}") from None
+            raise DecodeError(f"{_render(path)}: expected a time, got {_kind(value)}") from None
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value)
@@ -184,7 +190,7 @@ def _time(value: Any, path: tuple[str, ...]) -> datetime:
                 parsed = None
         if parsed is not None:
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-    raise DecodeError(f"{_render(path)}: expected a time, got {value!r}")
+    raise DecodeError(f"{_render(path)}: expected a time, got {_kind(value)}")
 
 
 def _dump(document: AwsDocument) -> dict[str, Any]:

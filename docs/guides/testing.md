@@ -12,8 +12,8 @@ async def test_rejects_empty_invoices() -> None:
 ```
 
 `build_message(body, type=, attributes=, headers=, id=, content_type=, queue=)` encodes the body
-with the default codecs and returns a decoded `Message`. Explicit settlements are recorded:
-`message.outcome` and `settler.calls` (pass `settler=RecordingSettler()`).
+with the default codecs (or `codecs=`) and returns a decoded `Message`. Explicit settlements are
+recorded: `message.outcome` and `settler.calls` (pass `settler=RecordingSettler()`).
 
 The message looks received, with the transport metadata a handler may depend on: `attempt=`,
 `receive_count=`, `group_id=`, `deduplication_id=`, `sequence_number=`, `topic=` (a name or an
@@ -29,8 +29,10 @@ async def test_gives_up_on_late_reminders() -> None:
 ```
 
 The routing decorators (`@consumer.route`, `@consumer.default`, `@router.route`, `@client.on` and
-the Lambda handler's) return the function they decorate with its own type, so type checkers check
-these calls like any other.
+the Lambda handler's) return the function they decorate unchanged, so tests call it directly.
+`route(MessageType)` also checks that the handler takes that type, and type checkers then see the
+handler as a callable of that one parameter: call it positionally (see
+[type checkers](type-checkers.md#differences-to-know-about)). The others keep the handler's own type.
 
 ## Routing and outcomes without a broker
 
@@ -187,8 +189,10 @@ async def test_invalid_payment_is_reported_and_dead_lettered() -> None:
             await consumer.run_until_idle(pending=True)
         assert published.bodies(alerts) == [PaymentFailed("p-1")] * 2   # once per attempt
         assert await peek(payments) == []
+        assert payments.dead_letter_queue is not None
         [dead] = await drain(payments.dead_letter_queue)
     assert dead.json() == {"payment_id": "p-1", "amount": -1}
+    assert dead.dead_letter_info is not None
     assert dead.dead_letter_info.reason == "retries exhausted"
 ```
 

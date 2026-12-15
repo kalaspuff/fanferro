@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
+from urllib.parse import urlsplit
 
 from fanferro._core import AttributeValue, Delivery, Payload, WireMessage, is_sqs_safe_text, new_message_id
 from fanferro._utils import Duration, optional_seconds, seconds
@@ -98,6 +99,14 @@ class PayloadPointer:
     size: int | None
     sha256: str | None
     format: Literal["fanferro", "aws_extended"]
+
+    def __repr__(self) -> str:
+        # A presigned URL grants access to the payload until it expires: only its host is shown.
+        url = "None" if self.url is None else f"<presigned URL of {urlsplit(self.url).hostname or 'unknown host'}>"
+        return (
+            f"PayloadPointer(bucket={self.bucket!r}, key={self.key!r}, url={url}, size={self.size!r}, "
+            f"sha256={self.sha256!r}, format={self.format!r})"
+        )
 
     @classmethod
     def from_core(cls, data: Mapping[str, Any] | None) -> PayloadPointer | None:
@@ -692,6 +701,16 @@ class OutgoingMessage:
     envelope: Envelope | None = None
     trace_header: str | None = None
 
+    def __repr__(self) -> str:
+        # Bodies and the values of attributes and headers are application data (personal data,
+        # maybe), and reprs end up in logs and in errors (a BatchFailure holds its message).
+        parts = [f"<{type(self.body).__name__}>", f"type={self.type!r}", f"id={self.id!r}"]
+        parts.extend(
+            f"{name}={list(getattr(self, name))!r}" for name in ("attributes", "headers") if getattr(self, name)
+        )
+        parts.extend(f"{name}={getattr(self, name)!r}" for name in _OUTGOING_DETAILS if getattr(self, name) is not None)
+        return f"OutgoingMessage({', '.join(parts)})"
+
     def __post_init__(self) -> None:
         # Own copies: middleware and telemetry add entries (tenant, trace context...), and the dicts
         # passed in may be shared by several messages (constants, the defaults of publish_batch).
@@ -730,6 +749,23 @@ class PublishResult:
             data.get("size", 0),
             PayloadPointer.from_core(offloaded) if offloaded else None,
         )
+
+
+_OUTGOING_DETAILS = (
+    "time",
+    "subject",
+    "source",
+    "data_schema",
+    "content_type",
+    "group_id",
+    "deduplication_id",
+    "delay",
+    "sns_subject",
+    "codec",
+    "envelope",
+    "trace_header",
+)
+"""The fields of an OutgoingMessage its repr shows when they are set, after the type and id."""
 
 
 @dataclass(frozen=True, slots=True)

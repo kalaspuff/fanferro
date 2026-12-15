@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
 from fanferro.messages import _HIDDEN_ATTRIBUTES, _INTERNAL_PREFIX, DeadLetterInfo
@@ -61,6 +61,18 @@ class PeekedMessage:
     know the ARN); ``None`` when neither is known. A redrive uses a recorded ``source`` only when
     that queue's ``RedrivePolicy`` names this dead-letter queue: whoever sends a message can set
     its ``fanferro.dead-letter`` attribute."""
+
+    def __repr__(self) -> str:
+        # The body and the attribute values are the message's data (personal data, maybe).
+        details = ", ".join(
+            f"{field.name}={getattr(self, field.name)!r}"
+            for field in fields(self)
+            if field.name not in ("sqs_message_id", "body", "raw_attributes")
+        )
+        return (
+            f"PeekedMessage(sqs_message_id={self.sqs_message_id!r}, body=<{len(self.body)} characters>, "
+            f"raw_attributes={list(self.raw_attributes)!r}, {details})"
+        )
 
     @classmethod
     def from_core(cls, data: Mapping[str, Any]) -> PeekedMessage:

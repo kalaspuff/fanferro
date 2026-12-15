@@ -5,7 +5,9 @@ type for every value and built every JSON path eagerly. The compiled converters 
 results and the same errors, messages included, except where the reference was wrong: it returned
 parametrized generic dataclasses (`Box[int]`) and type aliases unconverted, could not resolve the
 hints of `Box` itself on Python 3.12.3, and refused the string keys of `dict[int, ...]` that
-encoding writes (tested separately below).
+encoding writes (tested separately below). Its errors also quoted the values that did not fit,
+which reach logs: they name their type now (`_kind`), and escape unprintable characters of keys in
+paths, here as in the compiled converters.
 """
 
 from __future__ import annotations
@@ -25,7 +27,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from fanferro.codecs._dataclass import convert
+from fanferro._utils import printable
+from fanferro.codecs._dataclass import _kind, convert
 from fanferro.errors import DecodeError
 
 
@@ -438,7 +441,7 @@ def reference_convert(value: Any, target: Any, path: str = "$") -> Any:
     if origin is typing.Literal:
         if value in args:
             return value
-        raise DecodeError(f"{path}: expected one of {args!r}, got {value!r}")
+        raise DecodeError(f"{path}: expected one of {args!r}, got {_kind(value)}")
     if origin in (list, Sequence, set, frozenset, tuple):
         if not isinstance(value, list):
             raise DecodeError(f"{path}: expected an array, got {type(value).__name__}")
@@ -459,7 +462,9 @@ def reference_convert(value: Any, target: Any, path: str = "$") -> Any:
             raise DecodeError(f"{path}: expected an object, got {type(value).__name__}")
         key_type, value_type = args or (Any, Any)
         return {
-            reference_convert(k, key_type, f"{path}.{k}"): reference_convert(v, value_type, f"{path}.{k}")
+            reference_convert(k, key_type, f"{path}.{printable(k)}"): reference_convert(
+                v, value_type, f"{path}.{printable(k)}"
+            )
             for k, v in value.items()
         }
     if isinstance(target, type):
@@ -484,8 +489,8 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
     if issubclass(target, enum.Enum):
         try:
             return target(value)
-        except ValueError as error:
-            raise DecodeError(f"{path}: {error}") from error
+        except ValueError:
+            raise DecodeError(f"{path}: expected a {target.__name__} value, got {_kind(value)}") from None
     if target is bool:
         if isinstance(value, bool):
             return value
@@ -518,8 +523,8 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
             return uuid.UUID(str(value))
         if target is decimal.Decimal:
             return decimal.Decimal(str(value))
-    except (TypeError, ValueError, OverflowError, decimal.InvalidOperation) as error:
-        raise DecodeError(f"{path}: cannot convert {value!r} to {target.__name__}: {error}") from error
+    except (TypeError, ValueError, OverflowError, decimal.InvalidOperation):
+        raise DecodeError(f"{path}: cannot convert {_kind(value)} to {target.__name__}") from None
     if target is bytes:
         if isinstance(value, str):
             return value.encode()

@@ -18,16 +18,18 @@ compact reference for writing applications with it. Print it with `fanferro guid
 5. **Publish from DB transactions with the outbox** (`topic.prepare()` + `OutboxRelay`), never
    "commit then publish" for business-critical events.
 6. **Always give queues a dead-letter queue** (`dead_letter=fanferro.DeadLetterQueue(...)`) and keep
-   its `max_receive_count` above `RetryPolicy.max_attempts`.
+   its `max_receive_count` at least `RetryPolicy.max_attempts` (both 5 by default; well above on
+   FIFO queues).
 7. **Return to ack, raise to retry.** Raise `fanferro.Reject` for permanent errors (dead-letter now),
    `fanferro.Discard` for irrelevant messages, `fanferro.Retry(delay=...)` for "not yet".
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
-9. **Stay within 10 message attributes**; fanferro uses 1-2 by default (`fanferro.id`, plus
-   `fanferro.type` for typed messages and `content-type` for non-JSON payloads; +1-2 for trace
-   context). Messages are raw by default (the body is the JSON document); use
-   `Client(envelope=fanferro.envelopes.CloudEvents())` when consumers need CloudEvents metadata
-   (`source`, `subject`, headers inside the body). To exchange messages with tomodachi services,
-   use `fanferro.envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`, or
+9. **Stay within 10 message attributes**; fanferro uses 1-2 by default for JSON bodies and up to 4
+   for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
+   `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
+   base64-encoded; +1-2 for trace context). Messages are raw by default (the body is the JSON
+   document); use `Client(envelope=fanferro.envelopes.CloudEvents())` when consumers need
+   CloudEvents metadata (`source`, `subject`, headers inside the body). To exchange messages with
+   tomodachi services, use `fanferro.envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`, or
    `MetadataProtobuf("<envelope name>", version=..., correlation_id=...)` for services with a
    protobuf data + metadata envelope of their own (envelope of their topics and queues, and in
    `accept_envelopes` before `Raw`; correlation ids are the `correlationid` header); the tomodachi
@@ -35,12 +37,14 @@ compact reference for writing applications with it. Print it with `fanferro guid
    encodes from models like any payload. S3 event and SES email notifications (from SNS or
    straight to SQS) are recognised and typed by default: annotate handlers with
    `fanferro.aws.S3Event`, `SesBounceNotification`, `SesComplaintNotification` or
-   `SesDeliveryNotification` (types `aws.s3.event`, `aws.ses.bounce`...). EventBridge events
-   delivered by a rule are unwrapped: annotate handlers with the model of their `detail` (type
-   `aws.<service>.<event>` for AWS services, the `detail-type` otherwise);
+   `SesDeliveryNotification` (types `aws.s3.event`, `aws.ses.bounce`...), and SES's other events
+   with `SesNotification` (`aws.ses.open`...). EventBridge events delivered by a rule are
+   unwrapped: annotate handlers with the model of their `detail` (type `aws.<service>.<event>` for
+   AWS services, the `detail-type` otherwise);
    `fanferro.aws.EventBridgeMetadata.of(message)` has the account, region and resources. Typed
-   AWS events: `ScheduledEvent`, `EcsTaskStateChange`, `StepFunctionsExecutionStatusChange`,
-   `Ec2SpotInstanceInterruptionWarning`, `Ec2InstanceStateChange`, `AutoScalingLifecycleAction`
+   AWS events: `S3ObjectEvent`, `ScheduledEvent`, `EcsTaskStateChange`,
+   `StepFunctionsExecutionStatusChange`, `Ec2SpotInstanceInterruptionWarning`,
+   `Ec2InstanceRebalanceRecommendation`, `Ec2InstanceStateChange`, `AutoScalingLifecycleAction`
    (EventBridge or a hook's direct SQS/SNS notifications), `HealthEvent`. Also `CloudWatchAlarm`
    (SNS) and `CloudWatchAlarmStateChange` (EventBridge), `LambdaInvocationRecord` (destinations);
    Lambda dead letters are typed `aws.lambda.dead_letter` (`aws.LambdaDeadLetter.of(message)`).
@@ -256,9 +260,10 @@ others raise `ValidationError` before sending.
 ## Large messages
 
 `fanferro.Client(large_payloads=fanferro.LargePayloads(bucket="...", reference="both"))` offloads
-bodies above 256 KiB to S3 and sends a pointer (bucket/key and/or presigned URL). Consumers fetch
-transparently. Add an S3 lifecycle rule on the prefix (expiring well after the queue's retention
-period). `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
+messages above 256 KiB (body plus attributes, or above a queue's lower maximum message size) to S3
+and sends a pointer (bucket/key and/or presigned URL). Consumers fetch transparently. Add an S3
+lifecycle rule on the prefix (expiring well after the queue's retention period).
+`delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
 whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3
 endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read (or delete)
@@ -303,36 +308,41 @@ Async hooks are bounded: at most `client.events.max_pending_hooks` (1,000) run a
 events skip them and are reported as `events.dropped`), and `client.close()` cancels hooks still
 running after `client.events.flush_timeout` (5 s); still give network calls in hooks a timeout.
 
-Event kinds: `fanferro events`. Trace context carriers: message attributes (default), CloudEvents
-envelope, AWS X-Ray trace header (`fanferro.Propagation(inject=..., extract=...)`).
+Event kinds: `fanferro events`. Trace context carriers: message attributes and the AWS X-Ray trace
+header (written and read by default), CloudEvents envelope (read by default)
+(`fanferro.Propagation(inject=..., extract=...)`).
 
 ## Testing
 
 ```python
 from fanferro.testing import build_message, dispatch, drain, memory_client, record_published
 
+
 async def test_handler() -> None:
-    await record_payment(InvoicePaid(invoice_id="i", amount_cents=1))      # plain function call
+    await record_payment(InvoicePaid(invoice_id="i", amount_cents=1))  # plain function call
     message = build_message(InvoicePaid(invoice_id="i", amount_cents=0))
     with pytest.raises(fanferro.Reject):
         await validating_handler(message)
     # transport metadata: attempt=, receive_count=, group_id=, topic= (name or ARN), sent_at=...
     late = build_message(InvoicePaid(invoice_id="i", amount_cents=1), attempt=4, topic="billing")
 
+
 async def test_router() -> None:
     # the consumer's routing, decoding, middleware and failure handling for one message, no broker
     result = await dispatch(router, InvoicePaid(invoice_id="i", amount_cents=0), dead_letter_queue=True)
-    assert result.outcome == "dead_lettered"             # result.calls: the settlement calls
+    assert result.outcome == "dead_lettered"  # result.calls: the settlement calls
     # batch routes: dispatch_batch(router, [m1, m2]) hands them over in one batch, one result each
 
+
 async def test_flow() -> None:
-    client = memory_client()            # in-memory SQS/SNS/S3; creates resources on demand
-    ...declare resources and consumers like production code...
+    client = memory_client()  # in-memory SQS/SNS/S3; creates resources on demand
+    # declare resources and consumers like production code
     async with client:
-        with record_published(client) as published:     # what the flow publishes
+        with record_published(client) as published:  # what the flow publishes
             await topic.publish(event)
             await consumer.run_until_idle(pending=True)  # retries and delays included
         assert published.bodies(receipts) == [ReceiptSent(invoice_id="i")]
+        assert queue.dead_letter_queue is not None
         assert await drain(queue.dead_letter_queue) == []  # receives and acks; message.json()
         # consume_until(consumer, lambda: len(seen) == 2), wait_for(cond), peek(queue): no receive
 ```
@@ -356,8 +366,8 @@ handler = fanferro.aws_lambda.sqs_handler(client, router, queue=payments, retry=
 ```
 
 The function returns `batchItemFailures`: acked, discarded, dead-lettered and requeued records are
-left out (Lambda deletes them), retried and unsettled ones listed (a retry also sets the backoff as
-the record's visibility timeout). The event source mapping must have
+left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the
+backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin`, and the consumer's `concurrency`, `retry`, `dead_letter`, `handler_timeout`,

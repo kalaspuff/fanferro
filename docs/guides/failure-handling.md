@@ -6,12 +6,15 @@ When a handler raises:
 
 1. **Handler actions** decide explicitly: `fanferro.Retry(delay=...)`, `fanferro.Requeue(delay=...)`,
    `fanferro.Reject(reason)` (dead-letter now), `fanferro.Discard(reason)` (delete, no retries).
-   A delay is a non-negative number of seconds: `Retry(delay=-1)` and `message.retry(delay=-1)`
-   raise `ConfigurationError` (also a `ValueError`) and leave the message unsettled.
+   `Retry` and `Requeue` count as attempts: once the attempt number reached `max_attempts`,
+   `DeadLetterPolicy.on_exhausted` applies to them as in step 4. A delay is a non-negative number
+   of seconds: `Retry(delay=-1)` and `message.retry(delay=-1)` raise `ConfigurationError` (also a
+   `ValueError`) and leave the message unsettled.
 2. `RetryPolicy.classify(error)` (if set) may return `"retry"`, `"dead_letter"` or `"discard"`.
    A `classify` that raises is reported as a `consumer.error` event (with its own exception), and
    the next steps decide as if it had returned `None`.
-3. `RetryPolicy.dead_letter_on` exceptions are dead-lettered immediately.
+3. `RetryPolicy.dead_letter_on` exceptions are dead-lettered immediately, and so, with
+   `dead_letter_unknown=True`, are exceptions not listed in `RetryPolicy.retry_on`.
 4. Otherwise the message is retried, unless the attempt number reached `max_attempts`, in which
    case `DeadLetterPolicy.on_exhausted` applies (default: dead-letter). `on_exhausted="retry"`
    keeps retrying past `max_attempts`, with the backoff of each attempt, until the handler succeeds
@@ -57,12 +60,15 @@ queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"
 
 fanferro provisions the DLQ first and sets the queue's `RedrivePolicy`. When fanferro dead-letters a
 message it **forwards** it (original body and attributes, so SQS "redrive to source" works) and
-adds `fanferro.dead-letter`: a JSON document with `reason`, `source`, `queue`, `sqs_message_id`,
-`receive_count`, `attempt`, `message_type`, `message_id`, `error_type`, `error_message` and `time`.
+adds `fanferro.dead-letter` (when the message has fewer than 10 attributes): a JSON document with
+`reason`, `source`, `queue`, `sqs_message_id`, `receive_count`, `attempt`, `message_type`,
+`message_id`, `error_type`, `error_message` and `time`.
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`
 (`info.reason`, `info.attempt`, `info.time` as a `datetime`; `info.document` is the whole document).
 
-Keep `max_receive_count` above `RetryPolicy.max_attempts` so SQS redrive is only the safety net (fanferro warns otherwise).
+Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default; well above on
+FIFO queues) so SQS redrive is only the safety net
+(with `strategy="visibility"`, a consumer emits a `config.warning` when `max_attempts` exceeds it).
 
 The consumer finds the DLQ from `DeadLetterPolicy(queue=...)`, the queue's `DeadLetterQueue`
 declaration, or the queue's `RedrivePolicy`. Without one, `on_missing_queue` applies
@@ -86,7 +92,8 @@ Look at what is in a dead-letter queue with `peek`, and move the messages back w
 the cause is fixed:
 
 ```python
-dlq = queue.dead_letter_queue
+dlq = queue.dead_letter_queue  # the queue of its DeadLetterQueue (None without one)
+assert dlq is not None
 for message in await dlq.peek(limit=20):
     info = message.dead_letter_info  # a fanferro.DeadLetterInfo; None when SQS's redrive policy moved it
     reason = f"{info.reason} ({info.error_type})" if info else "moved by SQS"
@@ -123,8 +130,9 @@ the queue has no visible messages left or `limit` were moved:
   attempt 5 and, with `max_attempts=5`, go back to the dead-letter queue after one try. (With the
   default `strategy="visibility"`, the receive count starts over anyway, since the redriven message
   is a new SQS message.)
-* It is deleted from the dead-letter queue once it was sent. FIFO messages keep their message group
-  and their order within it.
+* It is deleted from the dead-letter queue once it was sent (one whose delete fails is then in
+  both queues, counted in `result.moved` and listed in `result.not_deleted`). FIFO messages keep
+  their message group and their order within it.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
   send) stay in the dead-letter queue, visible again, and are listed in `result.not_moved` with the
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong.
@@ -132,7 +140,8 @@ the queue has no visible messages left or `limit` were moved:
 Both are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
 `sqs:DeleteMessage` (redrive also `sqs:GetQueueAttributes` on the dead-letter queue and the
-recorded sources, and `sqs:GetQueueUrl` for sources given as ARNs).
+recorded sources, and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
+queue takes (`sqs:GetQueueAttributes`, and `sqs:GetQueueUrl` for a queue given by name).
 
 The same from a shell, for any queue URL (with the usual AWS credentials and region):
 
@@ -157,8 +166,9 @@ dead-letter queue (rather than SQS's redrive policy) to their source has not bee
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
   64 KiB.
 * Batch entries the service reports as failed are retried individually
-  (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only. MD5
-  digests of sent and received messages are verified (standard queues).
+  (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only. With
+  `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
+  received messages and of messages sent to standard queues are verified.
 * The receive loop backs off on errors (1 s → 30 s) and recovers by itself (`receive.failed`).
 * Settlement (deletes, visibility changes) is batched and retried; failures emit
   `message.ack_failed` (the message will be redelivered - handlers must be idempotent).
