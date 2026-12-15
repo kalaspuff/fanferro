@@ -13,12 +13,21 @@ fn client() -> (MemoryBroker, Client) {
 }
 
 async fn queue(client: &Client, name: &str) -> (String, String) {
+    source_queue(client, name, None).await
+}
+
+/// A queue whose `RedrivePolicy` names `dead_letter_arn`, if given.
+async fn source_queue(client: &Client, name: &str, dead_letter_arn: Option<&str>) -> (String, String) {
     let sqs = &client.backend().sqs;
-    let attributes = if name.ends_with(".fifo") {
+    let mut attributes = if name.ends_with(".fifo") {
         StringMap::from([("FifoQueue".to_string(), "true".to_string())])
     } else {
         StringMap::new()
     };
+    if let Some(arn) = dead_letter_arn {
+        let policy = serde_json::json!({"deadLetterTargetArn": arn, "maxReceiveCount": 5});
+        attributes.insert("RedrivePolicy".into(), policy.to_string());
+    }
     let url = sqs.create_queue(name, &attributes, &StringMap::new()).await.unwrap();
     let arn = sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
     (url, arn)
@@ -73,9 +82,9 @@ async fn peek_returns_distinct_messages_and_leaves_them_visible() {
 #[tokio::test(start_paused = true)]
 async fn redrive_moves_messages_to_their_recorded_source_without_fanferro_metadata() {
     let (broker, client) = client();
-    let (dlq, _) = queue(&client, "dlq").await;
-    let (orders, orders_arn) = queue(&client, "orders").await;
-    let (billing, _) = queue(&client, "billing").await;
+    let (dlq, dlq_arn) = queue(&client, "dlq").await;
+    let (orders, orders_arn) = source_queue(&client, "orders", Some(&dlq_arn)).await;
+    let (billing, _) = source_queue(&client, "billing", Some(&dlq_arn)).await;
     let sqs = &client.backend().sqs;
     sqs.send_message(&dlq, dead_lettered("a", Some(&orders_arn), Some(4))).await.unwrap();
     sqs.send_message(&dlq, dead_lettered("b", Some(&orders_arn), None)).await.unwrap();
@@ -100,8 +109,8 @@ async fn redrive_moves_messages_to_their_recorded_source_without_fanferro_metada
 #[tokio::test(start_paused = true)]
 async fn redrive_can_keep_the_attempt_count() {
     let (_, client) = client();
-    let (dlq, _) = queue(&client, "dlq").await;
-    let (orders, orders_arn) = queue(&client, "orders").await;
+    let (dlq, dlq_arn) = queue(&client, "dlq").await;
+    let (orders, orders_arn) = source_queue(&client, "orders", Some(&dlq_arn)).await;
     client.backend().sqs.send_message(&dlq, dead_lettered("a", Some(&orders_arn), Some(4))).await.unwrap();
     let report = client.redrive(&dlq, &RedriveOptions { reset_attempts: false, ..options() }).await.unwrap();
     assert_eq!(report.moved, 1);
@@ -167,8 +176,8 @@ async fn messages_without_a_known_source_stay_until_redriven_to_a_queue() {
 #[tokio::test(start_paused = true)]
 async fn redrive_stops_at_the_limit_and_keeps_to_the_rate() {
     let (broker, client) = client();
-    let (dlq, _) = queue(&client, "dlq").await;
-    let (orders, orders_arn) = queue(&client, "orders").await;
+    let (dlq, dlq_arn) = queue(&client, "dlq").await;
+    let (orders, orders_arn) = source_queue(&client, "orders", Some(&dlq_arn)).await;
     for i in 0..30 {
         client
             .backend()
@@ -203,8 +212,8 @@ async fn redrive_stops_at_the_limit_and_keeps_to_the_rate() {
 #[tokio::test(start_paused = true)]
 async fn redrive_to_a_fifo_queue_keeps_message_groups_in_order() {
     let (_, client) = client();
-    let (dlq, _) = queue(&client, "dlq.fifo").await;
-    let (orders, orders_arn) = queue(&client, "orders.fifo").await;
+    let (dlq, dlq_arn) = queue(&client, "dlq.fifo").await;
+    let (orders, orders_arn) = source_queue(&client, "orders.fifo", Some(&dlq_arn)).await;
     let sqs = &client.backend().sqs;
     for (i, group) in ["a", "b", "a", "a", "b"].iter().enumerate() {
         let mut request = dead_lettered(&format!("{group}{i}"), Some(&orders_arn), Some(2));
@@ -226,8 +235,58 @@ async fn redrive_to_a_fifo_queue_keeps_message_groups_in_order() {
     assert_eq!(order("b"), ["b1", "b4"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn recorded_sources_must_dead_letter_to_the_queue() {
+    // The sender of a message sets its attributes, fanferro.dead-letter too: a recorded source
+    // that does not dead-letter to this queue could be any queue the operator may send to.
+    let (broker, client) = client();
+    let (dlq, dlq_arn) = queue(&client, "dlq").await;
+    let (other_dlq, other_dlq_arn) = queue(&client, "other-dlq").await;
+    let (orders, orders_arn) = source_queue(&client, "orders", Some(&dlq_arn)).await;
+    let (payments, payments_arn) = queue(&client, "payments").await;
+    let (billing, billing_arn) = source_queue(&client, "billing", Some(&other_dlq_arn)).await;
+    let sqs = &client.backend().sqs;
+    for (body, source) in [("a", &orders_arn), ("b", &payments_arn), ("c", &billing_arn), ("d", &payments)] {
+        sqs.send_message(&dlq, dead_lettered(body, Some(source), None)).await.unwrap();
+    }
+    let report = client.redrive(&dlq, &options()).await.unwrap();
+    assert_eq!(report.destinations, BTreeMap::from([(orders.clone(), 1)]), "{report:?}");
+    let mut errors: Vec<String> = report.not_moved.iter().map(|not_moved| not_moved.error.to_string()).collect();
+    errors.sort();
+    assert_eq!(errors.len(), 3);
+    assert!(errors[0].contains(&format!("RedrivePolicy names {other_dlq_arn:?}")), "{errors:?}");
+    assert!(errors[1..].iter().all(|error| error.contains("RedrivePolicy names none")), "{errors:?}");
+    assert!(errors.iter().all(|error| error.contains("is not trusted")), "{errors:?}");
+    assert_eq!(broker.queue_messages(&dlq).unwrap().len(), 3);
+    assert!(receive_all(&client, &payments).await.is_empty());
+    assert!(receive_all(&client, &billing).await.is_empty());
+    assert!(receive_all(&client, &other_dlq).await.is_empty());
+
+    // What SQS recorded is trusted, before what the attribute says.
+    sqs.send_message(&orders, dead_lettered("e", Some(&payments_arn), None)).await.unwrap();
+    for _ in 0..6 {
+        let receive = ReceiveRequest {
+            queue_url: orders.clone(),
+            max_messages: 10,
+            wait_time: Duration::ZERO,
+            visibility_timeout: Some(Duration::ZERO),
+            attempt_id: None,
+        };
+        sqs.receive_messages(receive).await.unwrap();
+    }
+    assert!(receive_all(&client, &orders).await.iter().all(|message| message.body != "e"));
+    let moved = receive_all(&client, &dlq).await;
+    let crafted = moved.iter().find(|message| message.body == "e").unwrap();
+    assert_eq!(crafted.system.dead_letter_queue_source_arn.as_deref(), Some(orders_arn.as_str()));
+    // "a", which the first redrive moved to orders, went back with it.
+    let report = client.redrive(&dlq, &options()).await.unwrap();
+    assert_eq!(report.destinations, BTreeMap::from([(orders.clone(), 2)]), "{report:?}");
+    assert_eq!(receive_all(&client, &orders).await.iter().filter(|message| message.body == "e").count(), 1);
+    assert!(receive_all(&client, &payments).await.is_empty());
+}
+
 #[test]
-fn the_source_is_read_from_fanferro_metadata_first() {
+fn the_source_sqs_recorded_comes_first() {
     let mut message = ReceivedMessage {
         message_id: "m".into(),
         receipt_handle: "h".into(),
@@ -241,7 +300,15 @@ fn the_source_is_read_from_fanferro_metadata_first() {
     message.system.dead_letter_queue_source_arn = Some("arn:aws:sqs:eu-west-1:1:sqs".into());
     assert_eq!(dead_letter_source(&message).as_deref(), Some("arn:aws:sqs:eu-west-1:1:sqs"));
     message.attributes = dead_lettered("", Some("arn:aws:sqs:eu-west-1:1:fanferro"), None).attributes;
-    assert_eq!(dead_letter_source(&message).as_deref(), Some("arn:aws:sqs:eu-west-1:1:fanferro"));
+    assert_eq!(
+        dead_letter_origin(&message),
+        Some(DeadLetterOrigin { queue: "arn:aws:sqs:eu-west-1:1:sqs".into(), by_sqs: true })
+    );
+    message.system.dead_letter_queue_source_arn = None;
+    assert_eq!(
+        dead_letter_origin(&message),
+        Some(DeadLetterOrigin { queue: "arn:aws:sqs:eu-west-1:1:fanferro".into(), by_sqs: false })
+    );
     message.attributes.insert(reserved::DEAD_LETTER.into(), AttributeValue::string("not json"));
-    assert_eq!(dead_letter_source(&message).as_deref(), Some("arn:aws:sqs:eu-west-1:1:sqs"));
+    assert_eq!(dead_letter_source(&message), None);
 }

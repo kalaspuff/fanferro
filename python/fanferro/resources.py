@@ -991,8 +991,10 @@ class Queue(_Destination):
     ) -> RedriveResult:
         """Moves the messages of this (dead-letter) queue back to their source queue, or to ``to``.
 
-        Each message's source is the queue fanferro dead-lettered it from (``fanferro.dead-letter``)
-        or, for messages SQS's redrive policy moved, ``DeadLetterQueueSourceArn``. The message is
+        Each message's source is, for messages SQS's redrive policy moved, the queue SQS recorded
+        (``DeadLetterQueueSourceArn``), else the queue fanferro dead-lettered it from
+        (``fanferro.dead-letter``), which is used only when that queue's ``RedrivePolicy`` names
+        this queue: whoever sends a message can set that attribute. The message is
         sent with its body and attributes, without ``fanferro.dead-letter`` and, unless
         ``reset_attempts=False``, without ``fanferro.attempt``, so that a message that was requeued
         (``RetryPolicy(strategy="requeue")``) gets its full ``max_attempts`` again. It is deleted
