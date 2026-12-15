@@ -137,3 +137,39 @@ def test_router_repr_lists_routes_in_evaluation_order() -> None:
         f"Route('{prefix}unknown', fallback=True)])"
     )
     assert repr(fanferro.Router()) == "Router(routes=[])"
+
+
+def test_python_reprs_leave_out_bodies_attribute_values_and_presigned_urls() -> None:
+    # Reprs end up in logs and in the text of errors (a BatchFailure holds its message).
+    url = "https://b.s3.amazonaws.com/k?X-Amz-Credential=AKIA&X-Amz-Signature=secret"
+    pointer = fanferro.PayloadPointer("b", "k", url, 3, "ab", "fanferro")
+    assert repr(pointer) == (
+        "PayloadPointer(bucket='b', key='k', url=<presigned URL of b.s3.amazonaws.com>, size=3, sha256='ab', "
+        "format='fanferro')"
+    )
+    assert "url=None" in repr(fanferro.PayloadPointer("b", "k", None, 3, None, "aws_extended"))
+    outgoing = fanferro.OutgoingMessage(
+        {"card": "secret"}, type="orders.paid", attributes={"tenant": "acme"}, headers={"ssn": "secret"}, id="m-1"
+    )
+    assert repr(outgoing) == (
+        "OutgoingMessage(<dict>, type='orders.paid', id='m-1', attributes=['tenant'], headers=['ssn'])"
+    )
+    assert "secret" not in repr(fanferro.BatchFailure(0, outgoing, ValueError("x")))
+    peeked = fanferro.PeekedMessage(
+        sqs_message_id="s-1",
+        body='{"card": "secret"}',
+        raw_attributes={"tenant": fanferro.AttributeValue.string("acme")},
+        receive_count=1,
+        sent_at=None,
+        first_received_at=None,
+        group_id=None,
+        deduplication_id=None,
+        sequence_number=None,
+        trace_header=None,
+        dead_letter_source_arn=None,
+        source=None,
+    )
+    assert "secret" not in repr(peeked)
+    assert "acme" not in repr(peeked)
+    expected = "PeekedMessage(sqs_message_id='s-1', body=<18 characters>, raw_attributes=['tenant'], receive_count=1"
+    assert repr(peeked).startswith(expected)

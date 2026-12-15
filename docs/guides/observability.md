@@ -31,6 +31,12 @@ Every record has `record.fanferro = {"kind", "fields", "error"}` for structured 
 (e.g. a JSON formatter or structlog's stdlib integration). Logger levels still apply: enable DEBUG
 on `fanferro.message` to see per-message events.
 
+Message ids, types and errors come from the messages, which their senders write: the text of a
+record (without a `formatter`) escapes their unprintable characters (`\n`, `\x1b`), so that a
+crafted id cannot forge a log line or send escape sequences to a terminal; `record.fanferro` keeps
+them as they are. Bodies are never logged, and decode errors name the path and the type of a value
+that did not fit, not the value (`$.level: expected one of ('low', 'high'), got a str value`).
+
 ## Hooks
 
 ```python

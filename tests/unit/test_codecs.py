@@ -454,3 +454,53 @@ def reference_to_jsonable(value: Any) -> Any:
     if callable(model_dump):
         return model_dump(mode="json")
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+class _Level(enum.Enum):
+    LOW = "low"
+
+
+@dataclasses.dataclass
+class _Leaky:
+    level: Literal["low", "high"] = "low"
+    color: _Level = _Level.LOW
+    when: datetime.datetime | None = None
+    ident: uuid.UUID | None = None
+
+
+class _LeakyStruct(msgspec.Struct):
+    level: Literal["low", "high"]
+
+
+class _LeakyModel(pydantic.BaseModel):
+    n: int
+
+
+def _error_chain(error: BaseException | None) -> str:
+    """The texts of an error and the errors a traceback of it shows (causes, unsuppressed contexts)."""
+    texts = []
+    while error is not None:
+        texts.append(str(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return " | ".join(texts)
+
+
+@pytest.mark.parametrize(
+    ("target", "body"),
+    [
+        (_Leaky, {"level": "SECRET-1"}),
+        (_Leaky, {"color": "SECRET-2"}),
+        (_Leaky, {"when": "SECRET-3"}),
+        (_Leaky, {"ident": "SECRET-4"}),
+        (_LeakyStruct, {"level": "SECRET-5"}),
+        (_LeakyModel, {"n": "SECRET-6"}),
+        (timestamp_pb2.Timestamp, "SECRET-7"),
+        (fanferro.aws.S3Object, {"key": "k", "size": "SECRET-8"}),
+    ],
+)
+def test_decode_errors_leave_out_the_values_of_the_body(target: Any, body: Any) -> None:
+    # Decode failures are logged (with their causes) and recorded in fanferro.dead-letter: values
+    # of a body may be personal data, which must not reach logs.
+    with pytest.raises(fanferro.DecodeError) as raised:
+        CodecRegistry().decode(json.dumps(body).encode(), target, "application/json")
+    assert "SECRET" not in _error_chain(raised.value), _error_chain(raised.value)

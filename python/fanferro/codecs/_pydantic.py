@@ -8,6 +8,7 @@ import sys
 import typing
 from typing import Any
 
+from fanferro._utils import printable
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -129,7 +130,20 @@ class PydanticCodec(SettingsEquality):
                 return target.model_validate_json(data, strict=self.strict, **options)
             return _adapter(target).validate_json(data, strict=self.strict, **options)
         except pydantic.ValidationError as error:
-            raise DecodeError(f"validation failed for {getattr(target, '__name__', target)}: {error}") from error
+            name = getattr(target, "__name__", target)
+            raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
 
     def type_name(self, target: Any) -> str | None:
         return None
+
+
+def _errors(error: Any) -> str:
+    """A pydantic ``ValidationError`` without the input values its text shows (``input_value=``).
+
+    Decode errors are logged, and values of a message may be personal data.
+    """
+    details = error.errors(include_url=False, include_context=False, include_input=False)
+    return "; ".join(
+        f"{printable('.'.join(str(part) for part in detail['loc'])) or '$'}: {detail['msg']} [type={detail['type']}]"
+        for detail in details
+    )

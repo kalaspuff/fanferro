@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Sequence
@@ -609,6 +610,33 @@ def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "fanferro" in capsys.readouterr().out
     main([])
     assert "usage" in capsys.readouterr().out
+
+
+def test_cli_escapes_what_messages_hold(capsys: pytest.CaptureFixture[str]) -> None:
+    # The body and fanferro.dead-letter are the sender's to write: escape sequences in them
+    # retitled, cleared or recoloured the terminal of whoever ran `fanferro dlq peek`.
+    from fanferro.__main__ import _print_peeked
+
+    forged = "x\x1b]0;PWNED\x07\x1b[2J\u009b31m\nfake line"
+    info = {"reason": forged, "error_type": "ValueError", "error_message": forged, "source": forged}
+    peeked = fanferro.PeekedMessage(
+        sqs_message_id="s-1",
+        body=forged,
+        raw_attributes={"fanferro.dead-letter": fanferro.AttributeValue.string(json.dumps(info))},
+        receive_count=1,
+        sent_at=None,
+        first_received_at=None,
+        group_id=forged,
+        deduplication_id=None,
+        sequence_number=None,
+        trace_header=None,
+        dead_letter_source_arn=None,
+        source=forged,
+    )
+    _print_peeked(peeked)
+    lines = capsys.readouterr().out.splitlines()
+    assert all(line.isprintable() for line in lines), lines
+    assert "  body:          x\\x1b]0;PWNED\\x07\\x1b[2J\\x9b31m\\nfake line" in lines
 
 
 def test_public_api_is_exported() -> None:

@@ -61,7 +61,21 @@ class MsgspecCodec(SettingsEquality):
         try:
             return msgspec.json.decode(data, type=target)
         except msgspec.DecodeError as error:
-            raise DecodeError(f"cannot decode {getattr(target, '__name__', target)}: {error}") from error
+            name = getattr(target, "__name__", target)
+            raise DecodeError(f"cannot decode {name}: {_without_values(error)}") from None
 
     def type_name(self, target: Any) -> str | None:
         return None
+
+
+def _without_values(error: Exception) -> str:
+    """The error of msgspec without the value it quotes for enums and literals.
+
+    ``Invalid enum value 'x' - at `$.level``` becomes ``Invalid enum value - at `$.level```: errors
+    are logged, and values of a message may be personal data.
+    """
+    message = str(error)
+    if message.startswith("Invalid enum value"):
+        _, separator, where = message.rpartition(" - at ")
+        return f"Invalid enum value{separator}{where}"
+    return message
