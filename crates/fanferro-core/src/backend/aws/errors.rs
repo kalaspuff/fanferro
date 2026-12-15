@@ -218,7 +218,7 @@ mod tests {
             .retry_config(RetryConfig::disabled())
             .build();
         let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));
-        let error = store.bucket_exists("payloads").await.unwrap_err();
+        let error = store.bucket_exists("payloads", None).await.unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
     }
 

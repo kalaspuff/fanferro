@@ -261,12 +261,19 @@ struct StoredObject {
     data: Bytes,
 }
 
+/// A bucket and the account that owns it.
+#[derive(Debug, Default)]
+struct Bucket {
+    owner: String,
+    objects: BTreeMap<String, StoredObject>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     queues: BTreeMap<String, Queue>,
     topics: BTreeMap<String, Topic>,
     subscriptions: BTreeMap<String, Subscription>,
-    buckets: BTreeMap<String, BTreeMap<String, StoredObject>>,
+    buckets: BTreeMap<String, Bucket>,
     /// When queues were deleted, by name (SQS refuses to create them again for 60 seconds).
     deleted_queues: HashMap<String, Instant>,
     sequence: u64,
@@ -435,6 +442,14 @@ impl MemoryBroker {
         }
         sns_signing::sign(&mut document);
         Ok(document.to_string())
+    }
+
+    /// Creates a bucket that another account owns (S3 bucket names are global: a name the
+    /// application expects to be its own may belong to someone else). The broker's clients can use
+    /// it unless they check its owner.
+    pub fn create_bucket_owned_by(&self, bucket: &str, owner: &str) {
+        let mut state = self.inner.state.lock();
+        state.buckets.entry(bucket.to_string()).or_default().owner = owner.to_string();
     }
 
     /// Removes every queue, topic, subscription and bucket.
@@ -1932,6 +1947,34 @@ fn no_such_bucket(operation: &'static str) -> Error {
     aws_error("s3", operation, AwsErrorKind::NotFound, "NoSuchBucket", "The specified bucket does not exist")
 }
 
+impl MemoryObjects {
+    /// The bucket, if it exists and `expected_owner` (when given) owns it, with S3's errors.
+    fn bucket<'a>(
+        state: &'a mut State,
+        bucket: &str,
+        expected_owner: Option<&str>,
+        operation: &'static str,
+    ) -> Result<Option<&'a mut Bucket>> {
+        if let Some(owner) = expected_owner
+            && (owner.len() != 12 || !owner.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(aws_error(
+                "s3",
+                operation,
+                AwsErrorKind::InvalidRequest,
+                "InvalidBucketOwnerAWSAccountID",
+                format!("The value of the expected bucket owner parameter must be an AWS Account ID... [{owner}]"),
+            ));
+        }
+        match state.buckets.get_mut(bucket) {
+            Some(found) if expected_owner.is_some_and(|owner| owner != found.owner) => {
+                Err(aws_error("s3", operation, AwsErrorKind::AccessDenied, "AccessDenied", "Access Denied"))
+            }
+            found => Ok(found),
+        }
+    }
+}
+
 fn encode_key(key: &str) -> String {
     key.bytes()
         .map(|b| match b {
@@ -1960,7 +2003,14 @@ fn decode_key(encoded: &str) -> Option<String> {
 
 #[async_trait]
 impl ObjectStoreApi for MemoryObjects {
-    async fn put_object(&self, bucket: &str, key: &str, data: Bytes, options: &PutOptions) -> Result<()> {
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        expected_owner: Option<&str>,
+    ) -> Result<()> {
         if let Some(expected) = &options.sha256
             && !hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(expected)
         {
@@ -1976,15 +2026,21 @@ impl ObjectStoreApi for MemoryObjects {
         // must not be released by whichever thread drops the broker's object.
         let data = Bytes::copy_from_slice(&data);
         let mut state = self.0.state.lock();
-        let objects = state.buckets.get_mut(bucket).ok_or_else(|| no_such_bucket("PutObject"))?;
-        objects.insert(key.to_string(), StoredObject { data });
+        let found = Self::bucket(&mut state, bucket, expected_owner, "PutObject")?;
+        found.ok_or_else(|| no_such_bucket("PutObject"))?.objects.insert(key.to_string(), StoredObject { data });
         Ok(())
     }
 
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize) -> Result<Bytes> {
-        let state = self.0.state.lock();
-        let objects = state.buckets.get(bucket).ok_or_else(|| no_such_bucket("GetObject"))?;
-        let object = objects.get(key).ok_or_else(|| {
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        expected_owner: Option<&str>,
+    ) -> Result<Bytes> {
+        let mut state = self.0.state.lock();
+        let found = Self::bucket(&mut state, bucket, expected_owner, "GetObject")?;
+        let object = found.ok_or_else(|| no_such_bucket("GetObject"))?.objects.get(key).ok_or_else(|| {
             aws_error("s3", "GetObject", AwsErrorKind::NotFound, "NoSuchKey", "The specified key does not exist.")
         })?;
         if object.data.len() > max_bytes {
@@ -1996,10 +2052,10 @@ impl ObjectStoreApi for MemoryObjects {
         Ok(object.data.clone())
     }
 
-    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
+    async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()> {
         let mut state = self.0.state.lock();
-        if let Some(objects) = state.buckets.get_mut(bucket) {
-            objects.remove(key);
+        if let Some(found) = Self::bucket(&mut state, bucket, expected_owner, "DeleteObject")? {
+            found.objects.remove(key);
         }
         Ok(())
     }
@@ -2009,13 +2065,28 @@ impl ObjectStoreApi for MemoryObjects {
         Ok(format!("memory://s3/{bucket}/{}?expires={expires}", encode_key(key)))
     }
 
-    async fn bucket_exists(&self, bucket: &str) -> Result<bool> {
-        Ok(self.0.state.lock().buckets.contains_key(bucket))
+    async fn bucket_exists(&self, bucket: &str, expected_owner: Option<&str>) -> Result<bool> {
+        Ok(Self::bucket(&mut self.0.state.lock(), bucket, expected_owner, "HeadBucket")?.is_some())
     }
 
     async fn create_bucket(&self, bucket: &str) -> Result<()> {
-        self.0.state.lock().buckets.entry(bucket.to_string()).or_default();
-        Ok(())
+        let mut state = self.0.state.lock();
+        match state.buckets.get(bucket) {
+            Some(found) if found.owner != self.0.account => Err(aws_error(
+                "s3",
+                "CreateBucket",
+                AwsErrorKind::InvalidRequest,
+                "BucketAlreadyExists",
+                "The requested bucket name is not available. The bucket namespace is shared by all users of the \
+                 system. Please select a different name and try again.",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                let owner = self.0.account.clone();
+                state.buckets.insert(bucket.to_string(), Bucket { owner, objects: BTreeMap::new() });
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2037,7 +2108,7 @@ impl HttpFetch for MemoryHttp {
         }
         let (bucket, key) = path.split_once('/').ok_or_else(|| Error::Http("malformed memory URL".into()))?;
         let key = decode_key(key).ok_or_else(|| Error::Http("malformed memory URL".into()))?;
-        MemoryObjects(self.0.clone()).get_object(bucket, &key, max_bytes).await.map_err(|err| {
+        MemoryObjects(self.0.clone()).get_object(bucket, &key, max_bytes, None).await.map_err(|err| {
             if err.is_not_found() {
                 Error::Payload("payload URL is not accessible (HTTP 404 Not Found); it may have expired".into())
             } else {

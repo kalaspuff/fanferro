@@ -642,6 +642,50 @@ async def test_consumers_read_payloads_only_from_their_own_bucket_by_default(
             assert [message.json() for message in received] == [big]
 
 
+async def test_payload_buckets_must_belong_to_the_expected_account(client_factory: ClientFactory, name: Any) -> None:
+    # Every S3 call for a payload sends ExpectedBucketOwner: the client's own account by default,
+    # so a bucket name another account registered fails rather than receiving the bodies. The
+    # bucket here belongs to the client's account; told it belongs to another, clients refuse it.
+    bucket = name("payloads")
+    other_account = "111111111111"
+    publisher = client_factory(large_payloads=fanferro.LargePayloads(bucket, threshold=1024, create_bucket=True))
+    misconfigured = client_factory(
+        large_payloads=fanferro.LargePayloads(bucket, threshold=1024, bucket_owner=other_account),
+        provisioning=fanferro.Provisioning.existing(),
+    )
+    wrong_owner = client_factory(
+        payload_fetch=fanferro.PayloadFetch(allowed_buckets=[bucket], bucket_owners={bucket: other_account})
+    )
+    big = {"blob": "x" * 5000}
+    refused = name("refused")
+    async with publisher, misconfigured, wrong_owner:
+        await publisher.provision(publisher.queue(refused))
+        with pytest.raises(fanferro.AccessDeniedError) as raised:
+            await misconfigured.queue(refused).send(big)
+        assert f"to be owned by account {other_account}" in str(raised.value), raised.value
+        creating = fanferro.LargePayloads(bucket, bucket_owner=other_account, create_bucket=True)
+        with pytest.raises(fanferro.ProvisioningError, match="to be owned by account"):
+            await misconfigured.provision(misconfigured.queue(name("declared"), large_payloads=creating))
+
+        queue_name = name("jobs")
+        await publisher.queue(queue_name).send(big)
+        failures: list[fanferro.Event] = []
+        wrong_owner.on("message.decode_failed", failures.append)
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            raise AssertionError("the payload was read")
+
+        consumer = wrong_owner.consumer(wrong_owner.queue(queue_name), handle, wait_time=1)
+        await consume_until(consumer, lambda: len(failures) == 1)
+        message = str(failures[0].error.message)  # type: ignore[union-attr]
+        assert "PayloadFetch.bucket_owners" in message, message
+        # The publisher's own account owns it: its consumers read it.
+        readable = publisher.queue(name("read"))
+        await readable.send(big)
+        received = await drain(readable)
+        assert [message.json() for message in received] == [big]
+
+
 async def test_consumers_read_payloads_from_the_buckets_of_their_destinations(
     client_factory: ClientFactory, name: Any
 ) -> None:

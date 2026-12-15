@@ -719,18 +719,17 @@ class Client:
         settings = [] if resources else [self.large_payloads]
         settings += [target.large_payloads for target in targets if isinstance(target, Topic | Queue)]
         # Each bucket once, in declaration order (several resources may share one).
-        buckets = dict.fromkeys(
-            s.bucket_name(self.bucket_prefix)
-            for s in settings
-            if s is not None and (s.create_bucket or self._create_payload_buckets)
-        )
+        buckets: dict[str, str | None] = {}
+        for s in settings:
+            if s is not None and (s.create_bucket or self._create_payload_buckets):
+                buckets.setdefault(s.bucket_name(self.bucket_prefix), s.bucket_owner)
         limit = asyncio.Semaphore(_PROVISION_CONCURRENCY)
 
-        async def bucket(name: str) -> BaseException | None:
+        async def bucket(name: str, owner: str | None) -> BaseException | None:
             async with limit:
                 try:
                     core = await self._core()
-                    report = ProvisioningReport.from_core(await core.ensure_bucket(name, True))
+                    report = ProvisioningReport.from_core(await core.ensure_bucket(name, True, owner))
                     await self._settle_report(report, Provisioning.create_missing())
                 except Exception as error:  # noqa: BLE001 - raised below, once the others have finished
                     return error
@@ -767,7 +766,8 @@ class Client:
         try:
             # Buckets, topics and queues at once (at most _PROVISION_CONCURRENCY of them).
             failed, resolved = await asyncio.gather(
-                asyncio.gather(*(bucket(name) for name in buckets)), asyncio.gather(*map(resolve, first))
+                asyncio.gather(*(bucket(name, owner) for name, owner in buckets.items())),
+                asyncio.gather(*map(resolve, first)),
             )
             outcomes.update(zip(map(id, first), resolved, strict=True))
             for queue in queues:

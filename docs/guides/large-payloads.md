@@ -79,12 +79,51 @@ their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers
   so deletes are checked on their own: the consumer refuses to delete in another bucket and emits
   `consumer.error`. Grant consumers `s3:GetObject` (and `s3:DeleteObject`) on the payload buckets
   only, too.
+* `bucket_owners`: the accounts that own buckets of other accounts in `allowed_buckets`, by bucket
+  name (see [Bucket owners](#bucket-owners)).
 * `verify_checksum`: the size and SHA-256 recorded in the pointer are checked (on by default).
 
 A pointer whose payload is fetched by URL must record its SHA-256, which fanferro writes in every
 pointer: a crafted one without it fails to decode, so that whatever a host answers cannot become a
 message body. Redirects are not followed: a URL that answers with one fails to decode, so a pointer
 cannot lead a consumer to a host outside the list.
+
+## Bucket owners
+
+Bucket names are global: a payload bucket that was deleted, or never created because provisioning
+was skipped, can be created by any other AWS account under the same name. Publishers would then
+upload message bodies, which may hold personal data, to a bucket that account controls. So every S3
+call fanferro makes for a payload (`PutObject`, `GetObject`, `DeleteObject`, and `HeadBucket` while
+provisioning) names the account that must own the bucket, as S3's `ExpectedBucketOwner`, and S3
+answers `AccessDenied` for a bucket of any other account:
+
+* By default the owner is the client's own account: the `account_id` given to the client, or the
+  one STS reports for its credentials (`GetCallerIdentity`, asked once, which needs no permission).
+* `LargePayloads(bucket_owner="111122223333")` names another account, for a bucket that another
+  account of yours owns (a central payload account). Publishers then need a bucket policy that lets
+  them write to it, and consumers read it with that owner, as the client's own buckets.
+* `PayloadFetch(bucket_owners={"their-payloads": "111122223333"})` names the owners of other
+  accounts' buckets that consumers read (`allowed_buckets`): any bucket not listed there must
+  belong to the client's account (or to the `bucket_owner` of a `LargePayloads` that uses it),
+  `["*"]` included.
+
+```python
+client = fanferro.Client(
+    large_payloads=fanferro.LargePayloads("my-app-payloads"),  # owned by this account
+    payload_fetch=fanferro.PayloadFetch(
+        allowed_buckets=["my-app-payloads", "billing-payloads"],
+        bucket_owners={"billing-payloads": "111122223333"},  # the billing team's account
+    ),
+)
+```
+
+Publishing to a bucket of another account fails with `AccessDeniedError` (the error names the owner
+fanferro expected), a consumer's read fails to decode (`message.decode_failed`), and provisioning
+reports the bucket as failed rather than as existing. Make sure an account is yours before you name
+it: the error looks the same for a bucket that someone else registered under your bucket's name.
+Provisioning with `create_bucket=True` creates missing buckets only for the client's own account.
+S3 answers `AccessDenied` for missing permissions too: `HeadBucket` needs `s3:ListBucket` (with
+`s3:GetBucketLocation` as a fallback), which provisioning needs to confirm the owner of a bucket.
 
 ## Interoperability
 
@@ -97,7 +136,7 @@ library before 2.0, the Python ones with `use_legacy_attribute=True`).
 ## Cleanup
 
 Objects are kept by default because SNS fan-out delivers the same pointer to several queues. Use
-an S3 lifecycle rule on the prefix, or `client.consumer(queue, delete_offloaded_payloads=True)` on
+an S3 lifecycle rule on the prefix (fanferro creates none, even with `create_bucket=True`), or `client.consumer(queue, delete_offloaded_payloads=True)` on
 point-to-point queues. The key is derived from the message id and the body, so publish retries
 of the same bytes overwrite the same object instead of creating new ones, while a message published
 again with the same id but another body (CloudEvents stamp a new time) gets its own object rather

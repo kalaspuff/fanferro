@@ -545,7 +545,7 @@ mod tests {
             ..AwsConfig::default()
         };
         let backend = connect(&config).await.unwrap();
-        let error = backend.objects.get_object("payloads", "key", 1 << 20).await.unwrap_err();
+        let error = backend.objects.get_object("payloads", "key", 1 << 20, None).await.unwrap_err();
         assert!(error.is_retryable(), "{error:?}");
         server.await.unwrap();
     }
@@ -557,7 +557,7 @@ mod tests {
         // HeadBucket answers 403 without a body both for a bucket of another account and for
         // credentials S3 does not know: provisioning reported the bucket as found with the latter
         // (docs/parity P1). The answer to GetBucketLocation tells them apart.
-        async fn s3(location_status: &str, location_code: &str) -> Result<bool> {
+        async fn s3(location_status: &str, location_code: &str, owner: Option<&str>) -> Result<bool> {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let answer = if location_code.is_empty() {
@@ -571,11 +571,21 @@ mod tests {
                     body.len()
                 )
             };
+            let expected_header = owner.map(|owner| format!("x-amz-expected-bucket-owner: {owner}\r\n"));
             let server = tokio::spawn(async move {
                 for _ in 0..2 {
                     let (mut connection, _) = listener.accept().await.unwrap();
                     let mut request = [0u8; 4096];
                     let read = connection.read(&mut request).await.unwrap();
+                    let text = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                    if let Some(header) = &expected_header
+                        && !text.contains(header.as_str())
+                    {
+                        // Without the owner condition, S3 would not have checked the owner.
+                        let response = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        connection.write_all(response.as_bytes()).await.unwrap();
+                        continue;
+                    }
                     let response = if request[..read].starts_with(b"HEAD ") {
                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
                     } else {
@@ -596,17 +606,23 @@ mod tests {
                 ..AwsConfig::default()
             };
             let backend = connect(&config).await.unwrap();
-            let exists = backend.objects.bucket_exists("payloads").await;
+            let exists = backend.objects.bucket_exists("payloads", owner).await;
             server.abort();
             exists
         }
-        let error = s3("403 Forbidden", "InvalidAccessKeyId").await.unwrap_err();
+        let error = s3("403 Forbidden", "InvalidAccessKeyId", None).await.unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
         assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidAccessKeyId"));
-        assert!(s3("403 Forbidden", "SignatureDoesNotMatch").await.is_err());
+        assert!(s3("403 Forbidden", "SignatureDoesNotMatch", None).await.is_err());
         // Another account's bucket, or no permission to ask: it exists.
-        assert!(s3("403 Forbidden", "AccessDenied").await.unwrap());
-        assert!(s3("200 OK", "").await.unwrap());
+        assert!(s3("403 Forbidden", "AccessDenied", None).await.unwrap());
+        assert!(s3("200 OK", "", None).await.unwrap());
+        // With an expected owner (sent on both requests), access denied fails: the bucket may
+        // belong to another account.
+        let owner = Some("123456789012");
+        let error = s3("403 Forbidden", "AccessDenied", owner).await.unwrap_err();
+        assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("AccessDenied"), "{error:?}");
+        assert!(!s3("404 Not Found", "NoSuchBucket", owner).await.unwrap());
     }
 
     #[tokio::test]

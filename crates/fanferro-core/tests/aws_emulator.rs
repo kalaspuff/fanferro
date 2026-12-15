@@ -198,9 +198,10 @@ async fn topic_fanout_with_claim_checks() {
         format: PointerFormat::Fanferro,
         encryption: EncryptionSettings::BucketDefault,
         storage_class: None,
+        bucket_owner: None,
     };
     let client = client(ClientConfig { offload: Some(offload), ..ClientConfig::default() }).await;
-    assert_eq!(client.ensure_bucket(&bucket, true).await.unwrap().status, ProvisionStatus::Created);
+    assert_eq!(client.ensure_bucket(&bucket, true, None).await.unwrap().status, ProvisionStatus::Created);
     let topic = client
         .ensure_topic(&TopicSpec { name: Some(unique("e2e-topic")), policy: create(), ..TopicSpec::default() })
         .await
@@ -442,11 +443,14 @@ async fn uploads_are_signed_and_checked_with_the_sha256_of_the_claim_check() {
     objects.create_bucket(&bucket).await.unwrap();
     let data = Bytes::from(vec![7u8; 300_000]);
     let sha256 = Some(hex::encode(sha2::Sha256::digest(&data)));
-    objects.put_object(&bucket, "k", data.clone(), &PutOptions { sha256, ..PutOptions::default() }).await.unwrap();
-    assert_eq!(objects.get_object(&bucket, "k", 1 << 20).await.unwrap(), data);
+    objects
+        .put_object(&bucket, "k", data.clone(), &PutOptions { sha256, ..PutOptions::default() }, None)
+        .await
+        .unwrap();
+    assert_eq!(objects.get_object(&bucket, "k", 1 << 20, None).await.unwrap(), data);
     let wrong = Some(hex::encode(sha2::Sha256::digest(b"other")));
     let error = objects
-        .put_object(&bucket, "k2", data, &PutOptions { sha256: wrong, ..PutOptions::default() })
+        .put_object(&bucket, "k2", data, &PutOptions { sha256: wrong, ..PutOptions::default() }, None)
         .await
         .unwrap_err();
     assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("BadDigest"), "{error}");

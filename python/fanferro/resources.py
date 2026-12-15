@@ -272,7 +272,8 @@ class _Destination(_Resource):
         As they do in the client's bucket, while ``PayloadFetch.allowed_buckets`` is unset.
         """
         if self._large_payloads is not _UNSET and self._large_payloads is not None:
-            core.add_own_payload_bucket(self._large_payloads.bucket_name(self._client.bucket_prefix))
+            settings = self._large_payloads
+            core.add_own_payload_bucket(settings.bucket_name(self._client.bucket_prefix), settings.bucket_owner)
 
     async def _transport_for(self) -> Transport | None:
         if self._large_payloads is _UNSET:

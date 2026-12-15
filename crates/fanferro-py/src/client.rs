@@ -572,11 +572,19 @@ impl PyCoreClient {
         })
     }
 
-    /// Ensures a bucket exists (awaitable report dict).
-    fn ensure_bucket<'py>(&self, py: Python<'py>, bucket: String, create: bool) -> PyResult<Bound<'py, PyAny>> {
+    /// Ensures a bucket exists, owned by `owner` (the client's account when `None`), as an
+    /// awaitable report dict.
+    #[pyo3(signature = (bucket, create, owner=None))]
+    fn ensure_bucket<'py>(
+        &self,
+        py: Python<'py>,
+        bucket: String,
+        create: bool,
+        owner: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         future_into_py(py, async move {
-            let report = client.ensure_bucket(&bucket, create).await;
+            let report = client.ensure_bucket(&bucket, create, owner.as_deref()).await;
             convert(report, |py, report| report_to_py(py, &report, |py, name| name.into_py_any(py)))
         })
     }
@@ -752,8 +760,10 @@ impl PyCoreClient {
 
     /// Allows payload pointers to name `bucket`, one that a destination of the client offloads
     /// payloads to, while `allowed_buckets` is not configured.
-    fn add_own_payload_bucket(&self, bucket: &str) -> PyResult<()> {
-        self.client()?.transport().add_own_bucket(bucket);
+    /// `owner` is the account that owns it, when that is not the client's own.
+    #[pyo3(signature = (bucket, owner=None))]
+    fn add_own_payload_bucket(&self, bucket: &str, owner: Option<&str>) -> PyResult<()> {
+        self.client()?.transport().add_own_bucket(bucket, owner);
         Ok(())
     }
 

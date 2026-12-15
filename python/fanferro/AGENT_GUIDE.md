@@ -323,7 +323,11 @@ endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and rea
 payloads only in the buckets their client offloads to itself (its `large_payloads` and those of
 its topics and queues): a consumer of payloads that other services offload sets
 `PayloadFetch(allowed_buckets=["their-bucket"])` (`["*"]` for any bucket), or their messages fail
-to decode. Grant consumers `s3:GetObject` on the payload buckets only.
+to decode. S3 calls for payloads require the bucket to belong to the client's own account
+(`ExpectedBucketOwner`): a bucket of another account of yours needs
+`LargePayloads(bucket_owner="111122223333")` on publishers and
+`PayloadFetch(bucket_owners={"their-bucket": "111122223333"})` on consumers, or they get
+`AccessDenied`. Grant consumers `s3:GetObject` on the payload buckets only.
 
 ## Transactional outbox
 
