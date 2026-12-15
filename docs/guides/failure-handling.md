@@ -115,9 +115,15 @@ some are hidden, so a peek shows at most the first 10 messages of each group.
 `redrive(to=None, *, limit=None, max_per_second=None, reset_attempts=True)` moves messages until
 the queue has no visible messages left or `limit` were moved:
 
-* Each message goes back to its source: the queue fanferro dead-lettered it from (`source` in
-  `fanferro.dead-letter`) or, for messages SQS's redrive policy moved, `DeadLetterQueueSourceArn`.
-  `to=` (a queue or a queue name) sends every message there instead.
+* Each message goes back to its source: for messages SQS's redrive policy moved, the queue SQS
+  recorded (`DeadLetterQueueSourceArn`), else the queue fanferro dead-lettered it from (`source` in
+  `fanferro.dead-letter`). Whoever sends a message can set that attribute, so a recorded `source`
+  is used only when that queue's `RedrivePolicy` names this dead-letter queue, as a
+  `DeadLetterQueue` declaration sets it: otherwise a crafted message could have the redrive send it,
+  with your credentials, to any queue you may send to. Messages forwarded with
+  `DeadLetterPolicy(queue=...)` from a queue whose redrive policy names another queue (or none)
+  therefore stay, and need `to=`. `to=` (a queue or a queue name) sends every message there
+  instead.
 * It is sent with its body and attributes, without `fanferro.dead-letter` and, unless
   `reset_attempts=False`, without `fanferro.attempt`. With `RetryPolicy(strategy="requeue")` that
   attribute counts the attempts: a message dead-lettered after 4 requeues would otherwise start at
@@ -133,7 +139,8 @@ the queue has no visible messages left or `limit` were moved:
 
 Both are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
-`sqs:DeleteMessage` (and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
+`sqs:DeleteMessage` (redrive also `sqs:GetQueueAttributes` on the dead-letter queue and the
+recorded sources, and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
 queue takes (`sqs:GetQueueAttributes`, and `sqs:GetQueueUrl` for a queue given by name).
 
 The same from a shell, for any queue URL (with the usual AWS credentials and region):

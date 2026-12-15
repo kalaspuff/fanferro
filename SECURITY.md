@@ -17,15 +17,20 @@ During 0.x only the latest minor release receives fixes.
   (its scheme, host and port), with a size cap and without following redirects, and only for
   pointers that record the payload's SHA-256, to prevent server-side request forgery through
   crafted messages.
-* **Payload buckets**: pointers with a bucket and key are read with the consumer's credentials.
-  Grant consumers `s3:GetObject` (and `s3:DeleteObject` with `delete_offloaded_payloads=True`) on
-  the payload buckets only, or list them in `PayloadFetch.allowed_buckets`, so that a crafted
-  message cannot have them read or delete other objects.
+* **Payload buckets**: pointers with a bucket and key are read with the consumer's credentials, so
+  consumers read (and, with `delete_offloaded_payloads=True`, delete) payloads only in the buckets
+  their client offloads to itself, or those listed in `PayloadFetch.allowed_buckets`, so that a
+  crafted message cannot have them read or delete other objects. Grant consumers `s3:GetObject`
+  (and `s3:DeleteObject`) on the payload buckets only, too.
 * **Integrity**: offloaded payloads are verified against the size and SHA-256 recorded in the pointer;
   SQS MD5 digests of message bodies and attributes are verified.
 * **Secrets**: fanferro never logs message bodies or credentials; presigned URLs are redacted from
   HTTP error messages. `Credentials.__repr__` hides the secret key.
 * **Queue policies**: subscriptions add a statement allowing only the subscribed topic (`aws:SourceArn`)
   to send to the queue.
+* **Dead-letter redrive**: `redrive()` and `fanferro dlq redrive` move a message back to the queue
+  SQS recorded as its source, or to the `source` of its `fanferro.dead-letter` attribute only when
+  that queue's `RedrivePolicy` names the dead-letter queue, since the sender of a message can set
+  its attributes.
 * **Untrusted input**: message bodies are parsed by the configured codecs; prefer validating codecs
   (pydantic, msgspec) for messages from other trust domains.

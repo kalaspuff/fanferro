@@ -714,6 +714,13 @@ impl PyCoreClient {
         future_into_py(py, async move { client.topic_attributes(&arn).await })
     }
 
+    /// Allows payload pointers to name `bucket`, one that a destination of the client offloads
+    /// payloads to, while `allowed_buckets` is not configured.
+    fn add_own_payload_bucket(&self, bucket: &str) -> PyResult<()> {
+        self.client()?.transport().add_own_bucket(bucket);
+        Ok(())
+    }
+
     /// Deletes an offloaded payload object (refused for buckets outside `allowed_buckets`).
     fn delete_payload<'py>(&self, py: Python<'py>, bucket: String, key: String) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;

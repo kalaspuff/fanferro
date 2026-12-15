@@ -56,9 +56,11 @@ class PeekedMessage:
     dead_letter_source_arn: str | None
     """The queue SQS's redrive policy moved the message from (``DeadLetterQueueSourceArn``)."""
     source: str | None
-    """The queue a redrive moves the message back to: the ``source`` fanferro recorded when it
-    dead-lettered the message (an ARN, or a URL when it did not know the ARN), else
-    :attr:`dead_letter_source_arn`; ``None`` when neither is known."""
+    """The queue a redrive moves the message back to: :attr:`dead_letter_source_arn`, else the
+    ``source`` fanferro recorded when it dead-lettered the message (an ARN, or a URL when it did not
+    know the ARN); ``None`` when neither is known. A redrive uses a recorded ``source`` only when
+    that queue's ``RedrivePolicy`` names this dead-letter queue: whoever sends a message can set
+    its ``fanferro.dead-letter`` attribute."""
 
     @classmethod
     def from_core(cls, data: Mapping[str, Any]) -> PeekedMessage:
