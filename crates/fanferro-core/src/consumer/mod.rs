@@ -588,7 +588,12 @@ impl EngineInner {
                 });
             }
         }
-        let (body, mut attributes, sns) = match sns_notification::unwrap(&message.body, self.settings.sns_unwrap) {
+        let unwrapped = if sns_notification::may_be_wrapped(&message.attributes) {
+            sns_notification::unwrap(&message.body, self.settings.sns_unwrap)
+        } else {
+            Ok(None)
+        };
+        let (body, mut attributes, sns) = match unwrapped {
             Ok(Some(unwrapped)) => {
                 if unwrapped.info.kind != SnsMessageKind::Notification {
                     self.handle_sns_control(lease, unwrapped.info).await;
