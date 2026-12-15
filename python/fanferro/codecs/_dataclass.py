@@ -463,7 +463,10 @@ def _class_converter(target: type) -> _Converter:
 
         def convert_float(value: Any, path: _Path) -> Any:
             if isinstance(value, int | float) and not isinstance(value, bool):
-                return float(value)
+                try:
+                    return float(value)
+                except OverflowError:  # an integer of more than about 300 digits
+                    raise DecodeError(f"{_render(path)}: the number is too large for a float") from None
             raise DecodeError(f"{_render(path)}: expected a number, got {type(value).__name__}")
 
         return convert_float
@@ -481,7 +484,7 @@ def _class_converter(target: type) -> _Converter:
         def convert_parsed(value: Any, path: _Path) -> Any:
             try:
                 return parse(value)
-            except (TypeError, ValueError, decimal.InvalidOperation):
+            except (TypeError, ValueError, OverflowError, decimal.InvalidOperation):
                 raise DecodeError(f"{_render(path)}: cannot convert {_kind(value)} to {target.__name__}") from None
 
         return convert_parsed
@@ -491,7 +494,10 @@ def _class_converter(target: type) -> _Converter:
             if isinstance(value, str):
                 return value.encode()
             if isinstance(value, list):
-                return bytes(value)
+                try:
+                    return bytes(value)
+                except (TypeError, ValueError):
+                    raise DecodeError(f"{_render(path)}: expected a list of byte values (0-255)") from None
         expected: Any = target
         if isinstance(value, expected):
             return value
@@ -558,7 +564,10 @@ class DataclassCodec(SettingsEquality):
             value = loads_json(data)
         except ValueError as error:
             raise DecodeError(f"message body is not valid JSON: {error}") from error
-        return convert(value, target)
+        try:
+            return convert(value, target)
+        except RecursionError:
+            raise DecodeError("message body is nested too deeply to decode") from None
 
     def type_name(self, target: Any) -> str | None:
         return None

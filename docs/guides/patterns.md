@@ -93,8 +93,9 @@ async def apply(message: fanferro.Message[PaymentCaptured]) -> None:
 
 For handlers whose effects are not in your database, `fanferro.idempotency.IdempotencyMiddleware`
 claims the message id in a store (as the key `"<queue>:<message id>"` by default, `key=` to change
-it; implement `IdempotencyStore` on Redis/DynamoDB; `claim` may return a `Claim` or its string
-value) and skips completed ids (`message.duplicate`). A message
+it; ids longer than 200 characters, which senders may choose, are hashed into `sha256:<hex>`;
+implement `IdempotencyStore` on Redis/DynamoDB; `claim` may return a `Claim` or its string value)
+and skips completed ids (`message.duplicate`). A message
 whose id another worker holds is postponed by `retry_delay` (30 s) until that claim is completed
 or released, or expires after `lock_ttl` (15 minutes; a worker that crashed holds it that long).
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on

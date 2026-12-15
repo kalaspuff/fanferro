@@ -41,7 +41,10 @@ class AwsNotificationCodec(SettingsEquality):
             document = loads_json(data)
         except ValueError as error:
             raise DecodeError(f"message body is not valid JSON: {error}") from error
-        return target.from_json(document)
+        try:
+            return target.from_json(document)
+        except RecursionError:
+            raise DecodeError("message body is nested too deeply to decode") from None
 
     def type_name(self, target: Any) -> str | None:
         if isinstance(target, type) and issubclass(target, AwsDocument):
