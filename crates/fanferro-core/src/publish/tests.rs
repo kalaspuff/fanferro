@@ -346,6 +346,29 @@ async fn batch_calls_overlap_except_for_fifo_destinations() {
     assert_eq!(bodies, (0..25).map(|i| i.to_string()).collect::<Vec<_>>());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_batch_call_does_not_hold_back_the_others() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let slow = std::sync::Arc::new(SlowBatches::new(backend.sqs.clone(), Duration::from_millis(100)));
+    backend.sqs = slow.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+
+    // 30 calls: the first takes 1 s, the others 100 ms. While the first runs, the seven other slots
+    // send the remaining 29 calls (5 rounds, 500 ms), so the batch takes as long as the slow call.
+    slow.sends.delay_next(Duration::from_secs(1));
+    let messages = (0..300).map(|i| message(&format!("m{i}"), &format!("body {i}"))).collect();
+    let started = tokio::time::Instant::now();
+    let results = client.publish_batch(&queue(&url), messages).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(slow.sends.take_peak(), MAX_CONCURRENT_BATCH_CALLS);
+    assert!(results.iter().all(Result::is_ok));
+    let ids: Vec<&str> = results.iter().map(|r| r.as_ref().unwrap().message_id.as_str()).collect();
+    assert_eq!(ids, (0..300).map(|i| format!("m{i}")).collect::<Vec<_>>());
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 300);
+}
+
 fn fifo_queue_destination(url: &str) -> Destination {
     Destination::Queue { url: url.into(), fifo: true, content_based_deduplication: false, max_message_size: None }
 }
@@ -594,6 +617,17 @@ async fn batches_upload_a_bounded_number_of_payloads_at_once() {
     assert_eq!(client.metrics().payloads_offloaded.get(), 100);
     assert_eq!(uploads.puts.take_peak(), MAX_CONCURRENT_UPLOADS);
     assert_eq!(broker.queue_messages(&url).unwrap().len(), 100);
+
+    // A slow upload (1 s) does not keep the other slots from uploading: the 99 others take
+    // 7 rounds of 50 ms on the 15 other slots, so the batch takes as long as the slow upload.
+    uploads.puts.delay_next(Duration::from_secs(1));
+    let messages: Vec<OutgoingMessage> = (0..100).map(|i| message(&format!("n{i}"), &big)).collect();
+    let started = tokio::time::Instant::now();
+    let results = client.publish_batch(&queue(&url), messages).await.unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+    assert_eq!(uploads.puts.take_peak(), MAX_CONCURRENT_UPLOADS);
+    let ids: Vec<&str> = results.iter().map(|r| r.as_ref().unwrap().message_id.as_str()).collect();
+    assert_eq!(ids, (0..100).map(|i| format!("n{i}")).collect::<Vec<_>>());
 }
 
 #[tokio::test]

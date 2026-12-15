@@ -448,14 +448,21 @@ impl Client {
         messages: Vec<OutgoingMessage>,
     ) -> Result<Vec<Result<Receipt>>> {
         let count = messages.len();
-        let prepared: Vec<Result<Prepared>> =
-            futures::stream::iter(messages.into_iter().map(|message| self.prepare(transport, destination, message)))
-                .buffered(MAX_CONCURRENT_UPLOADS)
-                .collect()
-                .await;
+        // Unordered, so that a slow upload does not keep the other slots from starting theirs;
+        // each result keeps its index, and `pending` is put back in input order below.
+        let mut prepared: Vec<(usize, Result<Prepared>)> = futures::stream::iter(
+            messages
+                .into_iter()
+                .enumerate()
+                .map(|(index, message)| async move { (index, self.prepare(transport, destination, message).await) }),
+        )
+        .buffer_unordered(MAX_CONCURRENT_UPLOADS)
+        .collect()
+        .await;
+        prepared.sort_unstable_by_key(|(index, _)| *index);
         let mut results: Vec<Option<Result<Receipt>>> = (0..count).map(|_| None).collect();
         let mut pending: Vec<(usize, Prepared)> = Vec::new();
-        for (index, entry) in prepared.into_iter().enumerate() {
+        for (index, entry) in prepared {
             match entry {
                 Ok(prepared) => pending.push((index, prepared)),
                 Err(err) => results[index] = Some(Err(err)),
@@ -529,8 +536,10 @@ impl Client {
         let mut attempt = 0;
         loop {
             let mut failed: Vec<(usize, Prepared, Error)> = Vec::new();
+            // Unordered: every outcome carries its index, and a slow call must not keep the other
+            // slots from starting the next calls.
             let mut calls = futures::stream::iter(chunks.into_iter().map(|chunk| self.send_chunk(destination, chunk)))
-                .buffered(concurrency);
+                .buffer_unordered(concurrency);
             while let Some(sent) = calls.next().await {
                 for (index, prepared, outcome) in sent {
                     match outcome {
@@ -546,6 +555,8 @@ impl Client {
             if failed.is_empty() {
                 return results;
             }
+            // Calls finish in any order: retry the entries in input order all the same.
+            failed.sort_unstable_by_key(|(index, _, _)| *index);
             self.inner.metrics.publish_retries.add(failed.len() as u64);
             self.inner.events.emit(EventKind::PublishRetried, || {
                 Event::new(EventKind::PublishRetried, "retrying failed batch entries")
