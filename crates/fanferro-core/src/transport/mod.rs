@@ -118,15 +118,17 @@ impl Transport {
     pub fn new(backend: Backend, offload: Option<OffloadSettings>, fetch: FetchSettings) -> Result<Self> {
         if let Some(settings) = &offload {
             settings.validate()?;
-            fetch.own_buckets.add(&settings.bucket);
+            fetch.own_buckets.add(&settings.bucket, settings.bucket_owner.as_deref());
         }
+        fetch.validate()?;
         Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch) })
     }
 
     /// Allows pointers to name `bucket` when [`FetchSettings::allowed_buckets`] is empty: a bucket
     /// that a destination of the client offloads payloads to.
-    pub fn add_own_bucket(&self, bucket: &str) {
-        self.fetch.own_buckets.add(bucket);
+    /// `owner` is the account that owns it, when that is not the client's own.
+    pub fn add_own_bucket(&self, bucket: &str, owner: Option<&str>) {
+        self.fetch.own_buckets.add(bucket, owner);
     }
 
     /// The offload settings, if offloading is enabled.
@@ -256,10 +258,7 @@ impl Transport {
     /// that were never checked, and a crafted one could name any object.
     pub async fn delete_payload(&self, pointer: &PayloadPointer) -> Result<()> {
         match (&pointer.bucket, &pointer.key) {
-            (Some(bucket), Some(key)) => {
-                claim_check::check_bucket_allowed(bucket, &self.fetch, "delete")?;
-                self.backend.objects.delete_object(bucket, key).await
-            }
+            (Some(bucket), Some(key)) => claim_check::delete_object(&self.backend, &self.fetch, bucket, key).await,
             _ => Ok(()),
         }
     }
@@ -281,6 +280,7 @@ mod tests {
 
     use crate::backend::PutOptions;
     use crate::backend::memory::MemoryBroker;
+    use crate::error::AwsErrorKind;
     use crate::transport::claim_check::{EncryptionSettings, ReferenceMode};
 
     fn transport(offload: Option<OffloadSettings>) -> (Transport, Backend) {
@@ -300,6 +300,7 @@ mod tests {
             format,
             encryption: EncryptionSettings::BucketDefault,
             storage_class: None,
+            bucket_owner: None,
         }
     }
 
@@ -508,7 +509,11 @@ mod tests {
         let (transport, backend) = transport(Some(offload(1000, PointerFormat::AwsExtended)));
         backend.objects.create_bucket("payloads").await.unwrap();
         let options = PutOptions::default();
-        backend.objects.put_object("payloads", "legacy", Bytes::from_static(b"{\"n\":1}"), &options).await.unwrap();
+        backend
+            .objects
+            .put_object("payloads", "legacy", Bytes::from_static(b"{\"n\":1}"), &options, None)
+            .await
+            .unwrap();
         let mut attributes = MessageAttributes::new();
         attributes.insert(reserved::LEGACY_EXTENDED_PAYLOAD_SIZE.into(), AttributeValue::number("7"));
         attributes.insert("tenant".into(), AttributeValue::string("acme"));
@@ -548,13 +553,13 @@ mod tests {
             let (transport, backend) = transport(offload_settings.clone());
             for bucket in ["payloads", "records"] {
                 backend.objects.create_bucket(bucket).await.unwrap();
-                backend.objects.put_object(bucket, "k", Bytes::from_static(b"data"), &options).await.unwrap();
+                backend.objects.put_object(bucket, "k", Bytes::from_static(b"data"), &options, None).await.unwrap();
             }
             let error = transport.decode(body("records"), attributes()).await.unwrap_err();
             assert!(error.to_string().contains("refusing to read a payload from bucket \"records\""), "{error}");
             let error = transport.delete_payload(&pointer("records")).await.unwrap_err();
             assert!(error.to_string().contains("refusing to delete a payload from bucket \"records\""), "{error}");
-            assert_eq!(&backend.objects.get_object("records", "k", 100).await.unwrap()[..], b"data");
+            assert_eq!(&backend.objects.get_object("records", "k", 100, None).await.unwrap()[..], b"data");
             if offload_settings.is_some() {
                 let decoded = transport.decode(body("payloads"), attributes()).await.unwrap();
                 assert_eq!(&decoded.wire.body[..], b"data");
@@ -567,11 +572,11 @@ mod tests {
         // The buckets of destinations count too, once known (their transports share the set).
         let (transport, backend) = transport(None);
         backend.objects.create_bucket("records").await.unwrap();
-        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options).await.unwrap();
+        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options, None).await.unwrap();
         assert!(transport.decode(body("records"), attributes()).await.is_err());
         let destination = transport.with_offload(Some(offload(10, PointerFormat::Fanferro))).unwrap();
         assert!(transport.decode(body("records"), attributes()).await.is_err());
-        transport.add_own_bucket("records");
+        transport.add_own_bucket("records", None);
         assert_eq!(&transport.decode(body("records"), attributes()).await.unwrap().wire.body[..], b"data");
         assert!(destination.fetch_settings().own_buckets.contains("payloads"));
         assert!(transport.fetch_settings().own_buckets.contains("payloads"), "shared with the destination's");
@@ -581,9 +586,68 @@ mod tests {
         let fetch = FetchSettings { allowed_buckets: vec!["*".into()], ..FetchSettings::default() };
         let transport = Transport::new(backend.clone(), None, fetch).unwrap();
         backend.objects.create_bucket("records").await.unwrap();
-        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options).await.unwrap();
+        backend.objects.put_object("records", "k", Bytes::from_static(b"data"), &options, None).await.unwrap();
         assert_eq!(&transport.decode(body("records"), attributes()).await.unwrap().wire.body[..], b"data");
         transport.delete_payload(&pointer("records")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn payload_buckets_must_belong_to_the_expected_account() {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let backend = broker.backend();
+        // A payload bucket name that another account registered: nothing is uploaded to it.
+        broker.create_bucket_owned_by("payloads", "111111111111");
+        let transport =
+            Transport::new(backend.clone(), Some(offload(10, PointerFormat::Fanferro)), FetchSettings::default())
+                .unwrap();
+        let body = Bytes::from_static(b"a body larger than ten bytes");
+        let error =
+            transport.encode(WireMessage::new(body.clone(), MessageAttributes::new()), "m1", 1000).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("to be owned by account 000000000000"), "{message}");
+        assert!(message.contains("LargePayloads.bucket_owner"), "{message}");
+        assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied));
+        assert!(backend.objects.get_object("payloads", "x/m1", 100, None).await.is_err(), "nothing uploaded");
+
+        // Configured as the other account's bucket, it is used, and read back with that owner.
+        let settings =
+            OffloadSettings { bucket_owner: Some("111111111111".into()), ..offload(10, PointerFormat::Fanferro) };
+        let transport = Transport::new(backend.clone(), Some(settings), FetchSettings::default()).unwrap();
+        let outgoing =
+            transport.encode(WireMessage::new(body.clone(), MessageAttributes::new()), "m1", 1000).await.unwrap();
+        let decoded = transport.decode(outgoing.body.clone(), outgoing.attributes.clone()).await.unwrap();
+        assert_eq!(decoded.wire.body, body);
+        transport.delete_payload(decoded.pointer.as_ref().unwrap()).await.unwrap();
+
+        // Consumers allowed to read the bucket check its owner too: bucket_owners names it.
+        let outgoing =
+            transport.encode(WireMessage::new(body.clone(), MessageAttributes::new()), "m2", 1000).await.unwrap();
+        let allowed = || FetchSettings { allowed_buckets: vec!["payloads".into()], ..FetchSettings::default() };
+        let consumer = Transport::new(backend.clone(), None, allowed()).unwrap();
+        let error = consumer.decode(outgoing.body.clone(), outgoing.attributes.clone()).await.unwrap_err();
+        assert!(error.to_string().contains("PayloadFetch.bucket_owners"), "{error}");
+        let pointer =
+            PayloadPointer { bucket: Some("payloads".into()), key: Some("k".into()), ..PayloadPointer::default() };
+        assert!(
+            consumer.delete_payload(&pointer).await.unwrap_err().to_string().contains("PayloadFetch.bucket_owners")
+        );
+        let owners = [("payloads".to_string(), "111111111111".to_string())].into();
+        let consumer =
+            Transport::new(backend.clone(), None, FetchSettings { bucket_owners: owners, ..allowed() }).unwrap();
+        let decoded = consumer.decode(outgoing.body, outgoing.attributes).await.unwrap();
+        assert_eq!(decoded.wire.body, body);
+    }
+
+    #[test]
+    fn bucket_owners_are_account_ids() {
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        let settings = OffloadSettings { bucket_owner: Some("me".into()), ..offload(10, PointerFormat::Fanferro) };
+        let error = Transport::new(backend.clone(), Some(settings), FetchSettings::default()).unwrap_err();
+        assert!(error.to_string().contains("bucket_owner must be a 12-digit AWS account id"), "{error}");
+        let owners = [("payloads".to_string(), "12345".to_string())].into();
+        let fetch = FetchSettings { bucket_owners: owners, ..FetchSettings::default() };
+        let error = Transport::new(backend, None, fetch).unwrap_err();
+        assert!(error.to_string().contains("bucket_owners[\"payloads\"] must be a 12-digit"), "{error}");
     }
 
     #[tokio::test]
@@ -594,7 +658,7 @@ mod tests {
         let options = PutOptions::default();
         for bucket in ["payloads", "records"] {
             backend.objects.create_bucket(bucket).await.unwrap();
-            backend.objects.put_object(bucket, "k", Bytes::from_static(b"data"), &options).await.unwrap();
+            backend.objects.put_object(bucket, "k", Bytes::from_static(b"data"), &options, None).await.unwrap();
         }
         let pointer = |bucket: &str| PayloadPointer {
             bucket: Some(bucket.into()),
@@ -603,8 +667,8 @@ mod tests {
         };
         let error = transport.delete_payload(&pointer("records")).await.unwrap_err();
         assert!(error.to_string().contains("refusing to delete a payload from bucket \"records\""), "{error}");
-        assert_eq!(&backend.objects.get_object("records", "k", 100).await.unwrap()[..], b"data");
+        assert_eq!(&backend.objects.get_object("records", "k", 100, None).await.unwrap()[..], b"data");
         transport.delete_payload(&pointer("payloads")).await.unwrap();
-        assert!(backend.objects.get_object("payloads", "k", 100).await.is_err());
+        assert!(backend.objects.get_object("payloads", "k", 100, None).await.is_err());
     }
 }

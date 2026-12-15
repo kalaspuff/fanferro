@@ -32,6 +32,7 @@ use crate::client::Client;
 use crate::error::{Error, ResourceKind, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
+use crate::transport::claim_check;
 
 fn default_true() -> bool {
     true
@@ -355,17 +356,33 @@ impl Client {
         self.inner.backend.sns.get_topic_attributes(topic_arn).await
     }
 
-    /// Ensures the payload bucket exists (creates it when `create` is set).
-    pub async fn ensure_bucket(&self, bucket: &str, create: bool) -> Result<Report<String>> {
-        self.with_provisioning_retries(|| self.ensure_bucket_once(bucket, create)).await
+    /// Ensures the payload bucket exists (creates it when `create` is set), owned by `owner` (the
+    /// client's own account when `None`). A bucket S3 denies access to fails: it may belong to
+    /// another account, which the client must not offload payloads to.
+    pub async fn ensure_bucket(&self, bucket: &str, create: bool, owner: Option<&str>) -> Result<Report<String>> {
+        self.with_provisioning_retries(|| self.ensure_bucket_once(bucket, create, owner)).await
     }
 
-    async fn ensure_bucket_once(&self, bucket: &str, create: bool) -> Result<Report<String>> {
+    async fn ensure_bucket_once(&self, bucket: &str, create: bool, owner: Option<&str>) -> Result<Report<String>> {
         let mut report = Report::new(ResourceKind::Bucket, bucket);
-        match self.inner.backend.objects.bucket_exists(bucket).await {
+        let account = match self.inner.backend.identity.account_id().await {
+            Ok(account) => account,
+            Err(err) => return Ok(report.failed(err)),
+        };
+        let owner = owner.unwrap_or(&account);
+        let exists = self.inner.backend.objects.bucket_exists(bucket, Some(owner)).await;
+        match exists.map_err(|err| claim_check::explain_owner_denied(err, bucket, owner, "LargePayloads.bucket_owner"))
+        {
             Ok(true) => {
                 report.status = ProvisionStatus::Found;
                 report.resource = Some(bucket.to_string());
+            }
+            // A bucket created here would belong to the client's account, not the one configured.
+            Ok(false) if create && owner != account => {
+                return Ok(report.failed(Error::config(format!(
+                    "bucket {bucket:?} does not exist, and cannot be created for account {owner} (its bucket_owner) \
+                     with the credentials of account {account}"
+                ))));
             }
             Ok(false) if create => match self.inner.backend.objects.create_bucket(bucket).await {
                 Ok(()) => {

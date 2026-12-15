@@ -37,8 +37,20 @@ impl AwsObjectStore {
     /// Whether a bucket whose `HeadBucket` S3 answered with 403 exists. The answer to a `HEAD` has
     /// no body, so it is the same for a bucket of another account and for credentials S3 does not
     /// know (docs/parity P1); the error of a `GET` names its reason.
-    async fn denied_bucket_exists(&self, bucket: &str) -> Result<bool> {
-        let Err(err) = self.client.get_bucket_location().bucket(bucket).send().await else { return Ok(true) };
+    ///
+    /// With an `expected_owner`, S3 answers 403 for a bucket of another account too, which cannot be
+    /// told apart from missing permissions: that is an error, since the owner was not confirmed.
+    async fn denied_bucket_exists(&self, bucket: &str, expected_owner: Option<&str>) -> Result<bool> {
+        let Err(err) = self
+            .client
+            .get_bucket_location()
+            .bucket(bucket)
+            .set_expected_bucket_owner(expected_owner.map(str::to_string))
+            .send()
+            .await
+        else {
+            return Ok(true);
+        };
         let error = map_sdk_error("s3", "GetBucketLocation", err);
         let code = error.aws().and_then(|aws| aws.code.as_deref());
         if matches!(
@@ -53,8 +65,12 @@ impl AwsObjectStore {
         ) {
             return Err(error);
         }
-        // Access denied (another account's bucket, or no s3:GetBucketLocation): it exists.
-        Ok(!error.is_not_found())
+        if error.is_not_found() {
+            return Ok(false);
+        }
+        // Access denied: another account's bucket, or no s3:GetBucketLocation. It exists, but with
+        // an owner to check it may not be the one expected.
+        if expected_owner.is_some() { Err(error) } else { Ok(true) }
     }
 }
 
@@ -88,13 +104,21 @@ fn base64_digest(hex_digest: &str) -> Option<String> {
 
 #[async_trait]
 impl ObjectStoreApi for AwsObjectStore {
-    async fn put_object(&self, bucket: &str, key: &str, data: Bytes, options: &PutOptions) -> Result<()> {
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        expected_owner: Option<&str>,
+    ) -> Result<()> {
         let timeouts = upload_timeouts(self.client.config().timeout_config(), data.len());
         let mut call = self
             .client
             .put_object()
             .bucket(bucket)
             .key(key)
+            .set_expected_bucket_owner(expected_owner.map(str::to_string))
             .content_length(i64::try_from(data.len()).unwrap_or(i64::MAX))
             .body(ByteStream::from(data))
             .set_content_type(options.content_type.clone())
@@ -122,12 +146,19 @@ impl ObjectStoreApi for AwsObjectStore {
         Ok(())
     }
 
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize) -> Result<Bytes> {
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        expected_owner: Option<&str>,
+    ) -> Result<Bytes> {
         let output = self
             .client
             .get_object()
             .bucket(bucket)
             .key(key)
+            .set_expected_bucket_owner(expected_owner.map(str::to_string))
             .send()
             .await
             .map_err(|err| map_sdk_error("s3", "GetObject", err))?;
@@ -149,11 +180,12 @@ impl ObjectStoreApi for AwsObjectStore {
         Ok(buffer.finish())
     }
 
-    async fn delete_object(&self, bucket: &str, key: &str) -> Result<()> {
+    async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()> {
         self.client
             .delete_object()
             .bucket(bucket)
             .key(key)
+            .set_expected_bucket_owner(expected_owner.map(str::to_string))
             .send()
             .await
             .map_err(|err| map_sdk_error("s3", "DeleteObject", err))?;
@@ -174,8 +206,10 @@ impl ObjectStoreApi for AwsObjectStore {
         Ok(request.uri().to_string())
     }
 
-    async fn bucket_exists(&self, bucket: &str) -> Result<bool> {
-        match self.client.head_bucket().bucket(bucket).send().await {
+    async fn bucket_exists(&self, bucket: &str, expected_owner: Option<&str>) -> Result<bool> {
+        let call =
+            self.client.head_bucket().bucket(bucket).set_expected_bucket_owner(expected_owner.map(str::to_string));
+        match call.send().await {
             Ok(_) => Ok(true),
             Err(err) => {
                 let error = map_sdk_error("s3", "HeadBucket", err);
@@ -184,7 +218,9 @@ impl ObjectStoreApi for AwsObjectStore {
                     // S3 answered 403: the bucket exists but belongs to someone else / we lack
                     // ListBucket, or S3 does not know the credentials. Credentials that could not
                     // be loaded are access denied without an answer: nothing was checked.
-                    Some((AwsErrorKind::AccessDenied, Some(_))) => self.denied_bucket_exists(bucket).await,
+                    Some((AwsErrorKind::AccessDenied, Some(_))) => {
+                        self.denied_bucket_exists(bucket, expected_owner).await
+                    }
                     _ => Err(error),
                 }
             }
