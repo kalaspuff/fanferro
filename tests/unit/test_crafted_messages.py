@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime
 from typing import Any
@@ -28,7 +29,6 @@ class Item:
 @pytest.mark.parametrize(
     ("data", "target"),
     [
-        (DEEP, Any),
         (DEEP, list[Any]),
         (DEEP, Item),
         (DEEP, fanferro.aws.S3Event),
@@ -51,10 +51,13 @@ def test_codecs_raise_decode_errors_for_anything_a_body_holds(data: bytes, targe
         CodecRegistry().decode(data, target, "application/json")
 
 
-def test_message_json_and_body_matchers_raise_decode_errors_for_deep_bodies() -> None:
+def test_deep_bodies_decode_or_raise_decode_errors() -> None:
+    # Python before 3.14 stops at RecursionError parsing JSON this deep; 3.14 checks the C stack
+    # instead and parses it. Either way, nothing but DecodeError may escape.
     message = build_message(DEEP, content_type="application/json")
-    with pytest.raises(fanferro.DecodeError):
-        message.json()
+    for decode in (lambda: CodecRegistry().decode(DEEP, Any, "application/json"), message.json):
+        with contextlib.suppress(fanferro.DecodeError):
+            decode()
     assert fanferro.matchers.body("a").exists()(message) is False
 
 
