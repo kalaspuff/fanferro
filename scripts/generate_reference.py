@@ -182,6 +182,26 @@ def render_metrics() -> str:
     for field, kind, unit, _ in telemetry._ENGINE_INSTRUMENTS:
         instrument = f"fanferro.consumer.{field}"
         lines.append(f"| `{field}` | `{instrument}` | {kind} | `{unit}` | {engine_docs[field]} |")
+    consumer_docs = attribute_docs(stats.ConsumerStats)
+    lines += [
+        "",
+        "The consumer's own counters and gauge (`consumer.stats()`, `fanferro.stats.ConsumerStats`), with",
+        "the same attributes:",
+        "",
+        "| `ConsumerStats` field | Instrument | Kind | Unit | Description |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for field, metric, kind, unit, _ in telemetry._CONSUMER_INSTRUMENTS:
+        instrument = f"fanferro.consumer.{metric}"
+        lines.append(f"| `{field}` | `{instrument}` | {kind} | `{unit}` | {consumer_docs[field]} |")
+    processed, failed, handler_seconds = telemetry._CONSUMER_STATS_RECORDED
+    lines += [
+        "",
+        f"`{processed}`, `{failed}` and `{handler_seconds}` have no instrument of their own:",
+        "`messaging.process.duration` records each message's processing (handler and settlement; with",
+        "`error.type` when the handler raised). `decode_failures` is exported as `message_decode_failures`:",
+        "`fanferro.consumer.decode_failures` is the engine's, which counts transport failures only.",
+    ]
     client_docs = attribute_docs(stats.ClientCounters)
     lines += [
         "",

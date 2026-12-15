@@ -16,6 +16,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 import fanferro
 from fanferro import testing
+from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.stats import EngineStats
 from fanferro.telemetry import Carrier, Propagation
 from fanferro.testing import consume_until, drain
@@ -97,12 +98,17 @@ async def test_trace_propagation(otel: Any, carrier: Carrier, name: Any) -> None
     await client.close()
 
 
-async def test_every_engine_statistic_is_exported(otel: Any, name: Any) -> None:
-    """Each counter and gauge of consumer.stats().engine is an observable fanferro.consumer.* instrument."""
+async def test_every_consumer_statistic_is_exported(otel: Any, name: Any) -> None:
+    """Each number of consumer.stats() and its engine is an observable fanferro.consumer.* instrument."""
     _, _, meter_provider, reader = otel
     client = testing.memory_client(telemetry=fanferro.Telemetry(meter_provider=meter_provider, tracing=False))
     queue = client.queue(name("exported"))
-    consumer = client.consumer(queue, wait_time=1)
+    consumer = client.consumer(
+        queue,
+        wait_time=1,
+        middleware=[idempotent(InMemoryIdempotencyStore())],
+        dead_letter=fanferro.DeadLetterPolicy(on_unroutable="discard", on_decode_error="discard"),
+    )
     handled: list[OrderCreated] = []
 
     @consumer.route(OrderCreated)
@@ -110,10 +116,21 @@ async def test_every_engine_statistic_is_exported(otel: Any, name: Any) -> None:
         handled.append(order)
 
     async with client:
-        await queue.send(OrderCreated(order_id=1))
-        await consume_until(consumer, lambda: len(handled) == 1)
+        await queue.send(OrderCreated(order_id=1), id="order-1")
+        await queue.send(OrderCreated(order_id=1), id="order-1")  # a duplicate
+        await queue.send({"order_id": 2}, type="orders.unknown")  # no route takes it
+        await queue.send(b"{oops", type=client.types.name_of(OrderCreated), content_type="application/json")
+        await consume_until(
+            consumer,
+            lambda: (
+                len(handled) == 1
+                and consumer.stats().duplicates == 1
+                and consumer.stats().unroutable == 1
+                and consumer.stats().decode_failures == 1
+            ),
+        )
         data = reader.get_metrics_data()
-        stats = consumer.stats().engine
+        stats = consumer.stats()
     assert data is not None
     exported = {
         metric.name: metric
@@ -122,24 +139,29 @@ async def test_every_engine_statistic_is_exported(otel: Any, name: Any) -> None:
         for metric in scope.metrics
         if metric.name.startswith("fanferro.consumer.")
     }
-    gauges = {"leases", "available_permits", "in_flight", "settling", "buffered", "pollers"}
+    gauges = {"leases", "available_permits", "in_flight", "settling", "buffered", "pollers", "active"}
     fields = [field.name for field in dataclasses.fields(EngineStats) if field.name not in ("state", "paused")]
-    assert sorted(exported) == sorted(f"fanferro.consumer.{field}" for field in fields)
+    own = {"active": "active", "duplicates": "duplicates", "unroutable": "unroutable"}
+    own["decode_failures"] = "message_decode_failures"  # the engine's decode_failures counts transport failures
+    assert sorted(exported) == sorted(f"fanferro.consumer.{metric}" for metric in [*fields, *own.values()])
     attributes = {"messaging.destination.name": consumer.queue_name, "messaging.system": "aws_sqs"}
-    for field in fields:
-        metric = exported[f"fanferro.consumer.{field}"]
-        assert metric.data.is_monotonic is (field not in gauges), field
-        assert metric.unit == (
+    for metric in [*fields, *own.values()]:
+        instrument = exported[f"fanferro.consumer.{metric}"]
+        assert instrument.data.is_monotonic is (metric not in gauges), metric
+        assert instrument.unit == (
             "{request}"
-            if field.endswith(("_requests", "_receives", "receive_errors"))
+            if metric.endswith(("_requests", "_receives", "receive_errors"))
             else "{poller}"
-            if field == "pollers"
+            if metric == "pollers"
             else "{message}"
-        ), field
-        [point] = metric.data.data_points
+        ), metric
+        [point] = instrument.data.data_points
         assert dict(point.attributes or {}) == attributes
     received = exported["fanferro.consumer.messages_received"].data.data_points[0]
-    assert received.value == stats.messages_received == 1
+    assert received.value == stats.engine.messages_received == 4
+    for field, metric in own.items():
+        [point] = exported[f"fanferro.consumer.{metric}"].data.data_points
+        assert point.value == getattr(stats, field) == (0 if field == "active" else 1), field
     await client.close()
 
 
