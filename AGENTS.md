@@ -138,9 +138,9 @@ protocol issue), fix, keep the test.
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
-  answers of calls that applied), and checks the invariants: no message lost, no duplicate a lapsed
-  lease or failed settlement does not explain, bounded in-flight, a timely close. CI runs three
-  seeds; search longer with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p
+  answers of calls that applied), restarts consumers mid-flight and uses FIFO queues in some seeds,
+  and checks the invariants: no message lost, no duplicate a lapsed lease or failed settlement does
+  not explain, FIFO order, bounded in-flight, a timely close. CI runs five seeds; search longer with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p
   fanferro-core --lib consumer::soak -- --nocapture` (a failure prints each duplicate's history).
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.

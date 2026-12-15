@@ -3,6 +3,8 @@
 //! random ([`ChaosSqs`]), checked against the invariants of `docs/architecture.md`: no message is
 //! lost, a message is handed out again after its ack or while it is held only when a lease lapsed
 //! or a settlement failed (and said so), in-flight stays bounded, and closing completes in time.
+//! Some seeds stop and close the consumer mid-flight and start a new one (handlers aborted, leases
+//! released), and some use a FIFO queue, whose groups must be handed out in order.
 //!
 //! The clock is paused, so a run of simulated hours takes seconds. Each run is seeded:
 //! `FANFERRO_SOAK_SEEDS=100` runs seeds 1-100, `FANFERRO_SOAK_SEED=7` one, and
@@ -50,6 +52,8 @@ struct Ledger {
     duplicates: Vec<usize>,
     /// Messages a handler tried to ack (an ack that failed may still have deleted the message).
     ack_tried: Vec<bool>,
+    /// Messages a handler tried to dead-letter (one cancelled meanwhile may have done it).
+    dead_letter_tried: Vec<bool>,
     /// Deliveries of an SQS message another handler held.
     while_held: usize,
     /// Deliveries not settling yet, and their most.
@@ -58,12 +62,18 @@ struct Ledger {
     outcomes: BTreeMap<&'static str, usize>,
     /// What happened to each message, in order.
     history: Vec<Vec<String>>,
+    /// Whether each message was delivered once at least.
+    delivered: Vec<bool>,
+    /// FIFO: messages first delivered before an earlier message of their group.
+    out_of_order: Vec<usize>,
     failures: BTreeMap<String, usize>,
 }
 
 impl Ledger {
     fn done(&self) -> bool {
-        (0..self.acked.len()).all(|index| self.acked[index] || self.dead_lettered[index] || self.ack_tried[index])
+        (0..self.acked.len()).all(|index| {
+            self.acked[index] || self.dead_lettered[index] || self.ack_tried[index] || self.dead_letter_tried[index]
+        })
     }
 }
 
@@ -103,6 +113,11 @@ struct Run {
     max_in_flight: usize,
     pollers: usize,
     visibility_timeout: f64,
+    /// Times the consumer is stopped mid-flight (handlers cancelled after a grace period) and
+    /// another one started.
+    restarts: usize,
+    /// A FIFO queue, with messages in this many groups (`None`: a standard queue).
+    fifo_groups: Option<usize>,
 }
 
 /// A report of one run, for the assertions and the log.
@@ -112,6 +127,8 @@ struct Report {
     metrics: BTreeMap<&'static str, i64>,
     close_took: Duration,
     simulated: Duration,
+    /// Whether the run ended before its deadline.
+    finished: bool,
     left_in_queue: usize,
     dead_letter_queue: Vec<usize>,
 }
@@ -145,6 +162,11 @@ async fn handle(delivery: Delivery, chaos: Arc<ChaosSqs>, ledger: Arc<parking_lo
         let mut ledger = ledger.lock();
         *ledger.outcomes.entry(outcome.name()).or_default() += 1;
         ledger.outstanding -= 1;
+        match outcome {
+            Outcome::Ack => ledger.ack_tried[index] = true,
+            Outcome::DeadLetter => ledger.dead_letter_tried[index] = true,
+            _ => {}
+        }
         if !outcome.deletes() {
             finish(&mut ledger);
         }
@@ -175,9 +197,6 @@ async fn handle(delivery: Delivery, chaos: Arc<ChaosSqs>, ledger: Arc<parking_lo
     }
     let entry = format!("{} {}: {:?} at {:?}", id, outcome.name(), result, Instant::now());
     ledger.history[index].push(entry);
-    if matches!(outcome, Outcome::Ack) {
-        ledger.ack_tried[index] = true;
-    }
     match result {
         Ok(()) => {
             match outcome {
@@ -193,6 +212,27 @@ async fn handle(delivery: Delivery, chaos: Arc<ChaosSqs>, ledger: Arc<parking_lo
     }
 }
 
+/// Starts a consumer of `url`.
+fn start_engine(client: &Client, url: &str, dlq: &str, run: Run) -> ConsumerEngine {
+    let mut config = ConsumerConfig::new(url.to_string());
+    config.fifo = run.fifo_groups.is_some();
+    config.wait_time = 1.0;
+    config.max_in_flight = run.max_in_flight;
+    config.pollers = run.pollers;
+    config.visibility_timeout = run.visibility_timeout;
+    config.dead_letter_queue_url = Some(dlq.to_string());
+    let engine = ConsumerEngine::new(client, config).unwrap();
+    engine.start().unwrap();
+    engine
+}
+
+/// Adds the counters of a closed consumer to `totals`.
+fn add_counters(totals: &mut BTreeMap<&'static str, i64>, engine: &ConsumerEngine) {
+    for (name, value) in engine.stats().metrics {
+        *totals.entry(name).or_default() += value;
+    }
+}
+
 async fn soak(run: Run) -> Report {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
@@ -200,8 +240,18 @@ async fn soak(run: Run) -> Report {
     backend.sqs = chaos.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let direct = broker.backend().sqs;
-    let url = direct.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
-    let dlq = direct.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let (url, dlq) = if run.fifo_groups.is_some() {
+        let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
+        (
+            direct.create_queue("work.fifo", &fifo, &StringMap::new()).await.unwrap(),
+            direct.create_queue("work-dlq.fifo", &fifo, &StringMap::new()).await.unwrap(),
+        )
+    } else {
+        (
+            direct.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap(),
+            direct.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap(),
+        )
+    };
 
     // Messages arrive while the consumer runs, in bursts.
     let producer = {
@@ -210,7 +260,12 @@ async fn soak(run: Run) -> Report {
         let seed = run.seed;
         tokio::spawn(async move {
             for index in 0..run.messages {
-                let request = SendRequest { body: format!("m{index}"), ..SendRequest::default() };
+                let request = SendRequest {
+                    body: format!("m{index}"),
+                    group_id: run.fifo_groups.map(|groups| format!("g{}", index % groups)),
+                    deduplication_id: run.fifo_groups.map(|_| format!("m{index}")),
+                    ..SendRequest::default()
+                };
                 direct.send_message(&url, request).await.unwrap();
                 if (index as u64 ^ seed).is_multiple_of(7) {
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -219,15 +274,7 @@ async fn soak(run: Run) -> Report {
         })
     };
 
-    let mut config = ConsumerConfig::new(url.clone());
-    config.wait_time = 1.0;
-    config.max_in_flight = run.max_in_flight;
-    config.pollers = run.pollers;
-    config.visibility_timeout = run.visibility_timeout;
-    config.dead_letter_queue_url = Some(dlq.clone());
-    let engine = ConsumerEngine::new(&client, config).unwrap();
-    engine.start().unwrap();
-
+    let mut engine = start_engine(&client, &url, &dlq, run);
     let ledger = Arc::new(parking_lot::Mutex::new(Ledger {
         deliveries: vec![0; run.messages],
         holding: vec![0; run.messages],
@@ -235,12 +282,18 @@ async fn soak(run: Run) -> Report {
         dead_lettered: vec![false; run.messages],
         history: vec![Vec::new(); run.messages],
         ack_tried: vec![false; run.messages],
+        dead_letter_tried: vec![false; run.messages],
+        delivered: vec![false; run.messages],
         ..Ledger::default()
     }));
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(4 * 3600);
+    // A FIFO queue of one group handles its messages one after another: a few seconds each.
+    let deadline = started + Duration::from_secs(3600 + 30 * run.messages as u64);
     let mut handlers = JoinSet::new();
     let mut calm_since: Option<Instant> = None;
+    let mut counters = BTreeMap::new();
+    let mut close_took = Duration::ZERO;
+    let mut restarts = 0;
     while Instant::now() < deadline {
         for delivery in engine.next_batch(10, Duration::from_millis(200)).await {
             let index = index_of(&delivery);
@@ -255,6 +308,13 @@ async fn soak(run: Run) -> Report {
                     delivery.message().system.approximate_receive_count
                 );
                 ledger.history[index].push(entry);
+                if let Some(groups) = run.fifo_groups
+                    && !ledger.delivered[index]
+                    && (index % groups..index).step_by(groups).any(|earlier| !ledger.delivered[earlier])
+                {
+                    ledger.out_of_order.push(index);
+                }
+                ledger.delivered[index] = true;
                 if ledger.settled.contains(&id) {
                     ledger.after_done += 1;
                     ledger.duplicates.push(index);
@@ -272,6 +332,30 @@ async fn soak(run: Run) -> Report {
             handlers.spawn(handle(delivery, chaos.clone(), ledger.clone(), run));
         }
         while handlers.try_join_next().is_some() {}
+        // Stop the consumer mid-flight now and then: handlers get a grace period, then they are
+        // cancelled (dropping their deliveries, some in the middle of a settlement), and another
+        // consumer takes over.
+        let acked = ledger.lock().acked.iter().filter(|acked| **acked).count();
+        if restarts < run.restarts && acked * (run.restarts + 1) >= (restarts + 1) * run.messages {
+            restarts += 1;
+            engine.stop_receiving(chaos.random() < 0.5).await;
+            let grace = Duration::from_secs_f64(3.0 * chaos.random());
+            let _ = tokio::time::timeout(grace, async { while handlers.join_next().await.is_some() {} }).await;
+            handlers.abort_all();
+            while handlers.join_next().await.is_some() {}
+            let closing = Instant::now();
+            tokio::time::timeout(Duration::from_secs(120), engine.close(true)).await.expect("close completes");
+            close_took = close_took.max(closing.elapsed());
+            add_counters(&mut counters, &engine);
+            let metrics = engine.stats().metrics;
+            assert_eq!((metrics["in_flight"], metrics["settling"], metrics["buffered"]), (0, 0, 0), "{metrics:#?}");
+            let mut ledger = ledger.lock();
+            ledger.held.clear();
+            ledger.holding.iter_mut().for_each(|holding| *holding = 0);
+            ledger.outstanding = 0;
+            drop(ledger);
+            engine = start_engine(&client, &url, &dlq, run);
+        }
         // Once every message is done, calm SQS down and let the copies left (requeued ones whose
         // delete failed, say) come back and be handled, until the queue stays empty.
         if ledger.lock().done() && producer.is_finished() {
@@ -286,10 +370,45 @@ async fn soak(run: Run) -> Report {
         }
     }
     let simulated = started.elapsed();
+    let finished = Instant::now() < deadline;
+    if !finished {
+        let ledger = ledger.lock();
+        let open: Vec<usize> = (0..run.messages)
+            .filter(|&i| {
+                !ledger.acked[i] && !ledger.dead_lettered[i] && !ledger.ack_tried[i] && !ledger.dead_letter_tried[i]
+            })
+            .take(5)
+            .collect();
+        for &index in &open {
+            eprintln!("open m{index}: {:#?}", ledger.history[index]);
+            let ids: Vec<String> =
+                ledger.history[index].iter().filter_map(|entry| entry.split(' ').next().map(str::to_string)).collect();
+            for line in chaos.log.lock().iter().filter(|line| ids.iter().any(|id| line.contains(id.as_str()))) {
+                eprintln!("  SQS: {line}");
+            }
+            let in_dlq = broker.queue_messages(&dlq).unwrap().iter().any(|m| m.body == format!("m{index}"));
+            eprintln!("  in the dead-letter queue: {in_dlq}");
+        }
+        let snapshot: Vec<_> = broker
+            .queue_messages(&url)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.body, m.receive_count, m.in_flight, m.delayed))
+            .collect();
+        eprintln!("queue ({} messages): {:?}", snapshot.len(), &snapshot[..snapshot.len().min(20)]);
+        eprintln!(
+            "engine: {:?}, held {:?}, outstanding {}, handlers {}, producer finished {}",
+            engine.stats(),
+            ledger.held.iter().filter(|(_, n)| **n > 0).collect::<Vec<_>>(),
+            ledger.outstanding,
+            handlers.len(),
+            producer.is_finished()
+        );
+    }
     while handlers.join_next().await.is_some() {}
     let closing = Instant::now();
     tokio::time::timeout(Duration::from_secs(120), engine.close(true)).await.expect("close completes");
-    let close_took = closing.elapsed();
+    close_took = close_took.max(closing.elapsed());
     let left_in_queue = broker.queue_messages(&url).unwrap().len();
     let dead_letter_queue = broker
         .queue_messages(&dlq)
@@ -297,7 +416,8 @@ async fn soak(run: Run) -> Report {
         .iter()
         .map(|message| message.body.strip_prefix('m').unwrap().parse().unwrap())
         .collect();
-    let metrics = engine.stats().metrics;
+    add_counters(&mut counters, &engine);
+    let metrics = counters;
     let mut ledger = Arc::try_unwrap(ledger).unwrap().into_inner();
     for &index in &ledger.duplicates.clone() {
         let ids: Vec<String> =
@@ -306,12 +426,13 @@ async fn soak(run: Run) -> Report {
             chaos.log.lock().iter().filter(|line| ids.iter().any(|id| line.contains(id.as_str()))).cloned().collect();
         ledger.history[index].extend(lines.into_iter().map(|line| format!("SQS: {line}")));
     }
-    Report { ledger, metrics, close_took, simulated, left_in_queue, dead_letter_queue }
+    Report { ledger, metrics, close_took, simulated, finished, left_in_queue, dead_letter_queue }
 }
 
 fn check(run: Run, report: &Report) {
     let Report { ledger, metrics, close_took, left_in_queue, dead_letter_queue, .. } = report;
     let context = format!("seed {}: {report:#?}", run.seed);
+    assert!(report.finished, "{run:?} did not finish within {:?}", report.simulated);
     // At least once: every message was acked (a handler tried to: an ack whose answer was lost
     // may have deleted it) or dead-lettered (its copy is in the dead-letter queue even when the
     // delete failed), and nothing is left.
@@ -337,6 +458,9 @@ fn check(run: Run, report: &Report) {
         unexplained <= explained,
         "{unexplained} duplicates, {explained} explained: {histories:#?}\nmetrics {metrics:#?}"
     );
+    // FIFO: a group's messages are first handed out in the order they were sent.
+    let histories: Vec<_> = ledger.out_of_order.iter().map(|&index| (index, &ledger.history[index])).collect();
+    assert!(ledger.out_of_order.is_empty(), "handed out before an earlier message of their group: {histories:#?}");
     // Bounded in-flight.
     assert!(
         ledger.max_outstanding <= run.max_in_flight,
@@ -361,7 +485,7 @@ fn consumer_soak_under_faults() {
     let seeds: Vec<u64> = match (env_number("FANFERRO_SOAK_SEED"), env_number("FANFERRO_SOAK_SEEDS")) {
         (Some(seed), _) => vec![seed],
         (None, Some(count)) => (1..=count).collect(),
-        (None, None) => (1..=3).collect(),
+        (None, None) => (1..=5).collect(),
     };
     for seed in seeds {
         let run = Run {
@@ -370,6 +494,8 @@ fn consumer_soak_under_faults() {
             max_in_flight: [4, 10, 25][(seed % 3) as usize],
             pollers: 1 + (seed % 2) as usize,
             visibility_timeout: [5.0, 30.0][(seed % 2) as usize],
+            restarts: (seed % 4) as usize,
+            fifo_groups: (seed % 5 >= 3).then_some(1 + (seed % 7) as usize),
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         let report = runtime.block_on(soak(run));
