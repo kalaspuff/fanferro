@@ -109,6 +109,7 @@ class Target:
             return fanferro.Client(region=self.region, **options)
         options.setdefault("credentials", fanferro.Credentials("test", "test"))
         options.setdefault("account_id", EMULATOR_ACCOUNT)
+        options.setdefault("verify_sns_signatures", False)  # emulators do not sign SNS notifications
         return fanferro.Client(region=self.region, endpoint_url=self.endpoint, **options)
 
     def foreign_queue_url(self, name: str) -> str:

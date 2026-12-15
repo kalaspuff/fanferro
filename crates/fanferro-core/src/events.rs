@@ -126,6 +126,7 @@ event_kinds! {
     LeaseLapsed => ("lease.lapsed", Warning, "The visibility ran out before the message was settled; the message may be processed twice."),
     LeaseExpired => ("lease.expired", Warning, "The maximum lease duration was reached; heartbeats stopped."),
     SubscriptionConfirmed => ("sns.subscription_confirmed", Info, "An SNS subscription confirmation was confirmed automatically."),
+    SnsCertificateUnavailable => ("sns.certificate_unavailable", Warning, "The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message is released and retried. Reported at most once a minute while it lasts."),
     HookFailed => ("hook.failed", Error, "An event hook or middleware raised an exception."),
     ConfigWarning => ("config.warning", Warning, "A configuration combination is likely a mistake."),
     EventsDropped => ("events.dropped", Warning, "Events were dropped because the event buffer was full, or async hooks were skipped because too many were running."),

@@ -10,6 +10,7 @@ use crate::error::Result;
 use crate::events::EventBus;
 use crate::metrics::ClientMetrics;
 use crate::retry::RetrySettings;
+use crate::transport::sns_signature::{self, CertificateCache, SignedDocument};
 use crate::transport::{FetchSettings, OffloadSettings, Transport};
 
 fn default_event_capacity() -> usize {
@@ -42,6 +43,14 @@ pub struct ClientConfig {
     /// Maximum number of buffered events before new ones are dropped.
     #[serde(default = "default_event_capacity")]
     pub event_capacity: usize,
+    /// Verify the signatures of SNS notifications and subscription confirmations before
+    /// consumers unwrap them (on by default; emulators that do not sign need it off).
+    #[serde(default = "default_true")]
+    pub verify_sns_signatures: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ClientConfig {
@@ -53,6 +62,7 @@ impl Default for ClientConfig {
             verify_md5: false,
             split_batches_by_trace_header: false,
             event_capacity: default_event_capacity(),
+            verify_sns_signatures: true,
         }
     }
 }
@@ -63,6 +73,8 @@ pub(crate) struct ClientInner {
     pub(crate) events: Arc<EventBus>,
     pub(crate) metrics: Arc<ClientMetrics>,
     pub(crate) config: ClientConfig,
+    /// SNS signing certificates, by URL.
+    pub(crate) sns_certificates: CertificateCache,
 }
 
 /// Entry point of the core. Cheap to clone.
@@ -98,8 +110,18 @@ impl Client {
                 events: Arc::new(EventBus::new(config.event_capacity)),
                 metrics: Arc::new(ClientMetrics::default()),
                 config,
+                sns_certificates: CertificateCache::default(),
             }),
         })
+    }
+
+    /// Verifies the signature of an SNS document when the client is configured to
+    /// ([`ClientConfig::verify_sns_signatures`]).
+    pub async fn verify_sns_signature(&self, document: &SignedDocument) -> Result<()> {
+        if !self.inner.config.verify_sns_signatures {
+            return Ok(());
+        }
+        sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await
     }
 
     /// The backend.

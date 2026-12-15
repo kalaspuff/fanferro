@@ -169,6 +169,32 @@ def test_consumer_health_verdicts() -> None:
     assert json.loads(json.dumps(as_dict)) == as_dict
 
 
+def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    failure = fanferro.ReceiveFailure(
+        error_type="fanferro.errors.FanferroError",
+        category="network",
+        code=None,
+        message="cannot fetch the signing certificate of an SNS message: operation timed out",
+        retryable=True,
+        at=datetime.now(UTC),
+    )
+    since = datetime.now(UTC) - timedelta(seconds=90)
+    failing = _health(
+        sns_certificate_failures=3, sns_certificate_failing_since=since, last_sns_certificate_error=failure
+    )
+    (problem,) = failing.problems()
+    assert problem.startswith("consumer orders has not fetched the certificate of SNS signatures for 9")
+    assert "(3 messages released, last: FanferroError)" in problem
+    assert "NAT gateway or an SNS interface VPC endpoint" in problem
+    assert not failing.healthy()
+    assert failing.healthy(max_receive_gap=120), "a run shorter than the receive gap limit is no problem"
+    # After a signature is checked again, only the latest failure is kept.
+    assert _health(last_sns_certificate_error=failure).healthy()
+    assert json.loads(json.dumps(failing.as_dict()))["sns_certificate_failures"] == 3
+
+
 def test_client_health_aggregates_consumers() -> None:
     empty = fanferro.ClientHealth(consumers={})
     assert empty.healthy()

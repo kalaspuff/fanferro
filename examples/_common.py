@@ -26,6 +26,7 @@ def make_client(**options: Any) -> fanferro.Client:
     options.setdefault("provisioning", fanferro.Provisioning.ensure())
     endpoint = os.environ.get("FANFERRO_ENDPOINT_URL")
     if endpoint:
+        options.setdefault("verify_sns_signatures", False)  # emulators do not sign SNS notifications
         return fanferro.Client(
             endpoint_url=endpoint,
             region=os.environ.get("AWS_REGION", "us-east-1"),

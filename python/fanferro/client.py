@@ -181,6 +181,12 @@ class Client:
             call that fails as a whole is retried by the AWS SDK only (``aws_retry``).
         verify_md5: Verify SQS MD5 digests of sent and received messages (opt-in; TLS already
             protects messages in transit).
+        verify_sns_signatures: Verify the signatures of SNS notifications (subscriptions without
+            raw message delivery) and subscription confirmations before consumers unwrap them, with
+            the certificate SNS serves on the endpoint of the topic's region: whoever can send to a
+            queue can write a document shaped like a notification of any topic. A message whose
+            signature does not verify fails to decode. On by default; turn it off for emulators that
+            do not sign (MiniStack, LocalStack). The in-memory broker signs as SNS does.
         split_batches_by_trace_header: Send the entries of a batch publish to a topic in separate
             ``PublishBatch`` calls per X-Ray trace header, so that each message keeps its
             ``X-Amzn-Trace-Id``: SNS takes one per call. Off by default: a call whose entries have
@@ -220,6 +226,7 @@ class Client:
         timeouts: Timeouts | None = None,
         publish_retry_attempts: int = 4,
         verify_md5: bool = False,
+        verify_sns_signatures: bool = True,
         split_batches_by_trace_header: bool = False,
         publish_middleware: Sequence[PublishMiddleware] = (),
         consume_middleware: Sequence[ConsumeMiddleware] = (),
@@ -255,6 +262,7 @@ class Client:
         self.timeouts: Timeouts = timeouts or Timeouts()
         self.publish_retry_attempts = publish_retry_attempts
         self.verify_md5 = verify_md5
+        self.verify_sns_signatures = verify_sns_signatures
         self.split_batches_by_trace_header = split_batches_by_trace_header
         self.publish_middleware: list[PublishMiddleware] = list(publish_middleware)
         self.consume_middleware: list[ConsumeMiddleware] = list(consume_middleware)
@@ -290,6 +298,7 @@ class Client:
             "fetch": self.payload_fetch.to_core(),
             "publish_retry": {"max_attempts": self.publish_retry_attempts, "initial_backoff": 0.1, "max_backoff": 5.0},
             "verify_md5": self.verify_md5,
+            "verify_sns_signatures": self.verify_sns_signatures,
             "split_batches_by_trace_header": self.split_batches_by_trace_header,
             "event_capacity": self.event_buffer,
         }
