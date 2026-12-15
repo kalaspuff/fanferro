@@ -547,7 +547,27 @@ impl EngineInner {
             deleting: false,
             extending: None,
             extension_failures: 0,
+            // Someone else received the messages, at a time and with a visibility timeout the
+            // engine does not know: their lapses cannot be told.
+            lapsed: self.settings.external,
         }
+    }
+
+    /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it
+    /// (`lease.lapsed`).
+    pub(crate) fn report_lapse(&self, message: &ReceivedMessage, overdue: Duration) {
+        self.metrics.leases_lapsed.inc();
+        self.client.events().emit(EventKind::LeaseLapsed, || {
+            Event::new(
+                EventKind::LeaseLapsed,
+                "the visibility of a message ran out before it was settled; another consumer may have \
+                 received it, so it may be processed twice",
+            )
+            .field("queue", self.queue())
+            .field("sqs_message_id", &message.message_id)
+            .field("overdue_seconds", overdue.as_secs_f64())
+            .field("receive_count", message.system.approximate_receive_count)
+        });
     }
 
     /// Counts newly leased messages and reports them (`message.received`).

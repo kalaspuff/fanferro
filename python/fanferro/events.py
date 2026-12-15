@@ -99,6 +99,7 @@ class EventKind(StrEnum):
     LEASE_EXTENDED = "lease.extended"
     LEASE_EXTENSION_FAILED = "lease.extension_failed"
     LEASE_LOST = "lease.lost"
+    LEASE_LAPSED = "lease.lapsed"
     LEASE_EXPIRED = "lease.expired"
     SUBSCRIPTION_CONFIRMED = "sns.subscription_confirmed"
     HOOK_FAILED = "hook.failed"
@@ -163,6 +164,7 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.LEASE_EXTENDED: logging.DEBUG,
     EventKind.LEASE_EXTENSION_FAILED: logging.WARNING,
     EventKind.LEASE_LOST: logging.WARNING,
+    EventKind.LEASE_LAPSED: logging.WARNING,
     EventKind.LEASE_EXPIRED: logging.WARNING,
     EventKind.SUBSCRIPTION_CONFIRMED: logging.INFO,
     EventKind.HOOK_FAILED: logging.ERROR,

@@ -225,7 +225,13 @@ timeout), batching ten messages per call. It keeps doing so while the message is
 dead-lettered or requeued, until its delete completed, so a slow or retried delete cannot let the
 message be received again (retries and releases set the visibility themselves). Heartbeats run on Rust threads, so a handler blocking the
 event loop does not lose its lease. If a receipt handle becomes invalid, a `lease.lost` event is
-emitted (the message may be processed twice; make handlers idempotent). An extension that fails
+emitted (the message may be processed twice; make handlers idempotent). A standard queue keeps
+accepting a receipt handle after the message was received again, so the engine also watches the
+clock: when a message's visibility ran out while it was held (extensions failed for longer than the
+visibility left, or a handler settled it too late without heartbeats or after `max_duration`), a
+`lease.lapsed` warning is emitted and `leases_lapsed` counted, once per message, and heartbeats go
+on extending it. Messages received by an AWS Lambda event source mapping are not watched: their
+visibility is the mapping's. An extension that fails
 otherwise is retried: after a second for a transient error, and backing off from a second up to the
 heartbeat interval for throttling and errors a retry cannot fix, with one `lease.extension_failed`
 event per round of calls (its `messages` field counts the leases). When the queue denies the

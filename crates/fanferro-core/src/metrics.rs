@@ -141,6 +141,9 @@ metric_set! {
         lease_extension_failures: Counter,
         /// Leases whose receipt handle became invalid.
         leases_lost: Counter,
+        /// Leases whose visibility ran out before their settlement started or while heartbeats
+        /// extended them (another consumer may have received the message): counted once per lease.
+        leases_lapsed: Counter,
         /// Leases that hit the maximum lease duration.
         leases_expired: Counter,
         /// Messages leased and not yet settled (buffered, processing or settling).

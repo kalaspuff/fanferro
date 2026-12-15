@@ -111,7 +111,10 @@ These are relied upon across layers; tests cover each of them.
    next to its tick, so a slow or stuck call does not delay the extension of other leases. Failed
    extensions that retrying soon cannot fix (throttling, access denied, a deleted queue) back off
    per lease from 1 s up to the heartbeat interval, reported in one `lease.extension_failed` event
-   per tick.
+   per tick. A lease whose visibility ran out while it was held (`visible_until` passed when the
+   heartbeat loop looks at it, or when its settlement starts) is reported once, as
+   `lease.lapsed` and `leases_lapsed`, and still extended: a standard queue keeps accepting the
+   old receipt handle after another consumer received the message, so only the time tells.
    A retry or a release of a lease waits until an extension call of it that is in flight ended
    (at most that call's timeout), so that the extension cannot reach SQS after it and hide the
    message for another `extend_by`. The lease stays tracked until its settlement completed.
