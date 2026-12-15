@@ -422,7 +422,9 @@ def run_mypy(directory: Path) -> Iterator[tuple[str, int, str]]:
 
 
 def run_pyrefly(directory: Path) -> Iterator[tuple[str, int, str]]:
-    (directory / "pyrefly.toml").write_text(PYREFLY_CONFIG + f'python-interpreter-path = "{_venv_python()}"\n')
+    (directory / "pyrefly.toml").write_text(
+        PYREFLY_CONFIG + f"python-interpreter-path = {json.dumps(_venv_python())}\n"
+    )
     output = _run([_tool("pyrefly"), "check", "--output-format", "json", "--summary=none"], directory)
     report = json.loads(output[output.index("{") :])
     for error in report["errors"]:
