@@ -25,6 +25,7 @@ single-process workers.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -170,8 +171,15 @@ _PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"
 """Outcomes of explicit settlements after which the message is delivered again (or may be)."""
 
 
+_MAX_ID_LENGTH = 200
+"""Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
+
+
 def _default_key(message: Message[Any]) -> str:
-    return f"{message.queue}:{message.id}"
+    message_id = message.id
+    if len(message_id) > _MAX_ID_LENGTH:
+        message_id = "sha256:" + hashlib.sha256(message_id.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{message.queue}:{message_id}"
 
 
 class IdempotencyMiddleware:
@@ -179,7 +187,9 @@ class IdempotencyMiddleware:
 
     Args:
         store: Where keys are kept.
-        key: Derives the key from a message (default: ``"<queue>:<message id>"``).
+        key: Derives the key from a message (default: ``"<queue>:<message id>"``, with ids longer
+            than 200 characters replaced by ``"sha256:<hex digest>"`` of them, since senders choose
+            ids and stores limit the length of keys).
         ttl: How long completed keys are remembered (seconds; cover your maximum redelivery window).
         lock_ttl: How long an in-progress claim is held (should exceed the handler's run time).
             A message whose earlier delivery crashed while holding the claim waits this long.

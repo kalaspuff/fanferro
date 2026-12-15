@@ -501,7 +501,10 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
         raise DecodeError(f"{path}: expected an integer, got {type(value).__name__}")
     if target is float:
         if isinstance(value, int | float) and not isinstance(value, bool):
-            return float(value)
+            try:
+                return float(value)
+            except OverflowError:
+                raise DecodeError(f"{path}: the number is too large for a float") from None
         raise DecodeError(f"{path}: expected a number, got {type(value).__name__}")
     if target is str:
         if isinstance(value, str):
@@ -520,13 +523,16 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
             return uuid.UUID(str(value))
         if target is decimal.Decimal:
             return decimal.Decimal(str(value))
-    except (TypeError, ValueError, decimal.InvalidOperation):
+    except (TypeError, ValueError, OverflowError, decimal.InvalidOperation):
         raise DecodeError(f"{path}: cannot convert {_kind(value)} to {target.__name__}") from None
     if target is bytes:
         if isinstance(value, str):
             return value.encode()
         if isinstance(value, list):
-            return bytes(value)
+            try:
+                return bytes(value)
+            except (TypeError, ValueError):
+                raise DecodeError(f"{path}: expected a list of byte values (0-255)") from None
     expected: Any = target
     if isinstance(value, expected):
         return value
