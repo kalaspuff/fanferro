@@ -92,7 +92,7 @@ def markdown_files() -> list[Path]:
 def markdown_snippets(path: Path) -> Iterator[Snippet]:
     """The Python blocks of a Markdown file."""
     relative = path.relative_to(ROOT).as_posix()
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     index = 0
     while index < len(lines):
         opening = FENCE.match(lines[index])
@@ -129,7 +129,7 @@ def _docstrings(tree: ast.Module) -> Iterator[ast.Constant]:
 def docstring_snippets(path: Path) -> Iterator[Snippet]:
     """The examples in the docstrings of a module: indented blocks after a line ending in ``::``."""
     relative = path.relative_to(ROOT).as_posix()
-    source = path.read_text()
+    source = path.read_text(encoding="utf-8")
     source_lines = source.splitlines()
     for docstring in _docstrings(ast.parse(source)):
         # The raw lines, so that line numbers stay those of the file.
@@ -259,7 +259,7 @@ class _Names(ast.NodeVisitor):
 
 def prelude_names() -> set[str]:
     """The names the prelude declares."""
-    tree = ast.parse(PRELUDE.read_text())
+    tree = ast.parse(PRELUDE.read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
@@ -460,7 +460,7 @@ def type_check(found: list[Snippet], checkers: list[str], keep: Path | None = No
             stale.unlink()
         shutil.copy(PRELUDE, directory / f"{PRELUDE_MODULE}.pyi")
         for file, module in prepared.items():
-            (directory / file).write_text(module.source)
+            (directory / file).write_text(module.source, encoding="utf-8")
         problems: list[Problem] = []
         for checker in checkers:
             for file, line, message in CHECKERS[checker](directory):
