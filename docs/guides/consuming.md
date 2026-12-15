@@ -25,6 +25,12 @@ Async methods, callable objects with an `async def __call__` and `functools.part
 work too (`functools.partial(handle, db=db)`): the first parameter the partial leaves open receives
 the message.
 
+Type checkers check a handler against its route: `route(OrderPlaced)` takes a handler of
+`OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]`), and
+`route(OrderPlaced, batch=...)` one of a list of either; pyright, mypy, ty and pyrefly report a
+handler of another type, or one that is not `async`. They see the decorated handler as a callable
+of that one argument: call it positionally (`await on_order(order)`).
+
 `Message` exposes the decoded `body`, envelope metadata (`id`, `type`, `time`, `source`,
 `subject`, `headers`, `content_type`), user `attributes` (`message.attribute("tenant")` returns
 `str`/`int`/`float`/`Decimal`/`bytes`, or `None` or the given default when it is missing), transport metadata (`receive_count`, `attempt`, `group_id`,

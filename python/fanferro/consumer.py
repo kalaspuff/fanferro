@@ -77,7 +77,7 @@ if TYPE_CHECKING:
     from fanferro.client import Client
     from fanferro.matchers import Matcher, MessagePredicate
     from fanferro.resources import Queue
-    from fanferro.routing import BatchHandler, Handler, Route, Router
+    from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, Route, RouteDecorator, Router
 
     type _Failure = tuple[Exception, TracebackType | None]
     """A batch message's error, with the traceback it had in the batch handler."""
@@ -615,9 +615,31 @@ class Consumer:
     @overload
     def route[H: Handler](self, handler: H, /) -> H: ...
     @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: Batch,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> BatchRouteDecorator[T]: ...
+    @overload
+    def route[T](
+        self,
+        message_type: type[T],
+        /,
+        *,
+        batch: None = None,
+        when: Matcher | MessagePredicate | None = None,
+        priority: int = 0,
+        name: str | None = None,
+    ) -> RouteDecorator[T]: ...
+    @overload
     def route[H: BatchHandler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: Batch,
@@ -628,7 +650,7 @@ class Consumer:
     @overload
     def route[H: Handler](
         self,
-        message_type: type | str | None = None,
+        message_type: str | None = None,
         /,
         *,
         batch: None = None,
