@@ -58,6 +58,13 @@ pub fn time_to_py<'py>(py: Python<'py>, time: OffsetDateTime) -> PyResult<Bound<
     ))
 }
 
+/// Converts a time read from a message, which its sender chose, to an aware `datetime`, or `None`
+/// for a time before year 1, which a `datetime` cannot hold (RFC 3339 allows year 0, protobuf
+/// timestamps years before it).
+pub fn message_time_to_py<'py>(py: Python<'py>, time: Option<OffsetDateTime>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    time.filter(|time| time.to_offset(time::UtcOffset::UTC).year() >= 1).map(|time| time_to_py(py, time)).transpose()
+}
+
 /// Converts a `datetime` (naive values are taken as UTC) or a POSIX timestamp.
 pub fn time_from_py(value: &Bound<'_, PyAny>) -> PyResult<OffsetDateTime> {
     let py = value.py();

@@ -8,7 +8,7 @@ use pyo3::types::{PyBytes, PyDict, PyType};
 
 use crate::convert::{
     Repr, attribute_value_to_py, attributes_from_py, attributes_to_py, body_from_py, bytes_from_py, headers_from_py,
-    headers_to_py, size_repr, time_from_py, time_to_py,
+    headers_to_py, message_time_to_py, size_repr, time_from_py,
 };
 use crate::errors::{ValidationError, to_py_err};
 
@@ -199,7 +199,7 @@ impl PyPayload {
     /// Creation time (aware UTC `datetime`).
     #[getter]
     fn time<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
-        self.inner.time.map(|time| time_to_py(py, time)).transpose()
+        message_time_to_py(py, self.inner.time)
     }
 
     /// Producer URI reference.
@@ -244,7 +244,7 @@ impl PyPayload {
             .field("content_type", payload.content_type.as_deref())?
             .field("message_type", payload.message_type.as_deref())?
             .field("id", payload.id.as_deref())?
-            .optional("time", payload.time.map(|time| time_to_py(py, time)).transpose()?)?
+            .optional("time", message_time_to_py(py, payload.time)?)?
             .optional("source", payload.source.as_deref())?
             .optional("subject", payload.subject.as_deref())?
             .optional("data_schema", payload.data_schema.as_deref())?

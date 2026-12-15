@@ -40,6 +40,15 @@ class TestCloudEvents:
         with pytest.raises(fanferro.EnvelopeError):
             envelopes.CloudEvents().unwrap(wire)
 
+    def test_times_python_cannot_hold_are_left_out(self) -> None:
+        # A time before year 1 is valid RFC 3339, but no datetime: reading message.time, or the
+        # payload's repr, raised ValueError for a message anyone could send.
+        body = b'{"specversion":"1.0","id":"1","source":"s","type":"t","time":"0000-01-01T00:00:00Z","data":1}'
+        decoded = envelopes.CloudEvents().unwrap(fanferro.WireMessage(body))
+        assert decoded is not None
+        assert decoded.time is None
+        assert "time=" not in repr(decoded)
+
     def test_invalid_header_names(self) -> None:
         with pytest.raises(fanferro.EnvelopeError):
             envelopes.CloudEvents().wrap(fanferro.Payload(b"{}", headers={"Bad-Name": "x"}))

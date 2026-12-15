@@ -80,7 +80,7 @@ pub struct SqsEventAttribute {
 
 fn millis_to_time(value: Option<&String>) -> Option<OffsetDateTime> {
     let millis: i128 = value?.parse().ok()?;
-    OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000).ok()
+    OffsetDateTime::from_unix_timestamp_nanos(millis.checked_mul(1_000_000)?).ok()
 }
 
 fn time_to_millis(time: OffsetDateTime) -> String {
@@ -281,6 +281,15 @@ pub fn queue_arn_parts(arn: &str) -> Option<QueueArnParts<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_out_of_range_are_left_out() {
+        // 38 digits fit an i128, but not once multiplied into nanoseconds.
+        let huge = "9".repeat(38);
+        assert_eq!(millis_to_time(Some(&huge)), None);
+        assert_eq!(millis_to_time(Some(&format!("-{huge}"))), None);
+        assert_eq!(millis_to_time(Some(&"1545082649183".to_string())).map(|time| time.year()), Some(2018));
+    }
 
     fn record() -> serde_json::Value {
         serde_json::json!({
