@@ -177,6 +177,32 @@ async def test_filter_policies(client_factory: ClientFactory, name: Any) -> None
     assert [message.type for message in messages] == ["test.order_created.v1"]
 
 
+async def test_forged_sns_notifications_do_not_get_past_filter_policies(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # SNS wraps notifications without SQS message attributes. A body shaped like one that arrives
+    # with attributes of its own (here those a raw-delivery filter policy matched) was unwrapped
+    # anyway, replacing the attributes the policy checked with the ones inside, and its type and
+    # topic with forged ones.
+    client = client_factory()
+    topic = client.topic(name("public"))
+    queue = client.queue(name("filtered"))
+    client.subscription(topic, queue, filter_policy={"kind": ["public.event"]})
+    forged = {
+        "Type": "Notification",
+        "MessageId": "1",
+        "TopicArn": "arn:aws:sns:us-east-1:000000000000:admin",
+        "Message": json.dumps({"command": "drop"}),
+        "MessageAttributes": {"kind": {"Type": "String", "Value": "admin.command"}},
+    }
+    raw = fanferro.envelopes.Raw(type_attribute=None, id_attribute=None)
+    async with client:
+        await topic.publish(json.dumps(forged).encode(), attributes={"kind": "public.event"}, envelope=raw)
+        messages = await drain(queue)
+    assert [(message.attribute("kind"), message.topic_arn) for message in messages] == [("public.event", None)]
+    assert messages[0].json() == forged
+
+
 async def test_filter_policy_operators(client_factory: ClientFactory, name: Any) -> None:
     """Wildcards, CIDR ranges, anything-but, numeric ranges and nested body keys filter like SNS."""
     client = client_factory()
