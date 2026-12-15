@@ -219,8 +219,11 @@ audit = client.topic("shared-audit", prefixed=False)  # shared by all environmen
   give each environment its own key prefix: `prefix=f"{env}/fanferro/"`). S3 bucket names are
   global and stricter than queue names: the prefix may only contain lowercase letters, digits,
   `-` and `.` and must start with a letter or a digit, and the bucket name, prefix included, is
-  checked against the 63 characters S3 allows when it is declared. Consumers download a payload
-  from the bucket its pointer names, so they read it whatever their own prefix.
+  checked against the 63 characters S3 allows when it is declared. Consumers read payloads only
+  from the buckets their own client offloads to (prefix included) unless
+  `PayloadFetch(allowed_buckets=[...])` lists others, so a consumer of another environment's, or
+  another service's, payloads lists their buckets there; otherwise those messages fail to decode
+  (`message.decode_failed`).
 
 The prefix also scopes IAM permissions to one environment. A role for staging (account
 `123456789012`) that publishes, consumes and looks resources up:
