@@ -31,6 +31,7 @@ description: Default workflow for any change to the fanferro library (Rust core,
    cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
    uv run ruff format python tests examples scripts && uv run ruff check python tests examples scripts
    make typecheck   # pyrefly; pyright (strict, --verifytypes), mypy --strict, ty over tests/typing + examples
+                    # and the docs' snippets (scripts/check_snippets.py)
    uv run python scripts/check_consistency.py
    uv run pytest -n auto --dist worksteal
    ```

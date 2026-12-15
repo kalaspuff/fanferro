@@ -27,7 +27,8 @@ examples/                      Runnable examples (executed by tests/unit/test_ex
 docs/                          Guides, reference (events/attributes generated), ADRs
 skills/fanferro/SKILL.md       Skill for agents of applications using fanferro (copy into a project)
 .claude/skills/                Skills for agents developing fanferro (this repository)
-scripts/                       check_consistency.py, generate_reference.py, release.py, release_notes.py,
+scripts/                       check_consistency.py, check_snippets.py (the docs' Python code under each type
+                               checker), generate_reference.py, release.py, release_notes.py,
                                smoke_test.py (run against every built wheel), benchmark.py,
                                probe_backends.py and probe_aws_cli.sh (real AWS vs MiniStack, LocalStack
                                and memory)
@@ -52,6 +53,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Type check what applications see (tests/typing, examples) | `make typecheck`: also `uv run pyright`, `uv run pyright --verifytypes fanferro --ignoreexternal`, `uv run mypy`, `uv run ty check` and `uv run pyrefly check --enabled-ignores pyrefly --error unused-ignore tests/typing` |
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
+| Type-check the Python code of the docs (README, guides, usage guide, skill, docstring examples) | `uv run python scripts/check_snippets.py` (part of `make typecheck`; `--checker pyrefly` for one, `--list` for the snippets; `tests/unit/test_snippets.py` compiles them and runs those fenced ```` ```python run ````) |
 | Regenerate event/attribute reference | `uv run python scripts/generate_reference.py` |
 | Release wheels for all Linux targets | `make wheels` (maturin + zig, `--profile dist`, like release.yml; `make wheels-fast` uses `build-wheels`) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
@@ -154,6 +156,16 @@ Update in the same change: the relevant guide in `docs/guides/`, `docs/reference
 (generated files via the script), `python/fanferro/AGENT_GUIDE.md` and `skills/fanferro/SKILL.md`
 for user-facing behaviour, `docs/architecture.md` for structural changes, a new ADR for decisions,
 docstrings everywhere. README stays short and links to the docs.
+
+Code in the docs is checked like code (`scripts/check_snippets.py`): every ```` ```python ```` block
+of the README, the guides, the reference, the usage guide and the skill, and every docstring example
+(an indented block after `::`), must type-check under pyrefly, pyright (strict), mypy (`--strict`)
+and ty. Names a snippet assumes (`client`, `OrderPlaced`, the application's helpers) come from
+`scripts/snippet_prelude.pyi`: add one there rather than defining it in the doc when the doc does
+not need it. Fence a complete example ```` ```python run ```` to run it on the memory broker too
+(`fanferro.Client` builds memory clients, `run()` stops once the queues are idle; message classes
+it does not define come from `scripts/snippet_prelude.py`), and code that cannot type-check on
+purpose ```` ```python fragment ```` with a sentence saying why.
 
 ## Commits, PRs and releases
 

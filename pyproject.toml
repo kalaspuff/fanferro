@@ -156,6 +156,7 @@ convention = "google"
 "examples/**" = ["D", "T20", "S", "ANN", "BLE001", "TRY", "TC", "PT"]
 "scripts/**" = ["T20", "S", "D", "ANN"]
 "python/fanferro/_core.pyi" = ["D", "PYI021", "N818"]
+"scripts/snippet_prelude.pyi" = ["PYI021", "N801"]  # stands in for an application: its modules and docs
 "python/fanferro/codecs/_*.py" = ["D102"]  # protocol implementations are documented on Codec
 "python/fanferro/testing.py" = ["D102"]
 "python/fanferro/__main__.py" = ["T20"]

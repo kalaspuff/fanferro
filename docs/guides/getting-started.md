@@ -15,7 +15,7 @@ inside the wheel.
 
 ## Hello, fan-out
 
-```python
+```python run
 import asyncio
 
 from pydantic import BaseModel

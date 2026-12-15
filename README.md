@@ -11,7 +11,7 @@ src="https://raw.githubusercontent.com/kalaspuff/fanferro/main/docs/assets/logo/
 
 *fan-out* (SNS → SQS) · *fanfare* (announcing to a topic) · *ferro* (iron: the Rust core)
 
-```python
+```python run
 import fanferro
 from pydantic import BaseModel              # or dataclasses, msgspec, protobuf, ...
 
@@ -79,7 +79,7 @@ Consume a queue in a Lambda function with an SQS event source mapping: each reco
 decoded, routed and retried like a message a consumer received, and failed records come back
 as `batchItemFailures`.
 
-```python
+```python run
 # at module level, so it is reused while the function is warm
 client = fanferro.Client(source="urn:service:billing")
 billing = client.queue("billing", dead_letter=fanferro.DeadLetterQueue("billing-dlq"))

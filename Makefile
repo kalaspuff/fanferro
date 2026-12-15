@@ -23,13 +23,14 @@ fmt:  ## Format and auto-fix
 	uv run ruff format python tests examples scripts
 	uv run ruff check --fix python tests examples scripts
 
-typecheck:  ## Python type checking: pyrefly over the repository; pyright, mypy, ty and pyrefly over tests/typing and examples
+typecheck:  ## Python type checking: pyrefly over the repository; pyright, mypy, ty and pyrefly over tests/typing, examples and the docs' snippets
 	uv run pyrefly check
 	uv run pyrefly check --enabled-ignores pyrefly --error unused-ignore tests/typing
 	uv run pyright
 	uv run pyright --verifytypes fanferro --ignoreexternal
 	uv run mypy
 	uv run ty check
+	uv run python scripts/check_snippets.py
 
 test:  ## Python tests (unit, integration on memory + MiniStack, e2e), one worker per CPU
 	uv run pytest -n auto --dist worksteal

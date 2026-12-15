@@ -86,7 +86,7 @@ async def test_batch_route() -> None:
 
 ## Flows with the in-memory broker
 
-```python
+```python run
 from fanferro.testing import memory_client
 
 async def test_signup_flow() -> None:
@@ -169,7 +169,7 @@ noted.
   `attributes`, `type`, `receive_count`, `in_flight`, `delayed`, `group_id` and
   `dead_letter_info`. `Queue.peek()`, which works on SQS, receives the messages it shows.
 
-```python
+```python run
 from fanferro.testing import drain, memory_client, peek, record_published
 
 async def test_invalid_payment_is_reported_and_dead_lettered() -> None:
@@ -204,7 +204,7 @@ once (receives up to ten messages, invokes the handler with them as an SQS event
 records the response does not list), and `receive_sqs_event` only builds the event, with real
 receipt handles, to inspect or invoke yourself.
 
-```python
+```python run
 from fanferro.testing import invoke_sqs_handler, memory_client
 
 async def test_function() -> None:
