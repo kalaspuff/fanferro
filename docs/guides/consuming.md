@@ -261,6 +261,18 @@ SNS notification JSON; fanferro unwraps both, so handlers see the original body 
 `message.topic_arn` is set for wrapped deliveries. Cross-account subscriptions send a
 confirmation message to the queue: set `auto_confirm_subscriptions=True` to confirm it.
 
+SNS wraps a notification without SQS message attributes, so a body shaped like one that arrives
+with attributes of its own (other than `fanferro.attempt` and `fanferro.dead-letter`, which
+fanferro adds to the copies it sends on) is not unwrapped: it was sent as it is, and unwrapping it
+would replace the attributes SNS filter policies matched. fanferro does not verify the signatures
+of SNS notifications, though: whoever can send to the queue directly, or publish to a topic it
+subscribes to with raw delivery, can send a notification document without attributes, with a
+`TopicArn`, type and attributes of their choice. Treat `message.topic_arn` and `m.topic()` as
+routing hints, not as proof of where a message came from, as with every other part of a message
+(an `aws.s3.event` type or a CloudEvents `source` too). Use `sns_unwrap=False` for queues that only
+get raw deliveries, and the queue policy (which senders and topics may send to the queue) as the
+trust boundary.
+
 ## Lifecycle
 
 ```python

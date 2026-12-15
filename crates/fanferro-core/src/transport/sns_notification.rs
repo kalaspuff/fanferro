@@ -20,7 +20,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::error::{Error, Result};
-use crate::types::{AttributeData, AttributeValue, MessageAttributes};
+use crate::types::{AttributeData, AttributeValue, MessageAttributes, reserved};
 
 /// Whether to unwrap SNS notification bodies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -103,7 +103,21 @@ struct RawAttribute {
     value: serde_json::Value,
 }
 
+/// Whether a received message with these SQS message attributes may be an SNS notification.
+///
+/// SNS sets no message attributes when it wraps a message (they are in the document), and fanferro
+/// adds only `fanferro.attempt` and `fanferro.dead-letter` when it sends such a message on
+/// (requeues, dead-letter forwards). A body shaped like a notification that arrives with others was
+/// sent as it is (to the queue, or through a subscription with raw delivery): unwrapping it would
+/// replace the attributes SNS filter policies matched with the ones it holds, and set the topic
+/// and type its sender chose.
+pub fn may_be_wrapped(attributes: &MessageAttributes) -> bool {
+    attributes.keys().all(|name| name == reserved::ATTEMPT || name == reserved::DEAD_LETTER)
+}
+
 /// Unwraps `body` if it is an SNS notification (or confirmation) document.
+///
+/// Check [`may_be_wrapped`] first: whoever can send to the queue can send such a document.
 ///
 /// Returns `Ok(None)` for anything else. SQS message attributes are ignored because SNS
 /// does not set any when it wraps messages.
@@ -161,6 +175,17 @@ pub fn unwrap(body: &str, mode: SnsUnwrap) -> Result<Option<Unwrapped>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_messages_without_attributes_of_their_own_may_be_wrapped() {
+        let mut attributes = MessageAttributes::new();
+        assert!(may_be_wrapped(&attributes));
+        attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number("2"));
+        attributes.insert(reserved::DEAD_LETTER.into(), AttributeValue::string("{}"));
+        assert!(may_be_wrapped(&attributes), "fanferro's own, on requeued and dead-lettered copies");
+        attributes.insert("kind".into(), AttributeValue::string("public.event"));
+        assert!(!may_be_wrapped(&attributes));
+    }
 
     const NOTIFICATION: &str = r#"{
       "Type" : "Notification",
