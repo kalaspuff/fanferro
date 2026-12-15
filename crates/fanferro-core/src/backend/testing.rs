@@ -620,6 +620,8 @@ impl SqsApi for FailingQueueAttributes {
 pub(crate) struct FailingVisibility {
     inner: Arc<dyn SqsApi>,
     error: AwsError,
+    /// Calls fail until then (always when not set), and are passed through afterwards.
+    until: Option<tokio::time::Instant>,
     /// `ChangeMessageVisibilityBatch` calls.
     pub(crate) calls: AtomicUsize,
 }
@@ -633,11 +635,17 @@ impl FailingVisibility {
             "User is not authorized to perform: sqs:changemessagevisibility",
         )
         .with_code("AccessDenied");
-        Self { inner, error, calls: AtomicUsize::new(0) }
+        Self { inner, error, until: None, calls: AtomicUsize::new(0) }
     }
 
     pub(crate) fn with_error(mut self, kind: AwsErrorKind, code: &str) -> Self {
         self.error = AwsError::new("sqs", "ChangeMessageVisibilityBatch", kind, code).with_code(code);
+        self
+    }
+
+    /// Fails the calls made until `until` only (an outage that ends).
+    pub(crate) fn until(mut self, until: tokio::time::Instant) -> Self {
+        self.until = Some(until);
         self
     }
 }
@@ -658,10 +666,13 @@ impl SqsApi for FailingVisibility {
     }
     async fn change_visibility_batch(
         &self,
-        _queue_url: &str,
-        _entries: Vec<VisibilityChange>,
+        queue_url: &str,
+        entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            return self.inner.change_visibility_batch(queue_url, entries).await;
+        }
         Err(self.error.clone().into())
     }
     async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {

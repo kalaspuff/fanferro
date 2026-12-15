@@ -85,6 +85,26 @@ pub(crate) struct LeaseEntry {
     /// Heartbeat extensions that failed in a row (their retries back off, see
     /// `heartbeat::retry_delay`).
     pub extension_failures: u32,
+    /// The visibility ran out while the lease was held, and was reported (once per lease, see
+    /// [`LeaseEntry::lapse`]); set from the start where the engine cannot tell (`external`).
+    pub lapsed: bool,
+}
+
+impl LeaseEntry {
+    /// When the message's visibility ran out by `now` while the lease was held and this was not
+    /// reported yet: marks it reported and returns how long ago it ran out.
+    ///
+    /// On standard queues SQS keeps accepting a receipt handle after the message was received
+    /// again, so an extension or a delete that succeeds afterwards does not mean that no one
+    /// else received the message: the time is all the engine can go by. A lost lease was
+    /// reported as lost already.
+    pub(crate) fn lapse(&mut self, now: Instant) -> Option<Duration> {
+        if self.lapsed || self.visible_until > now || self.status == LeaseStatus::Lost {
+            return None;
+        }
+        self.lapsed = true;
+        Some(now.saturating_duration_since(self.visible_until))
+    }
 }
 
 /// How a message was settled (used for events and metrics).
@@ -230,11 +250,16 @@ impl Lease {
             *self.settling.lock() = Some(permit);
             self.inner.metrics.settling.add(1);
         }
-        if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
+        let lapsed = self.inner.leases.lock().get_mut(&self.id).and_then(|entry| {
+            let lapsed = entry.lapse(Instant::now());
             entry.status = LeaseStatus::Settling;
             entry.deleting = deletes;
-        }
+            lapsed
+        });
         self.permit.lock().take();
+        if let Some(overdue) = lapsed {
+            self.inner.report_lapse(&self.message, overdue);
+        }
     }
 
     /// Returns the settling slot (if one is held).

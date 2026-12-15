@@ -52,6 +52,7 @@ available as `fanferro events`.
 | `lease.extended` | debug | Message visibility was extended by the heartbeat. |
 | `lease.extension_failed` | warning | Extending message visibility failed. |
 | `lease.lost` | warning | The receipt handle became invalid; the message may be processed twice. |
+| `lease.lapsed` | warning | The visibility ran out before the message was settled; the message may be processed twice. |
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
 | `sns.subscription_confirmed` | info | An SNS subscription confirmation was confirmed automatically. |
 | `hook.failed` | error | An event hook or middleware raised an exception. |

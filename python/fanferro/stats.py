@@ -136,6 +136,9 @@ class EngineStats(_Snapshot):
         lease_extensions: Successful visibility extensions.
         lease_extension_failures: Failed visibility extensions.
         leases_lost: Leases whose receipt handle became invalid.
+        leases_lapsed: Leases whose visibility ran out while they were held (heartbeats failed, or
+            a settlement started too late): the message may have been received again, so it may
+            be processed twice. Counted once per lease.
         leases_expired: Leases that hit the maximum lease duration.
         in_flight: Messages leased and not yet settled (buffered, processing or settling).
         settling: Messages whose settlement is in progress (their in-flight slot is free again).
@@ -165,6 +168,7 @@ class EngineStats(_Snapshot):
     lease_extensions: int
     lease_extension_failures: int
     leases_lost: int
+    leases_lapsed: int
     leases_expired: int
     in_flight: int
     settling: int
