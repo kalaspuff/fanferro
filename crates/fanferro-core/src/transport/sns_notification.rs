@@ -19,6 +19,7 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::sns_signature::SignedDocument;
 use crate::error::{Error, Result};
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, reserved};
 
@@ -72,6 +73,9 @@ pub struct Unwrapped {
     pub attributes: MessageAttributes,
     /// SNS metadata.
     pub info: SnsInfo,
+    /// The signed fields, to verify the signature with
+    /// [`sns_signature::verify`](super::sns_signature::verify).
+    pub signed: SignedDocument,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +95,14 @@ struct RawNotification {
     sequence_number: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default, rename = "SubscribeURL")]
+    subscribe_url: Option<String>,
+    #[serde(default)]
+    signature_version: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default, rename = "SigningCertURL")]
+    signing_cert_url: Option<String>,
     #[serde(default)]
     message_attributes: Option<std::collections::BTreeMap<String, RawAttribute>>,
 }
@@ -157,6 +169,20 @@ pub fn unwrap(body: &str, mode: SnsUnwrap) -> Result<Option<Unwrapped>> {
         let value = AttributeValue::with_type(attribute.data_type, data)?;
         attributes.insert(name, value);
     }
+    let signed = SignedDocument {
+        kind: raw.kind,
+        message: raw.message.clone(),
+        message_id: raw.message_id.clone(),
+        subject: raw.subject.clone(),
+        sequence_number: raw.sequence_number.clone(),
+        subscribe_url: raw.subscribe_url,
+        timestamp: raw.timestamp.clone(),
+        token: raw.token.clone(),
+        topic_arn: raw.topic_arn.clone(),
+        signature_version: raw.signature_version,
+        signature: raw.signature,
+        signing_cert_url: raw.signing_cert_url,
+    };
     Ok(Some(Unwrapped {
         message: raw.message.unwrap_or_default(),
         attributes,
@@ -169,6 +195,7 @@ pub fn unwrap(body: &str, mode: SnsUnwrap) -> Result<Option<Unwrapped>> {
             sequence_number: raw.sequence_number,
             token: raw.token,
         },
+        signed,
     }))
 }
 

@@ -13,6 +13,8 @@ description: Default workflow for any change to the fanferro library (Rust core,
      (`MemoryBroker::new(...).backend()`) and `#[tokio::test(start_paused = true)]` for timing.
    - Python behaviour: `tests/integration/...` with the `client_factory` fixture (runs on memory and
      MiniStack), or `tests/unit/...` for pure logic.
+   - Code that reads received data (envelopes, the transport, parsers): a property next to the
+     others in `crates/fanferro-core/src/properties/` (proptest), besides the example test.
    - Consumer engine changes (leases, heartbeats, settlement, shutdown): run the soak for a few
      hundred seeds too (AGENTS.md, testing guidance); a duplicate or lost message it finds is a bug.
 3. **Implement** following the surrounding style (docstrings, typed, small functions, clear errors).

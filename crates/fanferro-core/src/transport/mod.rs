@@ -14,6 +14,7 @@
 
 pub mod claim_check;
 pub mod sns_notification;
+pub mod sns_signature;
 
 use std::sync::Arc;
 

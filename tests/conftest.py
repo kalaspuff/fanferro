@@ -130,6 +130,8 @@ def ministack_endpoint(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str
 def emulator_client(endpoint: str, **options: object) -> fanferro.Client:
     """A client for the emulator; resources are created on demand by default."""
     options.setdefault("provisioning", fanferro.Provisioning.ensure())
+    # MiniStack does not sign SNS messages (its Signature is "FAKE").
+    options.setdefault("verify_sns_signatures", False)
     return fanferro.Client(
         region="us-east-1",
         endpoint_url=endpoint,

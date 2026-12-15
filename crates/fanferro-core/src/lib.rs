@@ -28,3 +28,8 @@ pub use error::{AwsError, AwsErrorKind, Error, ResourceKind, Result};
 
 /// Version of the core crate.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Property-based tests of the decode paths (envelopes, transport, filter policies): generated
+/// inputs never panic, and what is wrapped unwraps to what went in.
+#[cfg(test)]
+mod properties;

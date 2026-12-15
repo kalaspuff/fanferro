@@ -136,6 +136,11 @@ protocol issue), fix, keep the test.
 
 * Rust unit tests live next to the code (`#[cfg(test)] mod tests;`). Use the in-memory broker and
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
+* Property-based tests: Rust's in `crates/fanferro-core/src/properties/` (proptest: every envelope,
+  the transport, SNS notifications, claim-check pointers, filter policies, text and attribute
+  rules). A decoder or parser of received data gets a property there: any input is refused
+  without a panic, and what is written reads back. CI runs 256 cases each; search longer with
+  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
   answers of calls that applied), and checks the invariants: no message lost, no duplicate a lapsed

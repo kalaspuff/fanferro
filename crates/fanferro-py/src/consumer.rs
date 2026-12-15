@@ -173,7 +173,9 @@ impl PyConsumerEngine {
     }
 
     /// How receiving goes: `last_receive_at`, `receive_gap` (seconds), `consecutive_failures`,
-    /// `last_error` (the exception) and `last_error_at`.
+    /// `last_error` (the exception) and `last_error_at`; and fetching the certificates of SNS
+    /// signatures: `sns_certificate_failures`, `sns_certificate_failing_since`,
+    /// `last_sns_certificate_error` and `last_sns_certificate_error_at`.
     fn receive_health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let health = self.engine.receive_health();
         let dict = PyDict::new(py);
@@ -188,6 +190,21 @@ impl PyConsumerEngine {
             None => {
                 dict.set_item("last_error", py.None())?;
                 dict.set_item("last_error_at", py.None())?;
+            }
+        }
+        dict.set_item("sns_certificate_failures", health.sns_certificate_failures)?;
+        dict.set_item(
+            "sns_certificate_failing_since",
+            health.sns_certificate_failing_since.map(|at| time_to_py(py, at)).transpose()?,
+        )?;
+        match health.last_sns_certificate_error {
+            Some(failure) => {
+                dict.set_item("last_sns_certificate_error", to_py_err_with(py, &failure.error).into_value(py))?;
+                dict.set_item("last_sns_certificate_error_at", time_to_py(py, failure.at)?)?;
+            }
+            None => {
+                dict.set_item("last_sns_certificate_error", py.None())?;
+                dict.set_item("last_sns_certificate_error_at", py.None())?;
             }
         }
         Ok(dict)

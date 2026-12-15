@@ -60,6 +60,7 @@ from fanferro.errors import (
     ConsumerStateError,
     HandlerTimeoutError,
     ResourceNotFoundError,
+    ResourceUnavailableError,
     error_details,
 )
 from fanferro.events import EventKind
@@ -528,7 +529,10 @@ class Consumer:
             settled until its visibility timeout runs out, then SQS delivers it again).
         settle_linger: Seconds a batch of acks waits to fill up (0-1).
         sns_unwrap: Unwrap SNS notification JSON from subscriptions without raw message delivery.
-        auto_confirm_subscriptions: Confirm SNS subscription confirmations that arrive on the queue.
+        auto_confirm_subscriptions: Confirm SNS subscription confirmations that arrive on the
+            queue (signed by SNS) for the topics the client subscribes the queue to
+            (``client.subscription(topic, queue)``); confirmations of other topics are dropped with
+            a ``config.warning`` event.
         delete_offloaded_payloads: Delete a message's S3 payload when it is acked (point-to-point
             queues only: with SNS fan-out other subscribers still need the object).
         max_receive_failures: Stop after this many failed receives in a row whose last error is
@@ -792,6 +796,7 @@ class Consumer:
         engine = self._engine
         raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
         error = raw.get("last_error")
+        certificate_error = raw.get("last_sns_certificate_error")
         dispatched = self._dispatched
         in_flight = 0
         if engine is not None:
@@ -805,6 +810,13 @@ class Consumer:
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
             last_error=ReceiveFailure._from_error(error, raw["last_error_at"]) if error is not None else None,
+            sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
+            sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
+            last_sns_certificate_error=(
+                ReceiveFailure._from_error(certificate_error, raw["last_sns_certificate_error_at"])
+                if certificate_error is not None
+                else None
+            ),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -947,6 +959,7 @@ class Consumer:
             "dead_letter_fifo": self._dead_letter_url.endswith(".fifo") if self._dead_letter_url else None,
             "sns_unwrap": "auto" if self.sns_unwrap else "never",
             "auto_confirm_subscriptions": self.auto_confirm_subscriptions,
+            "subscribed_topics": self._subscribed_topics(),
             "verify_md5": client.verify_md5,
             "external": external,
         }
@@ -1000,6 +1013,15 @@ class Consumer:
                 f"concurrency + prefetch = {self.concurrency + self.prefetch} are in flight: raise prefetch to at "
                 f"least {largest - self.concurrency}, or leave it unset, or lower Batch.max_size"
             )
+
+    def _subscribed_topics(self) -> list[str]:
+        """The ARNs of the topics the client subscribes the queue to (those already resolved, or declared by ARN)."""
+        topics: list[str] = []
+        for subscription in self._client._subscriptions:
+            if subscription.queue is self.queue:
+                with contextlib.suppress(ResourceUnavailableError):
+                    topics.append(subscription.topic.arn)
+        return topics
 
     def _check_configuration(self, info: Any) -> None:
         redrive = info.redrive_policy
