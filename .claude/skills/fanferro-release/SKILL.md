@@ -19,7 +19,12 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
    the last tag (hand-written notes under `[Unreleased]` move into it; a hand-written entry that
    names its pull request, `(#58)`, replaces the generated one, and the rest of a generated group
    joins the hand-written group of the same heading). It opens the PR
-   `chore(release): v0.2.0` from the branch `release/v0.2.0`.
+   `chore(release): v0.2.0` from the branch `release/v0.2.0`. Besides CI, the PR runs the build
+   and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
+   is published), and checks that the branch matches the version and that `CHANGELOG.md` has its
+   section: merge only when they pass, since a tag can't be moved or reused. `release.yml` builds
+   on every pull request that changes `Cargo.toml`, `Cargo.lock`, `pyproject.toml`,
+   `rust-toolchain.toml` or the workflow itself, the same way.
 2. Polish the changelog section in the PR (commits on its branch) - it becomes the GitHub release
    notes. The PR description becomes the body of the release commit on main: replace the
    generated one, which tells the reviewer what to do, with the changelog section, each paragraph
@@ -30,6 +35,9 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
    and dispatches the release workflow for it.
 4. **Release** (`release.yml`, also runs when a `v*.*.*` tag is pushed by a person):
    - verifies tag == Cargo version and that CHANGELOG.md has the section;
+   - waits for the CI run of the tagged commit's push to main (up to about 55 minutes), and
+     publishes nothing unless it succeeded: a tag on a commit that is not on main, or whose CI
+     failed, stops before the GitHub release;
    - builds wheels with `--profile dist`: Linux x86_64/aarch64 × manylinux2014/musllinux_1_2
      (maturin + zig), macOS arm64/x86_64 (11.0+), Windows x64, Windows arm64 (best effort: may
      fail without blocking the release), and the sdist (also built and smoke-tested from source);
@@ -83,6 +91,7 @@ Commit as `chore(release): v0.2.0` through a PR; pushing a tag `v0.2.0` by hand 
 | "git-cliff failed with exit status 101" in Prepare release, "Could not get github metadata" | git-cliff looks up pull requests on the GitHub API and panics when a request fails, such as when the rate limit runs out (60 an hour per IP address without a token). `prepare-release.yml` passes the workflow token as `GITHUB_TOKEN`, and `release.py` run locally falls back to `gh auth token`; for a passing outage, run the workflow again |
 | "tag vX already exists" in Tag release | The version was released already; prepare a new version |
 | A release job failed and nothing was published | `release.yml` runs from the tag, so a workflow fix needs a new tag: fix on `main`, delete the tag (`git push origin :refs/tags/vX`), re-tag the fixed commit and run Release for it |
+| "CI of <sha> ended in failure" or "no completed CI run" in "CI passed on the tagged commit" | Nothing was published. A flaky CI job: re-run it, then run Release for the tag again. A real failure: fix main and release a new version. A tag on a commit outside main has no CI run: tag a commit on main |
 | Windows arm64 job failed | Best effort: the release continued without that wheel; fix in a patch release |
 | PyPI job skipped | `PUBLISH_TO_PYPI` is not `true`, or the GitHub release job failed |
 | PyPI "invalid-publisher" | The trusted publisher must name workflow `release.yml` and environment `pypi` |
