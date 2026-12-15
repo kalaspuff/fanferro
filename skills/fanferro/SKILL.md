@@ -74,6 +74,9 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
     (`.problems()` says why not; see the deployment guide's health checks), or
     `client.consumer(..., max_receive_failures=N)` so `run()` raises once receives keep failing with an
     error that is not retryable (deleted queue, denied access) and the orchestrator restarts the task.
+    Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
+    private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
+    released and retried (`sns.certificate_unavailable`, `consumer.health()`).
 
 ## Skeleton
 

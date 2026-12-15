@@ -258,6 +258,14 @@ pub struct ReceiveHealth {
     pub consecutive_failures: u32,
     /// The latest failed receive (also after later receives succeeded).
     pub last_error: Option<ReceiveFailure>,
+    /// Messages released because the certificate of their SNS signature could not be fetched
+    /// (a network failure, a timeout, an error of the SNS endpoint) since a signature was last
+    /// checked.
+    pub sns_certificate_failures: u32,
+    /// When the current run of [`Self::sns_certificate_failures`] started.
+    pub sns_certificate_failing_since: Option<OffsetDateTime>,
+    /// The latest failed fetch of an SNS signing certificate (also after later ones succeeded).
+    pub last_sns_certificate_error: Option<ReceiveFailure>,
 }
 
 /// A failed receive (see [`ReceiveHealth::last_error`]).
@@ -281,6 +289,29 @@ struct HealthState {
     waiting_since: Instant,
     consecutive_failures: u32,
     last_error: Option<ReceiveFailure>,
+    sns_certificates: CertificateHealth,
+}
+
+/// How fetching the certificates of SNS signatures goes (see [`ReceiveHealth`]).
+#[derive(Debug, Default)]
+struct CertificateHealth {
+    consecutive_failures: u32,
+    failing_since: Option<OffsetDateTime>,
+    last_error: Option<ReceiveFailure>,
+    /// When the current run of failures was last reported with an event.
+    reported_at: Option<Instant>,
+}
+
+/// The delay before a message whose SNS signing certificate could not be fetched is received
+/// again, doubled with each receive up to [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
+const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
+const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// How often a run of SNS certificate failures is reported with an event.
+const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The host of a URL, for events.
+fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok()?.host_str().map(str::to_string)
 }
 
 impl HealthState {
@@ -293,6 +324,7 @@ impl HealthState {
             waiting_since: now,
             consecutive_failures: 0,
             last_error: None,
+            sns_certificates: CertificateHealth::default(),
         }
     }
 
@@ -614,11 +646,18 @@ impl EngineInner {
             Ok(None)
         };
         // Whoever can send to the queue can write a notification of any topic: only one SNS
-        // signed is unwrapped (or confirmed); any other fails to decode.
-        if let Ok(Some(document)) = &unwrapped
-            && let Err(error) = self.client.verify_sns_signature(&document.signed).await
-        {
-            unwrapped = Err(error);
+        // signed is unwrapped (or confirmed); any other fails to decode. A signature that cannot be
+        // checked for now (the certificate cannot be fetched) is no reason to fail the message.
+        if let Ok(Some(document)) = &unwrapped {
+            match self.client.verify_sns_signature(&document.signed).await {
+                Ok(()) => self.sns_certificate_fetched(),
+                Err(error) if error.is_retryable() => {
+                    let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
+                    self.sns_certificate_unavailable(lease, &host, error).await;
+                    return None;
+                }
+                Err(error) => unwrapped = Err(error),
+            }
         }
         let (body, mut attributes, sns) = match unwrapped {
             Ok(Some(unwrapped)) => {
@@ -678,6 +717,64 @@ impl EngineInner {
             _ => Unwrapped::NotAttempted,
         };
         Some(Delivery { lease, sns, decoded, unwrapped, received_at })
+    }
+
+    /// Records that the signature of an SNS message could be checked (its certificate was
+    /// fetched, or cached): ends a run of certificate failures.
+    fn sns_certificate_fetched(&self) {
+        let mut health = self.health.lock();
+        if health.sns_certificates.consecutive_failures > 0 {
+            health.sns_certificates.consecutive_failures = 0;
+            health.sns_certificates.failing_since = None;
+            health.sns_certificates.reported_at = None;
+        }
+    }
+
+    /// Releases a message whose SNS signing certificate cannot be fetched for now (a network
+    /// failure, a timeout, an error of the SNS endpoint), to be retried with a backoff: a consumer
+    /// without a route to the SNS endpoint (a private subnet without a NAT gateway or an SNS
+    /// endpoint) cannot check signatures, which is no fault of the message.
+    async fn sns_certificate_unavailable(&self, lease: Lease, host: &str, error: Error) {
+        let now = OffsetDateTime::now_utc();
+        let (failures, report) = {
+            let mut health = self.health.lock();
+            let state = &mut health.sns_certificates;
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            state.failing_since.get_or_insert(now);
+            state.last_error = Some(ReceiveFailure { error: error.clone(), at: now });
+            let report = state.reported_at.is_none_or(|at| at.elapsed() >= SNS_CERTIFICATE_REPORT_INTERVAL);
+            if report {
+                state.reported_at = Some(Instant::now());
+            }
+            (state.consecutive_failures, report)
+        };
+        let message = lease.message();
+        let receive_count = message.system.approximate_receive_count.max(1);
+        let delay = SNS_CERTIFICATE_RETRY_DELAY
+            .saturating_mul(1 << (receive_count - 1).min(4))
+            .min(SNS_CERTIFICATE_MAX_RETRY_DELAY);
+        if report {
+            self.client.events().emit(EventKind::SnsCertificateUnavailable, || {
+                Event::new(
+                    EventKind::SnsCertificateUnavailable,
+                    format!(
+                        "cannot fetch the certificate SNS signs messages with from {host}, so the message is released \
+                         and retried in {} s: the consumer verifies the signatures of SNS notifications and needs \
+                         outbound HTTPS to the SNS endpoint (give a private subnet a NAT gateway or an SNS interface \
+                         VPC endpoint), or set verify_sns_signatures=False when only your topics may send to the \
+                         queue (its queue policy)",
+                        delay.as_secs()
+                    ),
+                )
+                .field("queue", self.queue())
+                .field("sqs_message_id", &message.message_id)
+                .field("host", host)
+                .field("messages", failures)
+                .field("retry_in", delay.as_secs_f64())
+                .error(&error)
+            });
+        }
+        let _ = lease.nack(delay).await;
     }
 
     async fn handle_sns_control(&self, lease: Lease, info: SnsInfo) {
@@ -1196,6 +1293,9 @@ impl ConsumerEngine {
             receive_gap,
             consecutive_failures: health.consecutive_failures,
             last_error: health.last_error.clone(),
+            sns_certificate_failures: health.sns_certificates.consecutive_failures,
+            sns_certificate_failing_since: health.sns_certificates.failing_since,
+            last_sns_certificate_error: health.sns_certificates.last_error.clone(),
         }
     }
 

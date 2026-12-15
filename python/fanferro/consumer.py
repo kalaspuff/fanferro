@@ -796,6 +796,7 @@ class Consumer:
         engine = self._engine
         raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
         error = raw.get("last_error")
+        certificate_error = raw.get("last_sns_certificate_error")
         dispatched = self._dispatched
         in_flight = 0
         if engine is not None:
@@ -809,6 +810,13 @@ class Consumer:
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
             last_error=ReceiveFailure._from_error(error, raw["last_error_at"]) if error is not None else None,
+            sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
+            sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
+            last_sns_certificate_error=(
+                ReceiveFailure._from_error(certificate_error, raw["last_sns_certificate_error_at"])
+                if certificate_error is not None
+                else None
+            ),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),

@@ -2286,3 +2286,69 @@ async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
     assert_eq!(warning.fields.get("topic_arn"), Some(&crate::events::FieldValue::Str(topics[1].clone())));
     engine.close(true).await;
 }
+
+/// Fails the first `failures` fetches as an endpoint out of reach would (a private subnet without
+/// a NAT gateway), then fetches with `inner`.
+#[derive(Debug)]
+struct UnreachableAtFirst {
+    inner: Arc<dyn crate::backend::HttpFetch>,
+    failures: AtomicU64,
+}
+
+#[async_trait::async_trait]
+impl crate::backend::HttpFetch for UnreachableAtFirst {
+    async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+        if self.failures.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(Error::Http("error sending request: operation timed out".into()));
+        }
+        self.inner.get(url, max_bytes).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_whose_sns_certificate_cannot_be_fetched_are_released_and_retried() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.http = Arc::new(UnreachableAtFirst { inner: backend.http.clone(), failures: AtomicU64::new(2) });
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.client.events().set_enabled(&[EventKind::SnsCertificateUnavailable]);
+    fx.send(&signed(
+        r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}"#,
+    ))
+    .await;
+    let engine = fx.engine(|_| {});
+
+    // The first fetch fails: the message is released for 30 s, not failed as undecodable.
+    assert!(collect_within(&engine, 1, Duration::from_secs(5)).await.is_empty());
+    let health = engine.receive_health();
+    assert_eq!(health.sns_certificate_failures, 1);
+    assert!(health.sns_certificate_failing_since.is_some());
+    assert!(health.last_sns_certificate_error.as_ref().is_some_and(|failure| failure.error.is_retryable()));
+    assert_eq!(engine.stats().metrics["decode_failures"], 0);
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert!(event.message.contains("NAT gateway or an SNS interface VPC endpoint"), "{}", event.message);
+    assert!(event.message.contains("verify_sns_signatures=False"), "{}", event.message);
+    assert_eq!(event.fields.get("host"), Some(&FieldValue::Str("sns.us-east-1.amazonaws.com".into())));
+    assert_eq!(event.fields.get("retry_in"), Some(&FieldValue::Float(30.0)));
+
+    // The second fails too (released for 60 s, reported again only after a minute); the third
+    // fetches the certificate and delivers the message.
+    assert!(collect_within(&engine, 1, Duration::from_secs(30)).await.is_empty());
+    assert_eq!(engine.receive_health().sns_certificate_failures, 2);
+    assert!(fx.client.events().drain(10).is_empty(), "reported at most once a minute");
+    let deliveries = collect_within(&engine, 1, Duration::from_secs(70)).await;
+    assert_eq!(body(&deliveries[0]), "placed");
+    assert!(deliveries[0].sns.is_some());
+    let health = engine.receive_health();
+    assert_eq!(health.sns_certificate_failures, 0);
+    assert!(health.sns_certificate_failing_since.is_none());
+    assert!(health.last_sns_certificate_error.is_some(), "the latest failure is kept");
+    assert_eq!(engine.stats().metrics["decode_failures"], 0);
+    deliveries[0].lease.mark_active();
+    deliveries[0].lease.ack().await.unwrap();
+    engine.close(true).await;
+}

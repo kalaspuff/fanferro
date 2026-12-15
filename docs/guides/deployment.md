@@ -49,6 +49,10 @@ A consumer is **healthy** while it is starting, running or stopping and, while i
 * its dispatcher, which hands messages to handlers on the event loop, ran within `max_dispatch_gap`
   (30 s by default). It runs at least twice a second while the loop is responsive; a blocking or
   CPU-bound handler holds it up.
+* it could fetch the certificate SNS signs notifications with within `max_receive_gap`, while
+  messages wrapped by SNS arrive (see [Network access](#network-access)); the run of failures is
+  `sns_certificate_failures`, since `sns_certificate_failing_since`, and the latest failure
+  `last_sns_certificate_error`.
 
 A consumer that was never started, or has stopped, is not healthy. A paused or stopping consumer is
 healthy but not **ready**. Both limits are arguments of `healthy()`, `ready()` and `problems()`.
@@ -145,6 +149,24 @@ there, not when `Client(...)` is constructed. Set `region=` explicitly in multi-
 Without `account_id=`, fanferro looks the account id up once with STS `GetCallerIdentity` when it
 needs it (topic ARNs, assumed queue URLs). Pass `account_id=` to skip that call. For
 cross-account queues pass `owner_account_id=` to `client.queue`.
+
+## Network access
+
+fanferro calls the SQS, SNS, S3 (large payloads) and STS endpoints of the region. Consumers also
+fetch, over HTTPS, the certificate SNS signs notifications and subscription confirmations with, to
+verify their signatures (`verify_sns_signatures`, on by default): from
+`https://sns.<region>.amazonaws.com/SimpleNotificationService-<id>.pem`, once per certificate,
+which they then cache. In a private subnet without internet access, give the subnet a NAT gateway or
+an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), as for SNS API calls.
+
+When the certificate cannot be fetched (a timeout, a refused connection, an error of the endpoint),
+the consumer releases the message to be received again after 30 s, doubling up to 5 minutes, and
+does not count it as a decode failure; it emits `sns.certificate_unavailable` (a warning, at most
+once a minute) and `consumer.health()` reports the failures. A message released this way still
+counts towards the queue's `maxReceiveCount`, after which SQS moves it to the dead-letter queue.
+Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
+[consuming](consuming.md#sns-subscriptions)), `Client(verify_sns_signatures=False)` turns the check
+off.
 
 ## Least privilege
 

@@ -285,16 +285,19 @@ class _HealthSnapshot(_Snapshot):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReceiveFailure(_HealthSnapshot):
-    """A receive call of a consumer that failed (see :attr:`ConsumerHealth.last_error`).
+    """A call of a consumer that failed.
+
+    A receive (:attr:`ConsumerHealth.last_error`), or the fetch of an SNS signing certificate
+    (:attr:`ConsumerHealth.last_sns_certificate_error`).
 
     Attributes:
         error_type: Qualified name of the exception, e.g. ``fanferro.errors.ResourceNotFoundError``.
         category: The error's category, e.g. ``not_found``, ``access_denied``, ``throttling``.
         code: The AWS error code, e.g. ``AWS.SimpleQueueService.NonExistentQueue``, if AWS answered.
         message: The error message.
-        retryable: Whether the same receive may succeed later unchanged (throttling, timeouts,
+        retryable: Whether the same call may succeed later unchanged (throttling, timeouts,
             network errors); a missing queue or denied access are not.
-        at: When the receive failed (UTC).
+        at: When the call failed (UTC).
     """
 
     error_type: str
@@ -340,6 +343,13 @@ class ConsumerHealth(_HealthSnapshot):
         consecutive_receive_failures: Receives that failed since the last one that succeeded.
         last_error: The latest failed receive, also after later receives succeeded (``None`` if
             none failed).
+        sns_certificate_failures: Messages released because the certificate of their SNS signature
+            could not be fetched (a network failure, a timeout, an error of the SNS endpoint: see
+            :class:`~fanferro.Client` ``verify_sns_signatures``) since a signature was last checked.
+        sns_certificate_failing_since: When the current run of :attr:`sns_certificate_failures`
+            started (UTC; ``None`` while there is none).
+        last_sns_certificate_error: The latest failed fetch of an SNS signing certificate, also after
+            later ones succeeded (``None`` if none failed).
         last_dispatch_at: When the dispatcher, which hands received messages to handlers on the
             event loop, last ran (UTC; ``None`` before it first ran).
         dispatch_gap: Seconds since the dispatcher last ran (``None`` before it first ran). It runs
@@ -356,6 +366,9 @@ class ConsumerHealth(_HealthSnapshot):
     receive_gap: float
     consecutive_receive_failures: int
     last_error: ReceiveFailure | None
+    sns_certificate_failures: int = 0
+    sns_certificate_failing_since: datetime.datetime | None = None
+    last_sns_certificate_error: ReceiveFailure | None = None
     last_dispatch_at: datetime.datetime | None
     dispatch_gap: float | None
     active: int
@@ -390,6 +403,17 @@ class ConsumerHealth(_HealthSnapshot):
             if self.consecutive_receive_failures:
                 text += f": {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
             problems.append(text)
+        since = self.sns_certificate_failing_since
+        if self.sns_certificate_failures and since is not None:
+            failing = (datetime.datetime.now(datetime.UTC) - since).total_seconds()
+            if failing > receive_limit:
+                problems.append(
+                    f"consumer {self.name} has not fetched the certificate of SNS signatures for {failing:.0f} s"
+                    f" ({self.sns_certificate_failures} messages released"
+                    f"{self._failure_text(self.last_sns_certificate_error, ', ')}): it needs outbound HTTPS to the"
+                    " SNS endpoint (a NAT gateway or an SNS interface VPC endpoint), or verify_sns_signatures=False"
+                    " when only your topics may send to the queue"
+                )
         if self.dispatch_gap is not None and self.dispatch_gap > dispatch_limit:
             problems.append(
                 f"consumer {self.name} has not dispatched messages for {self.dispatch_gap:.0f} s;"
@@ -423,11 +447,14 @@ class ConsumerHealth(_HealthSnapshot):
         )
 
     def _last_error_text(self) -> str:
-        error = self.last_error
+        return self._failure_text(self.last_error, "") or "no error recorded"
+
+    @staticmethod
+    def _failure_text(error: ReceiveFailure | None, prefix: str) -> str:
         if error is None:
-            return "no error recorded"
+            return ""
         name = error.error_type.rpartition(".")[2]
-        return f"last: {name} {error.code}" if error.code else f"last: {name}"
+        return f"{prefix}last: {name} {error.code}" if error.code else f"{prefix}last: {name}"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

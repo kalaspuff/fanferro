@@ -168,10 +168,18 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
         Some(certificate) => certificate,
         None => {
             let pem = backend.http.get(url, MAX_CERTIFICATE_BYTES).await.map_err(|err| {
-                let text = format!("cannot fetch the signing certificate of an SNS message: {err}");
-                // A network failure or an error of the SNS endpoint stays retryable, so that the
-                // message is retried rather than dead-lettered as undecodable.
-                if err.is_retryable() { Error::Http(text) } else { Error::Envelope(text) }
+                // A network failure, a timeout or an error of the SNS endpoint stays retryable:
+                // the consumer releases the message (see `ConsumerEngine::receive_health`) rather
+                // than failing it as undecodable.
+                if err.is_retryable() {
+                    Error::Http(format!("cannot fetch the signing certificate of an SNS message: {err}"))
+                } else {
+                    Error::Envelope(
+                        "the SNS endpoint does not serve the signing certificate an SNS message names (it answered \
+                         with an error that is not transient): SNS did not sign the message, or a proxy refuses the request"
+                            .into(),
+                    )
+                }
             })?;
             let certificate = CertificateDer::from_pem_slice(&pem).map_err(|_| {
                 Error::Envelope("the signing certificate of an SNS message is not a PEM certificate".into())
