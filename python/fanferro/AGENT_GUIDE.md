@@ -313,7 +313,9 @@ messages above 256 KiB (body plus attributes, or above a queue's lower maximum m
 and sends a pointer (bucket/key and/or presigned URL). Consumers fetch transparently. The bucket
 must exist: create it with infrastructure as code (or `LargePayloads(create_bucket=True)` creates it
 while provisioning; `memory_client()` creates it in tests), with an S3 lifecycle rule on the prefix
-(expiring well after the queue's retention period).
+(expiring well after the queue's retention period). Payloads over 64 MiB (`LargePayloads.max_bytes`,
+what consumers download by default: `PayloadFetch.max_bytes`) raise `MessageTooLargeError` before
+anything is uploaded; raise both together for larger ones (`None`: up to S3's 5 GiB).
 `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
 whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3

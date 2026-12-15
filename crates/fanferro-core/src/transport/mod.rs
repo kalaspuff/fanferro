@@ -4,7 +4,8 @@
 //! 1. bodies that are not valid SQS text are base64 encoded (`fanferro.encoding=base64`);
 //! 2. messages larger than the offload threshold or the destination limit (or all, with
 //!    `always`) are stored in S3 and replaced by a pointer ([`claim_check`]);
-//! 3. messages still over the destination limit fail fast with [`Error::MessageTooLarge`];
+//! 3. messages still over the destination limit fail fast with [`Error::MessageTooLarge`], and
+//!    payloads over the offload settings' `max_bytes` with [`Error::PayloadTooLarge`];
 //! 4. attributes are validated (names, values, at most 10; for offloaded messages before the
 //!    upload, with one left for the pointer).
 //!
@@ -180,6 +181,11 @@ impl Transport {
                 return Err(Error::MessageTooLarge { size: attributes_len, limit });
             }
             let payload_len = body.len();
+            // Before hashing and uploading: consumers would refuse it, and S3 takes at most 5 GiB.
+            let payload_limit = settings.payload_limit();
+            if payload_len as u64 > payload_limit {
+                return Err(Error::PayloadTooLarge { size: payload_len as u64, limit: payload_limit });
+            }
             let pointer = claim_check::offload(&self.backend, settings, message_id, body).await?;
             match pointer.format {
                 PointerFormat::Fanferro => {
@@ -288,11 +294,52 @@ mod tests {
             key_prefix: "x/".into(),
             threshold,
             always: false,
+            max_bytes: None,
             reference: ReferenceMode::S3,
             presign_ttl: 60.0,
             format,
             encryption: EncryptionSettings::BucketDefault,
             storage_class: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn payloads_over_max_bytes_fail_before_anything_is_uploaded() {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        let uploads =
+            Arc::new(crate::backend::testing::SlowUploads::new(backend.objects.clone(), std::time::Duration::ZERO));
+        backend.objects = uploads.clone();
+        backend.objects.create_bucket("payloads").await.unwrap();
+        let settings = OffloadSettings { max_bytes: Some(1000), ..offload(100, PointerFormat::Fanferro) };
+        let transport = Transport::new(backend, Some(settings), FetchSettings::default()).unwrap();
+
+        let wire = WireMessage::new(Bytes::from(vec![b'x'; 1001]), MessageAttributes::new());
+        let error = transport.encode(wire, "big", 262_144).await.unwrap_err();
+        assert!(matches!(error, Error::PayloadTooLarge { size: 1001, limit: 1000 }), "{error:?}");
+        assert!(error.to_string().contains("LargePayloads.max_bytes"), "{error}");
+        assert_eq!(error.category(), "message_too_large");
+        assert_eq!(uploads.puts.take_peak(), 0, "nothing was uploaded");
+
+        // At the limit it is offloaded; binary bodies count by their bytes, not their base64.
+        let wire = WireMessage::new(Bytes::from(vec![0u8; 1000]), MessageAttributes::new());
+        let out = transport.encode(wire.clone(), "fits", 262_144).await.unwrap();
+        assert_eq!(out.offloaded.as_ref().and_then(|pointer| pointer.size), Some(1000));
+        assert_eq!(uploads.puts.take_peak(), 1);
+        assert_eq!(transport.decode(out.body, out.attributes).await.unwrap().wire, wire);
+    }
+
+    #[test]
+    fn max_bytes_is_validated_and_defaults_to_what_consumers_download() {
+        let settings: OffloadSettings = serde_json::from_str(r#"{"bucket": "b"}"#).unwrap();
+        assert_eq!(settings.max_bytes, Some(claim_check::DEFAULT_MAX_PAYLOAD_BYTES));
+        assert_eq!(settings.max_bytes, Some(FetchSettings::default().max_bytes as u64));
+        let unlimited: OffloadSettings = serde_json::from_str(r#"{"bucket": "b", "max_bytes": null}"#).unwrap();
+        assert_eq!(unlimited.payload_limit(), claim_check::S3_MAX_PUT_OBJECT_BYTES);
+        unlimited.validate().unwrap();
+        for max_bytes in [0, claim_check::S3_MAX_PUT_OBJECT_BYTES + 1] {
+            let settings = OffloadSettings { max_bytes: Some(max_bytes), ..offload(100, PointerFormat::Fanferro) };
+            assert!(matches!(settings.validate(), Err(Error::Config(_))), "{max_bytes}");
         }
     }
 

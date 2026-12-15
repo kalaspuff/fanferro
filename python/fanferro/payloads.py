@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 __all__ = ["LargePayloads", "PayloadFetch"]
 
 _MAX_BUCKET_NAME = 63
+_S3_MAX_PUT_OBJECT_BYTES = 5 * 1024**3
+"""The largest object S3 stores with one ``PutObject``: the limit of offloaded payloads."""
 """Maximum length of S3 bucket names."""
 
 
@@ -53,6 +55,11 @@ class LargePayloads:
         threshold: Offload when the encoded message (body plus attributes) exceeds this many bytes,
             or the destination's size limit when that is lower.
         always: Offload every message regardless of size.
+        max_bytes: Refuse payloads larger than this many bytes with
+            :class:`~fanferro.errors.MessageTooLargeError` before anything is uploaded. The default,
+            64 MiB, is what consumers download by default (:attr:`PayloadFetch.max_bytes`), so that
+            producers do not publish messages that consumers refuse; raise both together. ``None``
+            allows up to 5 GiB, the most S3 stores with one upload.
         reference: What the pointer contains: ``"s3"``, ``"url"`` (presigned) or ``"both"``.
         presign_ttl: Lifetime of presigned URLs (24 hours by default, at most 7 days). A URL signed
             with temporary credentials (an IAM role) stops working when they expire, which can be
@@ -70,6 +77,7 @@ class LargePayloads:
     prefix: str = "fanferro/"
     threshold: int = 256 * 1024
     always: bool = False
+    max_bytes: int | None = 64 * 1024 * 1024
     reference: Literal["s3", "url", "both"] = "s3"
     presign_ttl: Duration = timedelta(hours=24)
     format: Literal["fanferro", "aws_extended"] = "fanferro"
@@ -84,6 +92,11 @@ class LargePayloads:
             raise ConfigurationError("bucket must not be empty")
         if self.threshold <= 0:
             raise ConfigurationError("threshold must be positive")
+        if self.max_bytes is not None and not 0 < self.max_bytes <= _S3_MAX_PUT_OBJECT_BYTES:
+            raise ConfigurationError(
+                f"max_bytes must be positive and at most {_S3_MAX_PUT_OBJECT_BYTES} (5 GiB, the most S3 stores "
+                f"with one upload), got {self.max_bytes}; None allows up to that"
+            )
         if self.format == "aws_extended" and self.reference != "s3":
             raise ConfigurationError("the aws_extended pointer format only supports reference='s3'")
 
@@ -117,6 +130,7 @@ class LargePayloads:
             "key_prefix": self.prefix,
             "threshold": self.threshold,
             "always": self.always,
+            "max_bytes": self.max_bytes,
             "reference": self.reference,
             "presign_ttl": seconds(self.presign_ttl, "presign_ttl"),
             "format": self.format,
@@ -130,7 +144,8 @@ class PayloadFetch:
     """How consumers download offloaded payloads.
 
     Attributes:
-        max_bytes: Refuse payloads larger than this (protects memory).
+        max_bytes: Refuse payloads larger than this (protects memory). Producers refuse to offload
+            larger ones by default (:attr:`LargePayloads.max_bytes`): raise both together.
         prefer: Try ``"s3"`` (``GetObject``) or ``"url"`` (presigned URL) first.
         allowed_url_hosts: Hosts presigned URLs may point to (``*.example.com`` wildcards allowed, any
             port). Empty means the endpoints of S3 (path-style and virtual-hosted-style, regional,
