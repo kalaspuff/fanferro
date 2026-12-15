@@ -127,10 +127,17 @@ class EngineStats(_Snapshot):
         messages_acked: Messages deleted after processing.
         ack_failures: Deletes that failed.
         messages_retried: Messages whose visibility was changed for a retry.
+        retry_failures: Retries whose visibility change failed (the message becomes visible again
+            when its visibility timeout runs out instead).
         messages_requeued: Messages re-enqueued as new messages.
+        requeue_failures: Requeues that failed (the copy could not be sent, or the original not
+            deleted).
         messages_dead_lettered: Messages forwarded to the dead-letter queue.
         dead_letter_failures: Dead-letter forwards that failed.
-        messages_released: Messages released (made visible) without processing.
+        messages_released: Messages released (made visible again) without processing: releases
+            that succeeded.
+        release_failures: Releases that failed (the message becomes visible again when its
+            visibility timeout runs out instead).
         decode_failures: Messages that failed transport decoding.
         payloads_fetched: Offloaded payloads fetched.
         lease_extensions: Successful visibility extensions.
@@ -159,10 +166,13 @@ class EngineStats(_Snapshot):
     messages_acked: int
     ack_failures: int
     messages_retried: int
+    retry_failures: int
     messages_requeued: int
+    requeue_failures: int
     messages_dead_lettered: int
     dead_letter_failures: int
     messages_released: int
+    release_failures: int
     decode_failures: int
     payloads_fetched: int
     lease_extensions: int

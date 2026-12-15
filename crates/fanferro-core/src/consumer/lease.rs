@@ -297,11 +297,12 @@ impl Lease {
                 });
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
-            (Outcome::Released, Ok(())) => metrics.messages_released.inc(),
+            (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
+            (Outcome::Released, result) => metrics.count_release(result.is_ok()),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
+            (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),
             (Outcome::DeadLettered, Ok(())) => metrics.messages_dead_lettered.inc(),
             (Outcome::DeadLettered, Err(_)) => metrics.dead_letter_failures.inc(),
-            _ => {}
         }
     }
 
@@ -589,16 +590,12 @@ impl Drop for Lease {
         let inner = self.inner.clone();
         let receipt_handle = self.message.receipt_handle.clone();
         let release = move || {
-            if let Some(queue) = inner.settle_queue()
-                && queue
-                    .push(SettleCommand::new(
-                        receipt_handle,
-                        SettleKind::Visibility(inner.visibility_floor(Duration::ZERO)),
-                        None,
-                    ))
-                    .is_ok()
-            {
-                inner.metrics.messages_released.inc();
+            if let Some(queue) = inner.settle_queue() {
+                // Counted once SQS answered (a closed queue leaves the message to time out).
+                let metrics = inner.metrics.clone();
+                let counted = Reply::Callback(Box::new(move |result| metrics.count_release(result.is_ok())));
+                let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
+                let _ = queue.push(SettleCommand::new(receipt_handle, timeout, Some(counted)));
             }
         };
         match entry.extending.filter(|extension| !extension.is_cancelled()) {

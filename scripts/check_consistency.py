@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import fanferro
-from fanferro import _core, errors, options, stats
+from fanferro import _core, errors, options, stats, telemetry
 from fanferro.client import Client
 from fanferro.consumer import Consumer
 from fanferro.events import EventKind
@@ -48,6 +48,14 @@ def generated_references() -> Iterator[str]:
         yield "docs/reference/events.md is stale: run `uv run python scripts/generate_reference.py`"
     if read("docs/reference/attributes.md") != generate_reference.render_attributes():
         yield "docs/reference/attributes.md is stale: run `uv run python scripts/generate_reference.py`"
+    if read("docs/reference/metrics.md") != generate_reference.render_metrics():
+        yield "docs/reference/metrics.md is stale: run `uv run python scripts/generate_reference.py`"
+    engine_fields = [field.name for field in dataclasses.fields(stats.EngineStats)][2:]
+    if [instrument[0] for instrument in telemetry._ENGINE_INSTRUMENTS] != engine_fields:
+        yield (
+            "python/fanferro/telemetry.py: _ENGINE_INSTRUMENTS must list the fields of fanferro.stats.EngineStats "
+            "after state and paused, in order"
+        )
     if read("python/fanferro/options.pyi") != generate_reference.render_options_stub():
         yield "python/fanferro/options.pyi is stale: run `uv run python scripts/generate_reference.py`"
 

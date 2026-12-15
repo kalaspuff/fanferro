@@ -120,12 +120,23 @@ next message on.
 
 With an OpenTelemetry `MeterProvider`, fanferro records the messaging semantic convention metrics
 `messaging.client.sent.messages`, `messaging.client.operation.duration`,
-`messaging.client.consumed.messages`, `messaging.process.duration`, and observable
-`fanferro.consumer.*` instruments (counters `messages_acked`, `messages_retried`,
-`messages_requeued`, `messages_dead_lettered`, `messages_released`, `receive_errors`,
-`lease_extensions`, `lease_extension_failures`, `leases_lost`, `leases_lapsed`, `decode_failures`,
-`payloads_fetched`; up-down counters `in_flight`, `buffered`, `settling`) plus `fanferro.client.*`
-counters (`payloads_offloaded`, `publish_retries`, `bytes_published`).
+`messaging.client.consumed.messages` and `messaging.process.duration`, and observes every counter and
+gauge of each consumer's `consumer.stats().engine` as a `fanferro.consumer.<field>` instrument
+(attributes `messaging.system` and `messaging.destination.name`; calls in `{request}`, messages in
+`{message}`), plus `fanferro.client.*` counters for payloads, retries and bytes. The
+[metric reference](../reference/metrics.md) lists them all. The ones to alert on:
+
+- `ack_failures`, `dead_letter_failures`, `requeue_failures`: a delete failed, so the message comes
+  back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
+  failed, so the message comes back only when its visibility timeout runs out.
+- `leases_lost` and `leases_lapsed`: a message may be processed twice (its receipt handle became
+  invalid, or its visibility ran out while it was held: `lease.lost` and `lease.lapsed` events say
+  which message).
+- `lease_extension_failures`, `receive_errors`: SQS calls failing; `in_flight`, `buffered` and
+  `available_permits` show how full the consumer is.
+
+`messages_released` counts the releases SQS confirmed (messages handed back unprocessed), not the
+ones attempted.
 
 The same numbers are available on demand without OpenTelemetry:
 

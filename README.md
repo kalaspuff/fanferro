@@ -256,8 +256,8 @@ into and encodes from your own models:
 * [Type checkers](docs/guides/type-checkers.md): tested with pyright, mypy, ty and pyrefly.
 * [Examples](examples/README.md): runnable examples for every feature.
 * [Reference](docs/reference/configuration.md): configuration,
-  [events](docs/reference/events.md), [attributes](docs/reference/attributes.md),
-  [errors](docs/reference/errors.md).
+  [events](docs/reference/events.md), [metrics](docs/reference/metrics.md),
+  [attributes](docs/reference/attributes.md), [errors](docs/reference/errors.md).
 * [Architecture](docs/architecture.md): how it is built and why, with
   [decision records](docs/adr/README.md).
 

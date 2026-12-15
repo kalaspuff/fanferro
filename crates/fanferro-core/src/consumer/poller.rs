@@ -225,10 +225,14 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
         messages.into_iter().map(|m| VisibilityChange { receipt_handle: m.receipt_handle, timeout }).collect();
     while !entries.is_empty() {
         let rest = entries.split_off(entries.len().min(crate::publish::MAX_BATCH_ENTRIES));
-        let count = entries.len();
-        if inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries).await.is_ok() {
-            inner.metrics.messages_released.add(count as u64);
-        }
+        let count = entries.len() as u64;
+        let released =
+            match inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries).await {
+                Ok(results) => results.iter().filter(|result| result.is_ok()).count() as u64,
+                Err(_) => 0,
+            };
+        inner.metrics.messages_released.add(released);
+        inner.metrics.release_failures.add(count.saturating_sub(released));
         entries = rest;
     }
 }
