@@ -241,6 +241,45 @@ async def test_invalid_records_fail_the_invocation() -> None:
     await client.close()
 
 
+async def test_an_event_without_records_needs_no_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_CONFIG_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    client = fanferro.Client(provisioning=fanferro.Provisioning.existing())
+
+    async def handle(body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue="orders")
+    assert await handler.handle({"Records": []}) == {"batchItemFailures": []}
+    assert client._core_client is None
+    await client.close()
+
+
+async def test_a_failed_connection_leaves_no_event_pump_error_behind(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The invocation raises the connection error; the event pump's task does not fail with it too
+    (asyncio would log "Task exception was never retrieved")."""
+    for variable in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    client = fanferro.Client(provisioning=fanferro.Provisioning.existing())
+
+    async def handle(body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue="orders")
+    with pytest.raises(fanferro.ConfigurationError, match="region"):
+        await handler.handle({"Records": [RAW]})
+    pump = client._pump_task
+    assert pump is not None
+    await asyncio.wait({pump}, timeout=10)
+    assert pump.done()
+    assert pump.exception() is None
+    await client.close()
+
+
 def test_options_are_validated_when_the_handler_is_created() -> None:
     client = memory_client()
     with pytest.raises(ValueError, match="concurrency"):

@@ -105,6 +105,17 @@ _BUILTIN_ENVELOPES = (
 )
 
 
+def _unroutable(message: Message[Any]) -> str:
+    """The text of a ``message.unroutable`` event: why typed routes did not match a message without a type."""
+    if message.type is not None:
+        return "no route matched the message"
+    return (
+        "no route matched the message, which has no type: typed routes match the fanferro.type attribute (or the "
+        "type an envelope reads, such as aws.s3.event for an S3 notification without message attributes of its "
+        "own), and messages without one only match when= routes and the default route"
+    )
+
+
 class Duplicate(Discard):
     """Raised by idempotency middleware for messages that were already processed."""
 
@@ -471,6 +482,58 @@ class Consumer:
     Use it as ``await consumer.run()`` (until stopped or a signal arrives), as an async context
     manager, or with explicit ``await consumer.start()`` / ``await consumer.stop()``. Routes can be
     added directly on the consumer (``@consumer.route(...)``).
+
+    Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``.
+
+    Args:
+        client: The client (``client.consumer(...)`` passes it).
+        queue: The queue to consume.
+        router: The routes (``client.consumer(...)`` builds one around a single handler).
+        name: Name in events and metrics (default: the queue's name).
+        concurrency: Handlers (or batch handler calls) running at once. Raise it for throughput:
+            receives follow, so ``pollers`` rarely needs changing.
+        prefetch: Messages leased ahead of the handlers (default: a receive batch per poller, and at
+            least the largest ``Batch.max_size`` of the batch routes).
+        batch_size: Messages per receive call (1-10).
+        min_receive_batch: Free slots a poller waits for before receiving (default ``batch_size``,
+            1 on FIFO queues).
+        receive_batch_wait: Seconds a poller waits for ``min_receive_batch`` free slots (0-20).
+        wait_time: Long-poll wait in seconds (0-20; fractions round up). Tests use ``wait_time=1``:
+            a stopped consumer's long poll keeps running in SQS until it ends.
+        pollers: Receive loops that always run (1-64).
+        max_pollers: Most receive loops at once; extra ones run while receives come back full.
+        rate_limit: Messages per second, or a :class:`RateLimit`.
+        visibility_timeout: Visibility timeout applied on receive (default: the queue's).
+        heartbeat: Extends the visibility of messages whose handlers run long (``True``: every
+            third of the visibility timeout, for up to 12 hours; a :class:`Heartbeat`; ``False``).
+        retry: How failed handlers are retried (default ``RetryPolicy()``: 5 attempts with
+            exponential backoff, then the dead-letter queue).
+        dead_letter: What happens to messages that are exhausted, cannot be decoded or match no
+            route (default ``DeadLetterPolicy()``: all three are dead-lettered), and which queue
+            gets them (default: the queue's ``DeadLetterQueue`` or ``RedrivePolicy``).
+        shutdown: How the consumer stops (default ``ShutdownPolicy()``: running handlers get 30 s
+            to finish, then they are cancelled and their messages released).
+        handler_timeout: Cancels a handler after this many seconds; the message is then retried.
+        ordering: ``"auto"`` sequences each message group on FIFO queues (one message of a group at
+            a time, in order; groups run concurrently), ``"fifo"`` forces it, ``"none"`` turns it off.
+        strict_ordering: A group's next message waits until the delete of the previous one is
+            confirmed (``False`` acks in the background: faster, but a failed delete reorders the
+            group).
+        envelopes: Envelopes tried in order to unwrap received messages (default: the client's
+            ``accept_envelopes``: CloudEvents, AWS notifications, raw).
+        middleware: Consume middleware of this consumer, after the client's (e.g.
+            ``[fanferro.idempotency.idempotent()]``).
+        auto_ack: Ack when the handler returns (``False``: the handler settles with
+            ``message.ack()``...; a message left unsettled when the handler ends can still be
+            settled until its visibility timeout runs out, then SQS delivers it again).
+        settle_linger: Seconds a batch of acks waits to fill up (0-1).
+        sns_unwrap: Unwrap SNS notification JSON from subscriptions without raw message delivery.
+        auto_confirm_subscriptions: Confirm SNS subscription confirmations that arrive on the queue.
+        delete_offloaded_payloads: Delete a message's S3 payload when it is acked (point-to-point
+            queues only: with SNS fan-out other subscribers still need the object).
+        max_receive_failures: Stop after this many failed receives in a row whose last error is
+            not retryable (missing queue, access denied): ``run()`` then raises it, so an
+            orchestrator restarts the task (default ``None``: retry forever).
     """
 
     def __init__(
@@ -951,6 +1014,15 @@ class Consumer:
                     EventKind.CONFIG_WARNING,
                     f"RetryPolicy.max_attempts ({max_attempts}) exceeds the queue's maxReceiveCount ({redrive_count}); "
                     "SQS will move messages to the dead-letter queue before fanferro's retries are exhausted",
+                )
+            elif redrive_count and info.fifo and redrive_count < 2 * max_attempts:
+                self._emit(
+                    EventKind.CONFIG_WARNING,
+                    f"the FIFO queue's maxReceiveCount ({redrive_count}) is below twice RetryPolicy.max_attempts "
+                    f"({max_attempts}): SQS also counts the receives of messages handed back while an earlier message "
+                    "of their group is retried, and moves them to the dead-letter queue unprocessed; set "
+                    f"DeadLetterQueue(max_receive_count=...) to at least {2 * max_attempts}, more where several "
+                    "messages of a group may fail in a row (unset, FIFO queues get 20)",
                 )
         if not self._dead_letter_url and "dead_letter" in (
             self.dead_letter_policy.on_exhausted,
@@ -1590,7 +1662,7 @@ class Consumer:
         route = self.router.resolve(message, self._client.types)
         if route is None:
             self._stats.unroutable += 1
-            self._emit(EventKind.MESSAGE_UNROUTABLE, "no route matched the message", message=message)
+            self._emit(EventKind.MESSAGE_UNROUTABLE, _unroutable(message), message=message)
             slot.release()
             await self._apply_action(message, self.dead_letter_policy.on_unroutable, "no route matched", None)
             return

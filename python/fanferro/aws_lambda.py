@@ -211,6 +211,8 @@ class SqsEventHandler:
                 arrive). Lambda returns the whole batch to the queue when the function raises.
         """
         records = event.get("Records") or []
+        if not records:  # nothing to process: no connection needed
+            return {"batchItemFailures": []}
         loop = asyncio.get_running_loop()
         timeout = self._timeout(context)
         deadline = None if timeout is None else loop.time() + timeout
