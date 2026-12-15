@@ -61,7 +61,8 @@ result = await queue.send_batch([ResizeImage(id=i) for i in range(100)], attribu
 ```
 
 Batches are split into calls of up to 10 entries (and by size). Up to eight calls are in flight at
-once. On FIFO destinations the message groups are spread over up to eight lanes (one per ten
+once, and up to sixteen payload uploads (see large payloads); a slow call or upload does not hold
+back the others, which start as soon as a slot is free. On FIFO destinations the message groups are spread over up to eight lanes (one per ten
 entries, a group always in the same lane), and each lane sends its calls one after another, with
 the retries of a call before its next one, so that each message group keeps its order. Entries the
 service reports as failed with retryable errors are retried, up to `publish_retry_attempts` in all.
