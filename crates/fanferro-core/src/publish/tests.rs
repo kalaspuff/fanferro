@@ -7,6 +7,7 @@ use crate::backend::testing::{
 };
 use crate::backend::{ReceiveRequest, StringMap};
 use crate::client::ClientConfig;
+use crate::events::{EventKind, FieldValue};
 use crate::transport::OffloadSettings;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
 use crate::types::{AttributeValue, MessageAttributes};
@@ -863,6 +864,7 @@ async fn sends_whose_digests_never_match_fail_after_the_publish_attempts() {
         ..ClientConfig::default()
     };
     let (_, client, sqs, destination) = wrong_digests(Digest::Body, usize::MAX, false, config).await;
+    client.events().set_enabled(&[EventKind::PublishRetried]);
     let publishing = client.publish(&destination, message("m", "x"));
     let error =
         tokio::time::timeout(Duration::from_secs(600), publishing).await.expect("retried without end").unwrap_err();
@@ -870,6 +872,8 @@ async fn sends_whose_digests_never_match_fail_after_the_publish_attempts() {
     assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert_eq!(client.metrics().publish_retries.get(), 2);
     assert_eq!(client.metrics().publish_failures.get(), 1);
+    let attempts: Vec<_> = client.events().drain(10).iter().map(|event| event.fields.get("attempt").cloned()).collect();
+    assert_eq!(attempts, [Some(FieldValue::from(1u64)), Some(FieldValue::from(2u64))]);
 }
 
 #[tokio::test(start_paused = true)]
