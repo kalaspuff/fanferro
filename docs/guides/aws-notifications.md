@@ -157,14 +157,40 @@ event's `detail`; `message.time` is the event's time):
 
 | Event (`detail-type`) | Message type | Class |
 | --- | --- | --- |
-| a scheduled rule fired (`Scheduled Event`) | `aws.events.scheduled_event` | `ScheduledEvent` (no fields: the rule's ARN is in `EventBridgeMetadata.of(message).resources`) |
-| `ECS Task State Change` | `aws.ecs.task_state_change` | `EcsTaskStateChange`: `last_status`, `stopped`, `stop_code`, `stopped_reason`, `containers` (`exit_code`, `reason`), `group`, `version`... |
+| a scheduled rule fired (`Scheduled Event`) | `aws.events.scheduled_event` | `ScheduledEvent` (no fields: the scheduled time is `message.time`, the rule's ARN is in `EventBridgeMetadata.of(message).resources`) |
+| `ECS Task State Change` | `aws.ecs.task_state_change` | `EcsTaskStateChange`: `last_status`, `stopped`, `stop_code`, `stopped_reason`, `containers` (`exit_code`, `reason`), `failed_containers`, `container(name)`, `cluster_name`, `group`, `version`... |
 | `Step Functions Execution Status Change` (standard workflows) | `aws.states.step_functions_execution_status_change` | `StepFunctionsExecutionStatusChange`: `status`, `succeeded`, `failed`, `error`, `cause`, `start_date`, `stop_date`, `input_json()`, `output_json()` |
 | `EC2 Spot Instance Interruption Warning` | `aws.ec2.spot_instance_interruption_warning` | `Ec2SpotInstanceInterruptionWarning`: `instance_id`, `instance_action` |
 | `EC2 Instance Rebalance Recommendation` | `aws.ec2.instance_rebalance_recommendation` | `Ec2InstanceRebalanceRecommendation`: `instance_id` |
 | `EC2 Instance State-change Notification` | `aws.ec2.instance_state_change_notification` | `Ec2InstanceStateChange`: `instance_id`, `state` |
 | `EC2 Instance-launch Lifecycle Action`, `EC2 Instance-terminate Lifecycle Action` | `aws.autoscaling.ec2_instance_launch_lifecycle_action`, `..._terminate_lifecycle_action` | `AutoScalingLifecycleAction`: `launching`, `terminating`, `ec2_instance_id`, `auto_scaling_group_name`, `lifecycle_hook_name`, `lifecycle_action_token` |
 | `AWS Health Event`, `AWS Health Abuse Event` | `aws.health.event`, `aws.health.abuse_event` | `HealthEvent`: `service`, `event_type_code`, `event_type_category`, `status_code`, `start_time`, `description`, `affected_entities`, `actionability`... |
+
+A scheduled rule's event has an empty `detail`, so `ScheduledEvent` has no fields: annotate the
+handler with `Message[aws.ScheduledEvent]` to read when the rule fired (`message.time`, the time
+it was scheduled for) and which rule it was:
+
+```python
+@consumer.route
+async def on_schedule(message: fanferro.Message[aws.ScheduledEvent]) -> None:
+    fired_at = message.time  # when the rule fired (datetime | None)
+    metadata = aws.EventBridgeMetadata.of(message)
+    rule_arn = metadata.resources[0] if metadata and metadata.resources else None
+    await report(fired_at, rule_arn)
+```
+
+ECS has no exit code for a task: each container has its own (`exit_code`, `reason`), and the
+task says why it stopped in `stop_code` and `stopped_reason`. `failed_containers` has the
+containers that exited with another code than 0, `container(name)` finds one by name, and
+`cluster_name` is the cluster's name from `cluster_arn`:
+
+```python
+@consumer.route
+async def on_task(task: aws.EcsTaskStateChange) -> None:
+    if task.stopped and task.failed_containers:
+        for container in task.failed_containers:
+            await page_on_call(task.cluster_name, task.group, container.name, container.exit_code)
+```
 
 Auto Scaling lifecycle hooks can also notify an SQS queue or SNS topic directly instead of
 EventBridge; those notifications have the same types and class (with `account_id`, `request_id`

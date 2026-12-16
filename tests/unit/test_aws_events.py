@@ -74,6 +74,52 @@ def test_ecs_task_state_change() -> None:
     assert (task.stop_code, task.containers[0].exit_code) == ("EssentialContainerExited", 137)
 
 
+@pytest.mark.parametrize(
+    ("cluster_arn", "name"),
+    [
+        ("arn:aws:ecs:us-east-1:123456789012:cluster/example-cluster", "example-cluster"),
+        ("arn:aws-cn:ecs:cn-north-1:123456789012:cluster/prod", "prod"),
+        (None, None),
+        ("example-cluster", None),
+        ("arn:aws:ecs:us-east-1:123456789012:task/example-cluster/a1173316d40a45dea9", None),
+        ("arn:aws:ecs:us-east-1:123456789012:cluster/", None),
+    ],
+)
+def test_ecs_task_cluster_name(cluster_arn: str | None, name: str | None) -> None:
+    task = aws.EcsTaskStateChange.from_json({**ECS_TASK_RUNNING, "clusterArn": cluster_arn})
+    assert task.cluster_name == name
+
+
+def test_ecs_task_failed_containers_and_lookup() -> None:
+    running = aws.EcsTaskStateChange.from_json(ECS_TASK_RUNNING)
+    assert running.cluster_name == "example-cluster"
+    assert running.failed_containers == ()
+    web = running.container("web")
+    assert web is not None
+    assert (web.name, web.exit_code) == ("web", None)
+    assert running.container("missing") is None
+
+    container = ECS_TASK_RUNNING["containers"][0]
+    stopped = aws.EcsTaskStateChange.from_json(
+        {
+            **ECS_TASK_RUNNING,
+            "lastStatus": "STOPPED",
+            "stopCode": "EssentialContainerExited",
+            "containers": [
+                {**container, "name": "web", "lastStatus": "STOPPED", "exitCode": 0},
+                {**container, "name": "worker", "lastStatus": "STOPPED", "exitCode": 137},
+                {**container, "name": "sidecar", "lastStatus": "STOPPED", "reason": "CannotPullContainerError"},
+                {**container, "name": "migrate", "lastStatus": "STOPPED", "exitCode": 1},
+            ],
+        }
+    )
+    assert [(c.name, c.exit_code) for c in stopped.failed_containers] == [("worker", 137), ("migrate", 1)]
+    sidecar = stopped.container("sidecar")
+    assert sidecar is not None
+    assert (sidecar.exit_code, sidecar.reason) == (None, "CannotPullContainerError")
+    assert stopped.container("web") == stopped.containers[0]
+
+
 def test_step_functions_execution_status_change() -> None:
     execution = decode(
         aws.StepFunctionsExecutionStatusChange,

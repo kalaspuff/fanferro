@@ -81,7 +81,13 @@ class EcsContainer(AwsDocument):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EcsTaskStateChange(AwsDocument):
-    """An ECS task's state changed (message type ``aws.ecs.task_state_change``)."""
+    """An ECS task's state changed (message type ``aws.ecs.task_state_change``).
+
+    ECS has no exit code for a task: each container has its own (``containers[i].exit_code``,
+    with ``reason``), and the task says why it stopped in ``stop_code`` and ``stopped_reason``.
+    ``failed_containers`` has the containers that exited with another code than 0, and
+    ``container(name)`` finds one by name.
+    """
 
     aws_message_type: ClassVar[str | None] = "aws.ecs.task_state_change"
 
@@ -127,6 +133,30 @@ class EcsTaskStateChange(AwsDocument):
     def stopped(self) -> bool:
         """Whether the task stopped (``last_status`` is ``STOPPED``)."""
         return self.last_status == "STOPPED"
+
+    @property
+    def cluster_name(self) -> str | None:
+        """The cluster's name: the part of ``cluster_arn`` after ``:cluster/``.
+
+        ``None`` without a ``cluster_arn``, or when it is not a cluster's ARN.
+        """
+        if self.cluster_arn is None:
+            return None
+        _, separator, name = self.cluster_arn.partition(":cluster/")
+        return name if separator and name else None
+
+    @property
+    def failed_containers(self) -> tuple[EcsContainer, ...]:
+        """The containers that exited with another code than 0, in the event's order.
+
+        A container without an exit code (still running, or never started: see its ``reason``
+        and the task's ``stop_code``) is not among them.
+        """
+        return tuple(c for c in self.containers if c.exit_code is not None and c.exit_code != 0)
+
+    def container(self, name: str) -> EcsContainer | None:
+        """The container called ``name``, or ``None`` when the task has none of that name."""
+        return next((c for c in self.containers if c.name == name), None)
 
 
 # --- Step Functions ------------------------------------------------------------------------------------
