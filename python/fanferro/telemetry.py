@@ -321,11 +321,17 @@ class TelemetryRuntime:
             ),
         }
         observation = metrics.Observation
+        # The callbacks stay registered with the meter (the API cannot remove them), so they must not
+        # keep this runtime alive: it holds the client's core (its SDK clients and connection pool).
+        runtime = weakref.ref(self)
 
         def consumer_callback(stat: str, *, engine: bool) -> Callable[[Any], list[Any]]:
             def callback(_options: Any) -> list[Any]:
+                this = runtime()
+                if this is None:
+                    return []
                 observations = []
-                for consumer in list(self._consumers):
+                for consumer in list(this._consumers):
                     try:
                         stats = consumer.stats()
                     except Exception:  # noqa: BLE001, S112 - never break metric collection
@@ -356,10 +362,11 @@ class TelemetryRuntime:
 
         def client_callback(metric: str) -> Callable[[Any], list[Any]]:
             def callback(_options: Any) -> list[Any]:
-                if self._client_metrics is None:
+                this = runtime()
+                if this is None or this._client_metrics is None:
                     return []
                 try:
-                    return [observation(self._client_metrics()[metric], {})]
+                    return [observation(this._client_metrics()[metric], {})]
                 except Exception:  # noqa: BLE001 - never break metric collection
                     return []
 
