@@ -164,8 +164,9 @@ protocol issue), fix, keep the test.
   The redrive soak (`redrive/soak.rs`, `redrive::soak`) runs redrives one after another until the
   dead-letter queue is empty and checks that nothing is lost and every extra copy is explained.
 * The Python soak (`tests/integration/test_soak.py`, memory broker and MiniStack) publishes from
-  several tasks while handlers fail and time out (retried by visibility, or by requeued copies) and
-  consumers are stopped mid-flight, and checks that every message succeeds or is dead-lettered after
+  several tasks while handlers fail and time out (retried by visibility, or by requeued copies; in
+  one seed with every payload offloaded and deleted on ack) and consumers are stopped mid-flight,
+  and checks that every message succeeds or is dead-lettered after
   its attempts, that stops keep to their policy, and, from the third round on, that tasks, threads,
   file descriptors and traced memory stay flat; on FIFO queues, that a group's messages are handled
   one at a time and in order; with batch routes whose batches fail in whole or in part, that no
