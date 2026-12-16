@@ -79,7 +79,7 @@ from fanferro.routing import Router
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 
-    from fanferro.aws_lambda import LambdaContext, SqsEventHandler
+    from fanferro.aws_lambda import LambdaContext, SqsBatchResponse, SqsEventHandler
     from fanferro.middleware import PrepareNext, PublishContext
     from fanferro.options import ClientOptions, ConsumerOptions
     from fanferro.resources import Queue, Topic
@@ -585,7 +585,7 @@ async def invoke_sqs_handler(
     max_messages: int = 10,
     wait_time: Duration = 0.0,
     context: LambdaContext | None = None,
-) -> dict[str, Any]:
+) -> SqsBatchResponse:
     """Does what an SQS event source mapping does once: receives messages, invokes ``handler``.
 
     Receives up to ``max_messages`` messages of ``queue`` (:func:`receive_sqs_event`), awaits

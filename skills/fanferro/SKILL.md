@@ -53,7 +53,8 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 9. Tests: `fanferro.testing.memory_client()` + `consumer.run_until_idle(pending=True)` (waits for
    retries and delays too), `testing.drain(queue)`, `testing.consume_until(consumer, condition)`,
    `testing.wait_for(condition)`, `testing.record_published(client)` (what was published) and
-   `testing.peek(queue)` (in-memory queue contents, nothing received); handler unit tests with
+   `testing.peek(queue)` (in-memory queue contents, nothing received), and the broker's S3 with
+   `MemoryBroker.create_bucket(name, owner=...)` (another account's bucket too), `put_object`, `get_object`, `object_keys`; handler unit tests with
    `fanferro.testing.build_message(obj, attempt=..., topic=...)`, routers and outcomes with
    `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`, or `AWS_ENDPOINT_URL`, which the SDK reads, with `verify_sns_signatures=False` either way: MiniStack does not sign SNS notifications, which consumers verify by default; the memory broker signs them, and `fanferro.MemoryBroker.sign_sns_document(json)` signs one a test crafts).
    Lambda functions: build the handler in a function of the client, and test it with `memory_client()` and

@@ -496,9 +496,8 @@ async def test_flow() -> None:
   `fanferro.type`), and AWS notifications are recognised only without them, so put S3, SES or
   EventBridge bodies (a `dict` or JSON text, or a `fanferro.aws` class: an EventBridge event's
   class is sent wrapped in its event) on a queue with
-  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (from a client with
-  `telemetry=fanferro.Telemetry.disabled()` on the same broker where a test checks traces: trace
-  attributes would put the consumer's span under the test's `send` span). A body that does not
+  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (no attributes at all,
+  trace context included, as AWS sends them: the consumer's span starts a trace of its own). A body that does not
   decode: `await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")`
   (bytes are sent as `application/octet-stream` otherwise). A text or JSON body with no attributes
   at all, as a producer outside fanferro sends it: `envelope=fanferro.envelopes.Raw(content_type_attribute=None,
@@ -513,6 +512,11 @@ async def test_flow() -> None:
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
   `fanferro.testing.MemoryBroker()` share queues, topics and buckets; run a pipeline's consumers in
   order (`await first.run_until_idle(pending=True)`, then the next).
+* S3 in tests: `broker.create_bucket(name, owner="111122223333")` makes a bucket of another
+  account (a claim check another account's service offloads: its `LargePayloads(bucket_owner=...)`
+  and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
+  object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
+  and `broker.object_keys(bucket, prefix=...)` show what is stored.
 * Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
   `client.stop()` and `await task`.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`
@@ -546,7 +550,7 @@ event source mapping would, awaits `handler.handle(event)` and deletes the recor
 not list. `await handler.handle({"Records": [...]})` takes an event built by hand. A batch route
 gets the records of an invocation that it matches in one batch (`Batch.max_wait` is not waited for).
 
-The function returns `batchItemFailures`: acked, discarded, dead-lettered and requeued records are
+The function returns `batchItemFailures` (typed `fanferro.aws_lambda.SqsBatchResponse`): acked, discarded, dead-lettered and requeued records are
 left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the
 backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`

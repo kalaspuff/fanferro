@@ -217,7 +217,8 @@ async fn a_throttled_visibility_change_is_sent_again() {
     let throttled = Arc::new(
         crate::backend::testing::FailingVisibility::new(backend.sqs.clone())
             .with_error(AwsErrorKind::Throttling, "ThrottlingException")
-            .until(tokio::time::Instant::now() + Duration::from_millis(50)),
+            // One call, not a time span: the retries' backoff is jittered, so a span could cover them all.
+            .failing_calls(1),
     );
     backend.sqs = throttled.clone();
     context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
@@ -226,7 +227,7 @@ async fn a_throttled_visibility_change_is_sent_again() {
         SettleCommand::new(handles[0].clone(), SettleKind::Visibility(Duration::ZERO), Some(Reply::Channel(sender)));
     flush(&context, vec![command]).await;
     assert!(receiver.await.unwrap().is_ok(), "the release was sent again after the throttling");
-    assert!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
 
 #[tokio::test(start_paused = true)]

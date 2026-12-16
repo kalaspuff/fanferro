@@ -69,3 +69,10 @@ def handlers_that_are_not_async_or_return_values(client: fanferro.Client, consum
 
 def test_misuse_is_only_checked() -> None:
     assert callable(misspelt_or_misplaced_options)
+
+
+async def misread_lambda_responses(handler: fanferro.aws_lambda.SqsEventHandler) -> None:
+    response = await handler.handle({"Records": []})
+    print(response["batchItemFailure"])  # type: ignore[typeddict-item]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownArgumentType]  # ty: ignore[invalid-typed-dict-key]  # pyrefly: ignore[bad-typed-dict-key]
+    identifier: int = response["batchItemFailures"][0]["itemIdentifier"]  # type: ignore[assignment]  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # pyrefly: ignore[bad-assignment]
+    print(identifier)

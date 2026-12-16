@@ -121,14 +121,36 @@ when it is set. Share one `MemoryBroker` between clients with `memory_client(bro
 `LargePayloads` included (as if they set `create_bucket`), unless its `provisioning` creates
 nothing.
 
+Its S3 holds buckets and objects as tests need them: `broker.create_bucket(name, owner=...)`
+creates a bucket (of another account with `owner=`, as a claim check offloaded by another
+account's service needs: its publisher and your consumer then name that owner in `LargePayloads`
+and `PayloadFetch`), `broker.put_object(bucket, key, data)` stores an object (the uploaded file an
+S3 notification announces, for a fake S3 client of your own to read), and
+`broker.get_object(bucket, key)` (`None` when missing) and `broker.object_keys(bucket, prefix=...)`
+show what is there (claim checks deleted on ack, for example):
+
+```python
+broker = fanferro.MemoryBroker()
+broker.create_bucket("billing-payloads", owner="111122223333")  # another account's bucket
+client = fanferro.testing.memory_client(
+    broker=broker,
+    payload_fetch=fanferro.PayloadFetch(
+        allowed_buckets=["billing-payloads"], bucket_owners={"billing-payloads": "111122223333"}
+    ),
+)
+broker.create_bucket("uploads")
+broker.put_object("uploads", "incoming/photo.jpg", b"...")
+assert broker.object_keys("uploads", prefix="incoming/") == ["incoming/photo.jpg"]
+```
+
 ### Messages as other producers send them
 
 `queue.send()` and `topic.publish()` add fanferro's attributes (`fanferro.id`, `fanferro.type` for
 typed bodies). AWS notifications (S3, SES, EventBridge) are recognised only on messages without
 those two, so put them on a queue as AWS sends them with the `AwsNotifications` envelope (the body
-as a `dict`, or its JSON text). A client with telemetry still adds trace context attributes, and the
-consumer's span then joins the test's trace: send them from a second client of the same broker with
-`telemetry=fanferro.Telemetry.disabled()` where a test checks traces. A body that does not decode
+as a `dict`, or its JSON text). Like AWS, it sends them without attributes, trace context
+included, so the consumer's span starts a trace of its own, also from a client with telemetry. A
+body that does not decode
 needs its content type, or bytes go as `application/octet-stream`:
 
 ```python
