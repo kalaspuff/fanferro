@@ -1,7 +1,8 @@
 """Property-based tests of what is sent and what is received, through every envelope.
 
 Messages with generated bodies, ids, types, subjects, sources, times, headers and attributes are
-sent to a queue of the memory broker and received by a consumer: a send either refuses the message
+sent to a queue of the memory broker, directly or through a topic (with raw message delivery or
+wrapped in SNS notifications), and received by a consumer: a send either refuses the message
 before the network, or the consumer receives the message as it was sent. Prepared messages read
 back from the JSON an outbox stores.
 """
@@ -53,6 +54,12 @@ class _Receiver:
         self.runner = asyncio.Runner()
         self.client = memory_client()
         self.queue = self.client.queue("roundtrip")
+        self.topics = {
+            "topic": self.client.topic("roundtrip-raw"),
+            "topic-wrapped": self.client.topic("roundtrip-wrapped"),
+        }
+        self.client.subscription(self.topics["topic"], self.queue, raw_message_delivery=True)
+        self.client.subscription(self.topics["topic-wrapped"], self.queue, raw_message_delivery=False)
         self.received: asyncio.Queue[fanferro.Message[Any]] = asyncio.Queue()
 
         async def keep(message: fanferro.Message[Any]) -> None:
@@ -95,6 +102,7 @@ def receiver() -> Iterator[_Receiver]:
     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
 )
 @given(
+    via=st.sampled_from(["queue", "topic", "topic-wrapped"]),
     body=bodies,
     message_id=st.none() | st.text(max_size=16),
     message_type=st.none() | _TEXT,
@@ -107,6 +115,7 @@ def receiver() -> Iterator[_Receiver]:
 def test_what_is_sent_is_received(
     receiver: _Receiver,
     envelope: str,
+    via: str,
     body: Any,
     message_id: str | None,
     message_type: str | None,
@@ -130,7 +139,10 @@ def test_what_is_sent_is_received(
 
     async def roundtrip() -> fanferro.Message[Any] | BaseException:
         try:
-            await receiver.queue.send(body, **options)
+            if via == "queue":
+                await receiver.queue.send(body, **options)
+            else:
+                await receiver.topics[via].publish(body, **options)
         except fanferro.errors.FanferroError as error:
             return error
         return await asyncio.wait_for(receiver.received.get(), 10)
