@@ -847,6 +847,11 @@ mod tests {
         assert!(OffloadSettings { bucket: String::new(), ..settings("b") }.validate().is_err());
         assert!(OffloadSettings { format: PointerFormat::AwsExtended, ..settings("b") }.validate().is_err());
         assert!(OffloadSettings { presign_ttl: 8.0 * 24.0 * 3600.0, ..settings("b") }.validate().is_err());
+        // Presigned URLs live from a second to 7 days.
+        for (ttl, valid) in [(1.0, true), (604_800.0, true), (604_801.0, false), (0.0, false)] {
+            let result = OffloadSettings { presign_ttl: ttl, ..settings("b") }.validate();
+            assert_eq!(result.is_ok(), valid, "{ttl}: {result:?}");
+        }
     }
 
     #[tokio::test]
