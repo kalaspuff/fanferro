@@ -976,6 +976,40 @@ fn numbers_are_stored_without_leading_and_trailing_zeros() {
     }
 }
 
+proptest::proptest! {
+    #[test]
+    fn normalised_numbers_keep_their_value(
+        sign in "[-+]?",
+        integer in "[0-9]{0,6}",
+        point in proptest::bool::ANY,
+        fraction in "[0-9]{0,6}",
+        exponent in proptest::option::of((proptest::sample::select(vec!["e", "E"]), "[-+]?", 0..40u32)),
+    ) {
+        let text = format!(
+            "{sign}{integer}{}{fraction}{}",
+            if point { "." } else { "" },
+            exponent.map(|(e, sign, value)| format!("{e}{sign}{value}")).unwrap_or_default()
+        );
+        let Some(stored) = normalized_number(&text) else {
+            // Refused only when it is no decimal number.
+            proptest::prop_assert!(integer.is_empty() && fraction.is_empty(), "{}", text);
+            return Ok(());
+        };
+        let parse = |text: &str| text.parse::<f64>().unwrap();
+        proptest::prop_assert_eq!(parse(&text), parse(&stored), "{} stored as {}", text, stored);
+        // Plain notation, without a plus sign, leading zeros, trailing fraction zeros or -0.
+        proptest::prop_assert!(!stored.contains(['e', 'E', '+']), "{}", stored);
+        let unsigned = stored.strip_prefix('-').unwrap_or(&stored);
+        proptest::prop_assert!(unsigned != "0" || !stored.starts_with('-'), "{}", stored);
+        let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        proptest::prop_assert!(whole == "0" || !whole.starts_with('0'), "{}", stored);
+        proptest::prop_assert!(!whole.is_empty() && !part.ends_with('0'), "{}", stored);
+        proptest::prop_assert!(!unsigned.ends_with('.'), "{}", stored);
+        let again = normalized_number(&stored);
+        proptest::prop_assert_eq!(again.as_deref(), Some(stored.as_str()));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn number_attributes_come_back_normalised_with_their_md5() {
     // docs/parity M1: SQS returns `1.50` as `1.5`; SendMessage reports the MD5 of the attributes as
@@ -1367,6 +1401,83 @@ async fn a_blocked_message_does_not_keep_an_aborted_poll_from_newer_ones() {
         .map(|message| (message.body, message.receive_count))
         .collect();
     assert_eq!(taken, [("m1".to_string(), 1), ("m3".to_string(), 1)], "the aborted poll took m3");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_aborted_poll_takes_a_message_a_delete_unblocks_when_it_is_deleted() {
+    // Deleting the message in flight of a FIFO group let an aborted poll take the next one as of
+    // the moment the poll was aborted, so its visibility timeout ran from then and it was visible
+    // again right after the delete, rather than a visibility timeout later.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url = backend
+        .sqs
+        .create_queue("q.fifo", &attributes(&[("FifoQueue", "true"), ("VisibilityTimeout", "5")]), &StringMap::new())
+        .await
+        .unwrap();
+    for id in ["m1", "m2"] {
+        let request = SendRequest { group_id: Some("a".into()), deduplication_id: Some(id.into()), ..send(id) };
+        backend.sqs.send_message(&url, request).await.unwrap();
+    }
+    let first = backend.sqs.receive_messages(receive(&url, 1, Some(60))).await.unwrap().remove(0);
+    abort_a_long_poll(&backend, &url).await; // from second 1 until second 20
+    tokio::time::advance(Duration::from_secs(9)).await;
+    delete(&backend, &url, &first.receipt_handle).await.unwrap(); // the aborted poll takes m2 now
+    let in_flight = |broker: &MemoryBroker| broker.queue_messages(&url).unwrap()[0].in_flight;
+    assert!(in_flight(&broker), "in flight for the queue's visibility timeout from the delete on");
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(in_flight(&broker));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!in_flight(&broker));
+}
+
+#[tokio::test(start_paused = true)]
+async fn aborted_polls_keep_the_order_of_a_fifo_group() {
+    // Two aborted polls waited while b1 and a1 were in flight. Catching up, the first took b1 when
+    // it became visible again, which released a1 too; the second then looked at the moment it was
+    // aborted, when a1 was still in flight, saw group a free and took a2 ahead of a1.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url =
+        backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
+    for (group, id) in [("b", "b1"), ("a", "a1"), ("a", "a2")] {
+        let request = SendRequest { group_id: Some(group.into()), deduplication_id: Some(id.into()), ..send(id) };
+        backend.sqs.send_message(&url, request).await.unwrap();
+    }
+    let received = backend.sqs.receive_messages(receive(&url, 2, Some(5))).await.unwrap();
+    assert_eq!(received.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), ["b1", "a1"]);
+    for max in [1, 10] {
+        let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, max, Some(60)) };
+        assert!(tokio::time::timeout(Duration::ZERO, backend.sqs.receive_messages(poll)).await.is_err());
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let taken: Vec<(String, u32)> = broker
+        .queue_messages(&url)
+        .unwrap()
+        .into_iter()
+        .filter(|message| message.in_flight)
+        .map(|message| (message.body, message.receive_count))
+        .collect();
+    let expected = [("b1".to_string(), 2), ("a1".to_string(), 2), ("a2".to_string(), 1)];
+    assert_eq!(taken, expected, "the first poll took b1, the second a1 and a2, in order");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
+    // A message sent the moment a delayed one became visible went to the aborted poll with it,
+    // though a poll waiting then would have answered with the delayed message alone.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, 10, Some(60)) };
+    assert!(tokio::time::timeout(Duration::ZERO, backend.sqs.receive_messages(poll)).await.is_err());
+    let delayed = SendRequest { delay: Some(Duration::from_secs(2)), ..send("delayed") };
+    backend.sqs.send_message(&url, delayed).await.unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    backend.sqs.send_message(&url, send("then")).await.unwrap();
+    let taken: Vec<(String, bool)> =
+        broker.queue_messages(&url).unwrap().into_iter().map(|message| (message.body, message.in_flight)).collect();
+    assert_eq!(taken, [("delayed".to_string(), true), ("then".to_string(), false)]);
 }
 
 #[tokio::test(start_paused = true)]

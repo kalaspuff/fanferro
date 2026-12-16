@@ -137,7 +137,9 @@ class EngineStats(_Snapshot):
             requeues).
         visibility_requests: ChangeMessageVisibilityBatch calls made to settle messages (retries,
             releases, explicit extensions; heartbeats are counted as ``lease_extensions``).
-        messages_received: Messages received.
+        messages_received: Messages received and leased to the consumer (not those a receive
+            returned after the consumer began to stop, or beyond its permits, which are released
+            at once).
         messages_acked: Messages deleted after processing.
         ack_failures: Deletes that failed.
         messages_retried: Messages whose visibility was changed for a retry.
@@ -149,7 +151,8 @@ class EngineStats(_Snapshot):
         messages_dead_lettered: Messages forwarded to the dead-letter queue.
         dead_letter_failures: Dead-letter forwards that failed.
         messages_released: Messages released (made visible again) without processing: releases
-            that succeeded.
+            that succeeded, including those of messages released as soon as they were received,
+            which ``messages_received`` does not count.
         release_failures: Releases that failed (the message becomes visible again when its
             visibility timeout runs out instead).
         decode_failures: Messages that failed transport decoding.

@@ -138,6 +138,48 @@ async def test_messages_without_a_source_are_left_until_redriven_to_a_queue(
             await dlq.peek(0)
 
 
+class _ReceiveFailsAfterOne:
+    """A client core whose redrive moves one message, then reports a receive that failed."""
+
+    def __init__(self, core: Any) -> None:
+        self._core = core
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._core, name)
+
+    async def redrive(self, url: str, **options: Any) -> dict[str, Any]:
+        report = await self._core.redrive(url, **{**options, "limit": 1})
+        return {**report, "error": fanferro.ThrottledError("Rate exceeded")}
+
+
+def _receive_fails_after_one(client: fanferro.Client, monkeypatch: pytest.MonkeyPatch) -> None:
+    core = client._core
+
+    async def failing() -> Any:
+        return _ReceiveFailsAfterOne(await core())
+
+    monkeypatch.setattr(client, "_core", failing)
+
+
+async def test_a_redrive_that_a_failed_receive_stops_raises_with_what_it_did(
+    monkeypatch: pytest.MonkeyPatch, name: Any
+) -> None:
+    # Only the receive error came back: what was moved, and which messages were left in both
+    # queues, was lost (#352).
+    client = memory_client()
+    queue = client.queue(name("stopped"))
+    dlq = client.queue(name("stopped-dlq"))
+    async with client:
+        await dlq.send_batch([OrderCreated(order_id=1), OrderCreated(order_id=2)])
+        _receive_fails_after_one(client, monkeypatch)
+        with pytest.raises(fanferro.RedriveError, match="stopped after moving 1 message") as raised:
+            await dlq.redrive(queue)
+        assert raised.value.result.moved == 1
+        assert raised.value.result.destinations == {queue.url: 1}
+        assert isinstance(raised.value.__cause__, fanferro.ThrottledError)
+        assert raised.value.retryable
+
+
 def test_dlq_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: Any) -> None:
     broker = fanferro.MemoryBroker()
     base = name("cli")
@@ -198,6 +240,21 @@ def test_dlq_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
     assert report["not_moved"][0]["error_type"] == "ValidationError"
     assert cli.main(["dlq", "redrive", "--queue-url", dlq_url, "--to-url", queue_url]) == 0
     assert "moved 1 message(s)" in capsys.readouterr().out
+
+    # A redrive that a failed receive stops prints what it did, then the error.
+    def failing_client(args: Any) -> fanferro.Client:
+        client = memory_client(broker=broker)
+        _receive_fails_after_one(client, monkeypatch)
+        return client
+
+    monkeypatch.setattr(cli, "_client", failing_client)
+    asyncio.run(manual())
+    asyncio.run(manual())
+    assert cli.main(["dlq", "redrive", "--queue-url", dlq_url, "--to-url", queue_url]) == 1
+    captured = capsys.readouterr()
+    assert "moved 1 message(s)" in captured.out
+    assert "redrive stopped: Rate exceeded" in captured.err
+    monkeypatch.setattr(cli, "_client", lambda args: memory_client(broker=broker))
 
     assert cli.main(["dlq", "stats", "--queue-url", "memory://us-east-1/000000000000/missing"]) == 2
     assert "queue missing does not exist" in capsys.readouterr().err

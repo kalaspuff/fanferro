@@ -760,6 +760,24 @@ async def test_messages_over_the_queue_limit_are_offloaded_below_the_threshold(
     assert [message.json() for message in messages] == [body]
 
 
+async def test_a_message_too_large_with_its_payload_offloaded_says_what_to_change(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # With offloading on, the error told the sender to enable offloading or send a smaller body,
+    # though the body was already offloaded and only its attributes were too large.
+    client = client_factory(large_payloads=fanferro.LargePayloads(name("payloads"), create_bucket=True))
+    queue = client.queue(name("small-limit"), attributes=fanferro.QueueAttributes(max_message_size=1024))
+    attributes = {f"a{i}": "x" * 200 for i in range(5)}
+    async with client:
+        with pytest.raises(fanferro.MessageTooLargeError) as raised:
+            await queue.send({"blob": "x" * 5000}, attributes=attributes)
+    message = str(raised.value)
+    assert "even with its payload offloaded" in message
+    assert "fewer or smaller attributes" in message
+    assert "enable" not in message
+    assert raised.value.limit == 1024
+
+
 async def test_outbox_prepare_and_relay(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("outbox"))

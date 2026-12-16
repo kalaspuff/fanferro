@@ -16,6 +16,7 @@ The consumer engine's own soak, with SQS calls failing at random, is
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import logging
@@ -27,7 +28,7 @@ import tracemalloc
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -53,6 +54,10 @@ class Ledger:
     """What the handlers saw."""
 
     rng: random.Random
+    strategy: Literal["visibility", "requeue"] = "visibility"
+    """How handlers' failures are retried (``RetryPolicy.strategy``)."""
+    offload: bool = False
+    """Whether every payload is offloaded to S3, and deleted when its message is acked."""
     succeeded: set[int] = field(default_factory=set)
     attempts: Counter[int] = field(default_factory=Counter)
     running: Counter[int] = field(default_factory=Counter)
@@ -124,7 +129,10 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
             concurrency=concurrency,
             wait_time=1,
             handler_timeout=0.5,
-            retry=fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0.05)),
+            delete_offloaded_payloads=ledger.offload,
+            retry=fanferro.RetryPolicy(
+                max_attempts=3, backoff=fanferro.Backoff.constant(0.05), strategy=ledger.strategy
+            ),
             shutdown=fanferro.ShutdownPolicy(
                 drain_timeout=rng.choice([0, 0.2, 2]), cancel_timeout=2, abort_receives=rng.random() < 0.7
             ),
@@ -134,9 +142,11 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
         for start in range(0, len(ids), 7):
             chunk = ids[start : start + 7]
             if rng.random() < 0.5:
-                await queue.send_batch([OrderCreated(order_id=order_id) for order_id in chunk])
+                results = list((await queue.send_batch([order(order_id) for order_id in chunk])).successful)
             else:
-                await asyncio.gather(*(queue.send(OrderCreated(order_id=order_id)) for order_id in chunk))
+                sends = [queue.send(OrderCreated(order_id=i), attributes={ORDER_ID: i}) for i in chunk]
+                results = await asyncio.gather(*sends)
+            assert all((result.offloaded is not None) == ledger.offload for result in results)
 
     ordered = sorted(expected)
     publishers = [asyncio.create_task(publish(ordered[index::3])) for index in range(3)]
@@ -176,18 +186,34 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
     assert ledger.max_active <= 16
 
 
+def order(order_id: int) -> fanferro.OutgoingMessage:
+    """The message of an order: its id in an attribute too, which an offloaded payload leaves in SQS."""
+    return fanferro.OutgoingMessage(OrderCreated(order_id=order_id), attributes={ORDER_ID: order_id})
+
+
+ORDER_ID = "order-id"
+
+
 async def dead_lettered(queue: fanferro.Queue) -> dict[int, int]:
     """The order ids in the queue's dead-letter queue, with the attempt they were dead-lettered at."""
     dead_letter = queue.dead_letter_queue
     assert dead_letter is not None
     peeked = await dead_letter.peek(10_000, visibility_timeout=5, wait_time=0.2)
     return {
-        json.loads(message.body)["order_id"]: (message.dead_letter_info.attempt or 0) if message.dead_letter_info else 0
+        order_id_of(message): (message.dead_letter_info.attempt or 0) if message.dead_letter_info else 0
         for message in peeked
     }
 
 
-@pytest.mark.parametrize("seed", [1, 2])
+def order_id_of(message: fanferro.PeekedMessage) -> int:
+    """The order id of a peeked message: from its attribute, or its body when it has none."""
+    attribute = message.raw_attributes.get(ORDER_ID)
+    if attribute is not None:
+        return int(attribute.value)
+    return json.loads(message.body)["order_id"]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
 async def test_consumers_keep_every_message_under_faults(
     client_factory: ClientFactory, backend: str, name: Any, seed: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -196,8 +222,13 @@ async def test_consumers_keep_every_message_under_faults(
     logger = logging.getLogger("fanferro")
     monkeypatch.setattr(logger, "propagate", False)
     monkeypatch.setattr(logger, "handlers", [logging.NullHandler()])
-    client = client_factory()
     base = name("soak")
+    # Seed 2 retries by sending copies with an attempt counter, seeds 1 and 3 by changing
+    # visibility; seed 3 offloads every payload and deletes it when its message is acked, so a
+    # copy whose payload is gone is skipped as a duplicate: it must have been handled before.
+    ledger = Ledger(rng=random.Random(seed), strategy="requeue" if seed % 2 == 0 else "visibility", offload=seed == 3)
+    payloads = fanferro.LargePayloads(name("payloads"), always=True, create_bucket=True) if ledger.offload else None
+    client = client_factory(large_payloads=payloads)
     # A stop that aborts the long poll leaves it to SQS (and MiniStack), which may still hand it
     # messages: they come back after this visibility timeout, their receive count raised.
     queue = client.queue(
@@ -205,7 +236,6 @@ async def test_consumers_keep_every_message_under_faults(
         attributes=fanferro.QueueAttributes(visibility_timeout=3),
         dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq", max_receive_count=1000),
     )
-    ledger = Ledger(rng=random.Random(seed))
     count = messages_per_round(backend)
     baseline: dict[str, int] = {}
     tasks = 0
@@ -421,3 +451,176 @@ async def test_fifo_groups_are_handled_in_order_under_faults(
     early_dead = {order_id: attempt for order_id, attempt in dead.items() if attempt < 3}
     assert not early_dead, f"dead-lettered early: {early_dead}"
     print(f"fifo soak ({backend}, seed {seed}): {len(succeeded)} succeeded, {len(dead)} dead-lettered")
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+async def test_batch_routes_keep_every_message_under_faults(
+    client_factory: ClientFactory, backend: str, name: Any, seed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Batch routes, while their batches raise, time out, fail in part (by message, by position,
+    with Reject) and the handler retries messages itself, and consumers are stopped mid-flight: every
+    message succeeds or is dead-lettered after its attempts (or at once, rejected), no message is in
+    a batch twice or in two batches at once (but after a lapsed lease), and stops keep to their policy."""
+    logger = logging.getLogger("fanferro")
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "handlers", [logging.NullHandler()])
+    rng = random.Random(seed)
+    client = client_factory()
+    base = name("batches")
+    queue = client.queue(
+        base,
+        attributes=fanferro.QueueAttributes(visibility_timeout=3),
+        dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq", max_receive_count=1000),
+    )
+    count = messages_per_round(backend)
+    expected = set(range(count))
+    succeeded: set[int] = set()
+    rejected: set[int] = set()
+    attempts: Counter[int] = Counter()
+    running: Counter[int] = Counter()
+    concurrent: list[int] = []
+    in_batch_twice: list[list[int]] = []
+    outcomes: Counter[str] = Counter()
+    leases_lapsed = 0
+
+    async def handle(messages: list[fanferro.Message[OrderCreated]]) -> fanferro.BatchResult | None:
+        ids = [message.body.order_id for message in messages]
+        if len(set(ids)) != len(ids):
+            in_batch_twice.append(ids)
+        for order_id in ids:
+            attempts[order_id] += 1
+            if running[order_id]:
+                concurrent.append(order_id)
+            running[order_id] += 1
+        try:
+            roll = rng.random()
+            if roll < 0.1:
+                outcomes["raised"] += 1
+                raise HandlerFailedError(f"batch of {len(ids)}")
+            if roll < 0.13:
+                outcomes["timed out"] += 1
+                await asyncio.sleep(5)
+            await asyncio.sleep(rng.random() * 0.02)
+            result = fanferro.BatchResult()
+            failed: set[int] = set()
+            for position, message in enumerate(messages):
+                order_id = ids[position]
+                pick = rng.random()
+                if pick < 0.08:
+                    outcomes["failed"] += 1
+                    result.fail(message if rng.random() < 0.5 else position, HandlerFailedError(str(order_id)))
+                    failed.add(order_id)
+                elif pick < 0.1:
+                    outcomes["failed without error"] += 1
+                    result.fail(position)
+                    failed.add(order_id)
+                elif pick < 0.11:
+                    outcomes["rejected"] += 1
+                    result.fail(message, fanferro.Reject("bad order"))
+                    failed.add(order_id)
+                    rejected.add(order_id)
+                elif pick < 0.13:
+                    outcomes["retried by the handler"] += 1
+                    await message.retry()
+                    failed.add(order_id)
+            for order_id in ids:
+                if order_id not in failed:
+                    succeeded.add(order_id)
+            outcomes["batches"] += 1
+            return result
+        finally:
+            for order_id in ids:
+                running[order_id] -= 1
+
+    def consumer() -> fanferro.Consumer:
+        made = client.consumer(
+            queue,
+            name=f"batches-{seed}",
+            concurrency=rng.choice([1, 4, 16]),
+            wait_time=1,
+            handler_timeout=0.5,
+            retry=fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0.05)),
+            shutdown=fanferro.ShutdownPolicy(
+                drain_timeout=rng.choice([0, 0.2, 2]), cancel_timeout=2, abort_receives=rng.random() < 0.7
+            ),
+        )
+        made.route(
+            OrderCreated,
+            batch=fanferro.Batch(max_size=rng.choice([1, 3, 10, 25]), max_wait=rng.choice([0, 0.05, 0.3])),
+        )(handle)
+        return made
+
+    dead: dict[int, int] = {}
+    async with client:
+        for start in range(0, count, 10):
+            await queue.send_batch([OrderCreated(order_id=n) for n in range(start, min(start + 10, count))])
+        deadline = time.monotonic() + 60 + count * 0.5
+        while not expected <= succeeded | set(dead):
+            assert time.monotonic() < deadline, sorted(expected - succeeded - set(dead))[:20]
+            made = consumer()
+            await made.start()
+            stop_at = time.monotonic() + rng.random() * 1.5
+            while time.monotonic() < stop_at and not expected <= succeeded | set(dead):  # noqa: ASYNC110 - polls the ledger
+                await asyncio.sleep(0.05)
+            stopping = time.monotonic()
+            await made.stop()
+            policy = made.shutdown_policy
+            took = time.monotonic() - stopping
+            assert took < (policy.drain_timeout or 0) + policy.cancel_timeout + 5, (took, policy)
+            stats = made.stats()
+            assert stats.active == 0, stats
+            assert stats.engine.in_flight == 0, stats
+            leases_lapsed += stats.engine.leases_lapsed
+            client._forget(made)
+            dead = await dead_lettered(queue)
+    print(f"batch soak seed {seed}: {dict(outcomes)}, {leases_lapsed} leases lapsed")
+    assert not in_batch_twice, in_batch_twice
+    early = {order_id: attempt for order_id, attempt in dead.items() if attempt < 3 and order_id not in rejected}
+    assert not early, f"dead-lettered early: {early}"
+    assert len(concurrent) <= leases_lapsed, concurrent
+
+
+async def test_lambda_batch_routes_report_exactly_their_failures(name: Any) -> None:
+    """The Lambda mode with batch routes of several sizes and waits: an invocation hands its batches
+    over without waiting for ``max_wait``, and reports exactly the messages a batch failed."""
+    client = testing.memory_client()
+    queue = client.queue(name("lambda-batches"))
+    rng = random.Random(11)
+    failing: set[str] = set()
+
+    async def handle(messages: list[fanferro.Message[OrderCreated]]) -> fanferro.BatchResult | None:
+        await asyncio.sleep(rng.random() * 0.003)
+        ids = [message.delivery.sqs_message_id if message.delivery else "" for message in messages]
+        roll = rng.random()
+        if roll < 0.15:
+            failing.update(ids)
+            raise HandlerFailedError("batch")
+        result = fanferro.BatchResult()
+        for position, message in enumerate(messages):
+            pick = rng.random()
+            if pick < 0.15:
+                result.fail(position if rng.random() < 0.5 else message, HandlerFailedError("one"))
+                failing.add(ids[position])
+            elif pick < 0.2:
+                result.fail(position)
+                failing.add(ids[position])
+            elif pick < 0.25:
+                failing.add(ids[position])
+                # The records' receipt handles are made up: the visibility change fails (the
+                # message is reported as failed all the same).
+                with contextlib.suppress(fanferro.errors.AwsError):
+                    await message.retry()
+        return result
+
+    for size, wait in [(1, 0), (3, 0), (4, 5.0), (10, 0.01), (25, 60.0)]:
+        local = sqs_handler(client)
+        local.route(OrderCreated, batch=fanferro.Batch(max_size=size, max_wait=wait))(handle)
+        async with client:
+            for round_number in range(max(ROUNDS * 10, 30)):
+                failing.clear()
+                records = [lambda_record(queue, round_number * 100 + index) for index in range(rng.randint(1, 10))]
+                started = time.monotonic()
+                response = await asyncio.wait_for(local.handle({"Records": records}), 10)
+                assert time.monotonic() - started < 2, (size, wait, "the invocation waited for max_wait")
+                reported = {failure["itemIdentifier"] for failure in response["batchItemFailures"]}
+                assert reported == failing, (size, wait, round_number, reported ^ failing)

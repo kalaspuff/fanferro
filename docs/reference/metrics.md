@@ -34,7 +34,7 @@ One observation per consumer, with the attributes `messaging.system` (`aws_sqs`)
 | `receive_errors` | `fanferro.consumer.receive_errors` | counter | `{request}` | ReceiveMessage calls that failed. |
 | `delete_requests` | `fanferro.consumer.delete_requests` | counter | `{request}` | DeleteMessageBatch calls made to settle messages (acks, dead-letters, requeues). |
 | `visibility_requests` | `fanferro.consumer.visibility_requests` | counter | `{request}` | ChangeMessageVisibilityBatch calls made to settle messages (retries, releases, explicit extensions; heartbeats are counted as `lease_extensions`). |
-| `messages_received` | `fanferro.consumer.messages_received` | counter | `{message}` | Messages received. |
+| `messages_received` | `fanferro.consumer.messages_received` | counter | `{message}` | Messages received and leased to the consumer (not those a receive returned after the consumer began to stop, or beyond its permits, which are released at once). |
 | `messages_acked` | `fanferro.consumer.messages_acked` | counter | `{message}` | Messages deleted after processing. |
 | `ack_failures` | `fanferro.consumer.ack_failures` | counter | `{message}` | Deletes that failed. |
 | `messages_retried` | `fanferro.consumer.messages_retried` | counter | `{message}` | Messages whose visibility was changed for a retry. |
@@ -43,7 +43,7 @@ One observation per consumer, with the attributes `messaging.system` (`aws_sqs`)
 | `requeue_failures` | `fanferro.consumer.requeue_failures` | counter | `{message}` | Requeues that failed (the copy could not be sent, or the original not deleted). |
 | `messages_dead_lettered` | `fanferro.consumer.messages_dead_lettered` | counter | `{message}` | Messages forwarded to the dead-letter queue. |
 | `dead_letter_failures` | `fanferro.consumer.dead_letter_failures` | counter | `{message}` | Dead-letter forwards that failed. |
-| `messages_released` | `fanferro.consumer.messages_released` | counter | `{message}` | Messages released (made visible again) without processing: releases that succeeded. |
+| `messages_released` | `fanferro.consumer.messages_released` | counter | `{message}` | Messages released (made visible again) without processing: releases that succeeded, including those of messages released as soon as they were received, which `messages_received` does not count. |
 | `release_failures` | `fanferro.consumer.release_failures` | counter | `{message}` | Releases that failed (the message becomes visible again when its visibility timeout runs out instead). |
 | `decode_failures` | `fanferro.consumer.decode_failures` | counter | `{message}` | Messages that failed transport decoding. |
 | `payloads_fetched` | `fanferro.consumer.payloads_fetched` | counter | `{message}` | Offloaded payloads fetched. |

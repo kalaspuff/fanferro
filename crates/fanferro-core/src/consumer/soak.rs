@@ -4,7 +4,9 @@
 //! lost, a message is handed out again after its ack or while it is held only when a lease lapsed
 //! or a settlement failed (and said so), in-flight stays bounded, and closing completes in time.
 //! Some seeds stop and close the consumer mid-flight and start a new one (handlers aborted, leases
-//! released), and some use a FIFO queue, whose groups must be handed out in order.
+//! released), some use a FIFO queue, whose groups must be handed out in order, and in odd seeds
+//! the broker keeps the long polls a stopping consumer aborts going until their wait time ends, as
+//! SQS does (`MemoryOptions::orphaned_polls`).
 //!
 //! The clock is paused, so a run of simulated hours takes seconds. Each run is seeded:
 //! `FANFERRO_SOAK_SEEDS=100` runs seeds 1-100, `FANFERRO_SOAK_SEED=7` one, and
@@ -18,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::*;
-use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::{MemoryBroker, MemoryOptions};
 use crate::backend::testing::{ChaosRates, ChaosSqs};
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -234,7 +236,9 @@ fn add_counters(totals: &mut BTreeMap<&'static str, i64>, engine: &ConsumerEngin
 }
 
 async fn soak(run: Run) -> Report {
-    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    // Some seeds keep polls the consumer aborts going until their wait time ends, as SQS does.
+    let orphaned_polls = run.seed % 2 == 1;
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls });
     let mut backend = broker.backend();
     let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, run.seed));
     backend.sqs = chaos.clone();

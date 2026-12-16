@@ -127,6 +127,7 @@ def _failure_json(failure: RedriveFailure) -> dict[str, Any]:
 
 
 async def _dlq(args: argparse.Namespace) -> int:
+    from fanferro.errors import RedriveError
     from fanferro.provisioning import Provisioning
 
     client = _client(args)
@@ -151,12 +152,17 @@ async def _dlq(args: argparse.Namespace) -> int:
                     _print_peeked(message)
             return 0
         target = client.queue(url=args.to_url, provisioning=Provisioning.existing()) if args.to_url else None
-        result = await queue.redrive(
-            target,
-            limit=args.limit,
-            max_per_second=args.max_per_second,
-            reset_attempts=not args.keep_attempts,
-        )
+        stopped: RedriveError | None = None
+        try:
+            result = await queue.redrive(
+                target,
+                limit=args.limit,
+                max_per_second=args.max_per_second,
+                reset_attempts=not args.keep_attempts,
+            )
+        except RedriveError as error:
+            # What it did until a receive failed: messages it left in both queues among them.
+            stopped, result = error, error.result
         if args.json:
             print(
                 json.dumps(
@@ -184,6 +190,9 @@ async def _dlq(args: argparse.Namespace) -> int:
                         f"{type(failure.error).__name__}: {failure.error}"
                     )
                 )
+        if stopped is not None:
+            print(printable(f"fanferro: redrive stopped: {stopped.__cause__ or stopped}"), file=sys.stderr)
+            return 1
         return 0 if result.ok else 1
     finally:
         await client.close()

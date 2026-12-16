@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
@@ -311,4 +312,35 @@ fn the_source_sqs_recorded_comes_first() {
     );
     message.attributes.insert(reserved::DEAD_LETTER.into(), AttributeValue::string("not json"));
     assert_eq!(dead_letter_source(&message), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redrive_that_a_failed_receive_stops_reports_what_it_did() {
+    // The error was all a caller got: what was moved, and which messages were left in both
+    // queues, was lost (#352).
+    use crate::backend::testing::{ChaosRates, ChaosSqs};
+    let rates = ChaosRates { receive_error: 0.5, ..ChaosRates::NONE };
+    for seed in 1..50 {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(ChaosSqs::new(backend.sqs.clone(), rates, seed));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let direct = broker.backend().sqs;
+        let dlq = direct.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let target = direct.create_queue("target", &StringMap::new(), &StringMap::new()).await.unwrap();
+        for i in 0..30 {
+            direct.send_message(&dlq, dead_lettered(&format!("m{i}"), None, None)).await.unwrap();
+        }
+        let report = client.redrive(&dlq, &RedriveOptions { to: Some(target.clone()), ..options() }).await.unwrap();
+        let Some(error) = &report.error else { continue };
+        if report.moved == 0 {
+            continue;
+        }
+        assert!(error.is_retryable(), "{error}");
+        assert_eq!(broker.queue_messages(&target).unwrap().len(), report.moved);
+        assert_eq!(report.destinations[&target], report.moved);
+        assert_eq!(broker.queue_messages(&dlq).unwrap().len(), 30 - report.moved);
+        return;
+    }
+    panic!("no seed stopped a redrive after it moved messages");
 }

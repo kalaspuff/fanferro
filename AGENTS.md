@@ -142,18 +142,21 @@ protocol issue), fix, keep the test.
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
 * Property-based tests: Rust's in `crates/fanferro-core/src/properties/` (proptest: every envelope,
   the transport, SNS notifications, claim-check pointers, filter policies, text and attribute
-  rules). A decoder or parser of received data gets a property there: any input is refused
-  without a panic, and what is written reads back. CI runs 256 cases each; search longer with
-  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
+  rules, and the memory broker's SQS queues against a model of SQS: sends, receives, long polls,
+  aborted polls, deletes, visibility changes, FIFO groups, deduplication and a redrive policy). A
+  decoder or parser of received data gets a property there: any input is refused without a panic,
+  and what is written reads back. CI runs 256 cases each; search longer with
+  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (a few minutes).
   Python's are in `tests/unit/test_properties_*.py` (hypothesis: codecs, matchers and routing,
   option validation, stats, the in-memory idempotency store against a model, outbox relays under
-  publish and store failures), a few hundred examples each (about 6 s in all); search longer with
+  publish and store failures, messages sent and received through each envelope), a few hundred
+  examples each (about 7 s in all); search longer with
   `FANFERRO_HYPOTHESIS_SCALE=50 uv run pytest tests/unit -k properties -n 4`. Keep what they find
   as example-based regression tests too.
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
-  answers of calls that applied), restarts consumers mid-flight and uses FIFO queues in some seeds,
-  and checks the invariants: no message lost, no duplicate a lapsed lease or failed settlement does
+  answers of calls that applied), restarts consumers mid-flight, uses FIFO queues in some seeds and
+  keeps aborted long polls going like SQS (`orphaned_polls`) in half, and checks the invariants: no message lost, no duplicate a lapsed lease or failed settlement does
   not explain, FIFO order, bounded in-flight, a timely close. CI runs five seeds; search longer
   with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p fanferro-core --lib
   consumer::soak -- --nocapture` (a failure prints each duplicate's history). The publisher soak
@@ -163,13 +166,16 @@ protocol issue), fix, keep the test.
   The redrive soak (`redrive/soak.rs`, `redrive::soak`) runs redrives one after another until the
   dead-letter queue is empty and checks that nothing is lost and every extra copy is explained.
 * The Python soak (`tests/integration/test_soak.py`, memory broker and MiniStack) publishes from
-  several tasks while handlers fail and time out and consumers are stopped mid-flight, and checks
-  that every message succeeds or is dead-lettered after its attempts, that stops keep to their
-  policy, and, from the third round on, that tasks, threads, file descriptors and traced memory stay
-  flat; on FIFO queues, that a group's messages are handled one at a time and in order; and the
-  Lambda handler's batch item failures. CI runs one round; search longer
-  with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py
-  -n 4` (and `FANFERRO_TEST_EVENT_LOOP=uvloop`).
+  several tasks while handlers fail and time out (retried by visibility, or by requeued copies; in
+  one seed with every payload offloaded and deleted on ack) and consumers are stopped mid-flight,
+  and checks that every message succeeds or is dead-lettered after
+  its attempts, that stops keep to their policy, and, from the third round on, that tasks, threads,
+  file descriptors and traced memory stay flat; on FIFO queues, that a group's messages are handled
+  one at a time and in order; with batch routes whose batches fail in whole or in part, that no
+  message is in two batches at once; and the Lambda handler's batch item failures, batch routes
+  included. CI runs one round; search longer with `FANFERRO_SOAK_ROUNDS=20
+  FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py -n 4` (and
+  `FANFERRO_TEST_EVENT_LOOP=uvloop`).
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not

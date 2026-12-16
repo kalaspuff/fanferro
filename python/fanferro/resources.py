@@ -26,7 +26,7 @@ from fanferro._core import (
 )
 from fanferro._utils import Duration, LoopLocal, optional_seconds, seconds
 from fanferro.envelopes.compat import _outgoing_metadata
-from fanferro.errors import ConfigurationError, ResourceUnavailableError, ValidationError
+from fanferro.errors import ConfigurationError, RedriveError, ResourceUnavailableError, ValidationError
 from fanferro.events import EventKind
 from fanferro.messages import (
     BatchFailure,
@@ -325,6 +325,7 @@ class _Destination(_Resource):
             message.group_id = self._group_id(message) if callable(self._group_id) else self._group_id
         if self.fifo and not message.group_id:
             raise ValidationError(f"publishing to FIFO {self.kind} {self.name!r} requires group_id")
+        _refuse_unencodable_text(message)
         envelope = message.envelope or self.envelope
         trace_attributes = client._telemetry.inject(message, envelope)
         codec = message.codec if message.codec is not None else self._codec
@@ -1028,7 +1029,8 @@ class Queue(_Destination):
             wait_time: Long polling wait of each receive.
 
         Raises:
-            AwsError: When receiving from this queue fails (messages moved until then stay moved).
+            RedriveError: When receiving from this queue fails (its cause): the messages moved
+                until then stay moved, and its ``result`` says what the redrive did.
         """
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValidationError(f"limit must be a positive integer or None, got {limit!r}")
@@ -1049,7 +1051,15 @@ class Queue(_Destination):
             visibility_timeout=visibility,
             wait_time=wait,
         )
-        return RedriveResult.from_core(report)
+        result = RedriveResult.from_core(report)
+        error = report["error"]
+        if error is not None:
+            raise RedriveError(
+                f"redrive stopped after moving {result.moved} message(s): {error}",
+                result,
+                retryable=bool(getattr(error, "retryable", False)),
+            ) from error
+        return result
 
     async def purge(self) -> None:
         """Deletes every message in the queue."""
@@ -1222,3 +1232,47 @@ def _redrive_target(attributes: Mapping[str, str]) -> str | None:
     except (ValueError, AttributeError):
         return None
     return target if isinstance(target, str) else None
+
+
+_TEXT_FIELDS = (
+    "type",
+    "id",
+    "subject",
+    "source",
+    "data_schema",
+    "content_type",
+    "group_id",
+    "deduplication_id",
+    "sns_subject",
+    "trace_header",
+)
+"""The string fields of an outgoing message (besides attributes and headers)."""
+
+
+def _encodable(text: str) -> bool:
+    if text.isascii():
+        return True
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _refuse_unencodable_text(message: OutgoingMessage) -> None:
+    """Raises ValidationError for a string UTF-8 cannot encode (a lone surrogate), naming where it is.
+
+    The native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
+    The value is not quoted: it is the sender's.
+    """
+    problem = " is not valid text: it has a lone surrogate, which UTF-8 cannot encode"
+    for field in _TEXT_FIELDS:
+        value = getattr(message, field)
+        if isinstance(value, str) and not _encodable(value):
+            raise ValidationError(f"the message's {field}{problem}")
+    for kind, article, items in (("attribute", "an", message.attributes), ("header", "a", message.headers)):
+        for name, value in items.items():
+            if isinstance(name, str) and not _encodable(name):
+                raise ValidationError(f"the name of {article} {kind}{problem}")
+            if isinstance(value, str) and not _encodable(value):
+                raise ValidationError(f"{kind} {name!r}{problem}")

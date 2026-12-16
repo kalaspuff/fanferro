@@ -214,7 +214,12 @@ fn header_from_py(name: &str, header: &Bound<'_, PyAny>) -> PyResult<HeaderValue
     if header.is_instance_of::<PyBool>() {
         Ok(HeaderValue::Boolean(header.extract()?))
     } else if header.is_instance_of::<PyInt>() {
-        Ok(HeaderValue::Integer(header.extract()?))
+        // Not pyo3's OverflowError: an invalid header is a ValidationError like the others.
+        header.extract().map(HeaderValue::Integer).map_err(|_| {
+            ValidationError::new_err(format!(
+                "header {name:?} must be an integer between -2**63 and 2**63 - 1 (send a larger one as text)"
+            ))
+        })
     } else if let Ok(text) = header.cast::<PyString>() {
         Ok(HeaderValue::String(text.to_str()?.to_string()))
     } else {

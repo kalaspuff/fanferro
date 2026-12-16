@@ -17,7 +17,7 @@ name: `fanferro.errors.AccessDeniedError`.
 
 Errors pickle with their attributes, so they reach the caller of a worker process
 (`ProcessPoolExecutor`, multiprocessing) or a task queue as themselves: a `ProvisioningError` with
-its `.report`, a `BatchPublishError` with its `.result`. A value that does not pickle is left out
+its `.report`, a `BatchPublishError` or `RedriveError` with its `.result`. A value that does not pickle is left out
 (`None` in the unpickled error), and only that value: a failed message whose body is an instance of
 a class defined in a function arrives with `body=None` but with its id, type and attributes, a
 failure's error that does not pickle as `error=None`. Copies (`copy.copy`, `copy.deepcopy`) keep
@@ -43,6 +43,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `EncodeError` / `DecodeError` (`CodecError`) | A codec could not encode/decode | no |
 | `RoutingError` | Invalid handler signature or route configuration | no |
 | `BatchPublishError` | Some batch entries failed after retries (`.result`) | if all failures are |
+| `RedriveError` | A redrive stopped when a receive failed (`__cause__`); what it did until then is in `.result` | if its cause is |
 | `HandlerTimeoutError` | A handler exceeded `handler_timeout` (also a `TimeoutError`) | yes |
 | `ConsumerStateError` | Invalid consumer state transition (start twice, no routes) | no |
 | `BatchItemFailedError` | A batch handler listed the message in its `BatchResult` without an error of its own | yes |

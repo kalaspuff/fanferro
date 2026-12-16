@@ -173,6 +173,7 @@ fn redrive_report_to_py(py: Python<'_>, report: &RedriveReport) -> PyResult<Py<P
     dict.set_item("destinations", &report.destinations)?;
     dict.set_item("not_moved", not_moved_to_py(py, &report.not_moved)?)?;
     dict.set_item("not_deleted", not_moved_to_py(py, &report.not_deleted)?)?;
+    dict.set_item("error", report.error.as_ref().map(|error| to_py_err_with(py, error).into_value(py)))?;
     dict.into_py_any(py)
 }
 
