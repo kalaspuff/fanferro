@@ -53,11 +53,24 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 uuid = { version = "1.28", features = ["v4", "v5", "v7", "fast-rng"] }
 
-# Local/editable builds: optimized but quick to compile.
+# Wheels built without a profile (from the sdist, `uv build`, CI's packaging job): optimized but
+# quick to compile.
 [profile.release]
 lto = false
 codegen-units = 16
 strip = "symbols"
+
+# The editable install of `uv sync` and `uv run` (pyproject.toml's [tool.uv]
+# config-settings-package): as fast as the release profile at run time (opt-level 3, so benchmarks
+# from the source tree hold), rebuilt incrementally in seconds after a change, and with symbols
+# for backtraces, gdb and perf (CARGO_PROFILE_EDITABLE_DEBUG=line-tables-only adds file and line
+# numbers). Published wheels and builds from the sdist don't use it.
+[profile.editable]
+inherits = "release"
+incremental = true
+codegen-units = 256
+debug = false
+strip = false
 
 # Published wheels (`maturin build --profile dist`): maximum optimization.
 [profile.dist]

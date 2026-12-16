@@ -430,7 +430,7 @@ impl Lease {
         }
         let timeout = self.cap_visibility(timeout);
         let started = Instant::now();
-        let result = self.settle(SettleKind::Visibility(timeout)).await;
+        let result = self.settle(SettleKind::Extend(timeout)).await;
         if result.is_ok()
             && let Some(entry) = self.inner.leases.lock().get_mut(&self.id)
         {
