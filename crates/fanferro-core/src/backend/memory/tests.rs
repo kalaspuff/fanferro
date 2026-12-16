@@ -1398,6 +1398,55 @@ async fn an_aborted_poll_takes_a_message_a_delete_unblocks_when_it_is_deleted() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn aborted_polls_keep_the_order_of_a_fifo_group() {
+    // Two aborted polls waited while b1 and a1 were in flight. Catching up, the first took b1 when
+    // it became visible again, which released a1 too; the second then looked at the moment it was
+    // aborted, when a1 was still in flight, saw group a free and took a2 ahead of a1.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url =
+        backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
+    for (group, id) in [("b", "b1"), ("a", "a1"), ("a", "a2")] {
+        let request = SendRequest { group_id: Some(group.into()), deduplication_id: Some(id.into()), ..send(id) };
+        backend.sqs.send_message(&url, request).await.unwrap();
+    }
+    let received = backend.sqs.receive_messages(receive(&url, 2, Some(5))).await.unwrap();
+    assert_eq!(received.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), ["b1", "a1"]);
+    for max in [1, 10] {
+        let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, max, Some(60)) };
+        assert!(tokio::time::timeout(Duration::ZERO, backend.sqs.receive_messages(poll)).await.is_err());
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let taken: Vec<(String, u32)> = broker
+        .queue_messages(&url)
+        .unwrap()
+        .into_iter()
+        .filter(|message| message.in_flight)
+        .map(|message| (message.body, message.receive_count))
+        .collect();
+    let expected = [("b1".to_string(), 2), ("a1".to_string(), 2), ("a2".to_string(), 1)];
+    assert_eq!(taken, expected, "the first poll took b1, the second a1 and a2, in order");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
+    // A message sent the moment a delayed one became visible went to the aborted poll with it,
+    // though a poll waiting then would have answered with the delayed message alone.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, 10, Some(60)) };
+    assert!(tokio::time::timeout(Duration::ZERO, backend.sqs.receive_messages(poll)).await.is_err());
+    let delayed = SendRequest { delay: Some(Duration::from_secs(2)), ..send("delayed") };
+    backend.sqs.send_message(&url, delayed).await.unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    backend.sqs.send_message(&url, send("then")).await.unwrap();
+    let taken: Vec<(String, bool)> =
+        broker.queue_messages(&url).unwrap().into_iter().map(|message| (message.body, message.in_flight)).collect();
+    assert_eq!(taken, [("delayed".to_string(), true), ("then".to_string(), false)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn numbers_of_more_than_38_digits_are_refused_like_sqs() {
     // docs/parity M11: the broker accepted Number values SQS refuses.
     let (_, backend) = broker();

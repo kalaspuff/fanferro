@@ -206,8 +206,8 @@ struct Queue {
 /// A `ReceiveMessage` long poll whose client went away while it waited.
 #[derive(Clone, Debug)]
 struct Orphan {
-    /// When the client aborted the poll, or when it was last served and took nothing: it takes
-    /// a message as of then at the earliest.
+    /// When the client aborted the poll, or the latest moment the broker served the aborted
+    /// polls as of since: it takes a message as of then at the earliest.
     since: Instant,
     until: Instant,
     max_messages: u8,
@@ -553,6 +553,9 @@ impl RedrivePolicy {
 }
 
 fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request: Enqueue) -> Result<SendOutput> {
+    // Aborted polls catch up first: what became visible before this message arrived is theirs
+    // without it, as a waiting poll would have answered with it alone.
+    serve_orphans(state, queue_url, Instant::now());
     let sequence = state.next_sequence();
     let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found(operation))?;
     if request.body.is_empty() {
@@ -746,18 +749,25 @@ fn serve_orphans(state: &mut State, queue_url: &str, now: Instant) {
             attempt_id: None,
         };
         let took =
-            moments.into_iter().any(|at| try_receive(state, &request, at).is_ok_and(|received| !received.is_empty()));
-        if !took && !ended {
-            // Still waiting. It looked at every moment until now: what it can take from here on
-            // became receivable later, by time (a moment above) or by a call, which serves it.
-            if let Some(waiting) = state.queues.get_mut(queue_url).and_then(|queue| queue.orphans.first_mut()) {
-                waiting.since = now;
-            }
+            moments.into_iter().find(|at| try_receive(state, &request, *at).is_ok_and(|received| !received.is_empty()));
+        let Some(queue) = state.queues.get_mut(queue_url) else { return };
+        // The queue is as of `took` (or `last`) now: the polls behind this one take nothing as of
+        // an earlier moment, or they would see the messages it released and received then (a FIFO
+        // group's later message received ahead of one in flight until then). One still waiting
+        // looked at every moment until now: what it can take from here on becomes receivable
+        // later, by time (a moment above) or by a call, which serves it again.
+        let looked = match took {
+            Some(at) => at,
+            None if ended => last,
+            None => now,
+        };
+        for waiting in &mut queue.orphans {
+            waiting.since = waiting.since.max(looked);
+        }
+        if took.is_none() && !ended {
             return;
         }
-        if let Some(queue) = state.queues.get_mut(queue_url) {
-            queue.orphans.remove(0);
-        }
+        queue.orphans.remove(0);
     }
 }
 
