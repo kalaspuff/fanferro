@@ -32,6 +32,7 @@ Hierarchy:
     │   └── DecodeError
     ├── RoutingError
     ├── BatchPublishError
+    ├── RedriveError
     ├── HandlerTimeoutError
     ├── ConsumerStateError
     ├── BatchItemFailedError
@@ -66,6 +67,7 @@ from fanferro._core import (
 if TYPE_CHECKING:
     from fanferro.messages import BatchPublishResult
     from fanferro.provisioning import ProvisioningReport
+    from fanferro.redrive import RedriveResult
 
 __all__ = [
     "AccessDeniedError",
@@ -86,6 +88,7 @@ __all__ = [
     "PayloadError",
     "PayloadIntegrityError",
     "ProvisioningError",
+    "RedriveError",
     "ResourceNotFoundError",
     "ResourceUnavailableError",
     "RoutingError",
@@ -151,6 +154,20 @@ class BatchPublishError(FanferroError):
         super().__init__(message)
         self.result = result
         self.retryable: bool = all(getattr(failure.error, "retryable", False) for failure in result.failed)
+
+
+class RedriveError(FanferroError):
+    """A redrive stopped before the queue was empty: a receive failed (the cause, ``__cause__``).
+
+    The messages moved until then stay moved. Inspect :attr:`result` for what the redrive did,
+    such as the messages it left in both queues (:attr:`RedriveResult.not_deleted
+    <fanferro.RedriveResult.not_deleted>`), and run it again.
+    """
+
+    def __init__(self, message: str, result: RedriveResult, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.result = result
+        self.retryable: bool = retryable
 
 
 class HandlerTimeoutError(FanferroError, TimeoutError):

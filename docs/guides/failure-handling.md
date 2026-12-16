@@ -139,6 +139,10 @@ the queue has no visible messages left or `limit` were moved:
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
   send) stay in the dead-letter queue, visible again, and are listed in `result.not_moved` with the
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong.
+* A receive from the dead-letter queue that fails (after the SDK's retries) stops the redrive with
+  a `RedriveError`, the receive error as its cause. What was moved stays moved, and the error's
+  `result` says what the redrive did until then, messages left in both queues included: run it
+  again.
 
 Both are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,

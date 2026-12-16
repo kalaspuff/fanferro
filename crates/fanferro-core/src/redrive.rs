@@ -129,6 +129,9 @@ pub struct RedriveReport {
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
     pub not_deleted: Vec<NotMoved>,
+    /// The error that stopped the redrive before the queue was empty (a receive that failed),
+    /// if one did.
+    pub error: Option<Error>,
 }
 
 /// The queue a dead-lettered message came from: the queue SQS's redrive policy moved it from, or
@@ -198,7 +201,8 @@ impl Client {
     /// Moves the messages of a dead-letter queue to their source queue or to `options.to`.
     ///
     /// Runs until the queue has no visible messages left, `options.limit` messages were moved,
-    /// or a receive fails (the error is returned; messages moved until then stay moved).
+    /// or a receive fails: the report then holds that error in [`RedriveReport::error`], next to
+    /// what the redrive did until then (messages moved stay moved). Invalid options are an `Err`.
     pub async fn redrive(&self, queue_url: &str, options: &RedriveOptions) -> Result<RedriveReport> {
         options.validate()?;
         if options.to.as_deref() == Some(queue_url) {
@@ -208,7 +212,9 @@ impl Client {
         let result = run.run().await;
         let held = run.held.drain().map(|(_, handle)| handle).collect();
         release(self, queue_url, held).await;
-        result.map(|()| run.report)
+        let mut report = run.report;
+        report.error = result.err();
+        Ok(report)
     }
 }
 
