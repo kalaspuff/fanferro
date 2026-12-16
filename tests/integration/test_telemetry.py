@@ -173,6 +173,7 @@ async def test_every_consumer_statistic_is_exported(otel: Any, name: Any) -> Non
     gauges = {"leases", "available_permits", "in_flight", "settling", "buffered", "pollers", "active"}
     fields = [field.name for field in dataclasses.fields(EngineStats) if field.name not in ("state", "paused")]
     own = {"active": "active", "duplicates": "duplicates", "unroutable": "unroutable"}
+    own |= {"retried": "retried", "discarded": "discarded"}
     own["decode_failures"] = "message_decode_failures"  # the engine's decode_failures counts transport failures
     assert sorted(exported) == sorted(f"fanferro.consumer.{metric}" for metric in [*fields, *own.values()])
     attributes = {"messaging.destination.name": consumer.queue_name, "messaging.system": "aws_sqs"}
@@ -192,7 +193,8 @@ async def test_every_consumer_statistic_is_exported(otel: Any, name: Any) -> Non
     assert received.value == stats.engine.messages_received == 4
     for field, metric in own.items():
         [point] = exported[f"fanferro.consumer.{metric}"].data.data_points
-        assert point.value == getattr(stats, field) == (0 if field == "active" else 1), field
+        expected = {"active": 0, "retried": 0, "discarded": 2}.get(field, 1)  # unroutable, undecodable: discarded
+        assert point.value == getattr(stats, field) == expected, field
     await client.close()
 
 

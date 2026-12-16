@@ -128,7 +128,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
 | Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`; the messages are invisible while the peek runs, and each peek counts as a receive), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`; a failed receive raises `RedriveError`, whose `.result` says what was moved); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
-| Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed`, `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
+| Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed` (`.failed` counts handler calls that raised, `Retry` included; `.retried`, `.discarded`), `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
 | Health checks | `client.health().healthy()` (liveness), `.ready()` (readiness), `.problems()` (why not); `consumer.health().last_error`, `.receive_gap`; `max_receive_failures=N` makes `run()` raise a receive error that is not retryable instead of retrying forever; consumers not running yet are neither healthy nor ready; serve probes from an `asyncio.start_server` answering 200 or 503, or, for ECS command health checks, touch a file from a thread while `client.health().healthy()` (safe from other threads) and check its age |
 | Test | `fanferro.testing.memory_client()`, `fanferro.testing.build_message(obj)`, `consumer.run_until_idle(pending=True)` (also waits for retries and delays), `testing.drain(queue)`, `testing.consume_until(consumer, cond)`, `testing.wait_for(cond)`, `testing.record_published(client)`, `testing.peek(queue)` |
 | Consume in AWS Lambda | `handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue)` (SQS event source mapping with `ReportBatchItemFailures`); test with `fanferro.testing.invoke_sqs_handler(handler, queue)` |
@@ -504,7 +504,8 @@ async def test_flow() -> None:
   at all, as a producer outside fanferro sends it: `envelope=fanferro.envelopes.Raw(content_type_attribute=None,
   type_attribute=None, id_attribute=None)`.
 * `drain()` returns messages as a consumer sees them, envelopes undone (an EventBridge event's
-  `message.json()` is its `detail`); `peek(queue)` shows the bodies as stored, to check that a
+  `message.json()` is its `detail`); `peek(queue)` shows the bodies as stored (`.data` as bytes,
+  a body sent as bytes included; `.id` is the fanferro message id), to check that a
   dead-letter queue kept a whole message.
 * A test that waits with `run_until_idle()` while the idempotency middleware postpones a copy
   needs `idempotent(retry_delay=1)` (else it waits 30 s and times out); a Lambda test invokes

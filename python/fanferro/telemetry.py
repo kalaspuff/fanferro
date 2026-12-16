@@ -42,6 +42,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
     from contextlib import AbstractContextManager
 
+    # opentelemetry-api is optional (the otel extra): without it, these read as unknown types.
+    from opentelemetry.metrics import MeterProvider
+    from opentelemetry.propagators.textmap import TextMapPropagator
+    from opentelemetry.trace import TracerProvider
+
     from fanferro.envelopes import Envelope
     from fanferro.messages import Message, OutgoingMessage
 
@@ -76,7 +81,7 @@ class Propagation:
     inject: tuple[Carrier, ...] = (Carrier.MESSAGE_ATTRIBUTES, Carrier.AWS_TRACE_HEADER)
     extract: tuple[Carrier, ...] = (Carrier.MESSAGE_ATTRIBUTES, Carrier.ENVELOPE, Carrier.AWS_TRACE_HEADER)
     attribute_keys: tuple[str, ...] = ("traceparent", "tracestate")
-    propagator: Any = None
+    propagator: TextMapPropagator | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +102,8 @@ class Telemetry:
     metrics: bool = True
     propagation: Propagation = field(default_factory=Propagation)
     consumer_span_parent: Literal["child", "link"] = "child"
-    tracer_provider: Any = None
-    meter_provider: Any = None
+    tracer_provider: TracerProvider | None = None
+    meter_provider: MeterProvider | None = None
 
     @classmethod
     def disabled(cls) -> Telemetry:
@@ -205,6 +210,8 @@ _CONSUMER_INSTRUMENTS: tuple[tuple[str, str, str, str, str], ...] = (
     ("active", "active", "gauge", "{message}", "Messages being processed by handlers."),
     ("duplicates", "duplicates", "counter", "{message}", "Messages skipped as duplicates by the idempotency store."),
     ("unroutable", "unroutable", "counter", "{message}", "Messages no route matched."),
+    ("retried", "retried", "counter", "{message}", "Messages settled to be processed again (retried or requeued)."),
+    ("discarded", "discarded", "counter", "{message}", "Messages deleted without being processed successfully."),
     (
         "decode_failures",
         "message_decode_failures",
