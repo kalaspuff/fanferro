@@ -1370,6 +1370,34 @@ async fn a_blocked_message_does_not_keep_an_aborted_poll_from_newer_ones() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_aborted_poll_takes_a_message_a_delete_unblocks_when_it_is_deleted() {
+    // Deleting the message in flight of a FIFO group let an aborted poll take the next one as of
+    // the moment the poll was aborted, so its visibility timeout ran from then and it was visible
+    // again right after the delete, rather than a visibility timeout later.
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let backend = broker.backend();
+    let url = backend
+        .sqs
+        .create_queue("q.fifo", &attributes(&[("FifoQueue", "true"), ("VisibilityTimeout", "5")]), &StringMap::new())
+        .await
+        .unwrap();
+    for id in ["m1", "m2"] {
+        let request = SendRequest { group_id: Some("a".into()), deduplication_id: Some(id.into()), ..send(id) };
+        backend.sqs.send_message(&url, request).await.unwrap();
+    }
+    let first = backend.sqs.receive_messages(receive(&url, 1, Some(60))).await.unwrap().remove(0);
+    abort_a_long_poll(&backend, &url).await; // from second 1 until second 20
+    tokio::time::advance(Duration::from_secs(9)).await;
+    delete(&backend, &url, &first.receipt_handle).await.unwrap(); // the aborted poll takes m2 now
+    let in_flight = |broker: &MemoryBroker| broker.queue_messages(&url).unwrap()[0].in_flight;
+    assert!(in_flight(&broker), "in flight for the queue's visibility timeout from the delete on");
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(in_flight(&broker));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!in_flight(&broker));
+}
+
+#[tokio::test(start_paused = true)]
 async fn numbers_of_more_than_38_digits_are_refused_like_sqs() {
     // docs/parity M11: the broker accepted Number values SQS refuses.
     let (_, backend) = broker();

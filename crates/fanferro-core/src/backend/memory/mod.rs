@@ -206,7 +206,8 @@ struct Queue {
 /// A `ReceiveMessage` long poll whose client went away while it waited.
 #[derive(Clone, Debug)]
 struct Orphan {
-    /// When the client aborted the poll.
+    /// When the client aborted the poll, or when it was last served and took nothing: it takes
+    /// a message as of then at the earliest.
     since: Instant,
     until: Instant,
     max_messages: u8,
@@ -747,7 +748,12 @@ fn serve_orphans(state: &mut State, queue_url: &str, now: Instant) {
         let took =
             moments.into_iter().any(|at| try_receive(state, &request, at).is_ok_and(|received| !received.is_empty()));
         if !took && !ended {
-            return; // still waiting
+            // Still waiting. It looked at every moment until now: what it can take from here on
+            // became receivable later, by time (a moment above) or by a call, which serves it.
+            if let Some(waiting) = state.queues.get_mut(queue_url).and_then(|queue| queue.orphans.first_mut()) {
+                waiting.since = now;
+            }
+            return;
         }
         if let Some(queue) = state.queues.get_mut(queue_url) {
             queue.orphans.remove(0);
@@ -1099,6 +1105,8 @@ impl SqsApi for MemorySqs {
 
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         let mut state = self.0.state.lock();
+        // Aborted polls catch up first: a message this delete unblocks is theirs as of now.
+        serve_orphans(&mut state, queue_url, Instant::now());
         let State { queues, .. } = &mut *state;
         let queue = queues.get_mut(queue_url).ok_or_else(|| queue_not_found("DeleteMessageBatch"))?;
         // Deleting can unblock a FIFO message group: wake long polls like SQS would.
@@ -1131,9 +1139,12 @@ impl SqsApi for MemorySqs {
         entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
         let mut state = self.0.state.lock();
+        let now = Instant::now();
+        // Aborted polls catch up first: a message this change releases (or unblocks) is theirs as
+        // of now.
+        serve_orphans(&mut state, queue_url, now);
         let State { queues, .. } = &mut *state;
         let queue = queues.get_mut(queue_url).ok_or_else(|| queue_not_found("ChangeMessageVisibilityBatch"))?;
-        let now = Instant::now();
         // Messages whose visibility timeout expired are no longer in flight.
         queue.messages.promote(now);
         let mut changed = false;
