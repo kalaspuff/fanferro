@@ -1504,6 +1504,34 @@ async fn numbers_of_more_than_38_digits_are_refused_like_sqs() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn numbers_outside_the_documented_range_are_refused() {
+    // #361: SQS documents Number values from 10^-128 to 10^+126 (docs/parity M12; the text is
+    // modelled on M11's until a probe on AWS shows SQS's own).
+    let (_, backend) = broker();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let with_number = |number: &str| {
+        let mut attributes = MessageAttributes::new();
+        attributes.insert("n".into(), AttributeValue::number(number));
+        SendRequest { attributes, ..send("x") }
+    };
+    for number in ["1E+126", "-1E-128", "0E-200"] {
+        backend.sqs.send_message(&url, with_number(number)).await.unwrap();
+    }
+    for number in ["1E+127", "-1e+300", "1E-129", "1e-300"] {
+        let err = backend.sqs.send_message(&url, with_number(number)).await.unwrap_err();
+        assert_eq!(
+            code_and_message(&err),
+            (
+                "InvalidParameterValue".to_string(),
+                format!(
+                    "Message (user) attribute 'n' number value [{number}] must be zero or between 10^-128 and 10^+126 in absolute value."
+                )
+            )
+        );
+    }
+}
+
 /// Receipt handles of earlier receives the broker holds, over all queues.
 fn earlier_receipts(broker: &MemoryBroker) -> usize {
     let state = broker.inner.state.lock();

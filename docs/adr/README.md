@@ -23,3 +23,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0015](0015-eventbridge-events-are-an-envelope.md) | EventBridge events are unwrapped like an envelope: the detail is the body, the type follows the source |
 | [0016](0016-metadata-protobuf-envelope.md) | A metadata protobuf envelope for tomodachi services with envelopes of their own: the name is a setting, correlation ids are headers |
 | [0017](0017-batch-routes.md) | Batch routes collect decoded messages in Python, per route, after middleware; each message keeps its lease and is settled on its own |
+| [0018](0018-timedeltas-are-iso-8601-durations.md) | Timedeltas are written as ISO 8601 durations, exact to the microsecond, as pydantic and msgspec write them; seconds are still read |

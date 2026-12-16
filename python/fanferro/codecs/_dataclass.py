@@ -34,6 +34,7 @@ from fanferro.codecs._base import (
     is_json_content_type,
     loads_json,
     media_type,
+    parse_duration,
     referenced_types,
     to_jsonable,
 )
@@ -458,7 +459,7 @@ _PARSERS: dict[type, Callable[[Any], Any]] = {
     datetime.datetime: datetime.datetime.fromisoformat,
     datetime.date: datetime.date.fromisoformat,
     datetime.time: datetime.time.fromisoformat,
-    datetime.timedelta: lambda value: datetime.timedelta(seconds=float(value)),
+    datetime.timedelta: parse_duration,
     uuid.UUID: lambda value: uuid.UUID(str(value)),
     decimal.Decimal: lambda value: decimal.Decimal(str(value)),
 }
@@ -558,8 +559,8 @@ class DataclassCodec(SettingsEquality):
 
     Nested dataclasses (generic ones too), lists, dicts (with int, float, bool or enum keys too),
     tuples, named tuples, sets, TypedDicts, optionals/unions, literals (of enum members too),
-    enums, datetimes, dates, UUIDs, Decimals, ``NewType`` and ``type`` aliases are converted
-    according to the field type hints.
+    enums, datetimes, dates, timedeltas (ISO 8601 durations; seconds are read too), UUIDs,
+    Decimals, ``NewType`` and ``type`` aliases are converted according to the field type hints.
     """
 
     name = "dataclass"
