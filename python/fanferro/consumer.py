@@ -1644,9 +1644,11 @@ class Consumer:
                         message.outcome = "released"
                         await delivery.release()
                 raise
-            except (KeyboardInterrupt, SystemExit):
-                raise  # the process is ending: like a cancellation, the message stays unfinished
-            except BaseException as exc:  # noqa: BLE001 - also GeneratorExit and libraries' own BaseExceptions
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                # The process is ending, or the coroutine is being closed (it must not await then):
+                # like a cancellation, the message stays unfinished.
+                raise
+            except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
                 error = exc
                 telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
@@ -1878,7 +1880,7 @@ class Consumer:
                     except HandlerCancelledError as error:
                         outcomes = [(error, error.__traceback__)] * len(messages)
                         error = None  # no cycle through this frame
-                except (KeyboardInterrupt, SystemExit):
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
                     raise
                 except BaseException as error:  # noqa: BLE001 - every message of the batch fails with it
                     outcomes = [(error, error.__traceback__)] * len(messages)

@@ -435,6 +435,7 @@ async def test_a_handler_raising_a_base_exception_fails_like_any_other(
 ) -> None:
     # Regression: only Exceptions were failures; a BaseException left the message to the lease's
     # safety net (released at once, no backoff, no message.failed event, an unretrieved task error).
+    # (GeneratorExit is not one of them: it closes a coroutine, which must not await any more.)
     queue = queue_with_dlq(memory_client, name("base-exception"))
     attempts: list[int] = []
     failures: list[fanferro.Event] = []
