@@ -338,17 +338,17 @@ class Client:
     async def __aenter__(self) -> Self:
         """Connects, starts dispatching events and provisions (``auto_provision``).
 
-        Blocks may nest (a component entering the application's client): only the outermost one
-        provisions, and only its exit closes the client.
+        Blocks may nest or overlap (a component entering the application's client): each one
+        provisions, and only the exit of the last one open closes the client.
         """
         await self._core()
         self._entered += 1
         self._acquire_pump()
-        if self.auto_provision and self._entered == 1:
+        if self.auto_provision:
             try:
                 await self.provision()
             except BaseException:
-                await self.close()
+                await self.__aexit__()  # closes the client unless another block is open
                 raise
         return self
 

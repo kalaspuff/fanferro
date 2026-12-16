@@ -11,7 +11,7 @@ import pytest
 import fanferro
 import fanferro.client as client_module
 import fanferro.consumer as consumer_module
-from fanferro.testing import consume_until, wait_for
+from fanferro.testing import consume_until, memory_client, wait_for
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
 
@@ -354,6 +354,21 @@ async def test_nested_client_blocks_close_the_client_once(memory_client: fanferr
         await wait_for(lambda: len(acked) == 2)
     assert consumer.state == "stopped"
     assert seen == [1, 2]
+
+
+async def test_overlapping_client_blocks_each_provision(name: Any) -> None:
+    # The second block must not go on before the resources are provisioned, while the first
+    # block's provisioning is still in flight.
+    client = memory_client(provisioning=fanferro.Provisioning.ensure())
+    queue = client.queue(name("overlap"))
+    provisioned: list[bool] = []
+
+    async def enter() -> None:
+        async with client:
+            provisioned.append(queue.resolved)
+
+    await asyncio.gather(enter(), enter())
+    assert provisioned == [True, True]
 
 
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
