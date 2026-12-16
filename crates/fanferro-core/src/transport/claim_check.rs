@@ -866,6 +866,16 @@ mod tests {
     }
 
     #[test]
+    fn s3_express_labels_name_a_zone() {
+        for label in ["s3express-usw2-az1", "s3express-fips-use1-az4", "s3express-control"] {
+            assert!(is_s3_express_label(label), "{label}");
+        }
+        for label in ["s3express-", "s3express-usw2_az1", "s3express-USW2-az1", "s3express", "s3-express-usw2-az1"] {
+            assert!(!is_s3_express_label(label), "{label}");
+        }
+    }
+
+    #[test]
     fn url_hosts_match_exactly_or_below_a_wildcard() {
         assert!(host_matches("payloads.example.com", "payloads.example.com"));
         assert!(host_matches(" Payloads.Example.com ", "payloads.example.com"));
