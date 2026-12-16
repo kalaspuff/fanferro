@@ -11,7 +11,7 @@ import pytest
 import fanferro
 import fanferro.client as client_module
 import fanferro.consumer as consumer_module
-from fanferro.testing import consume_until, wait_for
+from fanferro.testing import consume_until, memory_client, wait_for
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
 
@@ -331,6 +331,46 @@ async def test_client_close_is_immediate_and_keeps_events(memory_client: fanferr
     assert "consumer.stopped" in kinds, "the engine's last event is dispatched before close() returns"
 
 
+async def test_nested_client_blocks_close_the_client_once(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: the inner block's exit stopped the consumer the outer block ran, and the event
+    # pump, so the outer block went on with no messages handled and no hooks called.
+    queue = memory_client.queue(name("nested"))
+    acked: list[fanferro.Event] = []
+    memory_client.on("message.acked", acked.append)
+    seen: list[int] = []
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        seen.append(message.body.order_id)
+
+    async with memory_client:
+        await consumer.start()
+        async with memory_client:  # e.g. a component entering the application's client
+            await queue.send(OrderCreated(order_id=1))
+            await wait_for(lambda: len(acked) == 1)
+        assert consumer.state == "running"
+        await queue.send(OrderCreated(order_id=2))
+        await wait_for(lambda: len(acked) == 2)
+    assert consumer.state == "stopped"
+    assert seen == [1, 2]
+
+
+async def test_overlapping_client_blocks_each_provision(name: Any) -> None:
+    # The second block must not go on before the resources are provisioned, while the first
+    # block's provisioning is still in flight.
+    client = memory_client(provisioning=fanferro.Provisioning.ensure())
+    queue = client.queue(name("overlap"))
+    provisioned: list[bool] = []
+
+    async def enter() -> None:
+        async with client:
+            provisioned.append(queue.resolved)
+
+    await asyncio.gather(enter(), enter())
+    assert provisioned == [True, True]
+
+
 async def test_handlers_that_ignore_cancellation_are_reported(memory_client: fanferro.Client, name: Any) -> None:
     queue = memory_client.queue(name("stubborn"))
     errors: list[fanferro.Event] = []
@@ -624,6 +664,33 @@ async def test_signals_stop_run(memory_client: fanferro.Client, name: Any) -> No
         os.kill(os.getpid(), signal.SIGTERM)
         await asyncio.wait_for(task, 15)
     assert consumer.state == "stopped"
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGTERM") or os.name == "nt", reason="POSIX signals")
+async def test_a_signal_stops_every_run_on_the_loop(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: each run() replaced the loop's SIGTERM handler, so a signal stopped only the last
+    # one started, and the first run() to end removed the handler of the others (the next signal
+    # killed the process without a drain). Runs of another client on the loop share it too.
+    other = fanferro.testing.memory_client()
+    consumers = [
+        client.consumer(client.queue(name(f"signals-{index}")), wait_time=1)
+        for index, client in enumerate([memory_client, memory_client, memory_client, other])
+    ]
+    for consumer in consumers:
+
+        @consumer.default
+        async def handle(message: fanferro.Message[Any]) -> None: ...
+
+    async with memory_client, other:
+        runs = [asyncio.create_task(consumer.run()) for consumer in consumers[:2]]
+        runs.append(asyncio.create_task(memory_client.run(consumers[2])))
+        runs.append(asyncio.create_task(other.run(consumers[3])))
+        await wait_for(lambda: all(consumer.state == "running" for consumer in consumers))
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(asyncio.gather(*runs), 15)
+        assert [consumer.state for consumer in consumers] == ["stopped"] * 4
+        # The handlers are gone with the last run: the signal's default disposition is back.
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
 
 
 async def test_a_second_stop_request_skips_the_drain(client_factory: ClientFactory, name: Any) -> None:
@@ -1059,3 +1126,41 @@ async def test_a_later_stop_request_cuts_short_a_stop_waiting_for_downloads(
         finally:
             engine._aborted.set()
     assert engine.calls == [False, True], "the later deadline aborted receiving"
+
+
+@pytest.mark.parametrize("release", [True, False], ids=["released", "left"])
+def test_a_consumer_left_running_stops_when_its_event_loop_ends(name: Any, release: bool) -> None:
+    # Regression: when asyncio.run() ended with a consumer still running (main raised outside
+    # `async with client`, a notebook cell, a job per asyncio.run), its engine kept receiving into
+    # its buffer and extending the leases of what it held, until the process exited; and a later
+    # stop() on another loop raised CancelledError.
+    client = fanferro.testing.memory_client()
+    queue = client.queue(name("orphaned"), attributes=fanferro.QueueAttributes(visibility_timeout=2))
+    shutdown = fanferro.ShutdownPolicy(release_unfinished=release)
+    consumer = client.consumer(queue, wait_time=1, concurrency=2, shutdown=shutdown)
+    started = asyncio.Event()
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        started.set()
+        await asyncio.sleep(3600)
+
+    async def leave_running() -> None:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await asyncio.wait_for(started.wait(), 10)
+
+    asyncio.run(leave_running())
+    assert consumer.state == "stopped"
+
+    async def later() -> None:
+        assert consumer.stats().engine.state == "stopped"
+        await queue.send(OrderCreated(order_id=2))
+        await asyncio.sleep(0.5)
+        counts = await queue.approximate_count()
+        # Released (or left to time out, as the policy says), and nothing received since.
+        assert (counts.visible, counts.in_flight) == ((2, 0) if release else (1, 1))
+        await consumer.stop()
+        await client.close()
+
+    asyncio.run(later())

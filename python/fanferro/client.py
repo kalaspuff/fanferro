@@ -124,6 +124,44 @@ def _given(**options: Any) -> dict[str, Any]:
     return {option: value for option, value in options.items() if value is not None and value is not _UNSET}
 
 
+_LOOP_SIGNALS = "_fanferro_signals"
+"""The attribute of an event loop that holds its :class:`_LoopSignals` (it lives as long as the loop)."""
+
+
+class _LoopSignals:
+    """The SIGINT/SIGTERM handlers of one event loop, shared by the runs on it (see ``Client._on_signals``)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._callbacks: list[Callable[[], None]] = []
+        self._installed: list[signal.Signals] = []
+
+    def add(self, callback: Callable[[], None]) -> Callable[[], None]:
+        if not self._callbacks:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    self._loop.add_signal_handler(sig, self._signalled)
+                    self._installed.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    break
+        self._callbacks.append(callback)
+
+        def remove() -> None:
+            if callback not in self._callbacks:
+                return
+            self._callbacks.remove(callback)
+            if not self._callbacks:
+                for sig in self._installed:
+                    self._loop.remove_signal_handler(sig)
+                self._installed = []
+
+        return remove
+
+    def _signalled(self) -> None:
+        for callback in list(self._callbacks):
+            callback()
+
+
 class Client:
     """Entry point of fanferro: connection, resources, publishing and consumers.
 
@@ -284,7 +322,7 @@ class Client:
         self._running_consumers: set[Consumer] = set()
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
-        self._entered = False
+        self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
         self._provisioned = False
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
         self._create_payload_buckets = False
@@ -336,28 +374,40 @@ class Client:
         await self._core()
 
     async def __aenter__(self) -> Self:
+        """Connects, starts dispatching events and provisions (``auto_provision``).
+
+        Blocks may nest or overlap (a component entering the application's client): each one
+        provisions, and only the exit of the last one open closes the client.
+        """
         await self._core()
-        self._entered = True
+        self._entered += 1
         self._acquire_pump()
         if self.auto_provision:
             try:
                 await self.provision()
             except BaseException:
-                await self.close()
+                await self.__aexit__()  # closes the client unless another block is open
                 raise
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
+        if self._entered > 1:
+            self._entered -= 1
+            self._release_pump()
+            return
         await self.close()
 
     async def close(self) -> None:
-        """Stops running consumers (concurrently), flushes events and waits for async hooks."""
+        """Stops running consumers (concurrently), flushes events and waits for async hooks.
+
+        Closes the client also inside nested ``async with client`` blocks.
+        """
         stops = await asyncio.gather(
             *(consumer.stop() for consumer in list(self._running_consumers)), return_exceptions=True
         )
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         if self._entered:
-            self._entered = False
+            self._entered = 0
             self._release_pump()
         await self._stop_pump()
         self._drain_core_events()
@@ -427,8 +477,8 @@ class Client:
         task = self._pump_task
         self._pump_task = None
         self._pump_users = 0
-        if task is None:
-            return
+        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+            return  # nothing to wait for (a task of an event loop that ended, cancelled with it)
         if self._core_client is not None:
             self._core_client.wake_events()
         try:
@@ -944,15 +994,7 @@ class Client:
         # A consumer that stops by itself stops the others gracefully, never like a second signal.
         self._stop_gracefully = stop.set
         self._run_targets = targets
-        loop = asyncio.get_running_loop()
-        installed: list[signal.Signals] = []
-        if install_signal_handlers:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, request_stop)
-                    installed.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    break
+        remove_signal_handler = self._on_signals(request_stop) if install_signal_handlers else None
         try:
             for consumer in targets:
                 await consumer.start()
@@ -969,14 +1011,30 @@ class Client:
                     return_exceptions=True,
                 )
             finally:
-                for sig in installed:
-                    loop.remove_signal_handler(sig)
+                if remove_signal_handler is not None:
+                    remove_signal_handler()
                 self._stop_request = None
                 self._stop_gracefully = None
                 self._run_targets = []
         for consumer in started:
             if consumer._failure is not None:
                 raise consumer._failure
+
+    def _on_signals(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Calls ``callback`` on SIGINT and SIGTERM until the returned function is called.
+
+        The runs on the running loop (``client.run()``, ``consumer.run()``, of any client) share one
+        handler per signal, kept on the loop: each signal reaches all of them, and the handler is
+        removed when the last one ends. Where the loop cannot handle signals (Windows, not the
+        main thread), nothing is installed.
+        """
+        loop = asyncio.get_running_loop()
+        signals = getattr(loop, _LOOP_SIGNALS, None)
+        if not isinstance(signals, _LoopSignals):
+            signals = _LoopSignals(loop)
+            with contextlib.suppress(AttributeError):  # a loop that takes no attributes: this run alone
+                setattr(loop, _LOOP_SIGNALS, signals)
+        return signals.add(callback)
 
     _stop_request: Callable[[], None] | None = None
     _stop_gracefully: Callable[[], None] | None = None

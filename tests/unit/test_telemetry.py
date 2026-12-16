@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
+import weakref
 from typing import Any
 
 import pytest
@@ -15,6 +18,7 @@ import fanferro
 from fanferro.envelopes import Raw
 from fanferro.messages import OutgoingMessage
 from fanferro.telemetry import _NO_SPAN, TelemetryRuntime
+from fanferro.testing import memory_client
 
 
 class Recorder:
@@ -116,3 +120,30 @@ def test_inject_needs_an_active_span_but_no_sdk() -> None:
         attributes = runtime.inject(message, Raw())
     assert attributes == {"traceparent": "00-5759e988bd862e3fe1be46a994272793-53995c3f42cd8ad8-01"}
     assert message.trace_header is not None
+
+
+@pytest.mark.parametrize("provider", ["global", "explicit"])
+async def test_closed_clients_are_freed_although_their_instruments_stay_registered(provider: str) -> None:
+    # Regression: the observable instruments' callbacks (registered with the meter for good) held the
+    # telemetry runtime, and with it the client's core: its SDK clients and connection pool.
+    meter_provider = MeterProvider() if provider == "explicit" else None
+    telemetry = fanferro.Telemetry(meter_provider=meter_provider)
+    client = memory_client(telemetry=telemetry)
+    queue = client.queue("q")
+    consumer = client.consumer(queue, wait_time=1)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[bytes]) -> None: ...
+
+    async with client:
+        await queue.send(b"x", type="x")
+        await consumer.start()
+        await asyncio.sleep(0.05)
+    runtime = weakref.ref(client._telemetry)  # it holds the core (the core takes no weak references)
+    freed = weakref.ref(client)
+    del client, queue, consumer, handle
+    gc.collect()
+    assert freed() is None
+    assert runtime() is None
+    if meter_provider is not None:
+        meter_provider.shutdown()

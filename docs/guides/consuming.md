@@ -26,7 +26,8 @@ work too (`functools.partial(handle, db=db)`): the first parameter the partial l
 the message.
 
 Type checkers check a handler against its route: `route(OrderPlaced)` takes a handler of
-`OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]`), and
+`OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]` or a
+union of message classes: the body is decoded into the route's type all the same), and
 `route(OrderPlaced, batch=...)` one of a list of either; pyright, mypy, ty and pyrefly report a
 handler of another type, or one that is not `async`. They see the decorated handler as a callable
 of that one argument: call it positionally (`await on_order(order)`). See
@@ -347,6 +348,12 @@ A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+`async with client` blocks may nest or overlap (a component entering the application's client):
+only the exit of the last one open closes the client.
+
+A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
+stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
+messages are released (`release_unfinished`) instead of staying leased while the process lives.
 
 ## Consume middleware
 

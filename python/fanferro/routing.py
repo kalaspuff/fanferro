@@ -37,6 +37,7 @@ from __future__ import annotations
 import functools
 import inspect
 import itertools
+import types
 import typing
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -66,8 +67,10 @@ class RouteDecorator[T](Protocol):
 
     The handler takes a ``Message[MessageType]`` (or a message of a supertype, such as
     ``Message[Any]``) or the body alone (``MessageType`` or a supertype); type checkers reject a
-    handler of another type. The handler is returned unchanged; type checkers see it as a callable
-    of its first parameter (called positionally).
+    handler of another type. The body is decoded into ``MessageType`` even when the handler takes a
+    supertype (a union, a base class, ``Any``), so one handler of a union can serve a route per
+    member. The handler is returned unchanged; type checkers see it as a callable of its first
+    parameter (called positionally).
     """
 
     @overload
@@ -208,7 +211,9 @@ def _first_annotation(handler: Handler | BatchHandler) -> Any:
     except Exception as error:
         raise RoutingError(
             f"cannot resolve the type hints of {_handler_name(handler)}: {error}. "
-            "Define the annotated types at module level or pass the type to route(...) explicitly."
+            "Annotate its first parameter with types defined at module level (a closure's own type "
+            "parameters cannot be resolved: annotate it with the route's type, or a union of the "
+            "types it handles)."
         ) from error
     return hints.get(first.name, inspect.Parameter.empty)
 
@@ -230,8 +235,38 @@ def _from_annotation(annotation: Any, message_type: type | str | None) -> tuple[
         return (explicit_class or Any), True
     if typing.get_origin(annotation) is Message:
         args = typing.get_args(annotation)
-        return (args[0] if args else (explicit_class or Any)), True
-    return annotation, False
+        return _body_type(args[0] if args else Any, explicit_class), True
+    return _body_type(annotation, explicit_class), False
+
+
+def _body_type(annotation: Any, explicit_class: type | None) -> Any:
+    """What the body decodes into: the route's class when the handler's annotation admits it.
+
+    ``route(FundsWithdrawn)`` on a handler of ``FundsDeposited | FundsWithdrawn`` (a supertype, as
+    ``Any``, ``object`` or a base class are) decodes into ``FundsWithdrawn``: decoding into the
+    annotation would let a codec pick another member of the union (pydantic takes the first that
+    validates). An annotation that does not admit the route's class (``bytes``, ``dict``) keeps the
+    body as it asks.
+    """
+    if explicit_class is not None and _admits(annotation, explicit_class):
+        return explicit_class
+    return annotation
+
+
+def _admits(annotation: Any, cls: type) -> bool:
+    """Whether a value of ``cls`` is a value of ``annotation``."""
+    if annotation is Any or annotation is object or annotation is cls:
+        return True
+    if typing.get_origin(annotation) is typing.Annotated:
+        return _admits(typing.get_args(annotation)[0], cls)
+    if isinstance(annotation, types.UnionType) or typing.get_origin(annotation) is typing.Union:
+        return any(_admits(member, cls) for member in typing.get_args(annotation))
+    if not isinstance(annotation, type) or _is_generic_type(annotation):
+        return False
+    try:
+        return issubclass(cls, annotation)
+    except TypeError:  # TypedDicts and protocols that are not runtime-checkable refuse issubclass()
+        return False
 
 
 _SEQUENCES = (list, Sequence)
