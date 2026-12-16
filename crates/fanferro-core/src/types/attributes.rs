@@ -173,6 +173,11 @@ impl AttributeValue {
                         "attribute {name:?} has {digits} significant digits; SQS and SNS accept numbers of at most {MAX_NUMBER_DIGITS} (send it as a String attribute)"
                     )));
                 }
+                if self.base_type() == BaseType::Number && !number_within_range(text) {
+                    return Err(Error::validation(format!(
+                        "attribute {name:?} is out of the range of numbers SQS accepts: zero, or an absolute value from 10^-128 to 10^+126 (send it as a String attribute)"
+                    )));
+                }
             }
             AttributeData::Binary(bytes) => {
                 if bytes.is_empty() {
@@ -218,6 +223,54 @@ pub fn significant_digits(text: &str) -> Option<usize> {
         return None;
     }
     Some(digits.trim_start_matches('0').trim_end_matches('0').len().max(1))
+}
+
+/// The decimal exponent of the smallest absolute `Number` value SQS accepts, other than zero:
+/// 10^-128 (SQS developer guide, "message metadata"; docs/parity M12).
+pub const MIN_NUMBER_EXPONENT: i64 = -128;
+
+/// The decimal exponent of the largest absolute `Number` value SQS accepts: 10^+126.
+pub const MAX_NUMBER_EXPONENT: i64 = 126;
+
+/// Whether a decimal number is zero or its absolute value lies from 10^-128 to 10^+126
+/// (inclusive), the range SQS documents for `Number` values. Computed on the digits, without
+/// rounding; text that is no decimal number counts as within (other checks refuse it).
+pub fn number_within_range(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (mantissa, exponent_text) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let exponent_digits = exponent_text.strip_prefix(['-', '+']).unwrap_or(exponent_text);
+    if !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
+        || whole.len() + fraction.len() == 0
+        || exponent_digits.is_empty()
+        || !exponent_digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    let digits = || whole.bytes().chain(fraction.bytes());
+    let Some(first) = digits().position(|byte| byte != b'0') else {
+        return true; // zero, whatever its exponent
+    };
+    // Exponents beyond any range saturate: one of 10^18 is as far out as one of 10^999.
+    let exponent = exponent_digits
+        .bytes()
+        .try_fold(0i64, |value, byte| value.checked_mul(10)?.checked_add(i64::from(byte - b'0')))
+        .unwrap_or(i64::MAX / 4)
+        .min(i64::MAX / 4);
+    let exponent = if exponent_text.starts_with('-') { -exponent } else { exponent };
+    // The value lies in [10^magnitude, 10^(magnitude + 1)), magnitude being the position of its
+    // first significant digit.
+    let magnitude = exponent + whole.len() as i64 - 1 - first as i64;
+    if magnitude < MIN_NUMBER_EXPONENT {
+        return false;
+    }
+    if magnitude < MAX_NUMBER_EXPONENT {
+        return true;
+    }
+    // 10^126 itself, but nothing above it: no digit after the first may be non-zero.
+    magnitude == MAX_NUMBER_EXPONENT
+        && digits().nth(first) == Some(b'1')
+        && digits().skip(first + 1).all(|byte| byte == b'0')
 }
 
 fn is_valid_number(text: &str) -> bool {
@@ -398,5 +451,58 @@ mod tests {
         let error = validate_attributes(&attributes).unwrap_err().to_string();
         assert!(error.contains("\"n\" has 39 significant digits"), "{error}");
         assert!(error.contains("at most 38"), "{error}");
+    }
+
+    #[test]
+    fn numbers_lie_within_the_range_sqs_documents() {
+        // #361: zero, or an absolute value from 10^-128 to 10^+126 (SQS developer guide).
+        for text in [
+            "0",
+            "-0",
+            "0.000",
+            "0E+999",
+            "1E+126",
+            "-1E+126",
+            "1E-128",
+            "-1E-128",
+            "10.000E+125",
+            "0.01E-126",
+            "9.9999999999999999999999999999999999999E+125",
+            "1e+16",
+            "123.45",
+        ] {
+            assert!(number_within_range(text), "{text}");
+        }
+        for text in [
+            "1E+127",
+            "-1E+127",
+            "1.0000000000000000000000000000000000001E+126",
+            "1E-129",
+            "0.99E-128",
+            "1e+300",
+            "1e-300",
+            "1e+999999999999999999999",
+            "1e-999999999999999999999",
+        ] {
+            assert!(!number_within_range(text), "{text}");
+        }
+        // Without an exponent: 10^126 is the largest, 10^-128 the smallest.
+        assert!(number_within_range(&format!("1{}", "0".repeat(126))));
+        assert!(!number_within_range(&format!("1{}", "0".repeat(127))));
+        assert!(number_within_range(&format!("-0.{}1", "0".repeat(127))));
+        assert!(!number_within_range(&format!("-0.{}1", "0".repeat(128))));
+        let mut attributes = MessageAttributes::new();
+        for text in ["1E+126", "1E-128", "0"] {
+            attributes.insert("n".into(), AttributeValue::number(text));
+            validate_attributes(&attributes).unwrap();
+        }
+        for text in ["1E+127", "1e+300", "1E-129", "1e-300"] {
+            attributes.insert("n".into(), AttributeValue::number(text));
+            let error = validate_attributes(&attributes).unwrap_err().to_string();
+            assert!(error.contains("attribute \"n\" is out of the range"), "{error}");
+            assert!(error.contains("10^-128 to 10^+126"), "{error}");
+            assert!(error.contains("send it as a String attribute"), "{error}");
+            assert!(!error.contains(text), "the value is not quoted: {error}");
+        }
     }
 }
