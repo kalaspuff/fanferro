@@ -284,7 +284,7 @@ class Client:
         self._running_consumers: set[Consumer] = set()
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
-        self._entered = False
+        self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
         self._provisioned = False
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
         self._create_payload_buckets = False
@@ -336,10 +336,15 @@ class Client:
         await self._core()
 
     async def __aenter__(self) -> Self:
+        """Connects, starts dispatching events and provisions (``auto_provision``).
+
+        Blocks may nest (a component entering the application's client): only the outermost one
+        provisions, and only its exit closes the client.
+        """
         await self._core()
-        self._entered = True
+        self._entered += 1
         self._acquire_pump()
-        if self.auto_provision:
+        if self.auto_provision and self._entered == 1:
             try:
                 await self.provision()
             except BaseException:
@@ -348,16 +353,23 @@ class Client:
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
+        if self._entered > 1:
+            self._entered -= 1
+            self._release_pump()
+            return
         await self.close()
 
     async def close(self) -> None:
-        """Stops running consumers (concurrently), flushes events and waits for async hooks."""
+        """Stops running consumers (concurrently), flushes events and waits for async hooks.
+
+        Closes the client also inside nested ``async with client`` blocks.
+        """
         stops = await asyncio.gather(
             *(consumer.stop() for consumer in list(self._running_consumers)), return_exceptions=True
         )
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         if self._entered:
-            self._entered = False
+            self._entered = 0
             self._release_pump()
         await self._stop_pump()
         self._drain_core_events()

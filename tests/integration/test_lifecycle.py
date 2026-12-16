@@ -331,6 +331,31 @@ async def test_client_close_is_immediate_and_keeps_events(memory_client: fanferr
     assert "consumer.stopped" in kinds, "the engine's last event is dispatched before close() returns"
 
 
+async def test_nested_client_blocks_close_the_client_once(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: the inner block's exit stopped the consumer the outer block ran, and the event
+    # pump, so the outer block went on with no messages handled and no hooks called.
+    queue = memory_client.queue(name("nested"))
+    acked: list[fanferro.Event] = []
+    memory_client.on("message.acked", acked.append)
+    seen: list[int] = []
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        seen.append(message.body.order_id)
+
+    async with memory_client:
+        await consumer.start()
+        async with memory_client:  # e.g. a component entering the application's client
+            await queue.send(OrderCreated(order_id=1))
+            await wait_for(lambda: len(acked) == 1)
+        assert consumer.state == "running"
+        await queue.send(OrderCreated(order_id=2))
+        await wait_for(lambda: len(acked) == 2)
+    assert consumer.state == "stopped"
+    assert seen == [1, 2]
+
+
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("batched-acks"))
