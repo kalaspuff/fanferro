@@ -360,9 +360,12 @@ async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, n
     assert consumer.state == "stopped"
 
 
-async def test_a_cancelled_close_still_stops_the_consumers(memory_client: fanferro.Client, name: Any) -> None:
+@pytest.mark.parametrize("state", ["running", "starting"])
+async def test_a_cancelled_close_still_stops_the_consumers(
+    memory_client: fanferro.Client, name: Any, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
     # Regression: close() gathered the stops, whose tasks had not started when a cancellation came
-    # at once (a shutdown timeout): the consumers went on running.
+    # at once (a shutdown timeout): the consumers went on running, as did one still starting.
     queue = memory_client.queue(name("cancelled-close"))
     consumer = memory_client.consumer(queue, wait_time=1)
 
@@ -370,14 +373,57 @@ async def test_a_cancelled_close_still_stops_the_consumers(memory_client: fanfer
     async def handle(message: fanferro.Message[OrderCreated]) -> None: ...
 
     await memory_client.__aenter__()
-    await consumer.start()
+    resolving = asyncio.Event()  # a start that waits, like one resolving its queue on AWS
+    if state == "starting":
+        start = consumer._start
+
+        async def slow_start(**options: Any) -> None:
+            await resolving.wait()
+            await start(**options)
+
+        monkeypatch.setattr(consumer, "_start", slow_start)
+    starting = asyncio.ensure_future(consumer.start())
+    if state == "running":
+        await starting
+    else:
+        await asyncio.sleep(0)
+    assert consumer.state == state
     closing = asyncio.ensure_future(memory_client.close())
     await asyncio.sleep(0)
     closing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await closing
+    resolving.set()
+    await starting
     await wait_for(lambda: consumer.state == "stopped", timeout=10)
     await memory_client.close()
+
+
+async def test_handlers_closing_the_client_together_close_it_once(memory_client: fanferro.Client, name: Any) -> None:
+    # A second close() from a handler must not replace the first one's background task (the
+    # loop holds tasks weakly): the close completes once.
+    queue = memory_client.queue(name("close-twice"))
+    consumer = memory_client.consumer(queue, wait_time=1, concurrency=2)
+    entered: list[int] = []
+    closings: set[asyncio.Task[None] | None] = set()
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        entered.append(message.body.order_id)
+        await wait_for(lambda: len(entered) == 2, timeout=10)
+        await memory_client.close()
+        closings.add(memory_client._closing)
+
+    stopped: list[fanferro.Event] = []
+    memory_client.on("consumer.stopped", stopped.append)
+    await memory_client.__aenter__()
+    await queue.send_batch([OrderCreated(order_id=1), OrderCreated(order_id=2)])
+    await asyncio.wait_for(consumer.run(install_signal_handlers=False), 10)
+    (closing,) = closings
+    assert closing is not None
+    await asyncio.wait_for(closing, 10)
+    assert len(stopped) == 1
+    assert consumer.state == "stopped"
 
 
 async def test_nested_client_blocks_close_the_client_once(memory_client: fanferro.Client, name: Any) -> None:

@@ -411,8 +411,9 @@ class Client:
             # stops run as tasks of their own), like a cancelled consumer.stop().
             consumer._begin_stop_now()
         if any(consumer._within_handler() for consumer in consumers):
-            # Kept: the loop holds tasks weakly.
-            self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
+            if self._closing is None or self._closing.done():  # one close in the background
+                # Kept: the loop holds tasks weakly.
+                self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return
         stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
