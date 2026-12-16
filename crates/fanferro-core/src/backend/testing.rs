@@ -300,19 +300,25 @@ pub(crate) enum Digest {
 pub(crate) struct WrongDigests {
     inner: Arc<dyn SqsApi>,
     digest: Digest,
-    wrong: AtomicUsize,
+    wrong: parking_lot::Mutex<usize>,
     /// Messages sent (batch entries counted one by one).
     pub(crate) sends: AtomicUsize,
 }
 
 impl WrongDigests {
     pub(crate) fn new(inner: Arc<dyn SqsApi>, digest: Digest, wrong: usize) -> Self {
-        Self { inner, digest, wrong: AtomicUsize::new(wrong), sends: AtomicUsize::new(0) }
+        Self { inner, digest, wrong: parking_lot::Mutex::new(wrong), sends: AtomicUsize::new(0) }
     }
 
     fn answer(&self, mut output: SendOutput) -> SendOutput {
         self.sends.fetch_add(1, Ordering::SeqCst);
-        let wrong = self.wrong.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        let wrong = {
+            let mut wrong = self.wrong.lock();
+            *wrong > 0 && {
+                *wrong -= 1;
+                true
+            }
+        };
         if wrong {
             let digest = Some("0".repeat(32));
             match self.digest {
