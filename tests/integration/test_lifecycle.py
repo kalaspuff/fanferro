@@ -1032,14 +1032,16 @@ async def test_a_later_stop_request_cuts_short_a_stop_waiting_for_downloads(
     assert engine.calls == [False, True], "the later deadline aborted receiving"
 
 
-def test_a_consumer_left_running_stops_when_its_event_loop_ends(name: Any) -> None:
+@pytest.mark.parametrize("release", [True, False], ids=["released", "left"])
+def test_a_consumer_left_running_stops_when_its_event_loop_ends(name: Any, release: bool) -> None:
     # Regression: when asyncio.run() ended with a consumer still running (main raised outside
     # `async with client`, a notebook cell, a job per asyncio.run), its engine kept receiving into
     # its buffer and extending the leases of what it held, until the process exited; and a later
     # stop() on another loop raised CancelledError.
     client = fanferro.testing.memory_client()
     queue = client.queue(name("orphaned"), attributes=fanferro.QueueAttributes(visibility_timeout=2))
-    consumer = client.consumer(queue, wait_time=1, concurrency=2)
+    shutdown = fanferro.ShutdownPolicy(release_unfinished=release)
+    consumer = client.consumer(queue, wait_time=1, concurrency=2, shutdown=shutdown)
     started = asyncio.Event()
 
     @consumer.route(OrderCreated)
@@ -1060,7 +1062,8 @@ def test_a_consumer_left_running_stops_when_its_event_loop_ends(name: Any) -> No
         await queue.send(OrderCreated(order_id=2))
         await asyncio.sleep(0.5)
         counts = await queue.approximate_count()
-        assert (counts.visible, counts.in_flight) == (2, 0)  # released, and nothing received since
+        # Released (or left to time out, as the policy says), and nothing received since.
+        assert (counts.visible, counts.in_flight) == ((2, 0) if release else (1, 1))
         await consumer.stop()
         await client.close()
 

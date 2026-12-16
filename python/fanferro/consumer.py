@@ -1401,10 +1401,17 @@ class Consumer:
         self._stopping = True
         self._state = "stopping"
         engine = self._engine
+        release = self.shutdown_policy.release_unfinished
+        if not release:
+            # Before the cancelled handlers drop their deliveries, which would release them.
+            engine.leave_unsettled()
         try:
-            with contextlib.suppress(Exception):
-                await engine.stop_receiving(True)  # no waiting for the long poll in flight
-                await engine.close(self.shutdown_policy.release_unfinished)
+            try:
+                with contextlib.suppress(Exception):
+                    await engine.stop_receiving(True)  # no waiting for the long poll in flight
+            finally:
+                with contextlib.suppress(Exception):
+                    await engine.close(release)
         finally:
             self._close_batchers()
             self._client._unregister_consumer(self)
