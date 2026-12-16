@@ -161,15 +161,17 @@ pub enum Error {
     /// A value failed validation before any network call was made.
     #[error("validation failed: {0}")]
     Validation(String),
-    /// The encoded message exceeds the destination limit and offloading is not enabled.
-    #[error(
-        "message too large: {size} bytes exceeds the limit of {limit} bytes; enable large payload offloading (claim check) to send bigger messages"
-    )]
+    /// The encoded message exceeds the destination limit: offloading is not enabled, or the
+    /// message is too large even with its payload offloaded (its attributes and the pointer).
+    #[error("{}", too_large(*size, *limit, *offloaded))]
     MessageTooLarge {
-        /// Encoded size in bytes (body plus attributes).
+        /// Encoded size in bytes (body plus attributes; with `offloaded`, the pointer plus
+        /// attributes).
         size: usize,
         /// The applicable limit.
         limit: usize,
+        /// Whether the payload was to be offloaded: what is left is still too large.
+        offloaded: bool,
     },
     /// A payload to offload is larger than the offload settings allow (`max_bytes`): refused
     /// before anything is uploaded.
@@ -279,6 +281,20 @@ impl Error {
 impl From<AwsError> for Error {
     fn from(err: AwsError) -> Self {
         Self::Aws(Box::new(err))
+    }
+}
+
+fn too_large(size: usize, limit: usize, offloaded: bool) -> String {
+    if offloaded {
+        format!(
+            "message too large even with its payload offloaded: its attributes and the payload pointer take {size} \
+             bytes, over the limit of {limit} bytes; send fewer or smaller attributes"
+        )
+    } else {
+        format!(
+            "message too large: {size} bytes exceeds the limit of {limit} bytes; enable large payload offloading \
+             (claim check) to send bigger messages"
+        )
     }
 }
 
