@@ -668,8 +668,11 @@ impl SqsApi for FailingQueueAttributes {
 pub(crate) struct FailingVisibility {
     inner: Arc<dyn SqsApi>,
     error: AwsError,
-    /// Calls fail until then (always when not set), and are passed through afterwards.
+    /// Calls fail until then (always when neither this nor `failing_calls` is set), and are passed
+    /// through afterwards.
     until: Option<tokio::time::Instant>,
+    /// Only that many calls fail, and the later ones are passed through.
+    failing_calls: Option<usize>,
     /// `ChangeMessageVisibilityBatch` calls.
     pub(crate) calls: AtomicUsize,
 }
@@ -683,7 +686,7 @@ impl FailingVisibility {
             "User is not authorized to perform: sqs:changemessagevisibility",
         )
         .with_code("AccessDenied");
-        Self { inner, error, until: None, calls: AtomicUsize::new(0) }
+        Self { inner, error, until: None, failing_calls: None, calls: AtomicUsize::new(0) }
     }
 
     pub(crate) fn with_error(mut self, kind: AwsErrorKind, code: &str) -> Self {
@@ -694,6 +697,12 @@ impl FailingVisibility {
     /// Fails the calls made until `until` only (an outage that ends).
     pub(crate) fn until(mut self, until: tokio::time::Instant) -> Self {
         self.until = Some(until);
+        self
+    }
+
+    /// Fails the first `calls` calls only (an outage that ends, whatever the backoff between calls).
+    pub(crate) fn failing_calls(mut self, calls: usize) -> Self {
+        self.failing_calls = Some(calls);
         self
     }
 }
@@ -717,8 +726,10 @@ impl SqsApi for FailingVisibility {
         queue_url: &str,
         entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if self.until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+        let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.until.is_some_and(|until| tokio::time::Instant::now() >= until)
+            || self.failing_calls.is_some_and(|failing| earlier >= failing)
+        {
             return self.inner.change_visibility_batch(queue_url, entries).await;
         }
         Err(self.error.clone().into())
