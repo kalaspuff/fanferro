@@ -679,6 +679,7 @@ class Consumer:
         self._dispatched: tuple[float, float] | None = None  # when the dispatcher last ran: monotonic, wall
         self._failure: BaseException | None = None  # the receive error that stopped the consumer
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
+        self._stop_when_started = False  # a stop began while the consumer was starting
         self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
         self._drain_deadline: float | None = None  # when the stop in progress stops waiting for handlers
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
@@ -866,6 +867,7 @@ class Consumer:
         self._state = "starting"
         self._failure = None
         self._dispatched = None
+        self._stop_when_started = False
         starting = self._starting = asyncio.get_running_loop().create_future()
         # Registered right away: closing the client meanwhile stops the consumer once it started.
         self._client._register_consumer(self)
@@ -876,6 +878,9 @@ class Consumer:
             self._state = "stopped"
             self._client._unregister_consumer(self)
             raise
+        else:
+            if self._stop_when_started:  # a stop began while it started (a cancelled close())
+                self._begin_stop_now()
         finally:
             self._starting = None
             starting.set_result(None)
@@ -1238,9 +1243,14 @@ class Consumer:
         await asyncio.shield(self._stopped)
 
     def _begin_stop_now(self) -> None:
-        """Begins a stop with the policy's defaults without waiting for it (see :meth:`stop`)."""
+        """Begins a stop with the policy's defaults without waiting for it (see :meth:`stop`).
+
+        A consumer that is starting begins its stop once it started.
+        """
         if self._state == "running":
             self._begin_stop(..., None)
+        elif self._state == "starting":
+            self._stop_when_started = True
 
     def _within_handler(self) -> bool:
         """Whether the running task is one of the consumer's message or batch tasks."""
