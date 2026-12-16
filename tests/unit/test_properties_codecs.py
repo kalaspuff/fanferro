@@ -93,9 +93,11 @@ _DECIMALS = st.decimals(allow_nan=False) | st.sampled_from(
     [decimal.Decimal("-0"), decimal.Decimal("1E+400"), decimal.Decimal("-1.000"), decimal.Decimal("Infinity")]
 )
 
-_EXACT_SPAN = datetime.timedelta(seconds=2**33)
-"""The dataclass codec writes timedeltas as float seconds, exact to the microsecond up to 2**33 s
-(272 years): see test_long_timedeltas_keep_their_microseconds."""
+# Every timedelta, the extremes and negative ones included: the dataclass codec writes them as ISO
+# 8601 durations, exact to the microsecond (ADR 0018; float seconds were exact only up to 2**33 s).
+_TIMEDELTAS = st.timedeltas() | st.sampled_from(
+    [datetime.timedelta.min, datetime.timedelta.max, datetime.timedelta(microseconds=-1), datetime.timedelta(0)]
+)
 
 LEAVES: list[Shape] = [
     Shape(int, _INTEGERS),
@@ -107,7 +109,7 @@ LEAVES: list[Shape] = [
     Shape(datetime.datetime, st.datetimes(timezones=_ZONES)),
     Shape(datetime.date, st.dates()),
     Shape(datetime.time, st.times(timezones=_ZONES)),
-    Shape(datetime.timedelta, st.timedeltas(min_value=-_EXACT_SPAN, max_value=_EXACT_SPAN)),
+    Shape(datetime.timedelta, _TIMEDELTAS),
     Shape(decimal.Decimal, _DECIMALS),
     Shape(uuid.UUID, st.uuids()),
     Shape(Color, st.sampled_from(Color)),
@@ -274,19 +276,39 @@ def test_dataclasses_decode_into_what_was_encoded(data: st.DataObject) -> None:
     assert same(decoded, value), (encoded.data, decoded)
 
 
-@pytest.mark.xfail(strict=True, reason="timedeltas are written as float seconds: exact up to 2**33 s (#346)")
 @pytest.mark.parametrize(
     "span",
-    [datetime.timedelta(days=99_421, microseconds=1), datetime.timedelta.max],
+    [
+        datetime.timedelta(days=99_421, microseconds=1),
+        datetime.timedelta.max,
+        datetime.timedelta.min,
+        -datetime.timedelta(days=99_421, microseconds=1),
+    ],
 )
 def test_long_timedeltas_keep_their_microseconds(span: datetime.timedelta) -> None:
-    # Beyond 2**33 seconds (272 years) a double has no room for every microsecond: the first
-    # decodes a microsecond off, the second encodes but does not decode (the float rounds past the
-    # largest timedelta). Writing them exactly changes the wire format (an ISO 8601 duration, as
-    # pydantic and msgspec write them, would also do).
+    # Beyond 2**33 seconds (272 years) a double has no room for every microsecond: as float
+    # seconds the first decoded a microsecond off and timedelta.max did not decode at all (#346).
     cls = dataclasses.make_dataclass("Span", [("value", datetime.timedelta)])
     encoded = REGISTRY.encode(cls(span))
     assert REGISTRY.decode(encoded.data, cls, encoded.content_type) == cls(span)
+
+
+_Span = dataclasses.make_dataclass("Span", [("value", datetime.timedelta)])
+_SpanModel = pydantic.create_model("SpanModel", value=(datetime.timedelta, ...))
+_SpanStruct = msgspec.defstruct("SpanStruct", [("value", datetime.timedelta)])
+
+
+@settings(max_examples=examples(200), deadline=None)
+@given(_TIMEDELTAS)
+def test_timedeltas_read_alike_in_the_dataclass_codec_pydantic_and_msgspec(span: datetime.timedelta) -> None:
+    # The three codecs agree on the wire: what each writes, the others read back exactly; only
+    # msgspec does not read the years pydantic writes from 365 days on (P1Y35D).
+    for value in (_Span(span), _SpanModel(value=span), _SpanStruct(value=span)):
+        encoded = REGISTRY.encode(value)
+        for target in (_Span, _SpanModel, _SpanStruct):
+            if isinstance(value, _SpanModel) and target is _SpanStruct and abs(span).days >= 365:
+                continue
+            assert REGISTRY.decode(encoded.data, target, encoded.content_type).value == span, (encoded.data, target)
 
 
 # -- pydantic and msgspec ---------------------------------------------------------------------
@@ -295,8 +317,8 @@ def test_long_timedeltas_keep_their_microseconds(span: datetime.timedelta) -> No
 # * infinite and NaN floats: both write them as null (pydantic's default ser_json_inf_nan="null"),
 #   which then fails to decode as a float (or decodes as None into an optional float);
 # * bytes that are not UTF-8: pydantic writes bytes as UTF-8 text (ser_json_bytes="utf8");
-# * msgspec: integers beyond 64 bits, Decimals, timedeltas and times with UTC offsets have
-#   their own encodings or limits;
+# * msgspec: integers beyond 64 bits, Decimals and times with UTC offsets have their own
+#   encodings or limits;
 # * pydantic: dict keys with lone surrogates, which pydantic-core 2.x writes as U+FFFD
 #   replacement characters (values with them are refused).
 
@@ -321,12 +343,16 @@ def _library_leaves(*, msgspec_limits: bool) -> list[Shape]:
     if not msgspec_limits:
         leaves += [
             Shape(bytes, st.text(max_size=6).map(str.encode)),
-            Shape(datetime.timedelta, st.timedeltas()),
+            Shape(datetime.timedelta, _TIMEDELTAS),
             Shape(datetime.time, st.times(timezones=_MINUTE_ZONES)),
             Shape(decimal.Decimal, st.decimals(allow_nan=False, allow_infinity=False)),
         ]
     else:
-        leaves += [Shape(bytes, st.binary(max_size=6)), Shape(datetime.time, st.times())]
+        leaves += [
+            Shape(bytes, st.binary(max_size=6)),
+            Shape(datetime.time, st.times()),
+            Shape(datetime.timedelta, _TIMEDELTAS),
+        ]
     return leaves
 
 
