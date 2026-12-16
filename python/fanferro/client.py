@@ -944,15 +944,7 @@ class Client:
         # A consumer that stops by itself stops the others gracefully, never like a second signal.
         self._stop_gracefully = stop.set
         self._run_targets = targets
-        loop = asyncio.get_running_loop()
-        installed: list[signal.Signals] = []
-        if install_signal_handlers:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, request_stop)
-                    installed.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    break
+        remove_signal_handler = self._on_signals(request_stop) if install_signal_handlers else None
         try:
             for consumer in targets:
                 await consumer.start()
@@ -969,8 +961,8 @@ class Client:
                     return_exceptions=True,
                 )
             finally:
-                for sig in installed:
-                    loop.remove_signal_handler(sig)
+                if remove_signal_handler is not None:
+                    remove_signal_handler()
                 self._stop_request = None
                 self._stop_gracefully = None
                 self._run_targets = []
@@ -978,6 +970,46 @@ class Client:
             if consumer._failure is not None:
                 raise consumer._failure
 
+    def _on_signals(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Calls ``callback`` on SIGINT and SIGTERM until the returned function is called.
+
+        The runs of the client's consumers (``client.run()``, ``consumer.run()``) share one handler
+        per signal on the running loop: each signal reaches all of them, and the handler is removed
+        when the last one ends. Where the loop cannot handle signals (Windows, not the main
+        thread), nothing is installed.
+        """
+        loop = asyncio.get_running_loop()
+        if not self._signal_callbacks or self._signal_loop is not loop:
+            self._signal_callbacks = []
+            self._signal_loop = loop
+            self._signals = []
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, self._signalled)
+                    self._signals.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    break
+        callbacks = self._signal_callbacks
+        callbacks.append(callback)
+
+        def remove() -> None:
+            with contextlib.suppress(ValueError):
+                callbacks.remove(callback)
+            if not callbacks and callbacks is self._signal_callbacks:
+                for sig in self._signals:
+                    loop.remove_signal_handler(sig)
+                self._signals = []
+                self._signal_loop = None
+
+        return remove
+
+    def _signalled(self) -> None:
+        for callback in list(self._signal_callbacks):
+            callback()
+
+    _signal_callbacks: list[Callable[[], None]] = []  # noqa: RUF012 - replaced, never mutated
+    _signal_loop: asyncio.AbstractEventLoop | None = None
+    _signals: list[signal.Signals] = []  # noqa: RUF012 - replaced, never mutated
     _stop_request: Callable[[], None] | None = None
     _stop_gracefully: Callable[[], None] | None = None
     _run_targets: list[Consumer] = []  # noqa: RUF012 - replaced, never mutated

@@ -26,7 +26,6 @@ import contextvars
 import dataclasses
 import datetime
 import functools
-import signal
 import time
 from collections import deque
 from types import EllipsisType
@@ -1124,15 +1123,7 @@ class Consumer:
         :class:`~fanferro.errors.AccessDeniedError`...), so that the process ends and is restarted.
         """
         await self.start()
-        loop = asyncio.get_running_loop()
-        installed: list[signal.Signals] = []
-        if install_signal_handlers:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, self.request_stop)
-                    installed.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    break
+        remove_signal_handler = self._client._on_signals(self.request_stop) if install_signal_handlers else None
         try:
             assert self._stop_event is not None
             await self._stop_event.wait()
@@ -1144,8 +1135,8 @@ class Consumer:
                 else:
                     await self.stop()
             finally:
-                for sig in installed:
-                    loop.remove_signal_handler(sig)
+                if remove_signal_handler is not None:
+                    remove_signal_handler()
         if self._failure is not None:
             raise self._failure
 

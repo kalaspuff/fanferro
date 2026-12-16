@@ -597,6 +597,29 @@ async def test_signals_stop_run(memory_client: fanferro.Client, name: Any) -> No
     assert consumer.state == "stopped"
 
 
+async def test_a_signal_stops_every_run_of_the_client(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: each run() replaced the loop's SIGTERM handler, so a signal stopped only the last
+    # one started, and the first run() to end removed the handler of the others (the next signal
+    # killed the process without a drain).
+    consumers = [
+        memory_client.consumer(memory_client.queue(name(f"signals-{index}")), wait_time=1) for index in range(3)
+    ]
+    for consumer in consumers:
+
+        @consumer.default
+        async def handle(message: fanferro.Message[Any]) -> None: ...
+
+    async with memory_client:
+        runs = [asyncio.create_task(consumer.run()) for consumer in consumers[:2]]
+        runs.append(asyncio.create_task(memory_client.run(consumers[2])))
+        await wait_for(lambda: all(consumer.state == "running" for consumer in consumers))
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(asyncio.gather(*runs), 15)
+        assert [consumer.state for consumer in consumers] == ["stopped"] * 3
+        # The handlers are gone with the last run: the signal's default disposition is back.
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
 async def test_a_second_stop_request_skips_the_drain(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("second-request"))
