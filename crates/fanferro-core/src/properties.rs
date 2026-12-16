@@ -5,6 +5,7 @@
 
 mod envelopes;
 mod filter_policy;
+mod memory_sqs;
 mod transport;
 mod types;
 

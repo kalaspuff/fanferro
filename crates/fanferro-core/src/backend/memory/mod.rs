@@ -206,7 +206,8 @@ struct Queue {
 /// A `ReceiveMessage` long poll whose client went away while it waited.
 #[derive(Clone, Debug)]
 struct Orphan {
-    /// When the client aborted the poll.
+    /// When the client aborted the poll, or the latest moment the broker served the aborted
+    /// polls as of since: it takes a message as of then at the earliest.
     since: Instant,
     until: Instant,
     max_messages: u8,
@@ -552,6 +553,9 @@ impl RedrivePolicy {
 }
 
 fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request: Enqueue) -> Result<SendOutput> {
+    // Aborted polls catch up first: what became visible before this message arrived is theirs
+    // without it, as a waiting poll would have answered with it alone.
+    serve_orphans(state, queue_url, Instant::now());
     let sequence = state.next_sequence();
     let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found(operation))?;
     if request.body.is_empty() {
@@ -745,13 +749,25 @@ fn serve_orphans(state: &mut State, queue_url: &str, now: Instant) {
             attempt_id: None,
         };
         let took =
-            moments.into_iter().any(|at| try_receive(state, &request, at).is_ok_and(|received| !received.is_empty()));
-        if !took && !ended {
-            return; // still waiting
+            moments.into_iter().find(|at| try_receive(state, &request, *at).is_ok_and(|received| !received.is_empty()));
+        let Some(queue) = state.queues.get_mut(queue_url) else { return };
+        // The queue is as of `took` (or `last`) now: the polls behind this one take nothing as of
+        // an earlier moment, or they would see the messages it released and received then (a FIFO
+        // group's later message received ahead of one in flight until then). One still waiting
+        // looked at every moment until now: what it can take from here on becomes receivable
+        // later, by time (a moment above) or by a call, which serves it again.
+        let looked = match took {
+            Some(at) => at,
+            None if ended => last,
+            None => now,
+        };
+        for waiting in &mut queue.orphans {
+            waiting.since = waiting.since.max(looked);
         }
-        if let Some(queue) = state.queues.get_mut(queue_url) {
-            queue.orphans.remove(0);
+        if took.is_none() && !ended {
+            return;
         }
+        queue.orphans.remove(0);
     }
 }
 
@@ -1099,6 +1115,8 @@ impl SqsApi for MemorySqs {
 
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         let mut state = self.0.state.lock();
+        // Aborted polls catch up first: a message this delete unblocks is theirs as of now.
+        serve_orphans(&mut state, queue_url, Instant::now());
         let State { queues, .. } = &mut *state;
         let queue = queues.get_mut(queue_url).ok_or_else(|| queue_not_found("DeleteMessageBatch"))?;
         // Deleting can unblock a FIFO message group: wake long polls like SQS would.
@@ -1131,9 +1149,12 @@ impl SqsApi for MemorySqs {
         entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
         let mut state = self.0.state.lock();
+        let now = Instant::now();
+        // Aborted polls catch up first: a message this change releases (or unblocks) is theirs as
+        // of now.
+        serve_orphans(&mut state, queue_url, now);
         let State { queues, .. } = &mut *state;
         let queue = queues.get_mut(queue_url).ok_or_else(|| queue_not_found("ChangeMessageVisibilityBatch"))?;
-        let now = Instant::now();
         // Messages whose visibility timeout expired are no longer in flight.
         queue.messages.promote(now);
         let mut changed = false;
