@@ -274,7 +274,7 @@ def test_dataclasses_decode_into_what_was_encoded(data: st.DataObject) -> None:
     assert same(decoded, value), (encoded.data, decoded)
 
 
-@pytest.mark.xfail(strict=True, reason="timedeltas are written as float seconds: exact up to 2**33 s")
+@pytest.mark.xfail(strict=True, reason="timedeltas are written as float seconds: exact up to 2**33 s (#346)")
 @pytest.mark.parametrize(
     "span",
     [datetime.timedelta(days=99_421, microseconds=1), datetime.timedelta.max],
