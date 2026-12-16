@@ -251,3 +251,18 @@ async def test_consumer_stats_count_retried_and_discarded_messages() -> None:
     assert (stats.retried, stats.discarded) == (3, 2)
     assert stats.failed == 3  # Retry and Requeue count as failed handler calls, Discard does not
     assert stats.as_dict()["retried"] == 3
+
+
+async def test_dispatch_counts_retried_and_discarded_messages_too() -> None:
+    client = testing.memory_client()
+    consumer = client.consumer(client.queue("stats-dispatch"))
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if message.json()["action"] == "retry":
+            raise fanferro.Retry("later")
+        raise fanferro.Discard("not needed")
+
+    await testing.dispatch(consumer, testing.build_message({"action": "retry"}, type="x"))
+    await testing.dispatch(consumer, testing.build_message({"action": "discard"}, type="x"))
+    assert (consumer.stats().retried, consumer.stats().discarded) == (1, 1)

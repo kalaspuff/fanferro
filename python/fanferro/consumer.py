@@ -1710,24 +1710,24 @@ class Consumer:
         return self._client.codecs.decode(message.data, target, content_type)
 
     async def _process(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
-        outcome = await self._process_delivery(delivery, slot)
-        if outcome in ("retried", "requeued"):
-            self._stats.retried += 1
-        elif outcome == "discarded":
-            self._stats.discarded += 1
-        return outcome
-
-    async def _process_delivery(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
         started = monotonic()
         try:
             message = self._build_message(delivery)
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             slot.release()
             if self.delete_offloaded_payloads and _is_missing_payload(error):
-                return await self._payload_gone(delivery)
+                return self._counted(await self._payload_gone(delivery))
             self._stats.decode_failures += 1
-            return await self._undecodable(delivery, error)
+            return self._counted(await self._undecodable(delivery, error))
         return await self._process_message(message, slot, started)
+
+    def _counted(self, outcome: Outcome | None) -> Outcome | None:
+        """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""
+        if outcome in ("retried", "requeued"):
+            self._stats.retried += 1
+        elif outcome == "discarded":
+            self._stats.discarded += 1
+        return outcome
 
     async def _process_message(self, message: Message[Any], slot: _Slot, started: float) -> Outcome | None:
         """Handles a message built from a delivery (or by :func:`fanferro.testing.dispatch`)."""
@@ -1763,7 +1763,7 @@ class Consumer:
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
-        return None if message._settlement_failed else message.outcome
+        return self._counted(None if message._settlement_failed else message.outcome)
 
     def _settler_of(self, message: Message[Any]) -> _Settler:
         """The settler of ``message``: the consumer's, or the one :func:`fanferro.testing.dispatch` gave it."""
