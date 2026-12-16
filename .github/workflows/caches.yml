@@ -1,0 +1,52 @@
+name: Prune caches
+
+# GitHub keeps 10 GB of Actions caches per repository and evicts the least recently used beyond
+# that, which made Rust jobs start cold (#215). Every day, delete the caches no run restores any
+# more: older generations of main's caches (rust-cache and setup-uv keys end in a hash of the lock
+# files, and runs restore the newest key of each prefix), and the caches of closed pull requests and
+# of tags. CI saves caches only from main.
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  prune:
+    name: Prune caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Delete caches that no run restores
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api --paginate "repos/$REPO/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -s . > caches.json
+          echo "Before: $(jq length caches.json) caches, $(jq '[.[].size_in_bytes] | add // 0 | . / 1048576 | floor' caches.json) MiB"
+          {
+            # main: all but the newest cache of each key prefix (the key without its last part).
+            jq -r '[.[] | select(.ref == "refs/heads/main")] | group_by(.key | sub("-[^-]*$"; ""))
+              | .[] | sort_by(.created_at) | .[:-1][] | "\(.id)\t\(.key)"' caches.json
+            # tags: release runs restore nothing from them.
+            jq -r '.[] | select(.ref | startswith("refs/tags/")) | "\(.id)\t\(.key)"' caches.json
+            # pull requests that are closed or merged (a failed lookup deletes nothing).
+            for number in $(jq -r '.[] | .ref | capture("^refs/pull/(?<n>[0-9]+)/merge$").n' caches.json | sort -u); do
+              if ! state=$(gh pr view "$number" --repo "$REPO" --json state --jq .state); then
+                echo "::warning::could not look up pull request #$number; keeping its caches" >&2
+                continue
+              fi
+              if [ "$state" = CLOSED ] || [ "$state" = MERGED ]; then
+                jq -r --arg ref "refs/pull/$number/merge" '.[] | select(.ref == $ref) | "\(.id)\t\(.key)"' caches.json
+              fi
+            done
+          } > delete.tsv
+          while IFS=$'\t' read -r id key; do
+            echo "Deleting $key"
+            gh api -X DELETE "repos/$REPO/actions/caches/$id" --silent || echo "::warning::could not delete $key"
+          done < delete.tsv
+          gh api "repos/$REPO/actions/cache/usage" --jq '"After: \(.active_caches_count) caches, \(.active_caches_size_in_bytes / 1048576 | floor) MiB"'
