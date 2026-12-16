@@ -228,7 +228,6 @@ Handlers that need dependencies (a database pool, an API client) are closures re
 decorator syntax:
 
 ```python
-from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 
@@ -236,7 +235,7 @@ class Stock(Protocol):
     async def reserve(self, order_id: str) -> None: ...
 
 
-def reserve_stock(stock: Stock) -> Callable[[OrderPlaced], Awaitable[None]]:
+def reserve_stock(stock: Stock) -> fanferro.Handler[OrderPlaced]:
     async def handle(order: OrderPlaced) -> None:
         await stock.reserve(order.order_id)
 
@@ -246,6 +245,12 @@ def reserve_stock(stock: Stock) -> Callable[[OrderPlaced], Awaitable[None]]:
 def wire(consumer: fanferro.Consumer, stock: Stock) -> None:
     consumer.route(OrderPlaced)(reserve_stock(stock))  # tests pass a fake Stock
 ```
+
+`fanferro.Handler[T]` is `Callable[[T], Awaitable[None]]`: `Handler[OrderPlaced]` takes the body,
+`Handler[fanferro.Message[OrderPlaced]]` the whole message, and `route(OrderPlaced)` accepts both
+(and rejects a handler of another type). `fanferro.BatchHandler[T]` is the same for batch routes
+(`Callable[[list[T]], Awaitable[BatchResult | None]]`). Annotate factories, registries and helpers
+that take handlers with them.
 
 Supported body types: pydantic models (and `list[Model]`, discriminated unions), dataclasses,
 `msgspec.Struct`, protobuf messages, `dict`/`list` (JSON), `str`, `bytes`; anything else via a

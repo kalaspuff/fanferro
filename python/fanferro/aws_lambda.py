@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from fanferro.matchers import Matcher, MessagePredicate
     from fanferro.middleware import ConsumeMiddleware
     from fanferro.policies import DeadLetterPolicy, RetryPolicy
-    from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, RouteDecorator
+    from fanferro.routing import AnyBatchHandler, AnyHandler, BatchRouteDecorator, RouteDecorator
 
 __all__ = ["BatchItemFailure", "LambdaContext", "SqsBatchResponse", "SqsEventHandler", "sqs_handler"]
 
@@ -122,7 +122,7 @@ class SqsEventHandler:
     # -- routing shortcuts -----------------------------------------------------------------
 
     @overload
-    def route[H: Handler](self, handler: H, /) -> H: ...
+    def route[H: AnyHandler](self, handler: H, /) -> H: ...
     @overload
     def route[T](
         self,
@@ -146,7 +146,7 @@ class SqsEventHandler:
         name: str | None = None,
     ) -> RouteDecorator[T]: ...
     @overload
-    def route[H: BatchHandler](
+    def route[H: AnyBatchHandler](
         self,
         message_type: str | None = None,
         /,
@@ -157,7 +157,7 @@ class SqsEventHandler:
         name: str | None = None,
     ) -> Callable[[H], H]: ...
     @overload
-    def route[H: Handler](
+    def route[H: AnyHandler](
         self,
         message_type: str | None = None,
         /,
@@ -184,7 +184,7 @@ class SqsEventHandler:
         """
         return self.router.route(message_type, batch=batch, when=when, priority=priority, name=name)
 
-    def default[H: Handler](self, handler: H) -> H:
+    def default[H: AnyHandler](self, handler: H) -> H:
         """Registers the fallback route (see :meth:`fanferro.Router.default`)."""
         return self.router.default(handler)
 
@@ -310,7 +310,7 @@ def _queue_name(arn: str) -> str | None:
 
 def sqs_handler(
     client: Client,
-    handler: Handler | Router | None = None,
+    handler: AnyHandler | Router | None = None,
     /,
     *,
     queue: Queue | str | None = None,

@@ -12,7 +12,7 @@ import pytest
 import fanferro
 from fanferro import matchers as m
 from fanferro.message_types import MessageTypes
-from fanferro.routing import Handler
+from fanferro.routing import AnyHandler
 from fanferro.testing import build_message
 
 
@@ -124,7 +124,7 @@ async def on_object_body(body: object) -> None: ...
 
 @pytest.mark.parametrize("handler", [on_any, on_any_message, on_unannotated, on_any_body, on_object_body])
 def test_routes_without_a_message_type_for_untyped_handlers_match_every_message(
-    handler: Handler, types: MessageTypes
+    handler: AnyHandler, types: MessageTypes
 ) -> None:
     # Regression test for #176: these routes took typing.Any as their message type and matched nothing.
     decorated, routed, added = fanferro.Router(), fanferro.Router(), fanferro.Router()

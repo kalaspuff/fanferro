@@ -78,7 +78,7 @@ if TYPE_CHECKING:
     from fanferro.client import Client
     from fanferro.matchers import Matcher, MessagePredicate
     from fanferro.resources import Queue
-    from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, Route, RouteDecorator, Router
+    from fanferro.routing import AnyBatchHandler, AnyHandler, BatchRouteDecorator, Route, RouteDecorator, Router
 
     type _Failure = tuple[BaseException, TracebackType | None]
     """A batch message's error, with the traceback it had in the batch handler."""
@@ -713,7 +713,7 @@ class Consumer:
     # -- routing shortcuts -----------------------------------------------------------------
 
     @overload
-    def route[H: Handler](self, handler: H, /) -> H: ...
+    def route[H: AnyHandler](self, handler: H, /) -> H: ...
     @overload
     def route[T](
         self,
@@ -737,7 +737,7 @@ class Consumer:
         name: str | None = None,
     ) -> RouteDecorator[T]: ...
     @overload
-    def route[H: BatchHandler](
+    def route[H: AnyBatchHandler](
         self,
         message_type: str | None = None,
         /,
@@ -748,7 +748,7 @@ class Consumer:
         name: str | None = None,
     ) -> Callable[[H], H]: ...
     @overload
-    def route[H: Handler](
+    def route[H: AnyHandler](
         self,
         message_type: str | None = None,
         /,
@@ -771,7 +771,7 @@ class Consumer:
         """Registers a route on this consumer's router (see :meth:`fanferro.Router.route`)."""
         return self.router.route(message_type, batch=batch, when=when, priority=priority, name=name)
 
-    def default[H: Handler](self, handler: H) -> H:
+    def default[H: AnyHandler](self, handler: H) -> H:
         """Registers the fallback route (see :meth:`fanferro.Router.default`)."""
         return self.router.default(handler)
 
