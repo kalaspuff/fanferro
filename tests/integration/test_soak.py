@@ -79,7 +79,7 @@ def open_files() -> int:
 def rss_bytes() -> int:
     """Resident memory of this process (Linux), or 0."""
     try:
-        pages = int(Path("/proc/self/statm").read_text().split()[1])
+        pages = int(Path("/proc/self/statm").read_text(encoding="ascii").split()[1])
     except (OSError, IndexError, ValueError):
         return 0
     return pages * os.sysconf("SC_PAGE_SIZE")
