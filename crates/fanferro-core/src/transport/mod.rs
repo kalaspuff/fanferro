@@ -612,7 +612,7 @@ mod tests {
         let broker = MemoryBroker::new("us-east-1", "000000000000");
         let backend = broker.backend();
         // A payload bucket name that another account registered: nothing is uploaded to it.
-        broker.create_bucket_owned_by("payloads", "111111111111");
+        broker.create_bucket("payloads", Some("111111111111")).unwrap();
         let transport =
             Transport::new(backend.clone(), Some(offload(10, PointerFormat::Fanferro)), FetchSettings::default())
                 .unwrap();
