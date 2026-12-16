@@ -1334,3 +1334,6 @@ impl ConsumerEngine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod soak;

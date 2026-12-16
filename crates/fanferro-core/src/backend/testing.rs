@@ -983,3 +983,342 @@ impl SqsApi for FailingDeletes {
         self.inner.purge_queue(queue_url).await
     }
 }
+
+/// The odds of each fault a [`ChaosSqs`] injects, per call (or per entry, for entry failures).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChaosRates {
+    /// A call takes up to `max_delay` before it reaches SQS (and its answer as long again after).
+    pub(crate) slow: f64,
+    /// The longest delay of a slow call, each way.
+    pub(crate) max_delay: Duration,
+    /// `ReceiveMessage` is throttled.
+    pub(crate) receive_error: f64,
+    /// A whole `ChangeMessageVisibilityBatch` / `DeleteMessageBatch` call is throttled.
+    pub(crate) batch_call_error: f64,
+    /// An entry of a batch fails with a retryable `InternalError` (not applied).
+    pub(crate) entry_error: f64,
+    /// A batch call reaches SQS, but its answer is lost (a connection reset): it fails though applied.
+    pub(crate) lost_answer: f64,
+    /// `SendMessage` (requeues and dead-letter forwards) is throttled.
+    pub(crate) send_error: f64,
+}
+
+impl ChaosRates {
+    /// No faults.
+    pub(crate) const NONE: Self = Self {
+        slow: 0.0,
+        max_delay: Duration::ZERO,
+        receive_error: 0.0,
+        batch_call_error: 0.0,
+        entry_error: 0.0,
+        lost_answer: 0.0,
+        send_error: 0.0,
+    };
+}
+
+/// What a [`ChaosSqs`] injected.
+#[derive(Debug, Default)]
+pub(crate) struct ChaosCounts {
+    pub(crate) slow: AtomicUsize,
+    pub(crate) receive_errors: AtomicUsize,
+    pub(crate) batch_call_errors: AtomicUsize,
+    pub(crate) entry_errors: AtomicUsize,
+    pub(crate) lost_answers: AtomicUsize,
+    pub(crate) send_errors: AtomicUsize,
+}
+
+/// SQS that fails, throttles and slows calls at random (from a seed, so that a run can be repeated
+/// on a paused clock), for soak tests of the consumer.
+#[derive(Debug)]
+pub(crate) struct ChaosSqs {
+    inner: Arc<dyn SqsApi>,
+    rates: parking_lot::Mutex<ChaosRates>,
+    state: parking_lot::Mutex<u64>,
+    pub(crate) counts: ChaosCounts,
+    /// What happened to each receipt handle's settlements and extensions, in order.
+    pub(crate) log: parking_lot::Mutex<Vec<String>>,
+}
+
+impl ChaosSqs {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>, rates: ChaosRates, seed: u64) -> Self {
+        Self {
+            inner,
+            rates: parking_lot::Mutex::new(rates),
+            state: parking_lot::Mutex::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
+            counts: ChaosCounts::default(),
+            log: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn note(&self, entry: String) {
+        self.log.lock().push(format!("{:?} {entry}", tokio::time::Instant::now()));
+    }
+
+    /// Changes the odds (e.g. to none, to let a run settle what is left).
+    pub(crate) fn set_rates(&self, rates: ChaosRates) {
+        *self.rates.lock() = rates;
+    }
+
+    /// A number in `0..1` (xorshift64*).
+    pub(crate) fn random(&self) -> f64 {
+        let mut state = self.state.lock();
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        let value = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        #[allow(clippy::cast_precision_loss)]
+        let unit = (value >> 11) as f64 / (1u64 << 53) as f64;
+        unit
+    }
+
+    fn happens(&self, odds: f64) -> bool {
+        odds > 0.0 && self.random() < odds
+    }
+
+    async fn maybe_slow(&self) {
+        let rates = *self.rates.lock();
+        if self.happens(rates.slow) {
+            self.counts.slow.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(rates.max_delay.mul_f64(self.random())).await;
+        }
+    }
+
+    fn throttled(operation: &'static str) -> crate::error::Error {
+        AwsError::new("sqs", operation, AwsErrorKind::Throttling, "Rate exceeded").into()
+    }
+
+    /// Runs a batch call with call failures and lost answers (entry failures: see [`Self::split`]).
+    async fn batch<T, F>(&self, operation: &'static str, call: F) -> Result<BatchResult<T>>
+    where
+        F: std::future::Future<Output = Result<BatchResult<T>>>,
+    {
+        let rates = *self.rates.lock();
+        self.maybe_slow().await;
+        if self.happens(rates.batch_call_error) {
+            self.counts.batch_call_errors.fetch_add(1, Ordering::Relaxed);
+            return Err(Self::throttled(operation));
+        }
+        let lost = self.happens(rates.lost_answer);
+        let result = call.await;
+        self.maybe_slow().await;
+        if lost {
+            self.counts.lost_answers.fetch_add(1, Ordering::Relaxed);
+            return Err(AwsError::new("sqs", operation, AwsErrorKind::Network, "connection reset by peer").into());
+        }
+        result
+    }
+
+    /// Splits `items` into those that reach SQS and the positions of those that fail.
+    fn split<I>(&self, items: Vec<I>) -> (Vec<I>, Vec<bool>) {
+        let rates = *self.rates.lock();
+        let mut passed = Vec::new();
+        let mut failed = Vec::new();
+        for item in items {
+            let fails = self.happens(rates.entry_error);
+            failed.push(fails);
+            if !fails {
+                passed.push(item);
+            }
+        }
+        (passed, failed)
+    }
+
+    /// Merges the results of the entries that reached SQS with internal errors for the others.
+    fn merge<T>(&self, failed: &[bool], results: BatchResult<T>) -> BatchResult<T> {
+        let mut results = results.into_iter();
+        failed
+            .iter()
+            .map(|fails| {
+                if *fails {
+                    self.counts.entry_errors.fetch_add(1, Ordering::Relaxed);
+                    Err(BatchEntryError {
+                        code: "InternalError".into(),
+                        message: Some("We encountered an internal error. Please try again.".into()),
+                        sender_fault: false,
+                    })
+                } else {
+                    results.next().expect("one result per entry")
+                }
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SqsApi for ChaosSqs {
+    async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
+        self.maybe_slow().await;
+        if self.happens(self.rates.lock().send_error) {
+            self.counts.send_errors.fetch_add(1, Ordering::Relaxed);
+            return Err(Self::throttled("SendMessage"));
+        }
+        self.inner.send_message(queue_url, request).await
+    }
+    async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
+        self.inner.send_message_batch(queue_url, entries).await
+    }
+    async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
+        self.maybe_slow().await;
+        if self.happens(self.rates.lock().receive_error) {
+            self.counts.receive_errors.fetch_add(1, Ordering::Relaxed);
+            return Err(Self::throttled("ReceiveMessage"));
+        }
+        self.inner.receive_messages(request).await
+    }
+    async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
+        let (passed, failed) = self.split(receipt_handles.clone());
+        let started = tokio::time::Instant::now();
+        let results = self
+            .batch("DeleteMessageBatch", async {
+                if passed.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    self.inner.delete_message_batch(queue_url, passed).await
+                }
+            })
+            .await;
+        self.note(format!(
+            "delete {receipt_handles:?} (sent at {started:?}): failed entries {failed:?}, {:?}",
+            results.as_ref().map(|_| ())
+        ));
+        Ok(self.merge(&failed, results?))
+    }
+    async fn change_visibility_batch(
+        &self,
+        queue_url: &str,
+        entries: Vec<VisibilityChange>,
+    ) -> Result<BatchResult<()>> {
+        let (passed, failed) = self.split(entries);
+        let results = self
+            .batch("ChangeMessageVisibilityBatch", async {
+                if passed.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    let applied = tokio::time::Instant::now();
+                    let result = self.inner.change_visibility_batch(queue_url, passed.clone()).await;
+                    for (entry, outcome) in passed.iter().zip(result.iter().flatten()) {
+                        self.note(format!(
+                            "visibility {} -> {:?} applied at {applied:?}: {outcome:?}",
+                            entry.receipt_handle, entry.timeout
+                        ));
+                    }
+                    result
+                }
+            })
+            .await;
+        let results = match results {
+            Ok(results) => results,
+            Err(error) => {
+                self.note(format!("visibility call {:?} failed: {error}", failed));
+                return Err(error);
+            }
+        };
+        Ok(self.merge(&failed, results))
+    }
+    async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        self.inner.get_queue_url(name, owner_account_id).await
+    }
+    async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.get_queue_attributes(queue_url).await
+    }
+    async fn create_queue(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.inner.create_queue(name, attributes, tags).await
+    }
+    async fn set_queue_attributes(&self, queue_url: &str, attributes: &StringMap) -> Result<()> {
+        self.inner.set_queue_attributes(queue_url, attributes).await
+    }
+    async fn list_queue_tags(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.list_queue_tags(queue_url).await
+    }
+    async fn tag_queue(&self, queue_url: &str, tags: &StringMap) -> Result<()> {
+        self.inner.tag_queue(queue_url, tags).await
+    }
+    async fn delete_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.delete_queue(queue_url).await
+    }
+    async fn purge_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.purge_queue(queue_url).await
+    }
+}
+
+/// SQS whose first `lost` `ChangeMessageVisibilityBatch` calls reach `inner` (and apply), but
+/// whose answers are lost: the caller gets a network error, as when a connection resets after the
+/// request was sent. Counts the calls.
+#[derive(Debug)]
+pub(crate) struct LostVisibilityAnswers {
+    inner: Arc<dyn SqsApi>,
+    lost: parking_lot::Mutex<usize>,
+    /// `ChangeMessageVisibilityBatch` calls made.
+    pub(crate) calls: AtomicUsize,
+}
+
+impl LostVisibilityAnswers {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>, lost: usize) -> Self {
+        Self { inner, lost: parking_lot::Mutex::new(lost), calls: AtomicUsize::new(0) }
+    }
+}
+
+#[async_trait]
+impl SqsApi for LostVisibilityAnswers {
+    async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
+        self.inner.send_message(queue_url, request).await
+    }
+    async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
+        self.inner.send_message_batch(queue_url, entries).await
+    }
+    async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
+        self.inner.receive_messages(request).await
+    }
+    async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
+        self.inner.delete_message_batch(queue_url, receipt_handles).await
+    }
+    async fn change_visibility_batch(
+        &self,
+        queue_url: &str,
+        entries: Vec<VisibilityChange>,
+    ) -> Result<BatchResult<()>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.change_visibility_batch(queue_url, entries).await;
+        let lose = {
+            let mut lost = self.lost.lock();
+            *lost > 0 && {
+                *lost -= 1;
+                true
+            }
+        };
+        if lose {
+            return Err(AwsError::new(
+                "sqs",
+                "ChangeMessageVisibilityBatch",
+                AwsErrorKind::Network,
+                "connection reset by peer",
+            )
+            .into());
+        }
+        result
+    }
+    async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        self.inner.get_queue_url(name, owner_account_id).await
+    }
+    async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.get_queue_attributes(queue_url).await
+    }
+    async fn create_queue(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.inner.create_queue(name, attributes, tags).await
+    }
+    async fn set_queue_attributes(&self, queue_url: &str, attributes: &StringMap) -> Result<()> {
+        self.inner.set_queue_attributes(queue_url, attributes).await
+    }
+    async fn list_queue_tags(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.list_queue_tags(queue_url).await
+    }
+    async fn tag_queue(&self, queue_url: &str, tags: &StringMap) -> Result<()> {
+        self.inner.tag_queue(queue_url, tags).await
+    }
+    async fn delete_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.delete_queue(queue_url).await
+    }
+    async fn purge_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.purge_queue(queue_url).await
+    }
+}
