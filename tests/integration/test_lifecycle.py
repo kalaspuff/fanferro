@@ -598,6 +598,7 @@ async def test_signals_stop_run(memory_client: fanferro.Client, name: Any) -> No
     assert consumer.state == "stopped"
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGTERM") or os.name == "nt", reason="POSIX signals")
 async def test_a_signal_stops_every_run_on_the_loop(memory_client: fanferro.Client, name: Any) -> None:
     # Regression: each run() replaced the loop's SIGTERM handler, so a signal stopped only the last
     # one started, and the first run() to end removed the handler of the others (the next signal
