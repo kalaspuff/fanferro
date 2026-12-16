@@ -1020,7 +1020,8 @@ pub(crate) struct ChaosRates {
     pub(crate) max_delay: Duration,
     /// `ReceiveMessage` is throttled.
     pub(crate) receive_error: f64,
-    /// A whole `ChangeMessageVisibilityBatch` / `DeleteMessageBatch` call is throttled.
+    /// A whole `ChangeMessageVisibilityBatch` / `DeleteMessageBatch` / `SendMessageBatch` call is
+    /// throttled.
     pub(crate) batch_call_error: f64,
     /// An entry of a batch fails with a retryable `InternalError` (not applied).
     pub(crate) entry_error: f64,
@@ -1052,6 +1053,9 @@ pub(crate) struct ChaosCounts {
     pub(crate) entry_errors: AtomicUsize,
     pub(crate) lost_answers: AtomicUsize,
     pub(crate) send_errors: AtomicUsize,
+    /// Receipt handles of `DeleteMessageBatch` calls that did not delete them (a failed entry, a
+    /// throttled call).
+    pub(crate) deletes_not_applied: AtomicUsize,
 }
 
 /// SQS that fails, throttles and slows calls at random (from a seed, so that a run can be repeated
@@ -1200,6 +1204,7 @@ impl SqsApi for ChaosSqs {
     }
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         let (passed, failed) = self.split(receipt_handles.clone());
+        let passed_count = passed.len();
         let started = tokio::time::Instant::now();
         let results = self
             .batch("DeleteMessageBatch", async {
@@ -1214,6 +1219,13 @@ impl SqsApi for ChaosSqs {
             "delete {receipt_handles:?} (sent at {started:?}): failed entries {failed:?}, {:?}",
             results.as_ref().map(|_| ())
         ));
+        let throttled = results
+            .as_ref()
+            .err()
+            .and_then(|error| error.aws())
+            .is_some_and(|aws| aws.kind == AwsErrorKind::Throttling);
+        let unapplied = failed.iter().filter(|fails| **fails).count() + if throttled { passed_count } else { 0 };
+        self.counts.deletes_not_applied.fetch_add(unapplied, Ordering::Relaxed);
         Ok(self.merge(&failed, results?))
     }
     async fn change_visibility_batch(
