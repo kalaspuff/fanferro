@@ -55,6 +55,8 @@ fn recognises_ses_notifications_of_both_formats() {
         );
         let payload = unwrap(&body).unwrap();
         assert_eq!(payload.message_type.as_deref(), Some(message_type), "{kind}");
+        // The time of the event's details, not of the mail.
+        assert_eq!(payload.time.unwrap().millisecond(), 133, "{kind}");
     }
     // SES receiving, and a timestamp in the format of SES feedback notifications' examples.
     let body = r#"{"notificationType":"Received","mail":{"timestamp":"2018-10-08T14:05:45 +0000"},"receipt":{}}"#;
