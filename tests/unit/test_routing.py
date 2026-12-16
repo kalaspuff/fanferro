@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import typing
 from typing import Any
 
+import pydantic
 import pytest
 
 import fanferro
@@ -181,3 +183,80 @@ def test_message_types_registry() -> None:
     assert types.names_of(Cancelled) == ("orders.cancelled", "orders.cancel"), "registering refreshes cached names"
     assert types.class_for("orders.cancel") is Cancelled
     assert MessageTypes(naming=lambda cls: f"x.{cls.__name__}").name_of(Cancelled) == "x.Cancelled"
+
+
+@fanferro.message_type("tests.routing.funds_deposited.v1")
+class FundsDeposited(pydantic.BaseModel):
+    account_id: str
+    amount_cents: int
+
+
+@fanferro.message_type("tests.routing.funds_withdrawn.v1")
+class FundsWithdrawn(pydantic.BaseModel):
+    account_id: str
+    amount_cents: int
+
+
+async def on_funds(message: fanferro.Message[FundsDeposited | FundsWithdrawn]) -> None: ...
+
+
+async def on_funds_body(event: FundsDeposited | FundsWithdrawn | None) -> None: ...
+
+
+async def on_model(event: pydantic.BaseModel) -> None: ...
+
+
+async def on_bytes(message: fanferro.Message[bytes]) -> None: ...
+
+
+class FundsDict(typing.TypedDict):
+    account_id: str
+
+
+class HasAccount(typing.Protocol):
+    account_id: str
+
+
+async def on_typed_dict(event: FundsDict) -> None: ...
+
+
+async def on_protocol(message: fanferro.Message[HasAccount]) -> None: ...
+
+
+async def test_a_routes_type_decides_the_body_type_when_the_handler_takes_a_supertype() -> None:
+    # A handler of a union registered for each member decoded every body into the union, and
+    # pydantic took its first member that validates: withdrawals arrived as deposits.
+    from fanferro.routing import inspect_handler
+
+    assert inspect_handler(on_funds, FundsWithdrawn) == (FundsWithdrawn, True)
+    assert inspect_handler(on_funds_body, FundsWithdrawn) == (FundsWithdrawn, False)
+    assert inspect_handler(on_model, FundsWithdrawn) == (FundsWithdrawn, False)
+    assert inspect_handler(on_any_message, FundsWithdrawn) == (FundsWithdrawn, True)
+    assert inspect_handler(on_bytes, FundsWithdrawn) == (bytes, True)  # asks for the raw body
+    assert inspect_handler(on_funds) == (FundsDeposited | FundsWithdrawn, True)  # no route type
+    # Classes issubclass() refuses keep the handler's annotation, as before.
+    assert inspect_handler(on_typed_dict, FundsWithdrawn) == (FundsDict, False)
+    assert inspect_handler(on_protocol, FundsWithdrawn) == (HasAccount, True)
+    fanferro.Router().route(FundsWithdrawn)(on_typed_dict)  # type: ignore[arg-type]
+
+    seen: list[object] = []
+
+    async def record(message: fanferro.Message[FundsDeposited | FundsWithdrawn]) -> None:
+        seen.append(message.body)
+
+    router = fanferro.Router()
+    router.route(FundsDeposited)(record)
+    router.route(FundsWithdrawn)(record)
+    await fanferro.testing.dispatch(router, FundsWithdrawn(account_id="a", amount_cents=2500))
+    await fanferro.testing.dispatch(router, FundsDeposited(account_id="a", amount_cents=100))
+    assert [type(body) for body in seen] == [FundsWithdrawn, FundsDeposited]
+
+
+def test_unresolvable_hints_of_a_closure_say_how_to_annotate_it() -> None:
+    def make[E: (Created, Cancelled)]() -> Any:
+        async def handle(message: fanferro.Message[E]) -> None: ...
+
+        return handle
+
+    with pytest.raises(fanferro.RoutingError, match="a closure's own type parameters cannot be resolved"):
+        fanferro.Router().route(Created)(make())

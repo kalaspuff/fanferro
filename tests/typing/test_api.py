@@ -179,6 +179,12 @@ async def test_handlers_and_messages_are_typed() -> None:
     async def on_paid(event: InvoicePaid) -> None:
         seen.append(event.invoice_id)
 
+    async def on_either(message: fanferro.Message[InvoicePaid | OrderPlaced]) -> None:
+        assert_type(message.body, InvoicePaid | OrderPlaced)
+
+    consumer.route(InvoicePaid)(on_either)  # one handler of a union, a route per member
+    consumer.route(OrderPlaced)(on_either)
+
     @consumer.route(OrderPlaced, when=m.header("schemaversion") >= 2, priority=10)
     async def on_order(message: fanferro.Message[OrderPlaced]) -> None:
         assert_type(message.body, OrderPlaced)
