@@ -182,7 +182,8 @@ with broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq
   for `SlowDown`), or `status=`; `message=` replaces the default message.
 * `times=n` fails n calls and then lets calls through (default: every call until it is cleared),
   `after=n` lets n calls through first, and `resource=` fails only the calls to one queue, topic or
-  bucket (by its full name, with the client's prefix). Several faults may match a call: the first
+  bucket (by its full name, with the client's prefix; calls about a subscription are calls to its
+  topic). Several faults may match a call: the first
   added fails it.
 * The returned `InjectedFault` clears the fault when its `with` block ends, or with `fault.clear()`;
   `broker.clear_faults()` and `broker.reset()` clear them all. `fault.calls` counts the calls it

@@ -1758,3 +1758,20 @@ fn faults_are_validated() {
     broker.reset();
     assert_eq!(broker.fault_state(id).map(|state| state.active), Some(false));
 }
+
+#[tokio::test]
+async fn a_fault_of_a_topic_fails_the_calls_about_its_subscriptions() {
+    let (broker, backend) = broker();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let queue_arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+    let subscription = backend.sns.subscribe(&topic, "sqs", &queue_arn, &StringMap::new()).await.unwrap();
+    broker.fail(Fault { resource: Some("other".into()), ..Fault::new("sns:Unsubscribe", "InternalError") }).unwrap();
+    let id = broker.fail(Fault { resource: Some("t".into()), ..Fault::new("sns:*", "AuthorizationError") }).unwrap();
+    let error = backend.sns.get_subscription_attributes(&subscription).await.unwrap_err();
+    assert_eq!(aws_of(&error).kind, AwsErrorKind::AccessDenied);
+    let error = backend.sns.unsubscribe(&subscription).await.unwrap_err();
+    assert_eq!(aws_of(&error).code.as_deref(), Some("AuthorizationError"));
+    broker.clear_fault(id);
+    backend.sns.unsubscribe(&subscription).await.unwrap();
+}

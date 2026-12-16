@@ -54,7 +54,7 @@ use crate::types::attributes::{
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
 use crate::util::whole_seconds;
-use faults::{Fault, FaultState, Faults, queue_name, topic_name};
+use faults::{Fault, FaultState, Faults, queue_name, subscription_topic, topic_name};
 use filter_policy::{FilterPolicy, FilterScope};
 use store::{Dedup, Messages, StoredMessage};
 
@@ -2078,7 +2078,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn get_subscription_attributes(&self, subscription_arn: &str) -> Result<StringMap> {
-        self.0.faults.check("sns", "GetSubscriptionAttributes", None)?;
+        self.0.faults.check("sns", "GetSubscriptionAttributes", Some(subscription_topic(subscription_arn)))?;
         let state = self.0.state.lock();
         let subscription = state
             .subscriptions
@@ -2102,7 +2102,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn set_subscription_attribute(&self, subscription_arn: &str, name: &str, value: &str) -> Result<()> {
-        self.0.faults.check("sns", "SetSubscriptionAttributes", None)?;
+        self.0.faults.check("sns", "SetSubscriptionAttributes", Some(subscription_topic(subscription_arn)))?;
         validate_subscription_attribute(name, value)?;
         let mut state = self.0.state.lock();
         let subscription = state
@@ -2127,7 +2127,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn unsubscribe(&self, subscription_arn: &str) -> Result<()> {
-        self.0.faults.check("sns", "Unsubscribe", None)?;
+        self.0.faults.check("sns", "Unsubscribe", Some(subscription_topic(subscription_arn)))?;
         self.0.state.lock().subscriptions.remove(subscription_arn);
         Ok(())
     }

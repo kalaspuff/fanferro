@@ -63,7 +63,8 @@ pub struct Fault {
     pub message: Option<String>,
     /// The HTTP status (by default the one AWS answers the code with).
     pub status: Option<u16>,
-    /// Only calls to this queue, topic or bucket (by name) fail.
+    /// Only calls to this queue, topic or bucket (by name) fail; calls about a subscription
+    /// (`sns:Unsubscribe`, its attributes) are calls to its topic.
     pub resource: Option<String>,
     /// How many calls fail; `None`: every one until the fault is cleared.
     pub times: Option<u32>,
@@ -270,6 +271,11 @@ fn default_status(service: &str, code: &str) -> u16 {
 /// The name of the queue of a queue URL (its last path segment).
 pub(super) fn queue_name(queue_url: &str) -> &str {
     queue_url.rsplit('/').next().unwrap_or(queue_url)
+}
+
+/// The name of the topic of a subscription ARN (`arn:aws:sns:<region>:<account>:<topic>:<id>`).
+pub(super) fn subscription_topic(subscription_arn: &str) -> &str {
+    subscription_arn.rsplit(':').nth(1).unwrap_or(subscription_arn)
 }
 
 /// The name of the topic of a topic ARN (its last segment).
