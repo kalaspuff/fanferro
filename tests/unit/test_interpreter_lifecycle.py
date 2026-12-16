@@ -201,3 +201,23 @@ def test_fork_while_runtime_threads_complete_futures_does_not_hang_the_child() -
     """)
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["forks", "True", "hung", "0"], result.stdout + result.stderr
+
+
+def test_free_threaded_builds_get_a_clear_import_error() -> None:
+    # A free-threaded CPython (3.14t) cannot load the abi3 extension and failed with "SystemError:
+    # init function of _core returned uninitialized object". Simulated: the extension does not load
+    # and the build reports Py_GIL_DISABLED.
+    result = run_python("""
+        import sys
+        import sysconfig
+
+        sys.modules["fanferro._core"] = None  # importing it raises ImportError
+        get_config_var = sysconfig.get_config_var
+        sysconfig.get_config_var = lambda name: 1 if name == "Py_GIL_DISABLED" else get_config_var(name)
+        try:
+            import fanferro
+        except ImportError as error:
+            print(error)
+    """)
+    assert result.returncode == 0, result.stderr
+    assert "does not support free-threaded CPython builds" in result.stdout, result.stdout + result.stderr

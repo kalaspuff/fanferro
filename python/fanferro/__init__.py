@@ -27,6 +27,18 @@ Quick start::
 Read ``fanferro guide`` (or ``python -m fanferro guide``) for the full usage guide.
 """
 
+try:
+    from fanferro import _core as _core
+except (ImportError, SystemError) as error:  # SystemError: how CPython 3.14t refuses abi3 extensions
+    import sysconfig
+
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        raise ImportError(
+            "fanferro does not support free-threaded CPython builds (such as python3.14t): its native "
+            "extension uses the stable ABI (abi3), which they cannot load; use a standard build (python3.14)"
+        ) from error
+    raise
+
 # Public submodules: `from x import m as m` (or `__all__`) makes type checkers see `fanferro.errors`
 # and the others after `import fanferro`; `from fanferro.errors import ...` alone does not.
 from fanferro import actions as actions
