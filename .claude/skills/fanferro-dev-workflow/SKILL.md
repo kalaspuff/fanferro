@@ -23,7 +23,7 @@ description: Default workflow for any change to the fanferro library (Rust core,
      (`tests/integration/test_soak.py`) for a few rounds, on uvloop too.
    - Changes to settlement, leases, heartbeats or backoff (`consumer/settle.rs`, `consumer/lease.rs`,
      `consumer/heartbeat.rs`, `retry.rs` in `crates/fanferro-core/src/`), or to the idempotency
-     store: run cargo mutants (or mutmut) on the file you changed (AGENTS.md, testing guidance,
+     store: run cargo mutants (or `scripts/mutate_python.py`) on the file you changed (AGENTS.md, testing guidance,
      has the fast setup) and pin each surviving mutant that changes behaviour with a test.
 3. **Implement** following the surrounding style (docstrings, typed, small functions, clear errors).
    Rust: no `unsafe`, no locks across `.await`, map AWS errors with `map_sdk_error`.

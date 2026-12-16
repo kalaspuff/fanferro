@@ -30,8 +30,8 @@ skills/fanferro/SKILL.md       Skill for agents of applications using fanferro (
 scripts/                       check_consistency.py, check_snippets.py (the docs' Python code under each type
                                checker), generate_reference.py, release.py, release_notes.py,
                                smoke_test.py (run against every built wheel), benchmark.py,
-                               probe_backends.py and probe_aws_cli.sh (real AWS vs MiniStack, LocalStack
-                               and memory)
+                               mutate_python.py (mutation testing), probe_backends.py and probe_aws_cli.sh
+                               (real AWS vs MiniStack, LocalStack and memory)
 .github/workflows/             ci.yml, audit.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml,
                                pr-title.yml
 ```
@@ -188,17 +188,19 @@ protocol issue), fix, keep the test.
   every copy rebuilds all dependencies (minutes, gigabytes of disk); `-j` above 1 only adds
   contention on 4 CPUs. Survivors land in `mutants.out/missed.txt`; timeouts are mutants the tests
   caught by hanging. Confirm a survivor by applying it by hand before writing its test.
-  Python: mutmut 2.5.1 in a worktree with the built `_core` copied in (`uvx --python 3.13 --from
-  mutmut==2.5.1 mutmut run --paths-to-mutate python/fanferro/idempotency.py --runner '<script>'`,
-  the script running `.venv/bin/python -m pytest -x -m "not e2e" <test files>` with
-  `PYTHONPATH=<worktree>/python`). mutmut 2 counts only exit code 1 as killed, so end the runner
-  with `|| exit 1` (an import error exits 2 and would count as a survivor), and check survivors
-  against all of `tests/unit` and `tests/integration` (`-m "not e2e"`) before writing a test: a
-  runner of a few files misses kills elsewhere. Most Python survivors are type annotations (lazy
-  under `from __future__ import annotations`) and message wording; documented defaults and
-  boundaries were the ones worth a test. Scopes worth running again: `consumer/settle.rs`,
-  `consumer/lease.rs`, `consumer/poller.rs` and `consumer/heartbeat.rs` in Rust (gaps found in
-  each), `idempotency.py`, `payloads.py` and `aws_lambda.py` in Python.
+  Python: `uv run python scripts/mutate_python.py run python/fanferro/routing.py --out
+  /tmp/mutate-routing --tests <test files> --workers 3 --pytest-args="-n 6"` (`list` and `show`
+  first; `--lines 200-480` keeps to the functions you are after, and mutant ids depend on it). It
+  tests each mutant in a copy of the repository of its own, several at once (the tests mostly
+  wait), and leaves annotations, strings and keyword-only markers alone; mutmut 2 cannot read most
+  of the package (parso refuses PEP 695 syntax). A survivor of a narrow `--tests` selection may be
+  killed elsewhere: check it against all of `tests/unit` and `tests/integration` (`-m "not e2e"`),
+  or with the test you write for it, which must fail with the mutant applied (`apply --out
+  <copy>`). Equivalent mutants and message wording make up many survivors; documented defaults,
+  boundaries and option values were the ones worth a test. Scopes worth running again:
+  `consumer/settle.rs`, `consumer/lease.rs`, `consumer/poller.rs` and `consumer/heartbeat.rs` in
+  Rust (gaps found in each), `idempotency.py`, `payloads.py`, `aws_lambda.py` and the parts of
+  `consumer.py` not run yet (start, stop, drain, health) in Python.
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not
