@@ -34,6 +34,7 @@ Hierarchy:
     ├── BatchPublishError
     ├── RedriveError
     ├── HandlerTimeoutError
+    ├── HandlerCancelledError
     ├── ConsumerStateError
     ├── BatchItemFailedError
     └── BatchItemFailuresError
@@ -82,6 +83,7 @@ __all__ = [
     "EncodeError",
     "EnvelopeError",
     "FanferroError",
+    "HandlerCancelledError",
     "HandlerTimeoutError",
     "LeaseError",
     "MessageTooLargeError",
@@ -172,6 +174,17 @@ class RedriveError(FanferroError):
 
 class HandlerTimeoutError(FanferroError, TimeoutError):
     """A handler exceeded the consumer's ``handler_timeout``."""
+
+    retryable: bool = True
+
+
+class HandlerCancelledError(FanferroError):
+    """A handler raised :class:`asyncio.CancelledError` although the consumer did not cancel it.
+
+    Something the handler awaited was cancelled (a task, a future, a library's internal timeout).
+    The consumer handles it like any other failure (retried after the backoff, then dead-lettered),
+    not like a shutdown; the ``CancelledError`` is its ``__cause__``.
+    """
 
     retryable: bool = True
 
