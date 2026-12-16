@@ -81,6 +81,7 @@ client = fanferro.Client(
     endpoint_url="http://localhost:4566",
     region="us-east-1",
     credentials=fanferro.Credentials("test", "test"),
+    verify_sns_signatures=False,  # MiniStack does not sign SNS notifications
 )
 ```
 

@@ -97,6 +97,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S8 | SNS does not deliver to a queue encrypted with the AWS managed key `alias/aws/sqs` (its key policy cannot allow SNS); nothing reports it | memory, emulators deliver | **Fixed** (#153): memory drops such deliveries; provisioning emits a `config.warning` for such subscriptions |
 | S9 | Notifications (raw delivery off) keep `Number` values as published (`3.0`) and carry `Binary` values in base64; the document is pretty-printed | memory like AWS; MiniStack sends `Binary` values empty | No change (fanferro reads both layouts) |
 | S10 | FIFO: a duplicate publish returns the first message id; deliveries to FIFO queues carry a `SequenceNumber` | MiniStack: no `SequenceNumber`; LocalStack: a new id, and duplicates reach standard queues | No change |
+| S12 | Notifications and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem` | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS |
 | S11 | SNS FIFO ids: `InvalidParameter` "Invalid parameter: The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length" (and the same for `MessageDeduplicationId`); `PublishBatch` refuses the whole call with it (second run) | memory (#151) uses another text and fails only the entries | **Fixed** (#159): memory uses the AWS text and refuses the call (fanferro refuses such ids before sending) |
 
 ### S3 and payloads
@@ -144,11 +145,12 @@ name validation (Q1-Q5), `SqsManagedSseEnabled`, `QueueDeletedRecently` and the 
 handles of earlier receives (M2-M4), visibility limits (M7), `Number` normalisation (M1), FIFO id
 validation (M8), aborted long polls (M10), SNS validation (S1, S4, S5), numeric filters on `String`
 attributes (S6), X-Ray headers through SNS, empty `Binary` values in notifications (S9), no
-`SequenceNumber` on SNS FIFO deliveries (S10), KMS-encrypted subscribers (S8) and credentials (C1).
+`SequenceNumber` on SNS FIFO deliveries (S10), SNS signatures (S12), KMS-encrypted subscribers (S8)
+and credentials (C1).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
 
 LocalStack (2026.x) differs in: queue attribute ranges (Q1), FIFO throughput attributes (Q3), the
 other dead-letter queue type (Q4), `QueueDeletedRecently` and the purge limit, FIFO receipt handles
 (M3), visibility limits (M7), `Number` normalisation, presigned URL expiry (P2), `wildcard` filters
-(S5), numeric filters on `String` attributes and exact numbers (S6), FIFO duplicates (S10),
-KMS-encrypted subscribers and credentials.
+(S5), numeric filters on `String` attributes and exact numbers (S6), FIFO duplicates (S10), SNS
+signing certificates (S12), KMS-encrypted subscribers and credentials.

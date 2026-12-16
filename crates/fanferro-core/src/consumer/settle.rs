@@ -32,8 +32,12 @@ use crate::retry::{Backoff, RetrySettings};
 pub(crate) enum SettleKind {
     /// `DeleteMessage`.
     Delete,
-    /// `ChangeMessageVisibility` to the given timeout.
+    /// `ChangeMessageVisibility` to the given timeout, making the message visible (a retry or a
+    /// release).
     Visibility(Duration),
+    /// `ChangeMessageVisibility` to the given timeout of a message that stays held (an extension):
+    /// sent again after any retryable failure, since the message cannot be received meanwhile.
+    Extend(Duration),
 }
 
 /// Where the outcome of a settlement goes.
@@ -193,8 +197,9 @@ fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
 /// made the message visible, another receive may have taken it since (with a new receipt handle),
 /// and a standard queue still takes the earlier handle, so sending the change again would make the
 /// message visible while its new holder processes it. Left alone, the message comes back when its
-/// visibility runs out (heartbeats do not extend retried and released leases). Deletes are sent
-/// again: deleting twice changes nothing.
+/// visibility runs out (heartbeats do not extend retried and released leases). Deletes and
+/// extensions ([`SettleKind::Extend`]) are sent again: deleting twice changes nothing, and nobody
+/// else can hold a message whose visibility is being extended.
 fn may_have_applied(error: &Error) -> bool {
     error.aws().is_none_or(|aws| aws.kind != crate::error::AwsErrorKind::Throttling)
 }
@@ -274,7 +279,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                 .map(|c| VisibilityChange {
                     receipt_handle: c.receipt_handle.clone(),
                     timeout: match c.kind {
-                        SettleKind::Visibility(timeout) => timeout,
+                        SettleKind::Visibility(timeout) | SettleKind::Extend(timeout) => timeout,
                         SettleKind::Delete => Duration::ZERO,
                     },
                 })
@@ -301,6 +306,15 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                 pending = retry_later;
             }
             Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {}
+            Err(error) if error.is_retryable() && !last_attempt => {
+                // Retries and releases that may have been applied fail; extensions are sent again.
+                let (extensions, others): (Vec<_>, Vec<_>) =
+                    pending.into_iter().partition(|command| matches!(command.kind, SettleKind::Extend(_)));
+                for command in others {
+                    reply(command, Err(error.clone()));
+                }
+                pending = extensions;
+            }
             Err(error) => {
                 for command in pending {
                     reply(command, Err(error.clone()));

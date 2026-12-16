@@ -39,6 +39,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `timeouts` | `Timeouts()` | AWS call timeouts |
 | `publish_retry_attempts` | `4` | Attempts for batch entries the service reports as failed with a retryable error (or leaves out of its response), and for checksum mismatches; a batch call that fails as a whole is retried by the AWS SDK only (`aws_retry`) |
 | `verify_md5` | `False` | Verify SQS MD5 digests of sent and received messages (standard queues) |
+| `verify_sns_signatures` | `True` | Verify the signatures of SNS notifications (without raw delivery) and subscription confirmations before unwrapping them (`False` for emulators that do not sign; the memory broker signs) |
 | `split_batches_by_trace_header` | `False` | Batch publishes to topics: one `PublishBatch` call per X-Ray trace header among the entries, so that each keeps its `X-Amzn-Trace-Id` (SNS takes one per call); off, a call with different headers sends none |
 | `publish_middleware` | `()` | Publish middleware |
 | `consume_middleware` | `()` | Consume middleware applied to every consumer |
@@ -121,7 +122,7 @@ created.
 | `auto_ack` | `True` | Ack when the handler returns |
 | `settle_linger` | `0.005` | Seconds a batch of acks/retries waits to fill up (0-1; full batches of 10 go at once) |
 | `sns_unwrap` | `True` | Unwrap SNS notification JSON (bodies that arrive without SQS message attributes of their own, as SNS delivers them) |
-| `auto_confirm_subscriptions` | `False` | Confirm SNS subscription confirmation messages |
+| `auto_confirm_subscriptions` | `False` | Confirm SNS subscription confirmation messages of the topics the client subscribes the queue to (others are dropped with a `config.warning`) |
 | `delete_offloaded_payloads` | `False` | Delete S3 payload objects after acking; a message whose object is missing (`NoSuchKey`) is then acked as an already processed duplicate (`message.duplicate`), including one whose object expired or was deleted for another reason (see [large payloads](../guides/large-payloads.md#cleanup)) |
 | `max_receive_failures` | `None` | Stop the consumer after this many failed receives in a row when the last one is not retryable (the queue does not exist, access is denied); `run()` then raises that error. `None` retries forever, since a queue may be recreated or a permission granted (see [health checks](../guides/deployment.md#health-checks)) |
 

@@ -248,7 +248,8 @@ uv run ministack &           # http://localhost:4566
 
 ```python
 client = fanferro.Client(endpoint_url="http://localhost:4566", region="us-east-1",
-                         credentials=fanferro.Credentials("test", "test"), account_id="000000000000")
+                         credentials=fanferro.Credentials("test", "test"), account_id="000000000000",
+                         verify_sns_signatures=False)  # MiniStack does not sign SNS messages
 ```
 
 fanferro's own test suite starts MiniStack automatically (see `tests/conftest.py`) and runs every

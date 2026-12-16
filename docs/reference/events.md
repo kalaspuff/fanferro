@@ -55,6 +55,7 @@ available as `fanferro events`.
 | `lease.lapsed` | warning | The visibility ran out before the message was settled; the message may be processed twice. |
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
 | `sns.subscription_confirmed` | info | An SNS subscription confirmation was confirmed automatically. |
+| `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message is released and retried. Reported at most once a minute while it lasts. |
 | `hook.failed` | error | An event hook or middleware raised an exception. |
 | `config.warning` | warning | A configuration combination is likely a mistake. |
 | `events.dropped` | warning | Events were dropped because the event buffer was full, or async hooks were skipped because too many were running. |

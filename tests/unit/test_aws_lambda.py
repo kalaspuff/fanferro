@@ -52,26 +52,25 @@ RAW = record('{"order_id": 1}', message_id="raw-1")
 """A plain JSON body sent by another application (no fanferro attributes)."""
 
 SNS = record(
-    json.dumps(
-        {
-            "Type": "Notification",
-            "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
-            "TopicArn": "arn:aws:sns:us-east-1:000000000000:orders",
-            "Message": json.dumps({"order_id": 2}),
-            "Timestamp": "2026-11-01T10:00:00.000Z",
-            "SignatureVersion": "1",
-            "Signature": "EXAMPLE",
-            "SigningCertURL": "https://sns.us-east-1.amazonaws.com/cert.pem",
-            "UnsubscribeURL": "https://sns.us-east-1.amazonaws.com/?Action=Unsubscribe",
-            "MessageAttributes": {
-                "fanferro.type": {"Type": "String", "Value": "orders.placed.v1"},
-                "fanferro.id": {"Type": "String", "Value": "order-2"},
-            },
-        }
+    fanferro.MemoryBroker.sign_sns_document(
+        json.dumps(
+            {
+                "Type": "Notification",
+                "MessageId": "22b80b92-fdea-4c2c-8f9d-bdfb0c7bf324",
+                "TopicArn": "arn:aws:sns:us-east-1:000000000000:orders",
+                "Message": json.dumps({"order_id": 2}),
+                "Timestamp": "2026-11-01T10:00:00.000Z",
+                "UnsubscribeURL": "https://sns.us-east-1.amazonaws.com/?Action=Unsubscribe",
+                "MessageAttributes": {
+                    "fanferro.type": {"Type": "String", "Value": "orders.placed.v1"},
+                    "fanferro.id": {"Type": "String", "Value": "order-2"},
+                },
+            }
+        )
     ),
     message_id="sns-2",
 )
-"""An SNS notification (subscription without raw delivery) of a fanferro raw message."""
+"""An SNS notification (without raw delivery) of a fanferro raw message, signed as the memory broker signs."""
 
 CLOUDEVENT = record(
     json.dumps(
@@ -147,7 +146,7 @@ async def test_times_before_year_one_read_as_none() -> None:
     cloudevent = json.loads(CLOUDEVENT["body"])
     cloudevent["time"] = "0000-06-01T00:00:00Z"
     records = [
-        {**SNS, "messageId": "sns-0", "body": json.dumps(sns)},
+        {**SNS, "messageId": "sns-0", "body": fanferro.MemoryBroker.sign_sns_document(json.dumps(sns))},
         {**CLOUDEVENT, "messageId": "ce-0", "body": json.dumps(cloudevent)},
     ]
     response = await fanferro.aws_lambda.sqs_handler(client, handle).handle({"Records": records})
@@ -155,6 +154,83 @@ async def test_times_before_year_one_read_as_none() -> None:
     sent = datetime.datetime.fromtimestamp(1793500000, tz=datetime.UTC)  # message.time falls back to it
     assert sorted(seen, key=repr) == [(sent, "arn:aws:sns:us-east-1:000000000000:orders"), (sent, None)]
     await client.close()
+
+
+async def test_sns_documents_that_sns_did_not_sign_are_not_unwrapped() -> None:
+    # Whoever can send to the queue can write a notification of any topic: unsigned, or signed
+    # for another message, it fails to decode rather than reach a handler as the topic's.
+    client = memory_client()
+    client.queue("orders")
+    failures: list[fanferro.Event] = []
+    client.on("message.decode_failed", failures.append)
+    seen: list[Any] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        seen.append(message.topic_arn)
+
+    unsigned = json.loads(SNS["body"])
+    for name in ("Signature", "SignatureVersion", "SigningCertURL"):
+        del unsigned[name]
+    altered = json.loads(SNS["body"])
+    altered["TopicArn"] = "arn:aws:sns:us-east-1:000000000000:admin"
+    records = [
+        {**SNS, "messageId": "unsigned", "body": json.dumps(unsigned)},
+        {**SNS, "messageId": "altered", "body": json.dumps(altered)},
+    ]
+    handler = fanferro.aws_lambda.sqs_handler(client, handle)
+    response = await handler.handle({"Records": records})
+    assert sorted(item["itemIdentifier"] for item in response["batchItemFailures"]) == ["altered", "unsigned"]
+    assert seen == []
+    messages = sorted(str(event.error.message) for event in failures)  # type: ignore[union-attr]
+    assert "not signed" in messages[0], messages
+    assert "does not verify" in messages[1], messages
+    await client.close()
+
+    # Off, as for emulators that do not sign: unwrapped as SNS's.
+    client = memory_client(verify_sns_signatures=False)
+    client.queue("orders")
+    response = await fanferro.aws_lambda.sqs_handler(client, handle).handle({"Records": records[:1]})
+    assert response == {"batchItemFailures": []}
+    assert seen == ["arn:aws:sns:us-east-1:000000000000:orders"]
+    await client.close()
+
+
+async def test_only_subscriptions_the_client_made_are_confirmed() -> None:
+    # The owner of another topic can subscribe the queue to it: auto_confirm_subscriptions confirms
+    # only the topics the client subscribes the queue to.
+    client = memory_client()
+    queue = client.queue("orders")
+    client.subscription(client.topic("orders-events"), queue)
+    client.topic("others")
+    events: list[fanferro.Event] = []
+    client.on("sns.subscription_confirmed", events.append)
+    client.on("config.warning", events.append)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        raise AssertionError("confirmations never reach handlers")
+
+    async with client:
+        await client.topic("others").resolve()
+
+        def confirmation(topic: str) -> dict[str, Any]:
+            arn = f"arn:aws:sns:us-east-1:000000000000:{topic}"
+            document = {
+                "Type": "SubscriptionConfirmation",
+                "MessageId": f"confirm-{topic}",
+                "Token": "token",
+                "TopicArn": arn,
+                "Message": f"You have chosen to subscribe to the topic {arn}.",
+                "SubscribeURL": "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription",
+                "Timestamp": "2026-12-15T00:00:00.000Z",
+            }
+            return record(fanferro.MemoryBroker.sign_sns_document(json.dumps(document)), message_id=topic)
+
+        handler = fanferro.aws_lambda.sqs_handler(client, handle, auto_confirm_subscriptions=True)
+        await handler.handle({"Records": [confirmation("orders-events"), confirmation("others")]})
+    confirmed = [event.fields["topic_arn"] for event in events if event.kind == "sns.subscription_confirmed"]
+    assert confirmed == ["arn:aws:sns:us-east-1:000000000000:orders-events"]
+    refused = [event for event in events if "does not subscribe the queue" in event.message]
+    assert [event.fields["topic_arn"] for event in refused] == ["arn:aws:sns:us-east-1:000000000000:others"]
 
 
 async def test_retries_set_the_visibility_and_list_the_record_even_when_that_fails() -> None:

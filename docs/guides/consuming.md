@@ -270,19 +270,41 @@ the dead-letter queue without their handler ever running.
 Messages from SNS arrive raw (default for subscriptions declared with fanferro) or wrapped in
 SNS notification JSON; fanferro unwraps both, so handlers see the original body and attributes.
 `message.topic_arn` is set for wrapped deliveries. Cross-account subscriptions send a
-confirmation message to the queue: set `auto_confirm_subscriptions=True` to confirm it.
+confirmation message to the queue: with `auto_confirm_subscriptions=True` a consumer confirms it
+when the client subscribes the queue to that topic (`client.subscription(topic, queue)`, a topic
+declared by ARN for one of another account). A confirmation of any other topic is dropped with a
+`config.warning` event: the owner of a topic can subscribe any queue to it, and SNS delivers the
+request when the queue policy lets the topic send.
 
-SNS wraps a notification without SQS message attributes, so a body shaped like one that arrives
-with attributes of its own (other than `fanferro.attempt` and `fanferro.dead-letter`, which
-fanferro adds to the copies it sends on) is not unwrapped: it was sent as it is, and unwrapping it
-would replace the attributes SNS filter policies matched. fanferro does not verify the signatures
-of SNS notifications, though: whoever can send to the queue directly, or publish to a topic it
-subscribes to with raw delivery, can send a notification document without attributes, with a
-`TopicArn`, type and attributes of their choice. Treat `message.topic_arn` and `m.topic()` as
-routing hints, not as proof of where a message came from, as with every other part of a message
-(an `aws.s3.event` type or a CloudEvents `source` too). Use `sns_unwrap=False` for queues that only
-get raw deliveries, and the queue policy (which senders and topics may send to the queue) as the
-trust boundary.
+Whoever can send to the queue directly, or publish to a topic it subscribes to with raw delivery,
+can write a document shaped like a notification of any topic. So consumers check two things before
+they unwrap one:
+
+* SNS wraps a notification without SQS message attributes, so a body shaped like one that arrives
+  with attributes of its own (other than `fanferro.attempt` and `fanferro.dead-letter`, which
+  fanferro adds to the copies it sends on) is not unwrapped: it was sent as it is, and unwrapping
+  it would replace the attributes SNS filter policies matched.
+* Its signature (`Client(verify_sns_signatures=True)`, the default): SNS signs every notification
+  and confirmation with the key of a certificate it serves at `SigningCertURL`. fanferro fetches the
+  certificate only over HTTPS from the SNS endpoint of the topic's region
+  (`sns.<region>.amazonaws.com`, `.amazonaws.com.cn` in China), caches it, and checks the signature
+  (`SignatureVersion` 1, SHA1withRSA, and 2, SHA256withRSA) over the fields SNS signs. A document
+  whose signature does not verify, or that has none, fails to decode (`message.decode_failed`) and
+  is dead-lettered like any message that cannot be decoded. Consumers need outbound HTTPS to the
+  SNS endpoint, once per signing certificate: when the certificate cannot be fetched (a private
+  subnet without a NAT gateway or an SNS interface VPC endpoint, a timeout, an error of the
+  endpoint), the message is released to be received again later, without counting as a decode
+  failure, with an `sns.certificate_unavailable` event and in `consumer.health()` (see
+  [deployment → network access](deployment.md#network-access)).
+
+So `message.topic_arn` and `m.topic()` of an unwrapped notification name the topic that published
+it. The rest of a message is still what its sender wrote (types, ids, an `aws.s3.event` type or a
+CloudEvents `source`), with the queue policy (which senders and topics may send to the queue) as the
+trust boundary. Emulators do not sign the way SNS does (MiniStack writes `"FAKE"`, LocalStack serves
+its certificate from its own endpoint): turn verification off for clients of an emulator, which
+then unwraps any notification document. The in-memory broker signs as SNS does, and
+`fanferro.MemoryBroker.sign_sns_document(json)` signs a document a test crafts. Use
+`sns_unwrap=False` for queues that only get raw deliveries.
 
 ## Lifecycle
 

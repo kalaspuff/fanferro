@@ -13,6 +13,8 @@ description: Default workflow for any change to the fanferro library (Rust core,
      (`MemoryBroker::new(...).backend()`) and `#[tokio::test(start_paused = true)]` for timing.
    - Python behaviour: `tests/integration/...` with the `client_factory` fixture (runs on memory and
      MiniStack), or `tests/unit/...` for pure logic.
+   - Code that reads received data (envelopes, the transport, parsers): a property next to the
+     others in `crates/fanferro-core/src/properties/` (proptest), besides the example test.
    - Consumer engine changes (leases, heartbeats, settlement, shutdown): run the soak for a few
      hundred seeds too (AGENTS.md, testing guidance); a duplicate or lost message it finds is a bug.
      Changes to the Python consumer, its shutdown or the Lambda handler: run the Python soak
@@ -40,6 +42,19 @@ description: Default workflow for any change to the fanferro library (Rust core,
    uv run pytest -n auto --dist worksteal
    ```
    (`make check` runs all of them.)
+
+   Two things CI tests that a default local run doesn't:
+   - **Text encodings.** CI's test jobs set `PYTHONWARNDEFAULTENCODING=1`, so a file opened or a
+     process run in text mode without an encoding raises `EncodingWarning`, which fails the test
+     (it would read the locale's encoding, cp1252 on Windows). Pass `encoding="utf-8"` to
+     `open()`, `read_text()`, `write_text()` and `subprocess.run()` (in place of `text=True`), and
+     run `PYTHONWARNDEFAULTENCODING=1 uv run pytest -n auto --dist worksteal` to check.
+   - **Python 3.12.3**, the oldest 3.12 CI tests (Ubuntu 24.04's; its `typing` differs from later
+     3.12 releases). Reproduce in an environment of its own, which leaves `.venv` alone:
+     ```bash
+     export UV_PROJECT_ENVIRONMENT=.venv-3.12.3
+     uv sync -p 3.12.3 && uv run -p 3.12.3 pytest -n auto --dist worksteal
+     ```
 7. **Commit** with a conventional commit message (`feat(consumer): ...`, `fix(transport): ...`);
    breaking changes use `feat!:` and an explanation - they feed the changelog. Push and open the
    pull request (or a stack of them) yourself with `fanferro-pull-requests`; only an agent that

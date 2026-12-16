@@ -166,6 +166,7 @@ class ClientOptions(TypedDict, total=False):
     timeouts: Timeouts | None
     publish_retry_attempts: int
     verify_md5: bool
+    verify_sns_signatures: bool
     split_batches_by_trace_header: bool
     publish_middleware: Sequence[PublishMiddleware]
     consume_middleware: Sequence[ConsumeMiddleware]

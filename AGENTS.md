@@ -59,11 +59,13 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Throughput per message (wall and CPU time) | `uv run python scripts/benchmark.py` (`--endpoint` for MiniStack) |
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
-| Lint GitHub workflows | `uvx --from actionlint-py actionlint` (part of `make lint`) |
+| Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |
 | Run MiniStack manually | `uv run ministack` (port 4566) |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (see
-`[tool.uv] cache-keys`); a fresh build takes about a minute. The pytest fixture starts MiniStack
+`[tool.uv] cache-keys`), with Cargo's `editable` profile (incremental, unstripped, optimized like
+`release`; published wheels don't use it): a fresh build takes about two minutes, a rebuild after a small
+change a few seconds. The pytest fixture starts MiniStack
 on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
 
 ## Golden rules
@@ -136,6 +138,11 @@ protocol issue), fix, keep the test.
 
 * Rust unit tests live next to the code (`#[cfg(test)] mod tests;`). Use the in-memory broker and
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
+* Property-based tests: Rust's in `crates/fanferro-core/src/properties/` (proptest: every envelope,
+  the transport, SNS notifications, claim-check pointers, filter policies, text and attribute
+  rules). A decoder or parser of received data gets a property there: any input is refused
+  without a panic, and what is written reads back. CI runs 256 cases each; search longer with
+  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
   answers of calls that applied), restarts consumers mid-flight and uses FIFO queues in some seeds,

@@ -68,3 +68,10 @@ default configuration stays visible; `--telemetry default` or `--telemetry disab
 stores every payload in S3; run them with a few messages (`--body-size 4000000 --offload -n 40`).
 
 Start MiniStack with `uv run ministack` first.
+
+Run from the source tree, the benchmark measures the editable install that `uv run` builds, with
+Cargo's `editable` profile (`Cargo.toml`). It optimizes like the `release` profile (opt-level 3, no
+LTO), so the numbers match a release-profile build. The published wheels' `dist` profile (fat LTO,
+one codegen unit) optimizes further. For `perf` and `gdb`, the editable build keeps its
+symbols. For file and line numbers too, rebuild it with line tables:
+`CARGO_PROFILE_EDITABLE_DEBUG=line-tables-only uv sync --reinstall-package fanferro`.
