@@ -191,4 +191,4 @@ def test_the_relay_defaults_are_the_documented_ones() -> None:
     for documented in ("(default 50)", "(default 1 second)", "(default 10;"):
         assert documented in doc
     for guide in ("docs/guides/patterns.md", "python/fanferro/AGENT_GUIDE.md"):
-        assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text()
+        assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text(encoding="utf-8")
