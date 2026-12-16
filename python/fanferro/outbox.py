@@ -387,10 +387,11 @@ class OutboxRelay:
     Args:
         client: The fanferro client.
         store: The outbox store.
-        batch_size: Records claimed per round.
-        poll_interval: Pause after an empty round (seconds or a ``timedelta``).
-        max_attempts: Failed attempts for good before a record is given up (``None``: retry it
-            forever).
+        batch_size: Records claimed per round (default 50).
+        poll_interval: Pause after an empty or failed round, in seconds or a ``timedelta``
+            (default 1 second).
+        max_attempts: Failed attempts for good before a record is given up (default 10; ``None``:
+            retry it forever).
     """
 
     def __init__(
