@@ -402,8 +402,20 @@ inbox pattern instead: insert `message.id` into a processed-messages table in th
 transaction as the handler's writes, and return without doing anything when it is already there.
 `message.id` is the publisher's id (stable across its retries); messages without one (AWS
 notifications, other producers) get the SQS message id, which differs between AWS's own duplicate
-notifications: key those on the body, e.g. `key=lambda m: f"{record.bucket.name}/{record.object.key}/{record.object.sequencer}"`
-for an S3 event's record.
+notifications: key those on the body (the key function gets the decoded message, of every route
+of the consumer):
+
+```python
+def upload_key(message: fanferro.Message[Any]) -> str:
+    event = message.body
+    if isinstance(event, fanferro.aws.S3Event) and event.records:  # S3 sends one record per notification
+        record = event.records[0]
+        return f"s3:{record.bucket.name}/{record.object.key}/{record.object.sequencer}"
+    return message.id
+
+
+uploads = client.consumer(queue, middleware=[fanferro.idempotency.idempotent(key=upload_key)])
+```
 
 ## Observability
 
