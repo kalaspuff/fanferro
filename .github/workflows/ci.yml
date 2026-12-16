@@ -36,9 +36,13 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: uv sync
@@ -76,7 +80,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - run: cargo test --workspace
       - name: Start MiniStack
         run: |
@@ -154,10 +163,14 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version || matrix.python }}
           enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - run: uv sync
       - run: uv run python -VV
       - name: Tests (unit, integration on memory + MiniStack, e2e)
@@ -191,6 +204,7 @@ jobs:
         with:
           # rust-cache keys on the default toolchain, which rust-toolchain.toml makes stable.
           key: rust-${{ steps.msrv.outputs.toolchain }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # `cargo +<version>`: rust-toolchain.toml would otherwise pick stable.
       - run: cargo "+$TOOLCHAIN" check --workspace --all-targets --locked
         env:
@@ -210,10 +224,14 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
           enable-cache: true
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - run: uv sync
       - run: uv run python -VV
       - name: Runtime tests and integration on memory + MiniStack, on uvloop's event loop
@@ -240,9 +258,13 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - run: uv sync
       - run: uv run python -VV
       - name: Tests without the emulator
@@ -265,7 +287,11 @@ jobs:
           # A new key: an exact hit is never saved again, and the caches saved before lacked the
           # cross-built crates or were built with other linker paths (see the steps below).
           key: wheel-release-tools
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          prune-cache: true
       - name: Install maturin and zig
         # At a path that stays the same between runs: maturin's zig linker and compiler wrappers
         # are named after the zig command, and a changed linker rebuilds every crate, so uvx's

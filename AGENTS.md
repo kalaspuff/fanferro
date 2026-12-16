@@ -32,7 +32,8 @@ scripts/                       check_consistency.py, check_snippets.py (the docs
                                smoke_test.py (run against every built wheel), benchmark.py,
                                probe_backends.py and probe_aws_cli.sh (real AWS vs MiniStack, LocalStack
                                and memory)
-.github/workflows/             ci.yml, audit.yml, prepare-release.yml, tag-release.yml, release.yml, pr-title.yml
+.github/workflows/             ci.yml, audit.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml,
+                               pr-title.yml
 ```
 
 ## Setup and commands
@@ -144,6 +145,12 @@ protocol issue), fix, keep the test.
   rules). A decoder or parser of received data gets a property there: any input is refused
   without a panic, and what is written reads back. CI runs 256 cases each; search longer with
   `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
+* The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
+  memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
+  answers of calls that applied), and checks the invariants: no message lost, no duplicate a lapsed
+  lease or failed settlement does not explain, bounded in-flight, a timely close. CI runs three
+  seeds; search longer with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p
+  fanferro-core --lib consumer::soak -- --nocapture` (a failure prints each duplicate's history).
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use aws_config::retry::RetryConfig;
 use aws_sdk_sqs::types::{
     ChangeMessageVisibilityBatchRequestEntry, DeleteMessageBatchRequestEntry, MessageAttributeValue,
     MessageSystemAttributeName, MessageSystemAttributeNameForSends, MessageSystemAttributeValue, QueueAttributeName,
@@ -332,11 +333,16 @@ impl SqsApi for AwsSqs {
                     .map_err(|err| Error::validation(format!("invalid visibility entry: {err}")))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Not retried by the SDK: a change whose answer was lost may have been applied, and sent
+        // again it could make visible a message that was received again since (a standard queue
+        // takes earlier receipt handles). Heartbeats and the settle loop retry what they can.
         let output = self
             .client
             .change_message_visibility_batch()
             .queue_url(queue_url)
             .set_entries(Some(sdk_entries))
+            .customize()
+            .config_override(aws_sdk_sqs::config::Builder::default().retry_config(RetryConfig::disabled()))
             .send()
             .await
             .map_err(|err| map_sdk_error("sqs", "ChangeMessageVisibilityBatch", err))?;
@@ -446,7 +452,88 @@ impl SqsApi for AwsSqs {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
     use super::*;
+    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect};
+
+    /// A server that answers every request with a server error, and counts them.
+    async fn failing_server() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = listener.accept().await {
+                let requests = counted.clone();
+                tokio::spawn(async move {
+                    let mut connection = BufReader::new(connection);
+                    loop {
+                        let mut length = 0;
+                        loop {
+                            let mut line = String::new();
+                            if connection.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim_end();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((name, value)) = line.split_once(':')
+                                && name.eq_ignore_ascii_case("content-length")
+                            {
+                                length = value.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; length];
+                        connection.read_exact(&mut body).await.unwrap();
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let error = r#"{"__type":"InternalError","message":"internal error"}"#;
+                        let response = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/x-amz-json-1.0\r\n\
+                             Content-Length: {}\r\n\r\n{error}",
+                            error.len()
+                        );
+                        connection.get_mut().write_all(response.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        (format!("http://{address}"), requests)
+    }
+
+    #[tokio::test]
+    async fn visibility_changes_are_not_retried_by_the_sdk() {
+        let (endpoint, requests) = failing_server().await;
+        let config = AwsConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(endpoint.clone()),
+            credentials: Some(StaticCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }),
+            retry: RetrySettings {
+                max_attempts: 3,
+                initial_backoff: 0.01,
+                max_backoff: 0.01,
+                ..RetrySettings::default()
+            },
+            ..AwsConfig::default()
+        };
+        let backend = connect(&config).await.unwrap();
+        let queue_url = format!("{endpoint}/000000000000/work");
+        // Other calls are retried.
+        backend.sqs.get_queue_attributes(&queue_url).await.unwrap_err();
+        assert_eq!(requests.swap(0, Ordering::SeqCst), 3);
+        let entries = vec![VisibilityChange { receipt_handle: "h".into(), timeout: Duration::ZERO }];
+        let error = backend.sqs.change_visibility_batch(&queue_url, entries).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "a change that may have been applied is not sent again");
+    }
 
     #[test]
     fn timestamps_out_of_range_are_left_out() {
