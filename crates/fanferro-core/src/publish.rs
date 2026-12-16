@@ -5,6 +5,7 @@
 //! given or content-based deduplication is enabled, so retried sends are deduplicated by
 //! SQS/SNS. Standard destinations rely on consumers deduplicating by message id.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -429,9 +430,11 @@ impl Client {
     /// with retryable errors, or did not report at all. FIFO destinations send each message group's
     /// entries in one lane of calls made one after another, with the retries of a call before the
     /// lane's next call, so that no message overtakes an earlier one of its group; lanes run in
-    /// parallel. Failed batch calls are not retried: the SDK has retried them already, so their
-    /// error is the result of each of their entries, as [`Client::publish`] passes it through.
-    /// Results are returned in input order.
+    /// parallel. A FIFO entry that failed is not retried when a later entry of its group in the same
+    /// call was sent (it would be stored after it), and once an entry failed, the later entries of
+    /// its group are not sent (they get its error). Failed batch calls are not retried: the SDK has
+    /// retried them already, so their error is the result of each of their entries, as
+    /// [`Client::publish`] passes it through. Results are returned in input order.
     pub async fn publish_batch(
         &self,
         destination: &Destination,
@@ -481,8 +484,26 @@ impl Client {
                 let chunks = self.chunk(destination, lane);
                 async move {
                     let mut sent = Vec::new();
+                    // Once a message of a group failed, the group's later messages are not sent
+                    // (they get its error): they would overtake it if it were sent again.
+                    let mut failed_groups: HashMap<Option<String>, Error> = HashMap::new();
                     for chunk in chunks {
-                        sent.extend(self.send_with_retries(destination, vec![chunk], 1, retry).await);
+                        let (blocked, chunk): (Vec<_>, Vec<_>) =
+                            chunk.into_iter().partition(|(_, prepared)| failed_groups.contains_key(&prepared.group_id));
+                        for (index, prepared) in blocked {
+                            sent.push((index, Err(failed_groups[&prepared.group_id].clone())));
+                        }
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let groups: HashMap<usize, Option<String>> =
+                            chunk.iter().map(|(index, prepared)| (*index, prepared.group_id.clone())).collect();
+                        for (index, outcome) in self.send_with_retries(destination, vec![chunk], 1, retry).await {
+                            if let Err(error) = &outcome {
+                                failed_groups.entry(groups[&index].clone()).or_insert_with(|| error.clone());
+                            }
+                            sent.push((index, outcome));
+                        }
                     }
                     sent
                 }
@@ -536,6 +557,8 @@ impl Client {
         let mut attempt = 0;
         loop {
             let mut failed: Vec<(usize, Prepared, Error)> = Vec::new();
+            // The last message of each FIFO group sent in this round.
+            let mut last_sent: HashMap<Option<String>, usize> = HashMap::new();
             // Unordered: every outcome carries its index, and a slow call must not keep the other
             // slots from starting the next calls.
             let mut calls = futures::stream::iter(chunks.into_iter().map(|chunk| self.send_chunk(destination, chunk)))
@@ -543,7 +566,13 @@ impl Client {
             while let Some(sent) = calls.next().await {
                 for (index, prepared, outcome) in sent {
                     match outcome {
-                        Outcome::Sent(receipt) => results.push((index, Ok(receipt))),
+                        Outcome::Sent(receipt) => {
+                            if destination.is_fifo() {
+                                let last = last_sent.entry(prepared.group_id.clone()).or_insert(index);
+                                *last = (*last).max(index);
+                            }
+                            results.push((index, Ok(receipt)));
+                        }
                         Outcome::EntryFailed(err) if err.is_retryable() && attempt + 1 < retry.max_attempts => {
                             failed.push((index, prepared, err));
                         }
@@ -552,6 +581,16 @@ impl Client {
                 }
             }
             drop(calls);
+            // SQS and SNS store the entries of a FIFO batch independently: a failed entry whose
+            // group had a later entry stored in the same call would be stored after it if it were
+            // sent again, so it fails instead (the caller can send the group's rest again in order).
+            if !last_sent.is_empty() {
+                let (overtaken, retried): (Vec<_>, Vec<_>) = failed.into_iter().partition(|(index, prepared, _)| {
+                    last_sent.get(&prepared.group_id).is_some_and(|last| last > index)
+                });
+                results.extend(overtaken.into_iter().map(|(index, _, error)| (index, Err(error))));
+                failed = retried;
+            }
             if failed.is_empty() {
                 return results;
             }
@@ -698,5 +737,7 @@ fn chunk_by_trace_header(
     groups.into_iter().flat_map(|group| chunk_by_size(group, max_total)).collect()
 }
 
+#[cfg(test)]
+mod soak;
 #[cfg(test)]
 mod tests;

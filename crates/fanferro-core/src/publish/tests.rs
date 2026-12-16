@@ -535,6 +535,50 @@ async fn failed_entries_are_retried_up_to_publish_retry_attempts() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_fifo_entries_are_not_sent_after_later_messages_of_their_group() {
+    // SQS stores the entries of a FIFO batch independently: when the third of a group's messages
+    // failed and the others were stored, sending it again stored it after the fifth. It fails
+    // instead, and so do the group's messages of the batch calls after it; a failed entry with no
+    // later message of its group stored is still sent again.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let flaky = std::sync::Arc::new(ThrottledBatches::new(backend.sqs.clone(), BatchFailure::Entry(2), 1));
+    backend.sqs = flaky.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let attributes = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
+    let url = client.backend().sqs.create_queue("q.fifo", &attributes, &StringMap::new()).await.unwrap();
+    let destination =
+        Destination::Queue { url: url.clone(), fifo: true, content_based_deduplication: false, max_message_size: None };
+    // One group: calls of ten in input order, the third entry of the first failing.
+    let messages: Vec<OutgoingMessage> = (0..15)
+        .map(|i| OutgoingMessage { group_id: Some("a".to_string()), ..message(&format!("m{i}"), &i.to_string()) })
+        .collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    let failed: Vec<usize> = results.iter().enumerate().filter(|(_, r)| r.is_err()).map(|(i, _)| i).collect();
+    assert_eq!(failed, [2, 10, 11, 12, 13, 14]);
+    assert!(results[2].as_ref().unwrap_err().is_retryable());
+    let stored: Vec<usize> =
+        broker.queue_messages(&url).unwrap().iter().map(|message| message.body.parse().unwrap()).collect();
+    assert_eq!(stored, [0, 1, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(client.metrics().publish_retries.get(), 0);
+
+    // The last of its group in the call: sent again, in order.
+    let flaky = std::sync::Arc::new(ThrottledBatches::new(broker.backend().sqs.clone(), BatchFailure::Entry(4), 1));
+    let mut backend = broker.backend();
+    backend.sqs = flaky;
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let messages: Vec<OutgoingMessage> = (20..25)
+        .map(|i| OutgoingMessage { group_id: Some("c".to_string()), ..message(&format!("m{i}"), &i.to_string()) })
+        .collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert!(results.iter().all(Result::is_ok));
+    let stored: Vec<usize> =
+        broker.queue_messages(&url).unwrap().iter().map(|message| message.body.parse().unwrap()).skip(9).collect();
+    assert_eq!(stored, [20, 21, 22, 23, 24]);
+    assert_eq!(client.metrics().publish_retries.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_batch_calls_are_not_retried_on_top_of_the_sdk() {
     // A call that failed as a whole (throttling, a timeout, a 5xx) was already retried by the
     // SDK, within its retry quota: retrying it again multiplied the attempts during an outage and,
@@ -562,15 +606,18 @@ async fn failed_batch_calls_are_not_retried_on_top_of_the_sdk() {
         let started = tokio::time::Instant::now();
         let results = client.publish_batch(&destination, messages).await.unwrap();
         assert_eq!(started.elapsed(), Duration::ZERO, "fifo={fifo}: waited for a retry");
-        // One call per batch: the first failed and its entries report the call's error.
-        assert_eq!(*throttled.calls.lock(), 3, "fifo={fifo}");
+        // One call per batch: the first failed and its entries report the call's error. On the
+        // FIFO queue the group's later messages are not sent then (they would overtake the failed
+        // ones if those were sent again): they report the same error.
+        let failures = if fifo { 25 } else { 10 };
+        assert_eq!(*throttled.calls.lock(), if fifo { 1 } else { 3 }, "fifo={fifo}");
         assert_eq!(client.metrics().publish_retries.get(), 0, "fifo={fifo}");
-        assert_eq!(client.metrics().publish_failures.get(), 10, "fifo={fifo}");
+        assert_eq!(client.metrics().publish_failures.get(), failures as u64, "fifo={fifo}");
         let failed: Vec<usize> = results.iter().enumerate().filter(|(_, r)| r.is_err()).map(|(i, _)| i).collect();
-        assert_eq!(failed, (0..10).collect::<Vec<_>>(), "fifo={fifo}");
+        assert_eq!(failed, (0..failures).collect::<Vec<_>>(), "fifo={fifo}");
         let err = results[0].as_ref().unwrap_err();
         assert!(err.is_retryable(), "fifo={fifo}: {err}");
-        assert_eq!(broker.queue_messages(&url).unwrap().len(), 15, "fifo={fifo}");
+        assert_eq!(broker.queue_messages(&url).unwrap().len(), 25 - failures, "fifo={fifo}");
     }
 }
 
