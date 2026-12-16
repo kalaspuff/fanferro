@@ -824,6 +824,11 @@ mod tests {
         );
         assert!(PayloadPointer::parse_fanferro(r#"{"fanferro":"claim-check/v9","url":"x"}"#).is_err());
         assert!(PayloadPointer::parse_fanferro(r#"{"fanferro":"claim-check/v1"}"#).is_err());
+        // S3 coordinates need both the bucket and the key.
+        for half in [r#"{"fanferro":"claim-check/v1","bucket":"b"}"#, r#"{"fanferro":"claim-check/v1","key":"k"}"#] {
+            let error = PayloadPointer::parse_fanferro(half).unwrap_err();
+            assert!(error.to_string().contains("neither bucket/key nor url"), "{half}: {error}");
+        }
     }
 
     #[test]
