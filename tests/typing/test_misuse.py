@@ -52,6 +52,15 @@ def handlers_of_another_type(consumer: fanferro.Consumer) -> None:
     async def shipped_batch(orders: list[OrderShipped]) -> None: ...
 
 
+def handler_aliases_of_another_type(
+    consumer: fanferro.Consumer,
+    shipped: fanferro.Handler[OrderShipped],
+    shipped_batch: fanferro.BatchHandler[OrderShipped],
+) -> None:
+    consumer.route(OrderPlaced)(shipped)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+    consumer.route(OrderPlaced, batch=fanferro.Batch())(shipped_batch)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
+
+
 def handlers_that_are_not_async_or_return_values(client: fanferro.Client, consumer: fanferro.Consumer) -> None:
     @consumer.route(OrderPlaced)  # type: ignore[arg-type, type-var]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
     def sync(order: OrderPlaced) -> None: ...

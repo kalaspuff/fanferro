@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from fanferro.consumer import Consumer
     from fanferro.middleware import ConsumeMiddleware, PublishMiddleware
     from fanferro.options import ConsumerOptions
-    from fanferro.routing import Handler
+    from fanferro.routing import AnyHandler
 
 __all__ = ["Client"]
 
@@ -946,7 +946,7 @@ class Client:
     # -- consumers -------------------------------------------------------------------------
 
     def consumer(
-        self, queue: Queue | str, handler: Handler | Router | None = None, /, **options: Unpack[ConsumerOptions]
+        self, queue: Queue | str, handler: AnyHandler | Router | None = None, /, **options: Unpack[ConsumerOptions]
     ) -> Consumer:
         """Creates a consumer for ``queue``.
 

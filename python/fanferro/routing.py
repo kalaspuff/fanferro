@@ -53,13 +53,35 @@ if TYPE_CHECKING:
     from fanferro.batching import BatchResult
     from fanferro.message_types import MessageTypes
 
-__all__ = ["BatchHandler", "BatchRouteDecorator", "Handler", "Route", "RouteDecorator", "Router"]
+__all__ = [
+    "AnyBatchHandler",
+    "AnyHandler",
+    "BatchHandler",
+    "BatchRouteDecorator",
+    "Handler",
+    "Route",
+    "RouteDecorator",
+    "Router",
+]
 
-type Handler = Callable[..., Awaitable[None]]
+type AnyHandler = Callable[..., Awaitable[None]]
 """An async callable taking a :class:`Message` or a decoded body."""
 
-type BatchHandler = Callable[..., Awaitable[BatchResult | None]]
+type AnyBatchHandler = Callable[..., Awaitable[BatchResult | None]]
 """An async callable taking a list of :class:`Message` objects or decoded bodies (a batch route)."""
+
+type Handler[T] = Callable[[T], Awaitable[None]]
+"""A handler of ``T``, for annotating handlers an application passes around (factories, registries).
+
+``Handler[OrderPlaced]`` takes the decoded body and ``Handler[Message[OrderPlaced]]`` the whole
+message; ``route(OrderPlaced)`` accepts either.
+"""
+
+type BatchHandler[T] = Callable[[list[T]], Awaitable[BatchResult | None]]
+"""A batch handler of ``T``: ``BatchHandler[OrderPlaced]`` or ``BatchHandler[Message[OrderPlaced]]``.
+
+``route(OrderPlaced, batch=...)`` accepts either.
+"""
 
 
 class RouteDecorator[T](Protocol):
@@ -103,7 +125,7 @@ _counter = itertools.count()
 class Route:
     """A handler and the conditions under which it receives messages."""
 
-    handler: Handler | BatchHandler
+    handler: AnyHandler | AnyBatchHandler
     body_type: Any
     """Type the body is decoded into (``Any`` = decide by content type)."""
     pass_message: bool
@@ -190,7 +212,7 @@ def _handler_name(handler: Callable[..., Any]) -> str:
     return getattr(_unwrap_partial(handler), "__qualname__", None) or repr(handler)
 
 
-def _first_annotation(handler: Handler | BatchHandler) -> Any:
+def _first_annotation(handler: AnyHandler | AnyBatchHandler) -> Any:
     """The annotation of the handler's first positional parameter (``Parameter.empty`` if none).
 
     Raises:
@@ -218,7 +240,7 @@ def _first_annotation(handler: Handler | BatchHandler) -> Any:
     return hints.get(first.name, inspect.Parameter.empty)
 
 
-def inspect_handler(handler: Handler | BatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
+def inspect_handler(handler: AnyHandler | AnyBatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
     """Determines ``(body_type, pass_message)`` from the handler signature.
 
     Raises:
@@ -272,7 +294,7 @@ def _admits(annotation: Any, cls: type) -> bool:
 _SEQUENCES = (list, Sequence)
 
 
-def inspect_batch_handler(handler: BatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
+def inspect_batch_handler(handler: AnyBatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
     """Determines ``(body_type, pass_message)`` from the signature of a batch route's handler.
 
     Its first parameter is a list of what a handler of a single message takes: ``list[Message[T]]``
@@ -313,7 +335,7 @@ class Router:
 
     def add(
         self,
-        handler: Handler | BatchHandler,
+        handler: AnyHandler | AnyBatchHandler,
         message_type: type | str | None = None,
         *,
         when: Matcher | MessagePredicate | None = None,
@@ -354,7 +376,7 @@ class Router:
         return route
 
     @overload
-    def route[H: Handler](self, handler: H, /) -> H: ...
+    def route[H: AnyHandler](self, handler: H, /) -> H: ...
     @overload
     def route[T](
         self,
@@ -378,7 +400,7 @@ class Router:
         name: str | None = None,
     ) -> RouteDecorator[T]: ...
     @overload
-    def route[H: BatchHandler](
+    def route[H: AnyBatchHandler](
         self,
         message_type: str | None = None,
         /,
@@ -389,7 +411,7 @@ class Router:
         name: str | None = None,
     ) -> Callable[[H], H]: ...
     @overload
-    def route[H: Handler](
+    def route[H: AnyHandler](
         self,
         message_type: str | None = None,
         /,
@@ -433,7 +455,7 @@ class Router:
 
         return decorate
 
-    def default[H: Handler](self, handler: H) -> H:
+    def default[H: AnyHandler](self, handler: H) -> H:
         """Decorator registering the fallback route (used when nothing else matches)."""
         self.add(handler, fallback=True)
         return handler

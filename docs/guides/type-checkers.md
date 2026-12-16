@@ -17,6 +17,12 @@ of another type than its route's (`@consumer.route(OrderPlaced)` on `async def h
 OrderShipped)`), a handler that is not `async`, a batch handler that returns something other than
 a `BatchResult` or `None`, and values of the wrong type.
 
+To annotate handlers an application passes around (a factory that closes over dependencies, a
+registry), use `fanferro.Handler[T]` (`Callable[[T], Awaitable[None]]`) and
+`fanferro.BatchHandler[T]` (`Callable[[list[T]], Awaitable[BatchResult | None]]`), with `T` the
+body type or `fanferro.Message` of it: routes accept them and every checker rejects one of another
+type, as with a decorated handler.
+
 ## Differences to know about
 
 * **Typed routes return a positional callable.** `@consumer.route(OrderPlaced)` takes a handler of

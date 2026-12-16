@@ -27,7 +27,8 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`: the inbox pattern in the
    handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer; AWS
    notifications have no publisher id, so key those on the body with `idempotent(key=...)`), and
-   non-blocking. Dependencies go in through closures: `consumer.route(T)(make_handler(db))`.
+   non-blocking. Dependencies go in through closures: `consumer.route(T)(make_handler(db))`, with
+   `make_handler` returning `fanferro.Handler[T]` (or `fanferro.Handler[fanferro.Message[T]]`).
 6. Return to ack; raise to retry (every retry, `Retry` included, counts toward `max_attempts`); `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop (logged as a
    warning: return for routine skips). Bodies that do not decode and messages no route matches (untyped ones
    included) are dead-lettered too (`DeadLetterPolicy`).

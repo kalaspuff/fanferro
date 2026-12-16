@@ -88,7 +88,7 @@ if TYPE_CHECKING:
     from fanferro.middleware import PrepareNext, PublishContext
     from fanferro.options import ClientOptions, ConsumerOptions
     from fanferro.resources import Queue, Topic
-    from fanferro.routing import Handler
+    from fanferro.routing import AnyHandler
 
 __all__ = [
     "DispatchResult",
@@ -395,7 +395,7 @@ class DispatchResult:
 
 
 async def dispatch(
-    target: Consumer | Router | Handler,
+    target: Consumer | Router | AnyHandler,
     message: Message[Any] | object,
     *,
     client: Client | None = None,
@@ -514,7 +514,7 @@ async def dispatch_batch(
 
 
 def _consumer_for(
-    target: Consumer | Router | Handler, message: object, client: Client | None, options: ConsumerOptions
+    target: Consumer | Router | AnyHandler, message: object, client: Client | None, options: ConsumerOptions
 ) -> Consumer:
     """The consumer that :func:`dispatch` runs: ``target`` or one created for a router or handler."""
     if isinstance(target, Consumer):

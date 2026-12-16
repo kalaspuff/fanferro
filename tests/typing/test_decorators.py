@@ -8,7 +8,7 @@ runs them too, and checks that the decorators registered what they decorated.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, assert_type
@@ -194,3 +194,45 @@ async def test_typed_routes_take_handlers_of_their_type() -> None:
     await exact(order)
     await supertype(order)
     assert [route.pass_message for route in router.routes] == [False, False, True, True, True, False]
+
+
+def _reserve(order_ids: list[str]) -> fanferro.Handler[OrderPlaced]:
+    async def handle(order: OrderPlaced) -> None:
+        order_ids.append(order.order_id)
+
+    return handle
+
+
+def _audit(seen: list[str]) -> fanferro.Handler[fanferro.Message[OrderPlaced]]:
+    async def handle(message: fanferro.Message[OrderPlaced]) -> None:
+        seen.append(message.id)
+
+    return handle
+
+
+def _store(stored: list[OrderPlaced]) -> fanferro.BatchHandler[OrderPlaced]:
+    async def handle(orders: list[OrderPlaced]) -> fanferro.BatchResult | None:
+        stored.extend(orders)
+        return None
+
+    return handle
+
+
+async def test_handler_aliases_register_on_routes_of_their_type() -> None:
+    router = fanferro.Router()
+    order_ids: list[str] = []
+    seen: list[str] = []
+    stored: list[OrderPlaced] = []
+
+    on_order = router.route(OrderPlaced)(_reserve(order_ids))
+    on_message = router.route(OrderPlaced)(_audit(seen))
+    on_batch = router.route(OrderPlaced, batch=fanferro.Batch(max_size=10))(_store(stored))
+    assert_type(on_order, Callable[[OrderPlaced], Awaitable[None]])
+    assert_type(on_message, Callable[[fanferro.Message[OrderPlaced]], Awaitable[None]])
+    assert_type(on_batch, Callable[[list[OrderPlaced]], Awaitable[fanferro.BatchResult | None]])
+
+    await on_order(OrderPlaced("1"))
+    await on_message(build_message(OrderPlaced("2")))
+    await on_batch([OrderPlaced("3")])
+    assert (order_ids, seen != [], stored) == (["1"], True, [OrderPlaced("3")])
+    assert len(router.routes) == 3

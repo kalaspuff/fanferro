@@ -62,7 +62,7 @@ if TYPE_CHECKING:
     from fanferro.envelopes import Envelope
     from fanferro.options import ConsumerOptions, QueuePublishOptions, SubscriptionOptions, TopicPublishOptions
     from fanferro.payloads import LargePayloads
-    from fanferro.routing import Handler, Router
+    from fanferro.routing import AnyHandler, Router
 
 __all__ = ["Queue", "Subscription", "Topic"]
 
@@ -949,7 +949,7 @@ class Queue(_Destination):
         """Sends many messages (alias of :meth:`publish_batch`)."""
         return await self._publish_batch(messages, raise_on_failure, options)
 
-    def consumer(self, handler: Handler | Router | None = None, /, **options: Unpack[ConsumerOptions]) -> Consumer:
+    def consumer(self, handler: AnyHandler | Router | None = None, /, **options: Unpack[ConsumerOptions]) -> Consumer:
         """Creates a consumer for this queue (see :meth:`fanferro.Client.consumer`)."""
         return self._client.consumer(self, handler, **options)
 

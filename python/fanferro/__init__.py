@@ -140,7 +140,7 @@ from fanferro.provisioning import (
 )
 from fanferro.redrive import PeekedMessage, RedriveFailure, RedriveResult
 from fanferro.resources import Queue, Subscription, Topic
-from fanferro.routing import Route, Router
+from fanferro.routing import BatchHandler, Handler, Route, Router
 from fanferro.stats import (
     ClientCounters,
     ClientHealth,
@@ -161,6 +161,7 @@ __all__ = [
     "Backoff",
     "Batch",
     "BatchFailure",
+    "BatchHandler",
     "BatchItemFailedError",
     "BatchItemFailuresError",
     "BatchPublishError",
@@ -199,6 +200,7 @@ __all__ = [
     "EventKind",
     "Fallback",
     "FanferroError",
+    "Handler",
     "HandlerAction",
     "HandlerCancelledError",
     "HandlerNext",
