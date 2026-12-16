@@ -842,6 +842,25 @@ mod tests {
     }
 
     #[test]
+    fn uploads_ask_for_the_settings_encryption_and_storage_class() {
+        let kms = EncryptionSettings::Kms { key_id: Some("alias/payloads".into()), bucket_key: true };
+        for (encryption, expected) in [
+            (EncryptionSettings::BucketDefault, ObjectEncryption::BucketDefault),
+            (EncryptionSettings::S3, ObjectEncryption::S3Managed),
+            (kms, ObjectEncryption::Kms { key_id: Some("alias/payloads".into()), bucket_key: true }),
+        ] {
+            let settings =
+                OffloadSettings { encryption, storage_class: Some("INTELLIGENT_TIERING".into()), ..settings("b") };
+            let options = settings.put_options("ab12".into());
+            assert_eq!(options.encryption, expected);
+            assert_eq!(options.sha256.as_deref(), Some("ab12"));
+            assert_eq!(options.content_type.as_deref(), Some("application/octet-stream"));
+            assert_eq!(options.storage_class.as_deref(), Some("INTELLIGENT_TIERING"));
+            assert!(options.metadata.is_empty());
+        }
+    }
+
+    #[test]
     fn settings_validation() {
         assert!(settings("b").validate().is_ok());
         assert!(OffloadSettings { bucket: String::new(), ..settings("b") }.validate().is_err());
