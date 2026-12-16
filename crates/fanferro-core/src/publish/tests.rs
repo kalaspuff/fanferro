@@ -766,4 +766,40 @@ async fn fifo_ids_of_letters_digits_and_punctuation_are_sent() {
     client.publish(&destination, outgoing).await.unwrap();
     let stored = broker.queue_messages(&url).unwrap();
     assert_eq!(stored[0].group_id.as_deref(), Some(format!("Group-1{punctuation}").as_str()));
+    // An explicit deduplication id is checked instead of the message id, which may then be any.
+    let mut deduplicated = message("order 1", "y");
+    deduplicated.group_id = Some("g".into());
+    deduplicated.deduplication_id = Some(format!("Dedup-1{punctuation}"));
+    client.publish(&destination, deduplicated.clone()).await.unwrap();
+    deduplicated.message_id = "order 2".into();
+    client.publish(&destination, deduplicated).await.unwrap();
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 2, "the second is a duplicate of the first");
+}
+
+#[tokio::test]
+async fn delays_of_up_to_15_minutes_are_sent_to_standard_queues() {
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let url = client.backend().sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    for seconds in [0, 1, 900] {
+        let mut delayed = message(&format!("m{seconds}"), "x");
+        delayed.delay = Some(Duration::from_secs(seconds));
+        client.publish(&queue(&url), delayed).await.unwrap();
+    }
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 3);
+    let mut delayed = message("late", "x");
+    delayed.delay = Some(MAX_DELAY + Duration::from_millis(1));
+    let err = client.publish(&queue(&url), delayed).await.unwrap_err();
+    assert!(err.to_string().contains("delay must be at most 15 minutes"), "{err}");
+}
+
+#[test]
+fn destinations_are_addressed_by_queue_url_or_topic_arn() {
+    assert_eq!(queue("https://sqs.example/q").address(), "https://sqs.example/q");
+    let topic = Destination::Topic {
+        arn: "arn:aws:sns:us-east-1:000000000000:t".into(),
+        fifo: false,
+        content_based_deduplication: false,
+        max_message_size: None,
+    };
+    assert_eq!(topic.address(), "arn:aws:sns:us-east-1:000000000000:t");
 }
