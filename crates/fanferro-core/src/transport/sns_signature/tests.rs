@@ -187,6 +187,9 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
         "https://sns.us-west-2.amazonaws.com:8443/a.pem",
         "https://sns.us-west-2.amazonaws.com/a.pem?x=1",
         "https://sns.us-west-2.amazonaws.com/?Action=Unsubscribe",
+        "https://sns.us-west-2.amazonaws.com/SimpleNotificationService-a.txt",
+        "https://sns.us-west-2.amazonaws.com/",
+        "https://sns.us-west-2.amazonaws.com/SimpleNotificationService-a.pem#x",
         "https://169.254.169.254/latest/meta-data/a.pem",
         "not a url",
     ] {
