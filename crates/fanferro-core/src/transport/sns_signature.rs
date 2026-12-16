@@ -7,7 +7,8 @@
 //! the certificate is fetched only over HTTPS from the SNS endpoint of the topic's region
 //! (`sns.<region>.amazonaws.com`, or the endpoint domain of the region's partition), and the
 //! signature is checked over SNS's canonical string: SHA1withRSA for `SignatureVersion` 1, the
-//! default, and SHA256withRSA for 2. Certificates are cached per URL.
+//! default, and SHA256withRSA for 2. Certificates are cached per URL, with their public key parsed
+//! once for each version: parsing a key costs about a tenth of a verification.
 //!
 //! The TLS connection to the SNS endpoint authenticates the certificate, so its chain is not
 //! verified again; the message's age is not checked either, since a genuine notification may wait
@@ -16,11 +17,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aws_lc_rs::signature::{ParsedPublicKey, RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY, RSA_PKCS1_2048_8192_SHA256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::Mutex;
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm, alg_id};
+use rustls_pki_types::{CertificateDer, alg_id};
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
@@ -103,21 +105,80 @@ impl SignedDocument {
     }
 }
 
-/// Signing certificates by URL, shared by a client's consumers.
+/// The public key of a signing certificate, parsed for each `SignatureVersion`.
+struct SigningKey {
+    /// SHA1withRSA (`SignatureVersion` 1).
+    sha1: ParsedPublicKey,
+    /// SHA256withRSA (`SignatureVersion` 2).
+    sha256: ParsedPublicKey,
+}
+
+impl std::fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningKey").finish_non_exhaustive()
+    }
+}
+
+impl SigningKey {
+    /// Parses the RSA public key of `pem`, a signing certificate.
+    fn from_pem(pem: &[u8]) -> Result<Self> {
+        let invalid = |reason: &str| Error::Envelope(format!("invalid SNS signing certificate: {reason}"));
+        let certificate = CertificateDer::from_pem_slice(pem).map_err(|_| {
+            Error::Envelope("the signing certificate of an SNS message is not a PEM certificate".into())
+        })?;
+        let certificate = webpki::EndEntityCert::try_from(&certificate).map_err(|err| invalid(&err.to_string()))?;
+        let spki = certificate.subject_public_key_info();
+        if !is_rsa_encryption(spki.as_ref()) {
+            return Err(invalid("its key is not an RSA key"));
+        }
+        let parse = |algorithm| ParsedPublicKey::new(algorithm, spki.as_ref()).map_err(|err| invalid(&err.to_string()));
+        Ok(Self {
+            sha1: parse(&RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY)?,
+            sha256: parse(&RSA_PKCS1_2048_8192_SHA256)?,
+        })
+    }
+}
+
+/// Whether `spki`, a DER `SubjectPublicKeyInfo`, holds an `rsaEncryption` key (as webpki's RSA
+/// PKCS#1 algorithms require), rather than one aws-lc would also parse as RSA (RSASSA-PSS).
+fn is_rsa_encryption(spki: &[u8]) -> bool {
+    // SEQUENCE { SEQUENCE { rsaEncryption, NULL }, BIT STRING }
+    let Some((0x30, contents)) = der_element(spki) else { return false };
+    matches!(der_element(contents), Some((0x30, algorithm)) if algorithm == alg_id::RSA_ENCRYPTION.as_ref())
+}
+
+/// The tag and the contents of the DER element `input` starts with.
+fn der_element(input: &[u8]) -> Option<(u8, &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let (bytes, rest) = rest.split_at(count);
+        (bytes.iter().fold(0usize, |length, &byte| (length << 8) | usize::from(byte)), rest)
+    };
+    Some((tag, rest.get(..length)?))
+}
+
+/// Signing keys by certificate URL, shared by a client's consumers.
 #[derive(Debug, Default)]
-pub struct CertificateCache(Mutex<HashMap<String, Arc<CertificateDer<'static>>>>);
+pub struct CertificateCache(Mutex<HashMap<String, Arc<SigningKey>>>);
 
 impl CertificateCache {
-    fn get(&self, url: &str) -> Option<Arc<CertificateDer<'static>>> {
+    fn get(&self, url: &str) -> Option<Arc<SigningKey>> {
         self.0.lock().get(url).cloned()
     }
 
-    fn insert(&self, url: &str, certificate: Arc<CertificateDer<'static>>) {
-        let mut certificates = self.0.lock();
-        if certificates.len() >= MAX_CACHED_CERTIFICATES {
-            certificates.clear();
+    fn insert(&self, url: &str, key: Arc<SigningKey>) {
+        let mut keys = self.0.lock();
+        if keys.len() >= MAX_CACHED_CERTIFICATES {
+            keys.clear();
         }
-        certificates.insert(url.to_string(), certificate);
+        keys.insert(url.to_string(), key);
     }
 }
 
@@ -154,9 +215,9 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
     let unsigned = || Error::Envelope("SNS message is not signed (no Signature or SigningCertURL)".into());
     let url = document.signing_cert_url.as_deref().ok_or_else(unsigned)?;
     let signature = document.signature.as_deref().ok_or_else(unsigned)?;
-    let algorithm: &dyn SignatureVerificationAlgorithm = match document.signature_version.as_deref() {
-        None | Some("1") => &RSA_PKCS1_SHA1,
-        Some("2") => &RSA_PKCS1_SHA256,
+    let sha256 = match document.signature_version.as_deref() {
+        None | Some("1") => false,
+        Some("2") => true,
         // Sender-chosen values are left out of errors (they end up in logs).
         Some(_) => return Err(Error::Envelope("SNS message has a SignatureVersion other than 1 and 2".into())),
     };
@@ -164,8 +225,8 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
         .decode(signature.trim())
         .map_err(|_| Error::Envelope("SNS message has a Signature that is not base64".into()))?;
     check_signing_cert_url(url, &document.topic_arn)?;
-    let certificate = match cache.get(url) {
-        Some(certificate) => certificate,
+    let key = match cache.get(url) {
+        Some(key) => key,
         None => {
             let pem = backend.http.get(url, MAX_CERTIFICATE_BYTES).await.map_err(|err| {
                 // A network failure, a timeout or an error of the SNS endpoint stays retryable:
@@ -181,23 +242,16 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
                     )
                 }
             })?;
-            let certificate = CertificateDer::from_pem_slice(&pem).map_err(|_| {
-                Error::Envelope("the signing certificate of an SNS message is not a PEM certificate".into())
-            })?;
             // Parsed once here, so that a certificate that cannot be used is not cached.
-            webpki::EndEntityCert::try_from(&certificate)
-                .map_err(|err| Error::Envelope(format!("invalid SNS signing certificate: {err}")))?;
-            let certificate = Arc::new(certificate);
-            cache.insert(url, certificate.clone());
-            certificate
+            let key = Arc::new(SigningKey::from_pem(&pem)?);
+            cache.insert(url, key.clone());
+            key
         }
     };
-    let certificate = webpki::EndEntityCert::try_from(&*certificate)
-        .map_err(|err| Error::Envelope(format!("invalid SNS signing certificate: {err}")))?;
-    let verified = document
-        .canonical_strings()
-        .iter()
-        .any(|canonical| certificate.verify_signature(algorithm, canonical.as_bytes(), &signature).is_ok());
+    let key = if sha256 { &key.sha256 } else { &key.sha1 };
+    // RSA keys of 2048 to 8192 bits.
+    let verified =
+        document.canonical_strings().iter().any(|canonical| key.verify_sig(canonical.as_bytes(), &signature).is_ok());
     if verified {
         Ok(())
     } else {
@@ -206,49 +260,6 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
         ))
     }
 }
-
-/// RSA PKCS#1 v1.5 signatures of SNS (2048 to 8192 bit keys).
-#[derive(Debug)]
-struct RsaPkcs1 {
-    parameters: &'static aws_lc_rs::signature::RsaParameters,
-    signature_alg_id: AlgorithmIdentifier,
-}
-
-impl SignatureVerificationAlgorithm for RsaPkcs1 {
-    fn verify_signature(
-        &self,
-        public_key: &[u8],
-        message: &[u8],
-        signature: &[u8],
-    ) -> std::result::Result<(), InvalidSignature> {
-        aws_lc_rs::signature::UnparsedPublicKey::new(self.parameters, public_key)
-            .verify(message, signature)
-            .map_err(|_| InvalidSignature)
-    }
-
-    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
-        alg_id::RSA_ENCRYPTION
-    }
-
-    fn signature_alg_id(&self) -> AlgorithmIdentifier {
-        self.signature_alg_id
-    }
-}
-
-/// `sha1WithRSAEncryption` (1.2.840.113549.1.1.5) with NULL parameters, without its SEQUENCE.
-const SHA1_WITH_RSA: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00];
-
-/// SHA1withRSA (`SignatureVersion` 1).
-static RSA_PKCS1_SHA1: RsaPkcs1 = RsaPkcs1 {
-    parameters: &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA1_FOR_LEGACY_USE_ONLY,
-    signature_alg_id: AlgorithmIdentifier::from_slice(SHA1_WITH_RSA),
-};
-
-/// SHA256withRSA (`SignatureVersion` 2).
-static RSA_PKCS1_SHA256: RsaPkcs1 = RsaPkcs1 {
-    parameters: &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
-    signature_alg_id: alg_id::RSA_PKCS1_SHA256,
-};
 
 #[cfg(test)]
 mod tests;
