@@ -2,12 +2,14 @@
 
 Messages with generated bodies, ids, types, subjects, sources, times, headers and attributes are
 sent to a queue of the memory broker and received by a consumer: a send either refuses the message
-before the network, or the consumer receives the message as it was sent.
+before the network, or the consumer receives the message as it was sent. Prepared messages read
+back from the JSON an outbox stores.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -19,6 +21,7 @@ from hypothesis import strategies as st
 
 import fanferro
 from fanferro.envelopes import CloudEvents, CloudEventsProtobuf, Raw
+from fanferro.messages import PreparedMessage
 from fanferro.testing import memory_client
 from tests.helpers import examples
 
@@ -207,3 +210,63 @@ async def test_a_header_beyond_64_bits_is_a_validation_error() -> None:
     async with client:
         with pytest.raises(fanferro.errors.ValidationError, match="between -2\\*\\*63 and 2\\*\\*63 - 1"):
             await queue.send({}, headers={"big": 2**63}, envelope=CloudEvents())
+
+
+@pytest.mark.parametrize("destination", ["queue", "fifo", "topic"])
+@settings(max_examples=examples(100), deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    body=bodies,
+    envelope=st.sampled_from(sorted(ENVELOPES)),
+    message_id=st.none() | st.text(max_size=16),
+    message_type=st.none() | _TEXT,
+    headers=st.dictionaries(header_names, header_values, max_size=3),
+    attributes=st.dictionaries(attribute_names, attribute_values, max_size=3),
+    group=_TEXT,
+    deduplication_id=st.none() | _TEXT,
+    delay=st.none() | st.floats(min_value=0, max_value=900),
+)
+def test_a_prepared_message_reads_back_from_json(
+    destination: str,
+    body: Any,
+    envelope: str,
+    message_id: str | None,
+    message_type: str | None,
+    headers: dict[str, Any],
+    attributes: dict[str, Any],
+    group: str,
+    deduplication_id: str | None,
+    delay: float | None,
+) -> None:
+    """What an outbox stores (``to_json()``) reads back as the message that was prepared."""
+    client = memory_client()
+    options: dict[str, Any] = {
+        "envelope": ENVELOPES[envelope],
+        "type": message_type,
+        "headers": headers,
+        "attributes": attributes,
+    }
+    if message_id is not None:
+        options["id"] = message_id
+    if destination == "fifo":
+        options.update(group_id=group, deduplication_id=deduplication_id)
+    elif destination == "queue":
+        options["delay"] = delay
+
+    async def prepare() -> PreparedMessage | None:
+        target = (
+            client.topic("prepared")
+            if destination == "topic"
+            else client.queue("prepared.fifo" if destination == "fifo" else "prepared")
+        )
+        try:
+            return await target.prepare(body, **options)
+        except fanferro.errors.FanferroError:
+            return None
+
+    prepared = asyncio.run(prepare())
+    if prepared is None:
+        return
+    stored = prepared.to_json()
+    json.loads(stored)  # plain JSON, for any store
+    assert PreparedMessage.from_json(stored) == prepared
+    assert PreparedMessage.from_json(stored.encode()) == prepared
