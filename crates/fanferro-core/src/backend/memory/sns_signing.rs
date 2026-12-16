@@ -50,10 +50,42 @@ pub(super) fn certificate_at(url: &str) -> Option<&'static str> {
     (format!("/{path}") == CERTIFICATE_PATH).then(|| signer().certificate_pem.as_str())
 }
 
+/// What signing an SNS document adds to it: `SignatureVersion`, `Signature` and `SigningCertURL`.
+#[derive(Clone, Debug)]
+pub(super) struct Signature {
+    signature: String,
+    signing_cert_url: String,
+}
+
+impl Signature {
+    /// Signs `fields` (SHA256withRSA, about a millisecond: callers sign outside the broker's lock
+    /// where they can, and once for every document with the same signed fields).
+    pub(super) fn of(fields: &SignedDocument) -> Self {
+        let signer = signer();
+        let mut signature = vec![0; signer.key.public_modulus_len()];
+        let canonical = fields.canonical_strings().swap_remove(0);
+        signer
+            .key
+            .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), canonical.as_bytes(), &mut signature)
+            .expect("signing with RSA");
+        let host = match Arn::parse(&fields.topic_arn) {
+            Ok(arn) => format!("sns.{}.{}", arn.region, dns_suffix(&arn.partition)),
+            Err(_) => "sns.us-east-1.amazonaws.com".into(),
+        };
+        Self { signature: BASE64.encode(signature), signing_cert_url: format!("https://{host}{CERTIFICATE_PATH}") }
+    }
+
+    /// Adds the signature to `document`.
+    pub(super) fn add_to(&self, document: &mut Value) {
+        document["SignatureVersion"] = Value::from("2");
+        document["Signature"] = Value::from(self.signature.as_str());
+        document["SigningCertURL"] = Value::from(self.signing_cert_url.as_str());
+    }
+}
+
 /// Adds `SignatureVersion`, `Signature` and `SigningCertURL` to an SNS document.
 pub(super) fn sign(document: &mut Value) {
     let text = |name: &str| document.get(name).and_then(Value::as_str).map(str::to_string);
-    let topic_arn = text("TopicArn").unwrap_or_default();
     let fields = SignedDocument {
         kind: text("Type").unwrap_or_default(),
         message: text("Message"),
@@ -63,23 +95,10 @@ pub(super) fn sign(document: &mut Value) {
         subscribe_url: text("SubscribeURL"),
         timestamp: text("Timestamp"),
         token: text("Token"),
-        topic_arn: topic_arn.clone(),
+        topic_arn: text("TopicArn").unwrap_or_default(),
         ..SignedDocument::default()
     };
-    let signer = signer();
-    let mut signature = vec![0; signer.key.public_modulus_len()];
-    let canonical = fields.canonical_strings().swap_remove(0);
-    signer
-        .key
-        .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), canonical.as_bytes(), &mut signature)
-        .expect("signing with RSA");
-    let host = match Arn::parse(&topic_arn) {
-        Ok(arn) => format!("sns.{}.{}", arn.region, dns_suffix(&arn.partition)),
-        Err(_) => "sns.us-east-1.amazonaws.com".into(),
-    };
-    document["SignatureVersion"] = Value::from("2");
-    document["Signature"] = Value::from(BASE64.encode(signature));
-    document["SigningCertURL"] = Value::from(format!("https://{host}{CERTIFICATE_PATH}"));
+    Signature::of(&fields).add_to(document);
 }
 
 /// A DER element.

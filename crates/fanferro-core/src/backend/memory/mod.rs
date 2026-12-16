@@ -42,6 +42,7 @@ use super::{
     SubscriptionInfo, SystemAttributes, VisibilityChange,
 };
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
+use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
     MAX_NUMBER_DIGITS, attributes_encoded_len, md5_of_attributes, md5_of_body, significant_digits, validate_attributes,
@@ -1452,12 +1453,61 @@ fn format_timestamp(time: OffsetDateTime) -> String {
         .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What every notification of one publish shares: SNS gives them the same `MessageId` and
+/// `Timestamp`, and so the same signature, which the broker makes once (outside its lock when the
+/// topic had a subscription without raw delivery as the publish began).
+struct Notification {
+    message_id: String,
+    timestamp: String,
+    signature: Option<sns_signing::Signature>,
+}
+
+impl Notification {
+    fn new() -> Self {
+        Self {
+            message_id: uuid::Uuid::new_v4().to_string(),
+            timestamp: format_timestamp(OffsetDateTime::now_utc()),
+            signature: None,
+        }
+    }
+
+    /// A notification of `request`, signed now if a subscription of the topic delivers documents.
+    fn prepare(inner: &Inner, topic_arn: &str, request: &PublishRequest) -> Self {
+        let mut notification = Self::new();
+        let wrapped = {
+            let state = inner.state.lock();
+            state.subscriptions.values().any(|s| {
+                s.topic_arn == topic_arn
+                    && s.protocol == "sqs"
+                    && s.attributes.get("RawMessageDelivery").map(String::as_str) != Some("true")
+            })
+        };
+        if wrapped && !request.message.is_empty() {
+            notification.sign(topic_arn, request);
+        }
+        notification
+    }
+
+    fn sign(&mut self, topic_arn: &str, request: &PublishRequest) -> &sns_signing::Signature {
+        self.signature.get_or_insert_with(|| {
+            sns_signing::Signature::of(&SignedDocument {
+                kind: "Notification".into(),
+                message: Some(request.message.clone()),
+                message_id: self.message_id.clone(),
+                subject: request.subject.clone(),
+                timestamp: Some(self.timestamp.clone()),
+                topic_arn: topic_arn.to_string(),
+                ..SignedDocument::default()
+            })
+        })
+    }
+}
+
 fn notification_body(
     region: &str,
     topic_arn: &str,
     subscription_arn: &str,
-    message_id: &str,
+    notification: &mut Notification,
     sequence_number: Option<&str>,
     request: &PublishRequest,
 ) -> String {
@@ -1471,10 +1521,10 @@ fn notification_body(
     }
     let mut document = serde_json::json!({
         "Type": "Notification",
-        "MessageId": message_id,
+        "MessageId": notification.message_id,
         "TopicArn": topic_arn,
         "Message": request.message,
-        "Timestamp": format_timestamp(OffsetDateTime::now_utc()),
+        "Timestamp": notification.timestamp,
         "UnsubscribeURL": format!("https://sns.{region}.amazonaws.com/?Action=Unsubscribe&SubscriptionArn={subscription_arn}"),
     });
     if let Some(subject) = &request.subject {
@@ -1486,11 +1536,17 @@ fn notification_body(
     if !attributes.is_empty() {
         document["MessageAttributes"] = serde_json::Value::Object(attributes);
     }
-    sns_signing::sign(&mut document);
+    notification.sign(topic_arn, request).add_to(&mut document);
     document.to_string()
 }
 
-fn publish_locked(inner: &Inner, state: &mut State, topic_arn: &str, request: PublishRequest) -> Result<PublishOutput> {
+fn publish_locked(
+    inner: &Inner,
+    state: &mut State,
+    topic_arn: &str,
+    request: PublishRequest,
+    mut notification: Notification,
+) -> Result<PublishOutput> {
     let sequence = state.next_sequence();
     let topic = state.topics.get_mut(topic_arn).ok_or_else(|| topic_not_found("Publish"))?;
     if request.message.is_empty() {
@@ -1559,7 +1615,7 @@ fn publish_locked(inner: &Inner, state: &mut State, topic_arn: &str, request: Pu
             return Ok(PublishOutput { message_id: message_id.clone(), sequence_number });
         }
     }
-    let message_id = uuid::Uuid::new_v4().to_string();
+    let message_id = notification.message_id.clone();
     if let (true, Some(id)) = (topic.fifo, &deduplication_id) {
         topic.dedup.insert(id.clone(), now, message_id.clone());
     }
@@ -1588,7 +1644,7 @@ fn publish_locked(inner: &Inner, state: &mut State, topic_arn: &str, request: Pu
                     &inner.region,
                     topic_arn,
                     &subscription.arn,
-                    &message_id,
+                    &mut notification,
                     sequence_number.as_deref(),
                     &request,
                 ),
@@ -1683,8 +1739,9 @@ impl MemorySns {
 impl SnsApi for MemorySns {
     async fn publish(&self, topic_arn: &str, request: PublishRequest) -> Result<PublishOutput> {
         self.check_region("Publish", topic_arn)?;
+        let notification = Notification::prepare(&self.0, topic_arn, &request);
         let mut state = self.0.state.lock();
-        publish_locked(&self.0, &mut state, topic_arn, request)
+        publish_locked(&self.0, &mut state, topic_arn, request, notification)
     }
 
     async fn publish_batch(&self, topic_arn: &str, entries: Vec<PublishRequest>) -> Result<BatchResult<PublishOutput>> {
@@ -1692,6 +1749,8 @@ impl SnsApi for MemorySns {
         if entries.is_empty() || entries.len() > 10 {
             return Err(sns_invalid("PublishBatch", "a batch must contain 1-10 entries"));
         }
+        let mut notifications: Vec<Notification> =
+            entries.iter().map(|entry| Notification::prepare(&self.0, topic_arn, entry)).collect();
         let mut state = self.0.state.lock();
         let topic = state.topics.get(topic_arn).ok_or_else(|| topic_not_found("PublishBatch"))?;
         // An invalid FIFO id fails the whole call, not its entry (docs/parity S11).
@@ -1704,9 +1763,10 @@ impl SnsApi for MemorySns {
         let trace_header = crate::backend::shared_trace_header(&entries).map(str::to_string);
         Ok(entries
             .into_iter()
-            .map(|entry| {
+            .zip(notifications.drain(..))
+            .map(|(entry, notification)| {
                 let entry = PublishRequest { trace_header: trace_header.clone(), ..entry };
-                publish_locked(&self.0, &mut state, topic_arn, entry).map_err(|err| entry_error(&err))
+                publish_locked(&self.0, &mut state, topic_arn, entry, notification).map_err(|err| entry_error(&err))
             })
             .collect())
     }
