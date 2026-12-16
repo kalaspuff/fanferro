@@ -1055,3 +1055,30 @@ async def test_batch_publishes_to_topics_split_by_trace_header(split: bool, name
         messages = await drain(queue)
     received = {message.json()["n"]: message.trace_header for message in messages}
     assert received == ({0: headers[0], 1: headers[1]} if split else {0: None, 1: None})
+
+
+async def test_settling_in_a_thread_without_an_event_loop_fails_and_leaves_the_message_unsettled(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    # Regression: message.ack() in a thread of asyncio.to_thread returned, the message counted as
+    # acked, but no delete was ever sent: the lease stayed held (heartbeats) until the consumer stopped.
+    queue = memory_client.queue(name("thread-ack"))
+    errors: list[BaseException] = []
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        for settle in (message.ack, message.release, lambda: message.extend(5)):
+            try:
+                await asyncio.to_thread(settle)
+            except RuntimeError as error:
+                errors.append(error)
+        assert not message.settled  # returning acks it
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_acked == 1)
+        assert (await queue.approximate_count()).total == 0
+    assert len(errors) == 3
+    assert all("outside an event loop" in str(error) for error in errors)
+    assert consumer.stats().engine.leases == 0

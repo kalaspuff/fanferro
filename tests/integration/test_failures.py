@@ -347,6 +347,84 @@ async def test_handler_timeout_retries(client_factory: ClientFactory, name: Any,
     assert attempts == [1, 2]
 
 
+async def _cancelled_elsewhere() -> None:
+    """Awaits a future that something else cancelled: a CancelledError the consumer did not cause."""
+    future = asyncio.get_running_loop().create_future()
+    future.cancel()
+    await future
+
+
+async def test_a_cancelled_error_the_consumer_did_not_cause_is_a_failure(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    # Regression: it was taken for a shutdown, so the message was released at once (no backoff, no
+    # message.failed event, max_attempts never applied) and came straight back, in a loop.
+    queue = queue_with_dlq(memory_client, name("stray-cancel"))
+    attempts: list[int] = []
+    failures: list[fanferro.Event] = []
+    memory_client.on("message.failed", failures.append)
+    retry = fanferro.RetryPolicy(max_attempts=2, backoff=FAST_RETRY)
+    consumer = memory_client.consumer(queue, wait_time=1, retry=retry)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        attempts.append(message.attempt)
+        await _cancelled_elsewhere()
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        assert queue.dead_letter_queue is not None
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_dead_lettered == 1)
+        dead = await drain(queue.dead_letter_queue)
+    assert attempts == [1, 2]
+    assert consumer.state == "stopped"
+    assert [type(event.exception) for event in failures] == [fanferro.HandlerCancelledError] * 2
+    assert isinstance(failures[0].exception.__cause__, asyncio.CancelledError)  # type: ignore[union-attr]
+    assert [message.dead_letter_info.reason for message in dead] == ["retries exhausted"]  # type: ignore[union-attr]
+
+
+async def test_a_cancelled_error_a_batch_handler_did_not_cause_is_a_failure(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    queue = queue_with_dlq(memory_client, name("stray-cancel-batch"))
+    attempts: list[int] = []
+    retry = fanferro.RetryPolicy(max_attempts=2, backoff=FAST_RETRY)
+    consumer = memory_client.consumer(queue, wait_time=1, retry=retry)
+
+    @consumer.route(OrderCreated, batch=fanferro.Batch(max_size=2, max_wait=0.2))
+    async def handle(messages: list[fanferro.Message[OrderCreated]]) -> None:
+        attempts.extend(message.attempt for message in messages)
+        await _cancelled_elsewhere()
+
+    async with memory_client:
+        await queue.publish_batch([OrderCreated(order_id=1), OrderCreated(order_id=2)])
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_dead_lettered == 2)
+    assert sorted(attempts) == [1, 1, 2, 2]
+    assert consumer.stats().failed == 4
+
+
+async def test_a_handler_cancelled_by_stopping_is_not_a_failure(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("cancelled-by-stop"))
+    failures: list[fanferro.Event] = []
+    memory_client.on("message.failed", failures.append)
+    started = asyncio.Event()
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        started.set()
+        await asyncio.sleep(30)
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await asyncio.wait_for(started.wait(), 10)
+        await consumer.stop(drain_timeout=0)
+        assert (await queue.approximate_count()).visible == 1  # released, not retried
+    assert failures == []
+    assert consumer.stats().failed == 0
+
+
 async def test_idempotent_consumer(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("idempotent"))
