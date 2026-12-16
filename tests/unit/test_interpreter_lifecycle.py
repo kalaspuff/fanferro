@@ -48,6 +48,26 @@ def test_importing_fanferro_leaves_out_what_only_some_paths_need() -> None:
     assert (result.returncode, result.stdout.strip()) == (0, "[]"), result.stderr
 
 
+def test_free_threaded_builds_get_a_clear_import_error() -> None:
+    # A free-threaded CPython (3.14t) cannot load the abi3 extension and failed with "SystemError:
+    # init function of _core returned uninitialized object". Simulated: the extension does not load
+    # and the build reports Py_GIL_DISABLED.
+    result = run_python("""
+        import sys
+        import sysconfig
+
+        sys.modules["fanferro._core"] = None  # importing it raises ImportError
+        get_config_var = sysconfig.get_config_var
+        sysconfig.get_config_var = lambda name: 1 if name == "Py_GIL_DISABLED" else get_config_var(name)
+        try:
+            import fanferro
+        except ImportError as error:
+            print(error)
+    """)
+    assert result.returncode == 0, result.stderr
+    assert "does not support free-threaded CPython builds" in result.stdout, result.stdout + result.stderr
+
+
 def test_exiting_right_after_awaiting_does_not_crash() -> None:
     # Regression: Tokio threads delivered results to Python while CPython 3.12 finalized and were
     # killed with pthread_exit (segfault at exit, most runs). The runtime now stops in atexit.
