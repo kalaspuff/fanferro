@@ -93,6 +93,22 @@ def test_benchmark_runs() -> None:
     assert all(row["messages"] == 30 and row["wall_us_per_message"] > 0 for row in rows)
 
 
+def test_benchmark_runs_with_sns_notifications() -> None:
+    scenarios = "publish,publish-batch-10,consume"
+    command = ["-n", "12", "--sns", "--scenarios", scenarios, "--telemetry", "disabled", "--json"]
+    result = subprocess.run(
+        [sys.executable, "-I", str(SCRIPTS / "benchmark.py"), *command],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    rows = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [row["scenario"] for row in rows] == scenarios.split(",")
+    assert all(row["peak_rss_mib"] is None if sys.platform == "win32" else row["peak_rss_mib"] > 0 for row in rows)
+
+
 def test_benchmark_runs_with_large_offloaded_bodies() -> None:
     scenarios = "publish,publish-batch-10,consume"
     command = ["-n", "12", "--body-size", "300000", "--offload", "--scenarios", scenarios, "--json"]
