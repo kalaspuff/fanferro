@@ -104,6 +104,18 @@ async def test_drain_returns_and_acks_everything_in_a_queue() -> None:
         assert await drain(queue) == []
 
 
+async def test_drain_leaves_no_long_poll_behind() -> None:
+    # On SQS a long poll goes on after the client aborted it: a drain that stopped that way could
+    # leave its last poll to take the next message sent and hide it for its visibility timeout.
+    client = memory_client(broker=fanferro.MemoryBroker(orphaned_polls=True))
+    queue = client.queue("drained")
+    async with client:
+        await queue.send(Order(1))
+        assert [message.json()["id"] for message in await drain(queue)] == [1]
+        await queue.send(Order(2))
+        assert [message.json()["id"] for message in await drain(queue)] == [2]
+
+
 async def test_drain_leaves_no_consumer_or_warning_behind() -> None:
     client = memory_client()
     worker = client.queue("worker", dead_letter=fanferro.DeadLetterQueue("worker-dlq"))
