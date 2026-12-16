@@ -827,6 +827,17 @@ mod tests {
     }
 
     #[test]
+    fn offload_settings_default_to_256_kib_under_fanferro_slash() {
+        let settings: OffloadSettings = serde_json::from_str(r#"{"bucket": "b"}"#).unwrap();
+        assert_eq!(settings.key_prefix, "fanferro/");
+        assert_eq!(settings.threshold, 256 * 1024);
+        assert!(!settings.always);
+        assert_eq!(settings.max_bytes, Some(DEFAULT_MAX_PAYLOAD_BYTES));
+        assert!((settings.presign_ttl - 86_400.0).abs() < f64::EPSILON);
+        settings.validate().unwrap();
+    }
+
+    #[test]
     fn settings_validation() {
         assert!(settings("b").validate().is_ok());
         assert!(OffloadSettings { bucket: String::new(), ..settings("b") }.validate().is_err());
