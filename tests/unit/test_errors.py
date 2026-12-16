@@ -14,6 +14,7 @@ import fanferro.errors
 from fanferro import testing
 from fanferro.messages import BatchFailure, BatchPublishResult, OutgoingMessage, PublishResult
 from fanferro.provisioning import ProvisioningReport
+from fanferro.redrive import RedriveResult
 
 ALL = sorted(
     (
@@ -31,6 +32,9 @@ def make(error_type: type[Exception]) -> Exception:
         return fanferro.ProvisioningError("boom", report)
     if error_type is fanferro.BatchPublishError:
         return fanferro.BatchPublishError("boom", BatchPublishResult((PublishResult("1", "t1", "orders"),)))
+    if error_type is fanferro.RedriveError:
+        result = RedriveResult(moved=2, destinations={"https://sqs/orders": 2})
+        return fanferro.RedriveError("boom", result, retryable=True)
     if error_type is fanferro.BatchItemFailuresError:
         return fanferro.BatchItemFailuresError("boom", ["m-1", "m-2"])
     return error_type("boom")

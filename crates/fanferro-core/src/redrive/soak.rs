@@ -89,30 +89,30 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
         let moved_before =
             broker.queue_messages(&dlq).unwrap().iter().filter(|message| in_target.contains(&message.body)).count();
         let lost_before = chaos.counts.lost_answers.load(Ordering::Relaxed);
-        match client.redrive(&dlq, &options).await {
-            Ok(report) => {
-                // What reached the target during this run: every message counted as moved (but
-                // those a FIFO queue deduplicated), and more only where the answer of a send that
-                // applied was lost (up to ten a batch).
-                let arrived = broker.queue_messages(&target).unwrap().len() - stored_before;
-                let lost = chaos.counts.lost_answers.load(Ordering::Relaxed) - lost_before;
-                assert!(
-                    report.moved <= arrived + moved_before && arrived <= report.moved + 10 * lost,
-                    "seed {seed} (fifo: {fifo}): run {runs} reported {} moved, {arrived} arrived, \
-                     {moved_before} moved before, {lost} answers lost",
-                    report.moved
-                );
-                assert_eq!(
-                    report.destinations.values().sum::<usize>(),
-                    report.moved,
-                    "seed {seed} (fifo: {fifo}): moved per destination"
-                );
-                assert!(report.destinations.keys().all(|url| *url == target), "seed {seed}");
-                moved += report.moved;
-                not_deleted += report.not_deleted.len();
-            }
-            Err(_) => errors += 1,
+        // A run that a failed receive stops still reports what it did.
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        if report.error.is_some() {
+            errors += 1;
         }
+        // What reached the target during this run: every message counted as moved (but
+        // those a FIFO queue deduplicated), and more only where the answer of a send that
+        // applied was lost (up to ten a batch).
+        let arrived = broker.queue_messages(&target).unwrap().len() - stored_before;
+        let lost = chaos.counts.lost_answers.load(Ordering::Relaxed) - lost_before;
+        assert!(
+            report.moved <= arrived + moved_before && arrived <= report.moved + 10 * lost,
+            "seed {seed} (fifo: {fifo}): run {runs} reported {} moved, {arrived} arrived, \
+             {moved_before} moved before, {lost} answers lost",
+            report.moved
+        );
+        assert_eq!(
+            report.destinations.values().sum::<usize>(),
+            report.moved,
+            "seed {seed} (fifo: {fifo}): moved per destination"
+        );
+        assert!(report.destinations.keys().all(|url| *url == target), "seed {seed}");
+        moved += report.moved;
+        not_deleted += report.not_deleted.len();
         // Messages a run held and could not release come back after their visibility timeout.
         tokio::time::sleep(Duration::from_secs(31)).await;
     }
@@ -131,12 +131,16 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
     assert!(lost.is_empty(), "seed {seed} (fifo: {fifo}): lost {lost:?}");
     let extra: usize = copies.values().map(|count| count - 1).sum();
     let lost_answers = chaos.counts.lost_answers.load(Ordering::Relaxed);
-    // A run that ends with an error (a failed receive) returns no report: count the deletes that
-    // did not apply as SQS saw them.
     let not_applied = chaos.counts.deletes_not_applied.load(Ordering::Relaxed);
     assert!(
         not_deleted <= not_applied + 10 * lost_answers,
         "seed {seed} (fifo: {fifo}): reports list deletes that applied"
+    );
+    // Every extra copy is one the reports list as not deleted, or one sent again after the answer
+    // of a send that applied was lost.
+    assert!(
+        extra <= not_deleted + 10 * lost_answers,
+        "seed {seed} (fifo: {fifo}): {extra} extra copies, {not_deleted} reported not deleted, {lost_answers} answers lost"
     );
     assert!(
         extra <= not_applied + 10 * lost_answers,
