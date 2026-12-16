@@ -499,7 +499,7 @@ event source mapping would, awaits `handler.handle(event)` and deletes the recor
 not list. `await handler.handle({"Records": [...]})` takes an event built by hand. A batch route
 gets the records of an invocation that it matches in one batch (`Batch.max_wait` is not waited for).
 
-The function returns `batchItemFailures`: acked, discarded, dead-lettered and requeued records are
+The function returns `batchItemFailures` (typed `fanferro.aws_lambda.SqsBatchResponse`): acked, discarded, dead-lettered and requeued records are
 left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the
 backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`

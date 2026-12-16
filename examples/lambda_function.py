@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from typing import Any
 
 import fanferro
 from examples._common import make_client, unique
@@ -56,7 +55,7 @@ async def main() -> list[str]:
         await payments.send(PaymentCaptured(payment_id, amount))
     # What the event source mapping does: receive a batch, invoke the function, delete the records
     # it did not report as failed.
-    responses: list[dict[str, Any]] = []
+    responses: list[fanferro.aws_lambda.SqsBatchResponse] = []
     while sorted(booked) != ["p-1", "p-3"]:
         responses.append(await invoke_sqs_handler(handler, payments, wait_time=1))
     print(f"booked {sorted(booked)}; responses: {responses}")
