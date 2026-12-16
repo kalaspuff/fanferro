@@ -146,7 +146,8 @@ protocol issue), fix, keep the test.
   without a panic, and what is written reads back. CI runs 256 cases each; search longer with
   `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
   Python's are in `tests/unit/test_properties_*.py` (hypothesis: codecs, matchers and routing,
-  option validation, stats), a few hundred examples each (about 5 s in all); search longer with
+  option validation, stats, the in-memory idempotency store against a model, outbox relays under
+  publish and store failures), a few hundred examples each (about 6 s in all); search longer with
   `FANFERRO_HYPOTHESIS_SCALE=50 uv run pytest tests/unit -k properties -n 4`. Keep what they find
   as example-based regression tests too.
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
@@ -159,6 +160,8 @@ protocol issue), fix, keep the test.
   (`crates/fanferro-core/src/publish/soak.rs`, the same variables, `publish::soak`) sends batches
   and single messages to a standard and a FIFO queue under `ChaosSqs` and checks that what was
   reported sent is stored once, results come back in input order and FIFO groups keep their order.
+  The redrive soak (`redrive/soak.rs`, `redrive::soak`) runs redrives one after another until the
+  dead-letter queue is empty and checks that nothing is lost and every extra copy is explained.
 * The Python soak (`tests/integration/test_soak.py`, memory broker and MiniStack) publishes from
   several tasks while handlers fail and time out (retried by visibility, or by requeued copies) and
   consumers are stopped mid-flight, and checks that every message succeeds or is dead-lettered after
