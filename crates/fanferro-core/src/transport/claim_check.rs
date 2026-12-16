@@ -937,6 +937,14 @@ mod tests {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
         }
+        // Only S3's answer that the object is gone takes precedence: otherwise the error of the
+        // method tried last is reported (here, from a consumer that may not read the bucket).
+        let refused = FetchSettings { allowed_buckets: vec!["other".into()], ..fetch_settings() };
+        for (prefer, refusal_last) in [(FetchPreference::S3, false), (FetchPreference::Url, true)] {
+            let settings = FetchSettings { prefer, ..refused.clone() };
+            let error = fetch(&backend, &settings, &pointer).await.unwrap_err().to_string();
+            assert_eq!(error.contains("refusing to read a payload"), refusal_last, "{prefer:?}: {error}");
+        }
     }
 
     #[test]
