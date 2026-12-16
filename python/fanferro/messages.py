@@ -574,9 +574,28 @@ class Message[T]:
     def _begin(self, outcome: Outcome) -> Settler | None:
         if self._settled:
             raise LeaseError(f"message {self.id} was already settled ({self.outcome})")
+        self._check_loop(outcome)
         self._settled = True
         self.outcome = outcome
         return self._settler
+
+    def _check_loop(self, operation: str) -> None:
+        """Refuses to settle a received message outside an event loop, before it counts as settled.
+
+        A thread of ``asyncio.to_thread`` or an executor has no loop to run the settlement on: the
+        settlement could not start, and the message, marked settled, would keep its lease until
+        the consumer stopped.
+        """
+        if not isinstance(self.delivery, Delivery):
+            return  # built in a test: its settler may complete without a loop
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            raise RuntimeError(
+                f"cannot settle message {self.id} ({operation}) outside an event loop: settle it in the handler, "
+                "on the consumer's event loop (after `await asyncio.to_thread(...)` returns, or with "
+                "loop.call_soon_threadsafe from the thread)"
+            ) from None
 
     def _start(self, operation: str, coroutine: Coroutine[Any, Any, None] | None) -> Settlement:
         settlement = Settlement(operation, coroutine)
@@ -645,6 +664,7 @@ class Message[T]:
         timeout = seconds(timeout, "timeout")
         if self._settled:
             raise LeaseError(f"message {self.id} was already settled ({self.outcome})")
+        self._check_loop("extend")
         settler = self._settler
         return self._start("extend", settler.extend(self, timeout) if settler is not None else None)
 
