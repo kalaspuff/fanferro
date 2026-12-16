@@ -422,6 +422,7 @@ class Client:
             self._release_pump()
         await self._stop_pump()
         self._drain_core_events()
+        self._telemetry.client_closed()
         await self.events.flush()
         if failure is not None:
             raise failure
@@ -986,6 +987,7 @@ class Client:
 
     def _unregister_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.discard(consumer)
+        self._telemetry.consumer_stopped(consumer)
 
     async def run(self, *consumers: Consumer, install_signal_handlers: bool = True) -> None:
         """Runs consumers until SIGINT/SIGTERM or :meth:`stop`, then shuts them down gracefully.
