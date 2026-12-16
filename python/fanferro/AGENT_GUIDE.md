@@ -454,9 +454,8 @@ async def test_flow() -> None:
   `fanferro.type`), and AWS notifications are recognised only without them, so put S3, SES or
   EventBridge bodies (a `dict` or JSON text, or a `fanferro.aws` class: an EventBridge event's
   class is sent wrapped in its event) on a queue with
-  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (from a client with
-  `telemetry=fanferro.Telemetry.disabled()` on the same broker where a test checks traces: trace
-  attributes would put the consumer's span under the test's `send` span). A body that does not
+  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (no attributes at all,
+  trace context included, as AWS sends them: the consumer's span starts a trace of its own). A body that does not
   decode: `await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")`
   (bytes are sent as `application/octet-stream` otherwise).
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
