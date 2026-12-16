@@ -45,7 +45,8 @@ use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
-    MAX_NUMBER_DIGITS, attributes_encoded_len, md5_of_attributes, md5_of_body, significant_digits, validate_attributes,
+    MAX_NUMBER_DIGITS, attributes_encoded_len, md5_of_attributes, md5_of_body, number_within_range, significant_digits,
+    validate_attributes,
 };
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
@@ -590,6 +591,19 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
                 operation,
                 format!(
                     "Message (user) attribute '{name}' number value [{text}] must contain fewer than 38 precision digits."
+                ),
+            ));
+        }
+        // SQS documents the range of Number values (docs/parity M12): the text is modelled on M11's
+        // until a probe on AWS shows SQS's own.
+        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+            && !number_within_range(text)
+        {
+            return Err(invalid(
+                "sqs",
+                operation,
+                format!(
+                    "Message (user) attribute '{name}' number value [{text}] must be zero or between 10^-128 and 10^+126 in absolute value."
                 ),
             ));
         }

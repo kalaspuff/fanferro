@@ -7,6 +7,7 @@ import datetime
 import decimal
 import enum
 import json
+import re
 import typing
 import uuid
 from typing import Any, NamedTuple, Protocol, runtime_checkable
@@ -162,10 +163,79 @@ def _json_key(key: Any) -> str:
     return str(to_jsonable(key.value if isinstance(key, enum.Enum) else key))
 
 
+def iso_duration(value: datetime.timedelta) -> str:
+    """Writes a ``timedelta`` as an ISO 8601 duration of days and seconds, exact to the microsecond.
+
+    The form msgspec writes (``P1DT3600.5S``, ``-PT0.000001S``), which pydantic and msgspec both
+    read; a zero duration is ``PT0S``. Float seconds could not hold every microsecond beyond
+    2**33 seconds (ADR 0018).
+    """
+    sign = "-" if value < _ZERO else ""
+    value = abs(value)
+    text = f"{sign}P{value.days}D" if value.days else f"{sign}P"
+    if value.seconds or value.microseconds or not value.days:
+        fraction = f".{value.microseconds:06d}".rstrip("0") if value.microseconds else ""
+        text += f"T{value.seconds}{fraction}S"
+    return text
+
+
+_ZERO = datetime.timedelta(0)
+_NUMBER = r"(\d+(?:[.,]\d+)?)"
+_DURATION = re.compile(
+    rf"([-+])?P(?:{_NUMBER}Y)?(?:{_NUMBER}M)?(?:{_NUMBER}W)?(?:{_NUMBER}D)?"
+    rf"(T(?:{_NUMBER}H)?(?:{_NUMBER}M)?(?:{_NUMBER}S)?)?",
+    re.ASCII | re.IGNORECASE,
+)
+# Microseconds per unit, in the order of the pattern's numbers; years and months count 365 and 30
+# days, as pydantic reads (and, for years, writes) them.
+_DURATION_UNITS = (365 * 86_400_000_000, 30 * 86_400_000_000, 7 * 86_400_000_000, 86_400_000_000)
+_DURATION_TIME_UNITS = (3_600_000_000, 60_000_000, 1_000_000)
+
+
+def parse_duration(value: Any) -> datetime.timedelta:
+    """Reads a ``timedelta``: an ISO 8601 duration, or seconds (a number, or a number in a string).
+
+    Durations as pydantic and msgspec write them are read too (years count 365 days, months 30,
+    as in pydantic); fractions of a microsecond are rounded half to even. Numbers of seconds are
+    what fanferro wrote before ADR 0018.
+
+    Raises:
+        ValueError: The value is no duration (``TypeError`` for other types, ``OverflowError``
+            beyond the range of ``timedelta``).
+    """
+    if isinstance(value, bool):
+        raise TypeError("a boolean is no duration")
+    if isinstance(value, int | float):
+        return datetime.timedelta(seconds=value)
+    if not isinstance(value, str):
+        raise TypeError(f"a {type(value).__name__} is no duration")
+    match = _DURATION.fullmatch(value)
+    if match is None:
+        if value.lstrip("+-")[:1] in ("P", "p"):
+            raise ValueError("invalid ISO 8601 duration")
+        return datetime.timedelta(seconds=float(value))
+    sign, *numbers = match.groups()
+    time_part = numbers.pop(4)
+    if all(number is None for number in numbers) or time_part == "T" or time_part == "t":
+        raise ValueError("an ISO 8601 duration needs at least one number and unit")
+    with decimal.localcontext(prec=80):
+        total = sum(
+            (
+                decimal.Decimal(number.replace(",", ".")) * unit
+                for number, unit in zip(numbers, (*_DURATION_UNITS, *_DURATION_TIME_UNITS), strict=True)
+                if number is not None
+            ),
+            decimal.Decimal(0),
+        )
+        microseconds = int(total.to_integral_value(decimal.ROUND_HALF_EVEN))
+    return datetime.timedelta(microseconds=-microseconds if sign == "-" else microseconds)
+
+
 def to_jsonable(value: Any) -> Any:
     """Converts common Python values into JSON-compatible structures.
 
-    Handles dataclasses, enums, datetimes (ISO 8601), dates, times, UUIDs, Decimals (as strings to
+    Handles dataclasses, enums, datetimes (ISO 8601), dates, times, timedeltas (ISO 8601
+    durations, see :func:`iso_duration`), UUIDs, Decimals (as strings to
     preserve precision), bytes (UTF-8 or a list of ints), sets, tuples, mappings and objects with
     ``model_dump()`` (pydantic) or ``_asdict()`` (named tuples).
     """
@@ -176,7 +246,7 @@ def to_jsonable(value: Any) -> Any:
     if isinstance(value, _DATE_TIMES):
         return value.isoformat()
     if isinstance(value, datetime.timedelta):
-        return value.total_seconds()
+        return iso_duration(value)
     if isinstance(value, uuid.UUID):
         return str(value)
     if isinstance(value, decimal.Decimal):

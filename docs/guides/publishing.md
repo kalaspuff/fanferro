@@ -26,7 +26,7 @@ a topic or `sns_subject=` on a queue. Options given together with an `OutgoingMe
 | Option | Meaning |
 | --- | --- |
 | `type` | Message type name (routing, filter policies) |
-| `attributes` | User message attributes: `str` → String, numbers → Number (at most 38 significant digits; SQS returns them without leading and trailing zeros: `1.50` as `1.5`), `bytes` → Binary |
+| `attributes` | User message attributes: `str` → String, numbers → Number (at most 38 significant digits, and zero or an absolute value from 10^-128 to 10^+126; send others as `str`; SQS returns them without leading and trailing zeros: `1.50` as `1.5`), `bytes` → Binary |
 | `headers` | Envelope headers (CloudEvents extensions, lowercase alphanumeric names; message attributes with the raw envelope) |
 | `id` | Message id; stable across retries; FIFO deduplication id by default (then 1-128 ASCII letters, digits and punctuation) |
 | `time`, `source`, `subject`, `data_schema` | CloudEvents attributes (not carried by the raw envelope) |

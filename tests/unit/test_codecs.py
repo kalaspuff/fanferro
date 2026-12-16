@@ -483,7 +483,19 @@ def test_to_jsonable_converts_as_before(value: Any) -> None:
     assert _jsonable(to_jsonable, [value, object()]) == _jsonable(reference_to_jsonable, [value, object()])
 
 
-# The to_jsonable of fanferro 0.3, kept as the reference.
+# The to_jsonable of fanferro 0.3, kept as the reference; timedeltas are ISO 8601 durations since
+# ADR 0018 (they were float seconds).
+
+
+def reference_duration(value: datetime.timedelta) -> str:
+    sign = "-" if value.days < 0 else ""
+    microseconds = abs(value // datetime.timedelta(microseconds=1))
+    days, microseconds = divmod(microseconds, 86_400_000_000)
+    seconds, microseconds = divmod(microseconds, 1_000_000)
+    time = f"T{seconds}{f'.{microseconds:06d}'.rstrip('0') if microseconds else ''}S"
+    if not days:
+        return f"{sign}P{time}"
+    return f"{sign}P{days}D{time if seconds or microseconds else ''}"
 
 
 def reference_to_jsonable(value: Any) -> Any:
@@ -494,7 +506,7 @@ def reference_to_jsonable(value: Any) -> Any:
     if isinstance(value, datetime.datetime | datetime.date | datetime.time):
         return value.isoformat()
     if isinstance(value, datetime.timedelta):
-        return value.total_seconds()
+        return reference_duration(value)
     if isinstance(value, uuid.UUID):
         return str(value)
     if isinstance(value, decimal.Decimal):

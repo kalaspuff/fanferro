@@ -296,7 +296,10 @@ probe sqs.earlier_handle.received_after_release 'Messages[].{body:Body,receive_c
 NQ="$P-numbers"
 awscli sqs create-queue --queue-name "$NQ" >/dev/null
 NQURL="$(queue_url "$NQ")"
-for number in 007 -0.50 1.0E2 +5 0.000 100 .5 -0 1e-3 12345678901234567890123456789012345678 123456789012345678901234567890123456789; do
+# The range SQS documents (zero, or 10^-128 to 10^+126 in absolute value; #361, docs/parity M12) and
+# exponent notation with a sign, as fanferro writes large floats (1e+16, 1e+300).
+for number in 007 -0.50 1.0E2 +5 0.000 100 .5 -0 1e-3 12345678901234567890123456789012345678 123456789012345678901234567890123456789 \
+    1E+126 -1E+126 1E+127 -1E+127 1E-128 1E-129 0E-200 1e+16 1e+300 1e-300; do
     probe "sqs.number.send.$number" '{md5_attributes:MD5OfMessageAttributes}' sqs send-message --queue-url "$NQURL" \
         --message-body "$number" --message-attributes '{"n":{"DataType":"Number","StringValue":"'"$number"'"}}'
 done
