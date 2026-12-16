@@ -162,6 +162,21 @@ async def test_in_memory_idempotency_store_evicts_the_oldest_keys_beyond_max_ent
     assert len(store) == 3
 
 
+async def test_in_memory_idempotency_store_forgets_expired_keys_before_live_ones() -> None:
+    # Found by tests/unit/test_properties_stores.py: expired claims the last sweep had not reached
+    # yet took the place of a live completed key, whose next duplicate then ran the handler again.
+    now = [0.0]
+    store = InMemoryIdempotencyStore(clock=lambda: now[0], sweep_interval=60, max_entries=3)
+    await store.claim("stale-1", lock_ttl=10)
+    await store.claim("stale-2", lock_ttl=10)
+    await store.claim("done", lock_ttl=10)
+    await store.complete("done", ttl=100)
+    now[0] = 30.0  # the claims expired; the next sweep is due at 60
+    await store.claim("new", lock_ttl=10)
+    assert await store.claim("done", lock_ttl=10) is Claim.COMPLETED
+    assert len(store) == 2
+
+
 @pytest.mark.parametrize(("value", "error"), [(0, ValueError), (-1, ValueError), (1.5, TypeError), (True, TypeError)])
 def test_in_memory_idempotency_store_validates_max_entries(value: object, error: type[Exception]) -> None:
     with pytest.raises(error, match="max_entries"):
