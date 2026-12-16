@@ -977,7 +977,11 @@ async def test_numbers_outside_the_documented_range_are_refused_before_sending(
         await queue.send({"x": 1}, attributes={"n": str(value)})
         await queue.send({"x": 2}, attributes={"n": decimal.Decimal("1E+126"), "m": decimal.Decimal("-1E-128")})
         messages = await drain(queue)
-    assert sorted(message.raw_attributes["n"].value for message in messages) == sorted([str(value), "1E+126"])
+    by_body = {message.json()["x"]: message for message in messages}
+    assert by_body[1].attribute("n") == str(value)
+    # SQS returns numbers without their exponent (docs/parity M1).
+    assert decimal.Decimal(str(by_body[2].attribute("n"))) == decimal.Decimal("1E+126")
+    assert decimal.Decimal(str(by_body[2].attribute("m"))) == decimal.Decimal("-1E-128")
 
 
 class LegacyEnvelope:
