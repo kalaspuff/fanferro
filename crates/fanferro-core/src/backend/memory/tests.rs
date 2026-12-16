@@ -1438,3 +1438,53 @@ async fn resource_counts_count_every_kind_until_reset() {
     broker.reset();
     assert_eq!(broker.resource_counts(), ResourceCounts::default());
 }
+
+#[tokio::test]
+async fn one_publish_is_signed_once_for_all_its_notifications() {
+    let (broker, backend) = broker();
+    let topic = backend.sns.create_topic("signed", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let arn_of = |url: &str| format!("arn:aws:sqs:us-east-1:000000000000:{}", url.rsplit('/').next().unwrap());
+    let mut queues = Vec::new();
+    for name in ["first", "second"] {
+        let url = backend.sqs.create_queue(name, &StringMap::new(), &StringMap::new()).await.unwrap();
+        backend.sns.subscribe(&topic, "sqs", &arn_of(&url), &StringMap::new()).await.unwrap();
+        queues.push(url);
+    }
+    let request = |message: &str| PublishRequest { message: message.into(), ..PublishRequest::default() };
+    backend.sns.publish(&topic, request("one")).await.unwrap();
+    backend.sns.publish_batch(&topic, vec![request("two"), request("three")]).await.unwrap();
+    // A notification prepared before a subscription without raw delivery existed is signed in the lock.
+    let late = {
+        let mut state = broker.inner.state.lock();
+        publish_locked(&broker.inner, &mut state, &topic, request("four"), Notification::new()).unwrap()
+    };
+    let documents = |url: &str| -> Vec<serde_json::Value> {
+        broker.queue_messages(url).unwrap().iter().map(|m| serde_json::from_str(&m.body).unwrap()).collect()
+    };
+    let (first, second) = (documents(&queues[0]), documents(&queues[1]));
+    assert_eq!(first.len(), 4);
+    assert_eq!(first[3]["MessageId"], late.message_id.as_str());
+    let certificates = crate::transport::sns_signature::CertificateCache::default();
+    for (first, second) in first.iter().zip(&second) {
+        // SNS gives every notification of a publish the same id, timestamp and signature.
+        for field in ["MessageId", "Timestamp", "Signature", "SigningCertURL"] {
+            assert_eq!(first[field], second[field], "{field}");
+        }
+        assert_ne!(first["UnsubscribeURL"], second["UnsubscribeURL"]);
+        for document in [first, second] {
+            let text = |name: &str| document[name].as_str().map(str::to_string);
+            let signed = SignedDocument {
+                kind: text("Type").unwrap(),
+                message: text("Message"),
+                message_id: text("MessageId").unwrap(),
+                timestamp: text("Timestamp"),
+                topic_arn: text("TopicArn").unwrap(),
+                signature_version: text("SignatureVersion"),
+                signature: text("Signature"),
+                signing_cert_url: text("SigningCertURL"),
+                ..SignedDocument::default()
+            };
+            crate::transport::sns_signature::verify(&backend, &certificates, &signed).await.unwrap();
+        }
+    }
+}

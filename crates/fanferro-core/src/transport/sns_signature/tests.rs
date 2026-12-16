@@ -221,3 +221,116 @@ async fn certificates_that_cannot_be_fetched_for_now_fail_retryably() {
     assert!(error.is_retryable(), "{error}");
     verify(&backend, &cache, &document).await.expect("verifies once the certificate is fetched");
 }
+
+/// Serves one certificate (PEM) at every URL.
+#[derive(Debug)]
+struct Serves(&'static str);
+
+#[async_trait]
+impl HttpFetch for Serves {
+    async fn get(&self, _url: &str, _max_bytes: usize) -> crate::error::Result<Bytes> {
+        Ok(Bytes::from_static(self.0.as_bytes()))
+    }
+}
+
+/// Self-signed certificates (`openssl req -x509`) of keys SNS does not sign with.
+const EC_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCAUmgAwIBAgIUQvHAa34HYOeDYJesA5/IoX3F8PUwCgYIKoZIzj0EAwIw
+JjEkMCIGA1UEAwwbc25zLnVzLXdlc3QtMi5hbWF6b25hd3MuY29tMCAXDTI2MTIx
+NjAxMTk0N1oYDzIxMjYxMTIyMDExOTQ3WjAmMSQwIgYDVQQDDBtzbnMudXMtd2Vz
+dC0yLmFtYXpvbmF3cy5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARV/CwG
+5sMpbbg4LzIMrYUuZIinIQtiYSBxhTctArfSlw3Gnh3FJ3HxznN4E1RrOJ1brj7a
+7h2H5elBUs1HWj5to1MwUTAdBgNVHQ4EFgQUutO7bsK7UHzLJpHezy3KGLQP+C0w
+HwYDVR0jBBgwFoAUutO7bsK7UHzLJpHezy3KGLQP+C0wDwYDVR0TAQH/BAUwAwEB
+/zAKBggqhkjOPQQDAgNHADBEAiBfpEH6NNa63h0CWLV5l2In7BO6unr2280SBVcd
+hNLe1QIgSSLqpuCcLKKlocAEYRelkjX+WrWWg66fdPuf5wBubt4=
+-----END CERTIFICATE-----
+";
+const RSA_PSS_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIDlTCCAkmgAwIBAgIUEv2POxFwGI9l7oGJhJ+BFKKeHGwwQQYJKoZIhvcNAQEK
+MDSgDzANBglghkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEF
+AKIDAgEgMCYxJDAiBgNVBAMMG3Nucy51cy13ZXN0LTIuYW1hem9uYXdzLmNvbTAg
+Fw0yNjEyMTYwMTE5NDdaGA8yMTI2MTEyMjAxMTk0N1owJjEkMCIGA1UEAwwbc25z
+LnVzLXdlc3QtMi5hbWF6b25hd3MuY29tMIIBIDALBgkqhkiG9w0BAQoDggEPADCC
+AQoCggEBAMMvCAEP4BxrHw/+oNWqKcckTKaEm6idK9FMZ7BvZyHcTv16LOHbyTU/
+mKxxdWr4VaVaFWGWWkBW0qMDTF4dNbT0MFf+9xlEtjPXlD88zlv+jgr2bPjLItUn
+c2DuFkqoqeF1ArcrzV8rHox+TDzdB9Zn8jveHAzvmW1WGqLq41z+vY9FsAJLVMX7
+sq+c0yLge5qF6GfrA0/eKAyBYe1qFenyIVcV4ptEkU7c5TDjH4QG39cy7RX6dBoz
+88o4bowVW8B1Nmr72Nv/7c2NrQLY0wVHZtUowryfkuDgJGVRRU4FtpmgnpON/lMs
+r4M/6ab9pcneEjvBc3jD1XP/+pc+wwsCAwEAAaNTMFEwHQYDVR0OBBYEFF7HIOjV
+dOMdO0ED197vpByS9BItMB8GA1UdIwQYMBaAFF7HIOjVdOMdO0ED197vpByS9BIt
+MA8GA1UdEwEB/wQFMAMBAf8wQQYJKoZIhvcNAQEKMDSgDzANBglghkgBZQMEAgEF
+AKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgA4IBAQCDH0kf5vWo
+cLoPgatHLJYcbnCpuu2pGHz1CEeSbFkcRFP+HCzGoZHULX+tPY3xXoWrOjJEyXUb
+PxzuLKGsSx30UpCJeNlbICe+rPEuniB34NGp8SSAa16uwag1T/DD64KEXttS+h3C
+qckkg7IFOLTRP3/SjI4nLljx6hi81d+O9ZTvbkqIOIehZzugrg0VnkLf+imgicZ1
+DAzA3DS/7yj6+7Bgg/Kl71EPF9xj5sud7R03/TuzrR9g7Adu5GWBzosIipBur4pC
+a3fUFGlUPjx6LA3mfMSSWhBZv82jpMh7StV1OiWnkEssu5fkZD1yTXihK4MMxkye
+qm8s1Ct9uxlN
+-----END CERTIFICATE-----
+";
+const RSA_1024_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIICKjCCAZOgAwIBAgIUcBEBXQNWN/WZI96OLOkdMdrFFwYwDQYJKoZIhvcNAQEL
+BQAwJjEkMCIGA1UEAwwbc25zLnVzLXdlc3QtMi5hbWF6b25hd3MuY29tMCAXDTI2
+MTIxNjAxMTk0N1oYDzIxMjYxMTIyMDExOTQ3WjAmMSQwIgYDVQQDDBtzbnMudXMt
+d2VzdC0yLmFtYXpvbmF3cy5jb20wgZ8wDQYJKoZIhvcNAQEBBQADgY0AMIGJAoGB
+AMFcTUfLfLYhdVdl1hSDNrM9TP7GKQuHrYodhdmjeCOgxNgZpAKeH5bPh0nUv5iZ
+IdW5IxXERgHrwLPaFxeGqWgPnnTCoJNAprYv6zPqmV5z0Z4CwL4Hv0X8ReHRbBOo
+8Qno8/+Aw7rOcY5J50OEro6ImhDC4L5obKbwd1A2bTDzAgMBAAGjUzBRMB0GA1Ud
+DgQWBBTR5cnYlWKs/MHtcO8lhLnYhqnWjjAfBgNVHSMEGDAWgBTR5cnYlWKs/MHt
+cO8lhLnYhqnWjjAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4GBADYj
+dShEHCjULPaxEoEVktklFu1ujUJpRlT0s2JY38ECK03RpvBAKOP/UEvq62iWAi2i
+SPEAVan1LkJubVNzjx9iI2n6vLgRI093Kjcq3FMuYLiq/kxLX4tenuvP76SLZZpj
+VGKKjdqWv6IGjr8uhnltQK1BE20vT87iQXNwLTXr
+-----END CERTIFICATE-----
+";
+
+#[tokio::test]
+async fn certificates_of_other_keys_than_rsa_of_2048_bits_or_more_fail() {
+    let document = notification("1", NOTIFICATION_SHA1);
+    for (certificate, expected) in [
+        (EC_CERTIFICATE, "its key is not an RSA key"),
+        (RSA_PSS_CERTIFICATE, "its key is not an RSA key"),
+        (RSA_1024_CERTIFICATE, "does not verify"),
+        ("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n", "invalid SNS signing certificate"),
+        ("no PEM", "not a PEM certificate"),
+    ] {
+        let mut backend = MemoryBroker::new("us-west-2", "123456789012").backend();
+        backend.http = Arc::new(Serves(certificate));
+        let error = verify(&backend, &CertificateCache::default(), &document).await.unwrap_err();
+        assert!(!error.is_retryable(), "{error}");
+        assert!(error.to_string().contains(expected), "{expected}: {error}");
+    }
+}
+
+#[test]
+fn der_elements_are_read_within_their_input() {
+    assert_eq!(der_element(&[0x30, 0x01, 0xff]), Some((0x30, &[0xff][..])));
+    assert_eq!(der_element(&[0x30, 0x81, 0x01, 0xff]), Some((0x30, &[0xff][..])));
+    for truncated in
+        [&[][..], &[0x30], &[0x30, 0x02, 0xff], &[0x30, 0x82, 0x01], &[0x30, 0x80], &[0x30, 0x85, 1, 1, 1, 1, 1]]
+    {
+        assert_eq!(der_element(truncated), None, "{truncated:?}");
+    }
+    assert!(!is_rsa_encryption(&[0x30, 0x00]));
+}
+
+/// How long a verification takes, with the certificate cached (about 25 µs for a 2048-bit key
+/// on a 2026 laptop or CI runner, nearly all of it RSA): `cargo test -p fanferro-core --profile
+/// editable --lib verification_cost -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a test"]
+async fn verification_cost() {
+    let (backend, _) = backend();
+    let cache = CertificateCache::default();
+    for document in [notification("1", NOTIFICATION_SHA1), notification("2", NOTIFICATION_SHA256)] {
+        verify(&backend, &cache, &document).await.unwrap();
+        let rounds = 20_000;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            verify(&backend, &cache, &document).await.unwrap();
+        }
+        let version = document.signature_version.unwrap_or_default();
+        eprintln!("SignatureVersion {version}: {:.1} µs", start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));
+    }
+}
