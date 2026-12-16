@@ -866,6 +866,17 @@ mod tests {
     }
 
     #[test]
+    fn url_hosts_match_exactly_or_below_a_wildcard() {
+        assert!(host_matches("payloads.example.com", "payloads.example.com"));
+        assert!(host_matches(" Payloads.Example.com ", "payloads.example.com"));
+        assert!(!host_matches("payloads.example.com", "evil.example"));
+        assert!(!host_matches("payloads.example.com", "payloads.example.com.evil.example"));
+        assert!(host_matches("*.example.com", "payloads.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+        assert!(!host_matches("*.example.com", "evilexample.com"));
+    }
+
+    #[test]
     fn settings_validation() {
         assert!(settings("b").validate().is_ok());
         assert!(OffloadSettings { bucket: String::new(), ..settings("b") }.validate().is_err());
