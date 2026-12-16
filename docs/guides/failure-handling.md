@@ -20,6 +20,12 @@ When a handler raises:
    keeps retrying past `max_attempts`, with the backoff of each attempt, until the handler succeeds
    (or SQS redrive moves the message).
 
+A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
+a task or future that something else cancelled) fails like any other handler: the consumer raises
+`HandlerCancelledError` in its place (the `CancelledError` is its `__cause__`) and the steps above
+decide. Only a cancellation of the message's task, when the consumer stops past its drain timeout,
+releases the message unfinished.
+
 A message whose processing fails outside these steps (a bug in fanferro or in a consume middleware's
 failure path, reported as `consumer.error`) is retried after the backoff of its attempt, so that
 `max_attempts` and the dead-letter policy still apply; it is not left leased.
