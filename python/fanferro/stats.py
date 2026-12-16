@@ -16,14 +16,13 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from fanferro._utils import Duration, seconds
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from fanferro.consumer import ConsumerState
 
 __all__ = [
@@ -64,7 +63,22 @@ class _Snapshot:
 
     def as_dict(self) -> dict[str, Any]:
         """The snapshot as a plain (JSON-serializable) dictionary, nested snapshots included."""
-        return dataclasses.asdict(self)
+        return _plain(self)
+
+
+def _plain(value: Any) -> Any:
+    """``value`` as plain data: snapshots and mappings as dicts, datetimes as ISO 8601 strings.
+
+    Not ``dataclasses.asdict``, which rebuilds a mapping with its own type (a ``MappingProxyType``
+    cannot be).
+    """
+    if isinstance(value, _Snapshot):
+        return {field.name: _plain(getattr(value, field.name)) for field in dataclasses.fields(value)}
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, datetime.datetime):
+        return value.isoformat()
+    return value
 
 
 def _counters[T: _Snapshot](cls: type[T], values: Mapping[str, int], **extra: Any) -> T:
@@ -270,17 +284,12 @@ class ClientMetrics(_Snapshot):
     consumers: Mapping[str, ConsumerStats]
 
 
-def _isoformat_times(items: list[tuple[str, Any]]) -> dict[str, Any]:
-    """``dataclasses.asdict`` factory that writes datetimes as ISO 8601 strings."""
-    return {key: value.isoformat() if isinstance(value, datetime.datetime) else value for key, value in items}
-
-
 class _HealthSnapshot(_Snapshot):
     __slots__ = ()
 
     def as_dict(self) -> dict[str, Any]:
         """The snapshot as a plain (JSON-serializable) dictionary; times are ISO 8601 strings."""
-        return dataclasses.asdict(self, dict_factory=_isoformat_times)
+        return _plain(self)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
