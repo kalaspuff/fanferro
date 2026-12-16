@@ -89,6 +89,12 @@ when the client has a `topic_prefix`; only wrapped SNS deliveries carry the topi
 `(m.topic() == "orders") | ...`). Python's `and`, `or` and `not` raise `TypeError` on matchers
 (they would silently drop a condition). Any `(Message) -> bool` callable works too.
 
+Comparisons follow the types compared. Two texts compare as text, ordering included: an attribute
+`"007"` does not equal `"7"`, and `"10" < "9"`. A number on either side compares by value, text that
+reads as a number included: `m.header("schemaversion") >= 2` matches a header `"10"`, and
+`m.attribute("version") == 1` an attribute `"1.0"`. Compare with a number for numeric order (version
+headers are text). A boolean equals only a boolean or its text (`"true"`), never the number 1.
+
 No route → the dead-letter policy's `on_unroutable` action (default: dead-letter).
 
 ## Settling explicitly

@@ -11,7 +11,7 @@ import dataclasses
 import decimal
 from typing import Any
 
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import fanferro
@@ -21,7 +21,9 @@ from fanferro.testing import build_message
 from tests.helpers import examples
 
 _NAMES = st.sampled_from(["a", "b", "tenant", "n", "0", "x.y"])
-_TEXT = st.text(max_size=6) | st.sampled_from(["1", "1.0", "2", "-0", "1e2", "true", "false", "NaN", "acme"])
+_TEXT = st.text(max_size=6) | st.sampled_from(
+    ["1", "1.", "1.0", "2", "-0", "1e2", "007", "7", "10", "9", "true", "false", "NaN", "acme"]
+)
 _NUMBERS = (
     st.integers(min_value=-(10**30), max_value=10**30)
     | st.floats(allow_nan=False, allow_infinity=False, width=32)
@@ -121,6 +123,8 @@ def test_matchers_combine_like_boolean_operations(
 
 @settings(max_examples=examples(300), deadline=None)
 @given(_FIELDS, _OPERANDS, st.lists(_OPERANDS, max_size=3), messages())
+@example(m.attribute("a"), "1.", [], build_message({}, attributes={"a": "1"}))  # issue #411
+@example(m.attribute("a"), "7", [], build_message({}, attributes={"a": "007"}))
 def test_field_comparisons_agree_with_each_other(
     field: m.Field, operand: Any, others: list[Any], message: fanferro.Message[Any]
 ) -> None:

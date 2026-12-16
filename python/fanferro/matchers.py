@@ -10,6 +10,13 @@ type, the SNS topic, or fields of a JSON body. Build them from fields and combin
     router.route(when=m.attribute("tenant").is_in("acme", "globex") & ~m.body("test").exists())
     router.route(when=(m.topic() == "orders") | m.message_type().startswith("orders."))
 
+Comparisons follow the types compared. Two texts compare as text, ordering included: ``"007"`` is
+not ``"7"`` (as SNS filter policies match strings exactly), and ``"10" < "9"``. A number on either
+side compares by value, text that reads as a number included: ``m.header("version") >= 2`` matches
+a header ``"10"``, and ``m.attribute("version") == 1`` an attribute ``"1.0"``. Compare with a number
+for numeric order. A boolean equals only a boolean or its text (``"true"``) and orders only among
+booleans.
+
 Parenthesize comparisons when combining them: ``&`` and ``|`` bind tighter than ``==``. Python's
 ``and``, ``or`` and ``not`` cannot combine matchers: they raise :class:`TypeError`, as does testing a
 matcher or a field for truth (``if matcher:``).
@@ -161,6 +168,10 @@ def _compare(op: Callable[[Any, Any], bool]) -> Callable[[Any, Any], bool]:
     def compare(left: Any, right: Any) -> bool:
         if left is MISSING or left is None or isinstance(left, bool) != isinstance(right, bool):
             return False  # booleans order only among themselves: True is not the number 1
+        if isinstance(left, str) and isinstance(right, str):
+            # Two texts order as text, as they compare equal only as written: by value, "1" <= "1."
+            # and "1" >= "1." matched while "1" == "1." did not, and "007" would sort as "7".
+            return op(left, right)
         try:
             return bool(op(_number(left), _number(right)))
         except (TypeError, ArithmeticError):  # incomparable types, NaN (decimal.InvalidOperation)
@@ -170,7 +181,11 @@ def _compare(op: Callable[[Any, Any], bool]) -> Callable[[Any, Any], bool]:
 
 
 class Field:
-    """A message field; comparisons produce :class:`Matcher` objects."""
+    """A message field; comparisons produce :class:`Matcher` objects.
+
+    Two texts compare as text (``"10" < "9"``); a number on either side compares by value, text
+    that reads as a number included (``"10" > 9``).
+    """
 
     __slots__ = ("_description", "_getter")
     __hash__: ClassVar[None] = None  # type: ignore[assignment] - == builds matchers
