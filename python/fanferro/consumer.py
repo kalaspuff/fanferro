@@ -1296,6 +1296,16 @@ class Consumer:
                     task.cancel()
                 await asyncio.wait(list(self._tasks), timeout=policy.cancel_timeout)
                 self._forget_finished_tasks()
+                if self._tasks:
+                    # Their messages are released (or left) below while their handlers still run.
+                    self._emit(
+                        EventKind.CONSUMER_ERROR,
+                        f"consumer {self.name} stopped with {len(self._tasks)} message tasks still running "
+                        f"{policy.cancel_timeout} seconds after they were cancelled (a handler that catches "
+                        "CancelledError, or blocks the event loop?); their messages are handed back unfinished, "
+                        "and the event loop waits for those tasks when it closes",
+                        in_flight=len(self._tasks),
+                    )
         finally:
             if not stop_receiving.done():
                 with contextlib.suppress(Exception):

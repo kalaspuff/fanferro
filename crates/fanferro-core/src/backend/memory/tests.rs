@@ -718,7 +718,7 @@ async fn buckets_have_owners() {
     // own account as the owner, as S3 does; without an owner the call goes through (a bucket
     // policy of the other account could allow it).
     let (broker, backend) = broker();
-    broker.create_bucket_owned_by("theirs", "111111111111");
+    broker.create_bucket("theirs", Some("111111111111")).unwrap();
     let options = PutOptions::default();
     let data = || Bytes::from_static(b"data");
     backend.objects.put_object("theirs", "k", data(), &options, None).await.unwrap();
@@ -747,6 +747,40 @@ async fn buckets_have_owners() {
     backend.objects.create_bucket("mine").await.unwrap();
     backend.objects.put_object("mine", "k", data(), &options, own).await.unwrap();
     denied(backend.objects.get_object("mine", "k", 10, Some("111111111111")).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn tests_create_buckets_and_objects() {
+    // What tests set up and inspect outside the backend: buckets of the broker's or another
+    // account, objects put there (an S3 notification's object, another service's claim check).
+    let (broker, backend) = broker();
+    broker.create_bucket("ours", None).unwrap();
+    broker.create_bucket("ours", None).unwrap();
+    broker.create_bucket("theirs", Some("111111111111")).unwrap();
+    let taken = broker.create_bucket("theirs", None).unwrap_err();
+    assert_eq!(taken.aws().unwrap().code.as_deref(), Some("BucketAlreadyExists"));
+    assert!(backend.objects.bucket_exists("ours", Some("000000000000")).await.unwrap());
+    assert!(backend.objects.bucket_exists("theirs", Some("111111111111")).await.unwrap());
+    assert!(backend.objects.bucket_exists("theirs", Some("000000000000")).await.is_err());
+
+    broker.put_object("theirs", "in/a", Bytes::from_static(b"a")).unwrap();
+    broker.put_object("theirs", "in/b", Bytes::from_static(b"b")).unwrap();
+    broker.put_object("theirs", "out/c", Bytes::from_static(b"c")).unwrap();
+    let fetched = backend.objects.get_object("theirs", "in/a", 10, Some("111111111111")).await.unwrap();
+    assert_eq!(&fetched[..], b"a");
+    assert_eq!(broker.object_keys("theirs", "in/").unwrap(), ["in/a", "in/b"]);
+    assert_eq!(broker.object_keys("theirs", "").unwrap().len(), 3);
+    backend.objects.delete_object("theirs", "in/a", None).await.unwrap();
+    assert_eq!(broker.get_object("theirs", "in/a").unwrap(), None);
+    assert_eq!(broker.get_object("theirs", "in/b").unwrap().as_deref(), Some(&b"b"[..]));
+
+    for error in [
+        broker.put_object("missing", "k", Bytes::new()).unwrap_err(),
+        broker.get_object("missing", "k").unwrap_err(),
+        broker.object_keys("missing", "").unwrap_err(),
+    ] {
+        assert_eq!(error.aws().unwrap().code.as_deref(), Some("NoSuchBucket"));
+    }
 }
 
 #[tokio::test]
