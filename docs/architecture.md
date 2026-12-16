@@ -139,8 +139,9 @@ These are relied upon across layers; tests cover each of them.
    drains handlers within the policy, releases or abandons what is left, flushes settlements.
 9. **Events are cheap when unused.** Rust only builds events of kinds that logging or a hook
    wants (atomic flag check); the buffer is bounded and overflow is reported (`events.dropped`).
-10. **Fork safety.** The Tokio runtime is per process; clients created before `fork()` refuse to
-    work in the child instead of corrupting connections.
+10. **Fork safety.** The Tokio runtime is per process; clients, consumers and in-memory brokers
+    created before `fork()` refuse to work in the child (`ShutdownError`) instead of corrupting
+    connections, waiting for a lock a thread of the parent held, or reporting the parent's state.
 11. **Clean interpreter exit.** An `atexit` hook stops the runtime (GIL released, bounded wait)
     before the interpreter finalizes, so no Rust thread touches Python during finalization
     (CPython 3.12 kills such threads, which crashes the process). Runtime threads hand results to

@@ -88,8 +88,8 @@ impl PyConsumerEngine {
 
     /// Takes the receipt handles of the accepted records settled with a delete since the last
     /// call (acked, dead-lettered, requeued).
-    fn take_deleted(&self) -> Vec<String> {
-        self.engine.take_deleted()
+    fn take_deleted(&self) -> PyResult<Vec<String>> {
+        Ok(self.engine()?.take_deleted())
     }
 
     /// Waits until settlements running in the background completed (awaitable).
@@ -108,25 +108,27 @@ impl PyConsumerEngine {
     }
 
     /// Pauses receiving.
-    fn pause(&self) {
-        self.engine.pause();
+    fn pause(&self) -> PyResult<()> {
+        self.engine()?.pause();
+        Ok(())
     }
 
     /// Resumes receiving.
-    fn resume(&self) {
-        self.engine.resume();
+    fn resume(&self) -> PyResult<()> {
+        self.engine()?.resume();
+        Ok(())
     }
 
     /// Whether receiving is paused.
     #[getter]
-    fn paused(&self) -> bool {
-        self.engine.is_paused()
+    fn paused(&self) -> PyResult<bool> {
+        Ok(self.engine()?.is_paused())
     }
 
     /// `"created"`, `"running"`, `"stopping"` or `"stopped"`.
     #[getter]
-    fn state(&self) -> &'static str {
-        self.engine.state().as_str()
+    fn state(&self) -> PyResult<&'static str> {
+        Ok(self.engine()?.state().as_str())
     }
 
     /// The queue URL.
@@ -147,8 +149,9 @@ impl PyConsumerEngine {
 
     /// From now on, deliveries dropped without a settlement are left to time out instead of
     /// released.
-    fn leave_unsettled(&self) {
-        self.engine.leave_unsettled();
+    fn leave_unsettled(&self) -> PyResult<()> {
+        self.engine()?.leave_unsettled();
+        Ok(())
     }
 
     /// Closes the engine (awaitable); releases unsettled messages when requested.
@@ -162,7 +165,7 @@ impl PyConsumerEngine {
 
     /// Statistics snapshot.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let stats = self.engine.stats();
+        let stats = self.engine()?.stats();
         let dict = PyDict::new(py);
         dict.set_item("state", stats.state.as_str())?;
         dict.set_item("paused", stats.paused)?;
@@ -177,7 +180,7 @@ impl PyConsumerEngine {
     /// signatures: `sns_certificate_failures`, `sns_certificate_failing_since`,
     /// `last_sns_certificate_error` and `last_sns_certificate_error_at`.
     fn receive_health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let health = self.engine.receive_health();
+        let health = self.engine()?.receive_health();
         let dict = PyDict::new(py);
         dict.set_item("last_receive_at", health.last_receive_at.map(|at| time_to_py(py, at)).transpose()?)?;
         dict.set_item("receive_gap", health.receive_gap.as_secs_f64())?;

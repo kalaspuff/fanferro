@@ -254,9 +254,24 @@ impl PyTransport {
 /// The in-memory broker (SQS/SNS/S3 semantics in-process, for tests).
 #[pyclass(name = "MemoryBroker", module = "fanferro._core", frozen)]
 pub struct PyMemoryBroker {
-    pub inner: MemoryBroker,
+    inner: MemoryBroker,
     region: String,
     account_id: String,
+    pid: u32,
+}
+
+impl PyMemoryBroker {
+    /// The broker, unless this process is a child forked after the broker was created: a runtime
+    /// thread of the parent may have held the broker's lock when it forked, and nothing would
+    /// release it in the child.
+    pub fn inner(&self) -> PyResult<&MemoryBroker> {
+        if std::process::id() != self.pid {
+            return Err(ShutdownError::new_err(
+                "this MemoryBroker was created before fork(); create a new one (and its clients) in the child process",
+            ));
+        }
+        Ok(&self.inner)
+    }
 }
 
 #[pymethods]
@@ -265,7 +280,12 @@ impl PyMemoryBroker {
     #[pyo3(signature = (region="us-east-1".to_string(), account_id="000000000000".to_string(), *, orphaned_polls=false))]
     fn new(region: String, account_id: String, orphaned_polls: bool) -> Self {
         let options = MemoryOptions { orphaned_polls };
-        Self { inner: MemoryBroker::with_options(region.clone(), account_id.clone(), options), region, account_id }
+        Self {
+            inner: MemoryBroker::with_options(region.clone(), account_id.clone(), options),
+            region,
+            account_id,
+            pid: std::process::id(),
+        }
     }
 
     /// Whether long polls whose client aborted them go on until their wait time ends, as on SQS.
@@ -288,7 +308,7 @@ impl PyMemoryBroker {
 
     /// Messages currently stored in a queue (as dicts).
     fn queue_messages<'py>(&self, py: Python<'py>, queue_url: &str) -> PyResult<Bound<'py, PyList>> {
-        let messages = self.inner.queue_messages(queue_url).map_err(to_py_err)?;
+        let messages = self.inner()?.queue_messages(queue_url).map_err(to_py_err)?;
         let list = PyList::empty(py);
         for message in messages {
             let dict = PyDict::new(py);
@@ -305,8 +325,8 @@ impl PyMemoryBroker {
     }
 
     /// URLs of all queues.
-    fn queue_urls(&self) -> Vec<String> {
-        self.inner.queue_urls()
+    fn queue_urls(&self) -> PyResult<Vec<String>> {
+        Ok(self.inner()?.queue_urls())
     }
 
     /// Signs an SNS document (a notification or subscription confirmation, as JSON) as the broker
@@ -340,17 +360,23 @@ impl PyMemoryBroker {
     }
 
     /// Deletes every queue, topic, subscription and bucket.
-    fn reset(&self) {
-        self.inner.reset();
+    fn reset(&self) -> PyResult<()> {
+        self.inner()?.reset();
+        Ok(())
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let counts = self.inner.resource_counts();
-        let repr =
-            Repr::new(py, "MemoryBroker").value(self.region.as_str())?.value(self.account_id.as_str())?.raw(&format!(
-                "<{} queues, {} topics, {} subscriptions, {} buckets>",
-                counts.queues, counts.topics, counts.subscriptions, counts.buckets
-            ));
+        let repr = Repr::new(py, "MemoryBroker").value(self.region.as_str())?.value(self.account_id.as_str())?;
+        let repr = match self.inner() {
+            Ok(inner) => {
+                let counts = inner.resource_counts();
+                repr.raw(&format!(
+                    "<{} queues, {} topics, {} subscriptions, {} buckets>",
+                    counts.queues, counts.topics, counts.subscriptions, counts.buckets
+                ))
+            }
+            Err(_) => repr.raw("<created before fork()>"),
+        };
         Ok(if self.inner.options().orphaned_polls { repr.field("orphaned_polls", true)? } else { repr }.finish())
     }
 }
@@ -452,7 +478,7 @@ impl PyCoreClient {
     fn memory(broker: &Bound<'_, PyMemoryBroker>, client_config: &Bound<'_, PyAny>) -> PyResult<Self> {
         let config: ClientConfig =
             depythonize(client_config).map_err(|err| config_error("client configuration", err))?;
-        let client = Client::with_backend(broker.get().inner.backend(), config).map_err(to_py_err)?;
+        let client = Client::with_backend(broker.get().inner()?.backend(), config).map_err(to_py_err)?;
         Ok(Self { client, pid: std::process::id() })
     }
 
@@ -860,6 +886,9 @@ impl PyCoreClient {
     #[pyo3(signature = (max=1024))]
     fn drain_events<'py>(&self, py: Python<'py>, max: usize) -> PyResult<Bound<'py, PyList>> {
         let list = PyList::empty(py);
+        if std::process::id() != self.pid {
+            return Ok(list); // the parent's events
+        }
         for event in self.client.events().drain(max) {
             list.append(event_to_py(py, &event)?)?;
         }
@@ -877,8 +906,8 @@ impl PyCoreClient {
     }
 
     /// Client metrics snapshot.
-    fn metrics(&self) -> std::collections::BTreeMap<&'static str, i64> {
-        self.client.metrics().snapshot()
+    fn metrics(&self) -> PyResult<std::collections::BTreeMap<&'static str, i64>> {
+        Ok(self.client()?.metrics().snapshot())
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
