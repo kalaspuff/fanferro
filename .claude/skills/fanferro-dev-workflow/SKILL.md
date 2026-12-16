@@ -21,6 +21,10 @@ description: Default workflow for any change to the fanferro library (Rust core,
      hundred seeds too (AGENTS.md, testing guidance); a duplicate or lost message it finds is a bug.
      Changes to the Python consumer, its shutdown or the Lambda handler: run the Python soak
      (`tests/integration/test_soak.py`) for a few rounds, on uvloop too.
+   - Changes to settlement, leases, heartbeats or backoff (`consumer/settle.rs`, `lease.rs`,
+     `heartbeat.rs`, `retry.rs`), or to the idempotency store: run cargo mutants (or mutmut) on the
+     file you changed (AGENTS.md, testing guidance, has the fast setup) and pin each surviving
+     mutant that changes behaviour with a test.
 3. **Implement** following the surrounding style (docstrings, typed, small functions, clear errors).
    Rust: no `unsafe`, no locks across `.await`, map AWS errors with `map_sdk_error`.
    Python: PEP 695 generics, `from __future__ import annotations`, no new required dependencies.
