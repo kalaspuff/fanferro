@@ -178,24 +178,27 @@ protocol issue), fix, keep the test.
   `FANFERRO_TEST_EVENT_LOOP=uvloop`).
 * Mutation testing finds behaviour no test pins (not in CI: too slow). Rust: `cargo install
   cargo-mutants --locked`, then one file at a time from a worktree of its own (`git worktree add
-  /tmp/mutants HEAD --detach`: `--in-place` edits its sources), sharing the checkout's target dir:
-  `CARGO_TARGET_DIR=<checkout>/target CARGO_PROFILE_DEV_DEBUG=0 cargo mutants --in-place -p
+  /tmp/mutants HEAD --detach`: `--in-place` edits its sources) with a target dir of its own:
+  `CARGO_TARGET_DIR=/tmp/mutants-target CARGO_PROFILE_DEV_DEBUG=0 cargo mutants --in-place -p
   fanferro-core -C --lib --timeout 25 -f crates/fanferro-core/src/consumer/settle.rs` (`-C --lib`
-  leaves out the emulator tests). Without debug info a mutant rebuilds in
-  about 5 s instead of 25-180 s; without `--in-place` cargo-mutants copies the tree, and each copy
-  rebuilds every dependency (minutes, gigabytes); `-j` above 1 only adds contention in a 4-CPU
-  sandbox, and a `uv run` that rebuilds the extension meanwhile holds the target dir's lock.
-  Survivors land in `mutants.out/missed.txt`; timeouts are mutants the tests caught by hanging.
+  leaves out the emulator tests). Without debug info a mutant rebuilds in about 5 s instead of
+  25-180 s. Don't share the checkout's target dir: Cargo names a workspace member's test binary the
+  same whatever its path, so builds in the checkout and the worktree overwrite each other's binary
+  and either side may run the other's code. Without `--in-place` cargo-mutants copies the tree, and
+  every copy rebuilds all dependencies (minutes, gigabytes of disk); `-j` above 1 only adds
+  contention on 4 CPUs. Survivors land in `mutants.out/missed.txt`; timeouts are mutants the tests
+  caught by hanging. Confirm a survivor by applying it by hand before writing its test.
   Python: mutmut 2.5.1 in a worktree with the built `_core` copied in (`uvx --python 3.13 --from
   mutmut==2.5.1 mutmut run --paths-to-mutate python/fanferro/idempotency.py --runner '<script>'`,
   the script running `.venv/bin/python -m pytest -x -m "not e2e" <test files>` with
   `PYTHONPATH=<worktree>/python`). mutmut 2 counts only exit code 1 as killed, so end the runner
   with `|| exit 1` (an import error exits 2 and would count as a survivor), and check survivors
-  against all of `tests/unit` before writing a test: a runner of a few files misses kills
-  elsewhere. Most Python survivors are type annotations (lazy under `from __future__ import
-  annotations`) and error message wording; the ones worth a test were documented defaults and
-  boundaries. Scopes worth running again: `consumer/settle.rs`, `consumer/lease.rs`,
-  `consumer/heartbeat.rs` and `retry.rs` in Rust, `idempotency.py` and `payloads.py` in Python.
+  against all of `tests/unit` and `tests/integration` (`-m "not e2e"`) before writing a test: a
+  runner of a few files misses kills elsewhere. Most Python survivors are type annotations (lazy
+  under `from __future__ import annotations`) and message wording; documented defaults and
+  boundaries were the ones worth a test. Scopes worth running again: `consumer/settle.rs`,
+  `consumer/lease.rs`, `consumer/poller.rs` and `consumer/heartbeat.rs` in Rust (gaps found in
+  each), `idempotency.py`, `payloads.py` and `aws_lambda.py` in Python.
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not
