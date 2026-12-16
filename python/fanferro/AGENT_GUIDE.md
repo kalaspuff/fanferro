@@ -281,6 +281,10 @@ router.default(log_unknown)
 consumer = client.consumer(queue, router)
 ```
 
+Matchers compare two texts as text, ordering included (`"10" < "9"`, `"007" != "7"`), and by value
+when either side is a number (text that reads as a number included): compare a version with a
+number, `m.header("schemaversion") >= 2`, not with `"2"`.
+
 Typed routes match by message type name (and aliases). Messages without a type (from boto3 or
 other producers) only match `when=` routes and the default route.
 
@@ -593,6 +597,8 @@ dead-letter queue (and the queue, for `Requeue`), `s3:GetObject` on payload buck
   `max_attempts` (unset, it is 20): SQS also counts the receives of messages handed back while an
   earlier message of their group was retried.
 * Using more than 10 attributes, empty attribute values, or names starting with `fanferro.`.
+* Ordering numbers with a text operand: `m.header("schemaversion") >= "2"` compares text, so `"10"`
+  is below it. Compare with a number: `>= 2`.
 * Combining matchers without parentheses: `(m.topic() == "a") | (m.topic() == "b")`, or with
   `and`, `or` and `not` (they raise `TypeError`): use `&`, `|` and `~`.
 * Building environment names by hand (`f"{env}-orders"`) instead of `Client(queue_prefix=...,

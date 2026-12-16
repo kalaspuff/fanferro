@@ -211,7 +211,7 @@ def test_fields_have_no_truth_value(field: m.Field) -> None:
 
 
 def test_text_compares_with_text_as_text() -> None:
-    # Numbers in text equal numbers by value, but two texts are compared as written.
+    # Numbers in text equal numbers by value, but two texts are compared (and ordered) as written.
     msg = build_message({"version": "1.0"}, attributes={"version": "1.0"}, headers={"version": "1.0"})
     for field in (m.attribute("version"), m.header("version"), m.body("version")):
         assert not (field == "1")(msg)
@@ -219,6 +219,45 @@ def test_text_compares_with_text_as_text() -> None:
         assert not field.is_in("1", "1.00")(msg)
         assert (field == "1.0")(msg)
         assert (field == 1)(msg)
+        assert (field > "1")(msg)
+        assert not (field <= "1")(msg)
+        assert (field < "1.00")(msg)
+
+
+def test_two_texts_order_as_text_like_they_compare_equal() -> None:
+    # Issue #411: two texts ordered by value but compared equal as written, so "1" against "1."
+    # (and "007" against "7") matched <= and >= but not ==. They order as text now.
+    msg = build_message({"id": "007"}, attributes={"a": "1", "id": "007", "v": "10"}, headers={"v": "10"})
+    for field, operand in ((m.attribute("a"), "1."), (m.attribute("id"), "7"), (m.body("id"), "7")):
+        assert not (field == operand)(msg)
+        assert (field != operand)(msg)
+        assert (field < operand)(msg)
+        assert (field <= operand)(msg)
+        assert not (field > operand)(msg)
+        assert not (field >= operand)(msg)
+    assert not (m.attribute("id") == "7")(msg)
+    for field in (m.attribute("v"), m.header("v")):
+        assert (field < "9")(msg)  # text order
+        assert not (field >= "9")(msg)
+        assert (field > 9)(msg)  # a number operand compares by value
+        assert (field >= 10)(msg)
+        assert (field == 10)(msg)
+        assert not (field < 9)(msg)
+    assert (m.attribute("a") == 1.0)(msg)
+    assert (m.attribute("a") <= 1)(msg)
+    assert (m.attribute("a") >= 1)(msg)
+    assert (m.attribute("id") == 7)(msg)
+
+
+def test_number_values_compare_by_value_with_text() -> None:
+    # A number on either side compares by value: a Number attribute 10 is above the text "9".
+    msg = build_message({"n": 10}, attributes={"n": 10})
+    for field in (m.attribute("n"), m.body("n")):
+        assert (field > "9")(msg)
+        assert (field == "10.0")(msg)
+        assert (field >= "10.0")(msg)
+        assert (field <= "10.0")(msg)
+        assert not (field < "9")(msg)
 
 
 def test_startswith_and_endswith_match_only_text_with_that_affix() -> None:
