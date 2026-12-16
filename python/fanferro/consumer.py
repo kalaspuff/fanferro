@@ -30,7 +30,7 @@ import signal
 import time
 from collections import deque
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any, Literal, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, overload
 
 from fanferro._core import (
     Delivery,
@@ -58,6 +58,7 @@ from fanferro.errors import (
     BatchItemFailedError,
     ConfigurationError,
     ConsumerStateError,
+    HandlerCancelledError,
     HandlerTimeoutError,
     ResourceNotFoundError,
     ResourceUnavailableError,
@@ -1752,6 +1753,8 @@ class Consumer:
                     ) from error
             else:
                 await call(message)
+        except asyncio.CancelledError as error:
+            _raise_if_cancelled(error, route)
         finally:
             if not batch:
                 self._stats.handler_seconds += monotonic() - handler_started
@@ -1884,6 +1887,12 @@ class Consumer:
                     else:
                         result = await route.invoke_batch(messages)
                     outcomes = _batch_outcomes(route, messages, result)
+                except asyncio.CancelledError as cancelled:
+                    try:
+                        _raise_if_cancelled(cancelled, route)
+                    except HandlerCancelledError as error:
+                        outcomes = [(error, error.__traceback__)] * len(messages)
+                        error = None  # no cycle through this frame
                 except Exception as error:  # noqa: BLE001 - every message of the batch fails with it
                     outcomes = [(error, error.__traceback__)] * len(messages)
                     error = None  # no cycle through this frame
@@ -2227,6 +2236,22 @@ def _batch_outcomes(route: Route, messages: list[Message[Any]], result: object) 
         else:
             outcomes.append((error, error.__traceback__))
     return outcomes
+
+
+def _raise_if_cancelled(error: asyncio.CancelledError, route: Route) -> NoReturn:
+    """Re-raises a cancellation of the running task; a handler's own ``CancelledError`` becomes a failure.
+
+    A handler that awaited something another task cancelled raises ``CancelledError`` while its own
+    task is not being cancelled (``cancelling()`` is 0): that is a failure of the handler, to retry,
+    not a shutdown that releases the message.
+    """
+    task = asyncio.current_task()
+    if task is None or task.cancelling():
+        raise error
+    raise HandlerCancelledError(
+        f"handler {route.name} raised CancelledError, but the consumer did not cancel it (something it awaited "
+        "was cancelled)"
+    ) from error
 
 
 def _retrieve_error(task: asyncio.Task[None]) -> None:
