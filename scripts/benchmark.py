@@ -18,8 +18,9 @@ larger text bodies, and ``--offload`` stores every payload in S3 (a bucket of it
 consumers then unwrap SNS notifications and, on the memory broker, verify their signatures (about
 25 µs of CPU each, on the runtime's threads); MiniStack does not sign them, so its clients don't
 verify. The memory broker signs each publish (about 0.9 ms of RSA: the publish scenarios with
-``--sns`` measure the broker more than fanferro). The peak resident memory of the process so far
-is reported with each scenario: run one scenario per process to compare it.
+``--sns`` measure the broker more than fanferro). Each row reports the peak resident memory of
+the process so far, which earlier rows' scenarios may have set: to compare a scenario's own peak,
+run it alone (one ``--scenarios`` entry, one ``--telemetry``, ``--repeat 1``).
 
 Each scenario runs with the default telemetry (``Telemetry()``: with ``opentelemetry-api``
 installed, as with ``fanferro[all]``, and no SDK configured) and with ``Telemetry.disabled()``
@@ -331,9 +332,11 @@ async def _run(
             )
         finally:
             if endpoint is not None:
-                await queue.delete()
-                if sns:
-                    await destination.delete()
+                try:
+                    await queue.delete()
+                finally:
+                    if sns:
+                        await destination.delete()
 
 
 async def main() -> None:
@@ -397,7 +400,7 @@ async def main() -> None:
     if not args.json:
         print(
             f"{'scenario':20} {'telemetry':10} {'messages/s':>11} {'wall µs/msg':>12} {'CPU µs/msg':>11} "
-            f"{'peak RSS MiB':>13}"
+            f"{'RSS peak so far, MiB':>21}"
         )
     for scenario in scenarios:
         for telemetry in telemetries:
@@ -421,7 +424,7 @@ async def main() -> None:
                 print(
                     f"{row['scenario']:20} {row['telemetry']:10} {row['messages_per_second']:>11} "
                     f"{row['wall_us_per_message']:>12} {row['cpu_us_per_message']:>11} "
-                    f"{row['peak_rss_mib'] or '-':>13}",
+                    f"{row['peak_rss_mib'] or '-':>21}",
                     flush=True,
                 )
 
