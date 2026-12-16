@@ -139,7 +139,8 @@ options, and options shared by several calls can be typed with them
 
 Type checkers: fanferro is tested with pyright (strict), mypy (`--strict`), ty and pyrefly.
 `@consumer.route(OrderPlaced)` takes handlers of `OrderPlaced` or `Message[OrderPlaced]` (or a
-supertype, `Message[Any]`) and type checkers reject others; the decorated handler is a positional
+supertype, `Message[Any]` or a union: the body is still decoded into `OrderPlaced`, so one handler
+of `Message[A | B]` can serve `route(A)` and `route(B)`) and type checkers reject others; the decorated handler is a positional
 callable to them (`await on_order(order)` in tests). Install stubs of message classes' packages
 (`types-protobuf`). Details: `docs/guides/type-checkers.md`.
 

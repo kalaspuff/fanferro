@@ -26,7 +26,8 @@ work too (`functools.partial(handle, db=db)`): the first parameter the partial l
 the message.
 
 Type checkers check a handler against its route: `route(OrderPlaced)` takes a handler of
-`OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]`), and
+`OrderPlaced` or `fanferro.Message[OrderPlaced]` (or of a supertype, such as `Message[Any]` or a
+union of message classes: the body is decoded into the route's type all the same), and
 `route(OrderPlaced, batch=...)` one of a list of either; pyright, mypy, ty and pyrefly report a
 handler of another type, or one that is not `async`. They see the decorated handler as a callable
 of that one argument: call it positionally (`await on_order(order)`). See
