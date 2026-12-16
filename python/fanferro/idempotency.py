@@ -90,7 +90,8 @@ class InMemoryIdempotencyStore:
         clock: Monotonic time in seconds (tests pass a fake one).
         sweep_interval: How often expired keys are forgotten (seconds or a ``timedelta``).
         max_entries: Most keys kept (``None``: unbounded). Beyond it the oldest completed keys are
-            forgotten first, then the oldest claims.
+            forgotten first, then the oldest claims (expired keys are always forgotten before
+            live ones).
     """
 
     def __init__(
@@ -116,8 +117,8 @@ class InMemoryIdempotencyStore:
         self._max_entries = max_entries
         self._next_sweep = clock() + sweep_interval
 
-    def _forget_expired(self, now: float) -> None:
-        if now < self._next_sweep:
+    def _forget_expired(self, now: float, *, force: bool = False) -> None:
+        if now < self._next_sweep and not force:
             return
         self._next_sweep = now + self._sweep_interval
         for entries in (self._in_progress, self._completed):
@@ -127,9 +128,12 @@ class InMemoryIdempotencyStore:
                     break
                 del entries[key]
 
-    def _bound(self) -> None:
-        if self._max_entries is None:
+    def _bound(self, now: float) -> None:
+        if self._max_entries is None or len(self) <= self._max_entries:
             return
+        # Expired keys go first, however recently the last sweep ran: a live key must not be
+        # forgotten (and its next duplicate processed again) while expired ones hold its place.
+        self._forget_expired(now, force=True)
         while len(self) > self._max_entries:
             (self._completed or self._in_progress).popitem(last=False)
 
@@ -148,15 +152,16 @@ class InMemoryIdempotencyStore:
                 return Claim.IN_PROGRESS
             del self._in_progress[key]  # taken over: appended again with its new deadline
         self._in_progress[key] = now + lock_ttl
-        self._bound()
+        self._bound(now)
         return Claim.ACQUIRED
 
     async def complete(self, key: str, *, ttl: float) -> None:
         """Marks ``key`` as processed for ``ttl`` seconds."""
         self._in_progress.pop(key, None)
         self._completed.pop(key, None)
-        self._completed[key] = self._clock() + ttl
-        self._bound()
+        now = self._clock()
+        self._completed[key] = now + ttl
+        self._bound(now)
 
     async def release(self, key: str) -> None:
         """Drops the claim on ``key``."""
