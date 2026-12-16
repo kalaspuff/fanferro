@@ -72,7 +72,7 @@ from fanferro.messages import (
     PreparedMessage,
     to_attribute_value,
 )
-from fanferro.policies import DeadLetterPolicy, RetryPolicy
+from fanferro.policies import DeadLetterPolicy, RetryPolicy, ShutdownPolicy
 from fanferro.provisioning import Provisioning
 from fanferro.routing import Router
 
@@ -694,6 +694,10 @@ async def drain(
         assert dead[0].dead_letter_info is not None
         assert dead[0].dead_letter_info.reason == "retries exhausted"
 
+    On SQS (and MiniStack, and a ``MemoryBroker(orphaned_polls=True)``) its consumer lets its last
+    long poll finish when it stops (up to a second), so that no message sent after this returns is
+    left to a poll nobody reads.
+
     Args:
         queue: The queue (it is resolved if needed).
         timeout: How long to wait at most (seconds or a ``timedelta``).
@@ -714,6 +718,10 @@ async def drain(
 
     # Every message reaches the handler, also one received more often than retries allow (a
     # message SQS's redrive moved keeps its receive count), and nothing is ever dead-lettered.
+    # Where a long poll outlives its connection (SQS, MiniStack, MemoryBroker(orphaned_polls=True)),
+    # the last one is let finish: aborted, it could still take a message sent right after this
+    # returns and hide it for its visibility timeout (a FIFO queue's whole group behind it).
+    broker = client.broker
     consumer = client.consumer(
         queue,
         collect,
@@ -721,6 +729,7 @@ async def drain(
         name=f"drain-{queue.name}",
         retry=RetryPolicy(max_attempts=None),
         dead_letter=DeadLetterPolicy(on_exhausted="leave", on_decode_error="leave", on_unroutable="leave"),
+        shutdown=ShutdownPolicy(abort_receives=broker is not None and not broker.orphaned_polls),
     )
     quiet = idle_for if idle_for is not None else (0.3 if client.broker is not None else 1.0)
     try:
