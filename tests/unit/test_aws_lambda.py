@@ -297,8 +297,9 @@ async def test_records_of_another_queue_are_refused() -> None:
     with pytest.raises(fanferro.ConfigurationError, match="this handler consumes 'payments'"):
         await handler.handle({"Records": [RAW]})
     nameless = fanferro.aws_lambda.sqs_handler(client, handle)
-    with pytest.raises(fanferro.ConfigurationError, match="names no queue"):
-        await nameless.handle({"Records": [{**RAW, "eventSourceARN": ""}]})
+    for arn in ("", "arn:aws:sqs", "urn:aws:sqs:us-east-1:000000000000:orders", "arn:aws:sns:us-east-1:0:orders"):
+        with pytest.raises(fanferro.ConfigurationError, match="names no queue"):
+            await nameless.handle({"Records": [{**RAW, "eventSourceARN": arn}]})
     await client.close()
 
 
@@ -411,3 +412,15 @@ async def test_handlers_get_the_invocation_time_left_less_the_margin() -> None:
     response = await handler.handle({"Records": records[:1]}, _Context(remaining=0.5))
     assert response == {"batchItemFailures": [{"itemIdentifier": "quick"}]}
     await client.close()
+
+
+def test_handler_defaults_match_the_documentation() -> None:
+    async def handle(body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(memory_client(), handle)
+    assert handler.timeout_margin == 1.0
+    assert handler.report_batch_item_failures is True
+    options = handler._options
+    assert (options["concurrency"], options["strict_ordering"]) == (10, True)
+    assert (options["auto_confirm_subscriptions"], options["delete_offloaded_payloads"]) == (False, False)
