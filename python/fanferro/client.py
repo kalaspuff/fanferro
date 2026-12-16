@@ -358,9 +358,11 @@ class Client:
         once the consumer stopped.
         """
         consumers = list(self._running_consumers)
+        for consumer in consumers:
+            # Before the first await: a close() cancelled at once still stops every consumer (the
+            # stops run as tasks of their own), like a cancelled consumer.stop().
+            consumer._begin_stop_now()
         if any(consumer._within_handler() for consumer in consumers):
-            for consumer in consumers:
-                consumer._begin_stop_now()
             # Kept: the loop holds tasks weakly.
             self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return

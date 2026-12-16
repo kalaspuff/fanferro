@@ -360,6 +360,26 @@ async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, n
     assert consumer.state == "stopped"
 
 
+async def test_a_cancelled_close_still_stops_the_consumers(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: close() gathered the stops, whose tasks had not started when a cancellation came
+    # at once (a shutdown timeout): the consumers went on running.
+    queue = memory_client.queue(name("cancelled-close"))
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None: ...
+
+    await memory_client.__aenter__()
+    await consumer.start()
+    closing = asyncio.ensure_future(memory_client.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    await wait_for(lambda: consumer.state == "stopped", timeout=10)
+    await memory_client.close()
+
+
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("batched-acks"))
