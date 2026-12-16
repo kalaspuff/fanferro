@@ -463,7 +463,7 @@ async fn buckets_of_other_accounts_fail() {
     // the client would offload bodies to it.
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
-    broker.create_bucket_owned_by("taken", "111111111111");
+    broker.create_bucket("taken", Some("111111111111")).unwrap();
     for create in [false, true] {
         let report = client.ensure_bucket("taken", create, None).await.unwrap();
         assert_eq!(report.status, ProvisionStatus::Failed);

@@ -337,7 +337,9 @@ Shutdown follows `ShutdownPolicy`:
    handler slot and those collected in a batch that was not handed to its handler yet (with `release_prefetched=False` they are processed during the drain, and those
    not dispatched yet when `drain_timeout` has passed count as unfinished); in-flight handlers get `drain_timeout` seconds (`None` = forever) with
    `consumer.draining` progress events every `progress_interval`;
-3. remaining handlers are cancelled and get `cancel_timeout` seconds to unwind;
+3. remaining handlers are cancelled and get `cancel_timeout` seconds to unwind (a `consumer.error`
+   event reports those still running then: a handler that catches `CancelledError` or blocks the
+   event loop);
 4. unfinished messages are released (`release_unfinished`) or left to time out;
 5. pending acks are flushed: automatic acks run in the background and complete, and so does a
    settlement that started (`await message.ack()`...) even if its handler was cancelled.
@@ -348,6 +350,8 @@ progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while 
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
 A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
 begins and the call returns at once, since the stop waits for that handler too.
+`async with client` blocks may nest or overlap (a component entering the application's client):
+only the exit of the last one open closes the client.
 
 ## Consume middleware
 

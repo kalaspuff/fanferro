@@ -20,7 +20,7 @@ use fanferro_core::transport::{OffloadSettings, PayloadPointer, Transport};
 use fanferro_core::{Client, ClientConfig};
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pythonize::depythonize;
 
 use crate::consumer::PyConsumerEngine;
@@ -314,6 +314,29 @@ impl PyMemoryBroker {
     #[staticmethod]
     fn sign_sns_document(document: &str) -> PyResult<String> {
         MemoryBroker::sign_sns_document(document).map_err(to_py_err)
+    }
+
+    /// Creates an S3 bucket, owned by `owner` (the broker's account by default).
+    #[pyo3(signature = (bucket, *, owner=None))]
+    fn create_bucket(&self, bucket: &str, owner: Option<&str>) -> PyResult<()> {
+        self.inner.create_bucket(bucket, owner).map_err(to_py_err)
+    }
+
+    /// Stores an object in a bucket.
+    fn put_object(&self, bucket: &str, key: &str, data: &[u8]) -> PyResult<()> {
+        self.inner.put_object(bucket, key, Bytes::copy_from_slice(data)).map_err(to_py_err)
+    }
+
+    /// The data of an object, or `None` if there is none with the key.
+    fn get_object<'py>(&self, py: Python<'py>, bucket: &str, key: &str) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let data = self.inner.get_object(bucket, key).map_err(to_py_err)?;
+        Ok(data.map(|data| PyBytes::new(py, &data)))
+    }
+
+    /// Keys of a bucket's objects that start with `prefix`, in order.
+    #[pyo3(signature = (bucket, prefix=""))]
+    fn object_keys(&self, bucket: &str, prefix: &str) -> PyResult<Vec<String>> {
+        self.inner.object_keys(bucket, prefix).map_err(to_py_err)
     }
 
     /// Deletes every queue, topic, subscription and bucket.

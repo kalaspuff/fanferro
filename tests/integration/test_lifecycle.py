@@ -11,7 +11,7 @@ import pytest
 import fanferro
 import fanferro.client as client_module
 import fanferro.consumer as consumer_module
-from fanferro.testing import consume_until, wait_for
+from fanferro.testing import consume_until, memory_client, wait_for
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
 
@@ -378,6 +378,75 @@ async def test_a_cancelled_close_still_stops_the_consumers(memory_client: fanfer
         await closing
     await wait_for(lambda: consumer.state == "stopped", timeout=10)
     await memory_client.close()
+
+
+async def test_nested_client_blocks_close_the_client_once(memory_client: fanferro.Client, name: Any) -> None:
+    # Regression: the inner block's exit stopped the consumer the outer block ran, and the event
+    # pump, so the outer block went on with no messages handled and no hooks called.
+    queue = memory_client.queue(name("nested"))
+    acked: list[fanferro.Event] = []
+    memory_client.on("message.acked", acked.append)
+    seen: list[int] = []
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        seen.append(message.body.order_id)
+
+    async with memory_client:
+        await consumer.start()
+        async with memory_client:  # e.g. a component entering the application's client
+            await queue.send(OrderCreated(order_id=1))
+            await wait_for(lambda: len(acked) == 1)
+        assert consumer.state == "running"
+        await queue.send(OrderCreated(order_id=2))
+        await wait_for(lambda: len(acked) == 2)
+    assert consumer.state == "stopped"
+    assert seen == [1, 2]
+
+
+async def test_overlapping_client_blocks_each_provision(name: Any) -> None:
+    # The second block must not go on before the resources are provisioned, while the first
+    # block's provisioning is still in flight.
+    client = memory_client(provisioning=fanferro.Provisioning.ensure())
+    queue = client.queue(name("overlap"))
+    provisioned: list[bool] = []
+
+    async def enter() -> None:
+        async with client:
+            provisioned.append(queue.resolved)
+
+    await asyncio.gather(enter(), enter())
+    assert provisioned == [True, True]
+
+
+async def test_handlers_that_ignore_cancellation_are_reported(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("stubborn"))
+    errors: list[fanferro.Event] = []
+    memory_client.on("consumer.error", errors.append)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    consumer = memory_client.consumer(
+        queue, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.2)
+    )
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue  # swallows the cancellation
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await asyncio.wait_for(started.wait(), 10)
+        await consumer.stop()
+        assert [event.fields["in_flight"] for event in errors] == [1]
+        assert "still running" in errors[0].message
+        release.set()
 
 
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
