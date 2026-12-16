@@ -832,9 +832,13 @@ mod tests {
         assert_eq!(settings.key_prefix, "fanferro/");
         assert_eq!(settings.threshold, 256 * 1024);
         assert!(!settings.always);
-        assert_eq!(settings.max_bytes, Some(DEFAULT_MAX_PAYLOAD_BYTES));
+        assert_eq!(settings.max_bytes, Some(64 << 20));
         assert!((settings.presign_ttl - 86_400.0).abs() < f64::EPSILON);
         settings.validate().unwrap();
+        // Up to 5 GiB, the most S3 stores with one upload, may be allowed.
+        assert!(OffloadSettings { max_bytes: Some(5 << 30), ..settings.clone() }.validate().is_ok());
+        assert!(OffloadSettings { max_bytes: Some((5 << 30) + 1), ..settings.clone() }.validate().is_err());
+        assert_eq!(OffloadSettings { max_bytes: None, ..settings }.payload_limit(), 5 << 30);
     }
 
     #[test]
