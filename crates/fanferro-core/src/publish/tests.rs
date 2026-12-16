@@ -531,10 +531,14 @@ async fn failed_entries_are_retried_up_to_publish_retry_attempts() {
     backend.sqs = throttled.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let url = client.backend().sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    client.events().set_enabled(&[EventKind::PublishRetried]);
     let results = client.publish_batch(&queue(&url), vec![message("m", "x")]).await.unwrap();
     let err = results.into_iter().next().unwrap().unwrap_err();
     assert!(err.is_retryable(), "{err}");
+    assert_eq!(err.aws().unwrap().operation, "SendMessageBatch");
     assert_eq!(*throttled.calls.lock(), ClientConfig::default().publish_retry.max_attempts as usize);
+    let attempts: Vec<_> = client.events().drain(10).iter().map(|event| event.fields.get("attempt").cloned()).collect();
+    assert_eq!(attempts, [1u64, 2, 3].map(|attempt| Some(FieldValue::from(attempt))));
 }
 
 #[tokio::test(start_paused = true)]
