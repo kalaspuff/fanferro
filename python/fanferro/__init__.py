@@ -27,6 +27,9 @@ Quick start::
 Read ``fanferro guide`` (or ``python -m fanferro guide``) for the full usage guide.
 """
 
+# First: explains why the native extension does not load where it cannot (free-threaded builds).
+from fanferro import _native as _native
+
 # Public submodules: `from x import m as m` (or `__all__`) makes type checkers see `fanferro.errors`
 # and the others after `import fanferro`; `from fanferro.errors import ...` alone does not.
 from fanferro import actions as actions

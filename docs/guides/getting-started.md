@@ -13,6 +13,10 @@ silicon and Intel) and Windows x64 (and Windows on Arm, best effort); other plat
 source distribution with a Rust toolchain. It has no required dependencies; the Rust core ships
 inside the wheel.
 
+Free-threaded CPython builds (`python3.14t`) are not supported: they cannot load abi3 extensions,
+and `import fanferro` raises an `ImportError` that says so. Use the standard build of the same
+version.
+
 ## Hello, fan-out
 
 ```python run
