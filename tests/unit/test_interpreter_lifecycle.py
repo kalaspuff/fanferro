@@ -37,6 +37,17 @@ def run_python(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_importing_fanferro_leaves_out_what_only_some_paths_need() -> None:
+    # Optional integrations are imported when used, and so are modules that only a few paths
+    # need and that cost memory in every process (hashlib: 1.3 MiB of resident memory).
+    result = run_python("""
+        import sys
+        import fanferro, fanferro.idempotency, fanferro.testing
+        print(sorted({"hashlib", "msgspec", "opentelemetry", "pydantic", "google.protobuf"} & set(sys.modules)))
+    """)
+    assert (result.returncode, result.stdout.strip()) == (0, "[]"), result.stderr
+
+
 def test_exiting_right_after_awaiting_does_not_crash() -> None:
     # Regression: Tokio threads delivered results to Python while CPython 3.12 finalized and were
     # killed with pthread_exit (segfault at exit, most runs). The runtime now stops in atexit.

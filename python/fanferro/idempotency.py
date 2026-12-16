@@ -25,7 +25,6 @@ single-process workers.
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -178,6 +177,8 @@ _MAX_ID_LENGTH = 200
 def _default_key(message: Message[Any]) -> str:
     message_id = message.id
     if len(message_id) > _MAX_ID_LENGTH:
+        import hashlib  # only for long ids: importing it costs every process 1.3 MiB
+
         message_id = "sha256:" + hashlib.sha256(message_id.encode("utf-8", "surrogatepass")).hexdigest()
     return f"{message.queue}:{message_id}"
 
