@@ -20,7 +20,7 @@ from pydantic import BaseModel
 import fanferro
 from fanferro import aws
 from fanferro import matchers as m
-from fanferro.aws_lambda import SqsEventHandler, sqs_handler
+from fanferro.aws_lambda import SqsBatchResponse, SqsEventHandler, sqs_handler
 from fanferro.codecs import CodecRegistry, EncodedBody, default_codecs
 from fanferro.envelopes import CloudEvents, Raw
 from fanferro.envelopes.compat import TomodachiJSON
@@ -284,7 +284,9 @@ async def test_lambda_handler_is_typed() -> None:
     async with client:
         await queue.send(InvoicePaid(invoice_id="p-1", amount_cents=100))
         response = await invoke_sqs_handler(handler, queue)
-        assert_type(response, dict[str, Any])
+        assert_type(response, SqsBatchResponse)
+        assert_type(response["batchItemFailures"][0]["itemIdentifier"] if response["batchItemFailures"] else "", str)
+        assert_type(await handler.handle({"Records": []}), SqsBatchResponse)
     assert response == {"batchItemFailures": []}
     assert booked == ["p-1"]
 
