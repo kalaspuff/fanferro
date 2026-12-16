@@ -190,7 +190,7 @@ impl Transport {
             validate_attributes(&attributes)?;
             let attributes_len = attributes_encoded_len(&attributes);
             if attributes_len > limit {
-                return Err(Error::MessageTooLarge { size: attributes_len, limit });
+                return Err(Error::MessageTooLarge { size: attributes_len, limit, offloaded: true });
             }
             let payload_len = body.len();
             // Before hashing and uploading: consumers would refuse it, and S3 takes at most 5 GiB.
@@ -214,12 +214,12 @@ impl Transport {
             validate_attributes(&outgoing.attributes)?;
             let size = outgoing.encoded_len();
             if size > limit {
-                return Err(Error::MessageTooLarge { size, limit });
+                return Err(Error::MessageTooLarge { size, limit, offloaded: true });
             }
             return Ok(outgoing);
         }
         if size > limit {
-            return Err(Error::MessageTooLarge { size, limit });
+            return Err(Error::MessageTooLarge { size, limit, offloaded: false });
         }
         if body.is_empty() {
             return Err(empty_body());
@@ -410,7 +410,7 @@ mod tests {
         let (transport, _) = transport(None);
         let wire = WireMessage::new(Bytes::from(vec![b'a'; 100]), MessageAttributes::new());
         let err = transport.encode(wire.clone(), "id", 50).await.unwrap_err();
-        assert!(matches!(err, Error::MessageTooLarge { size: 100, limit: 50 }));
+        assert!(matches!(err, Error::MessageTooLarge { size: 100, limit: 50, offloaded: false }));
     }
 
     #[tokio::test]
@@ -483,7 +483,9 @@ mod tests {
         let mut huge = MessageAttributes::new();
         huge.insert("note".into(), AttributeValue::string("x".repeat(2000)));
         let error = transport.encode(WireMessage::new(body, huge), "id", 1000).await.unwrap_err();
-        assert!(matches!(error, Error::MessageTooLarge { .. }), "{error:?}");
+        assert!(matches!(error, Error::MessageTooLarge { offloaded: true, .. }), "{error:?}");
+        assert!(error.to_string().contains("even with its payload offloaded"), "{error}");
+        assert!(error.to_string().contains("send fewer or smaller attributes"), "{error}");
     }
 
     #[tokio::test]

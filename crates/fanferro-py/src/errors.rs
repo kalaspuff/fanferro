@@ -160,7 +160,7 @@ pub fn to_py_err_with(py: Python<'_>, error: &Error) -> PyErr {
     let _ = value.setattr("retryable", error.is_retryable());
     let _ = value.setattr("category", error.category());
     match error {
-        Error::MessageTooLarge { size, limit } => {
+        Error::MessageTooLarge { size, limit, .. } => {
             let _ = value.setattr("size", *size);
             let _ = value.setattr("limit", *limit);
         }

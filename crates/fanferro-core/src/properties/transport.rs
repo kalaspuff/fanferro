@@ -132,7 +132,8 @@ proptest! {
             let validated = validate_wire(&wire);
             let encoded = match transport.encode(wire.clone(), "message-1", limit).await {
                 Ok(encoded) => encoded,
-                Err(Error::MessageTooLarge { size, limit: reported }) => {
+                Err(Error::MessageTooLarge { size, limit: reported, offloaded }) => {
+                    prop_assert!(offloads || !offloaded);
                     prop_assert_eq!(reported, limit);
                     prop_assert!(size > limit);
                     return Ok(());
