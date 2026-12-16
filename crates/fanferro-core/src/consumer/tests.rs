@@ -538,6 +538,27 @@ async fn heartbeats_keep_messages_invisible() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn heartbeats_come_halfway_through_extensions_shorter_than_twice_their_interval() {
+    // Each heartbeat extends to 3 s: with an interval of 2 s the next one comes 1.5 s later, so
+    // that as much is left as it waited. From the first at 2 s: 3.5, 5, 6.5, 8, 9.5 and 11 s.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send("slow").await;
+    let start = tokio::time::Instant::now();
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 3.0;
+        c.heartbeat.interval = Some(2.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep_until(start + Duration::from_millis(11_750)).await;
+    assert_eq!(engine.stats().metrics["lease_extensions"], 7);
+    let stored = fx.stored();
+    assert!(stored[0].in_flight);
+    assert_eq!(stored[0].receive_count, 1);
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stuck_extension_call_does_not_stall_heartbeats() {
     // The first ChangeMessageVisibilityBatch never answers (the SDK has no read timeout by default):
     // the heartbeat gives up on it and extends the lease again instead of waiting forever.
@@ -655,6 +676,44 @@ async fn denied_extensions_back_off_and_are_reported_once_per_round() {
     assert_eq!(engine.stats().metrics["leases_lapsed"], 0, "60 s of visibility were not used up");
     ack_all(deliveries).await;
     engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_extensions_of_one_lease_back_off_and_name_its_message() {
+    // Whether the whole call fails or only the lease's entry: retries back off from 1 s to the
+    // interval (calls at 10, 11, 13, 17, 25 and 35 s), and each failure names the message.
+    for entries in [false, true] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        let mut denied = FailingVisibility::new(backend.sqs.clone());
+        if entries {
+            denied = denied.failing_entries();
+        }
+        let denied = Arc::new(denied);
+        backend.sqs = denied.clone();
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        fx.client.events().set_enabled(&[EventKind::LeaseExtensionFailed]);
+        fx.send("denied").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 60.0;
+            c.heartbeat.interval = Some(10.0);
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(denied.calls.load(Ordering::SeqCst), 6, "entries: {entries}");
+        let events = fx.client.events().drain(100);
+        assert_eq!(events.len(), 6, "entries: {entries}: {events:?}");
+        let message_id = delivery.lease.message().message_id.as_str();
+        for event in &events {
+            assert_eq!(event.message, "failed to extend the visibility of a message; retrying");
+            assert_eq!(event.fields.get("messages"), Some(&FieldValue::from(1usize)));
+            assert_eq!(event.fields.get("sqs_message_id"), Some(&FieldValue::from(message_id)), "entries: {entries}");
+        }
+        delivery.lease.ack().await.unwrap();
+        engine.close(true).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
