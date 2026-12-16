@@ -7,8 +7,8 @@ use bytes::Bytes;
 use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, SlowBatches, SlowDownloads, SlowReceives,
-    SlowSettlements, StuckVisibility,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OversizedReceives, SlowBatches,
+    SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -538,6 +538,27 @@ async fn heartbeats_keep_messages_invisible() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn heartbeats_come_halfway_through_extensions_shorter_than_twice_their_interval() {
+    // Each heartbeat extends to 3 s: with an interval of 2 s the next one comes 1.5 s later, so
+    // that as much is left as it waited. From the first at 2 s: 3.5, 5, 6.5, 8, 9.5 and 11 s.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send("slow").await;
+    let start = tokio::time::Instant::now();
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 3.0;
+        c.heartbeat.interval = Some(2.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep_until(start + Duration::from_millis(11_750)).await;
+    assert_eq!(engine.stats().metrics["lease_extensions"], 7);
+    let stored = fx.stored();
+    assert!(stored[0].in_flight);
+    assert_eq!(stored[0].receive_count, 1);
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stuck_extension_call_does_not_stall_heartbeats() {
     // The first ChangeMessageVisibilityBatch never answers (the SDK has no read timeout by default):
     // the heartbeat gives up on it and extends the lease again instead of waiting forever.
@@ -560,6 +581,41 @@ async fn a_stuck_extension_call_does_not_stall_heartbeats() {
     let metrics = engine.stats().metrics;
     assert!(metrics["lease_extension_failures"] >= 1);
     assert!(metrics["lease_extensions"] >= 10);
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_extension_call_is_given_up_after_half_the_heartbeat_interval() {
+    // The heartbeat at 4 s gives up on its call at 6 s and extends the lease at the next tick, well
+    // before the 9 s of visibility run out.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(StuckVisibility::new(backend.sqs.clone(), 1));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.client.events().set_enabled(&[EventKind::LeaseExtensionFailed]);
+    fx.send("stuck").await;
+    let start = tokio::time::Instant::now();
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 9.0;
+        c.heartbeat.interval = Some(4.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep_until(start + Duration::from_millis(8500)).await;
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["lease_extension_failures"], 1, "{metrics:?}");
+    assert_eq!(metrics["lease_extensions"], 1, "{metrics:?}");
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let error = events[0].error.as_ref().unwrap();
+    assert!(error.message.contains("within 2.0 s"), "{error:?}");
+    tokio::time::sleep_until(start + Duration::from_secs(15)).await;
+    let stored = fx.stored();
+    assert!(stored[0].in_flight);
+    assert_eq!(stored[0].receive_count, 1);
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
 }
@@ -620,6 +676,44 @@ async fn denied_extensions_back_off_and_are_reported_once_per_round() {
     assert_eq!(engine.stats().metrics["leases_lapsed"], 0, "60 s of visibility were not used up");
     ack_all(deliveries).await;
     engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_extensions_of_one_lease_back_off_and_name_its_message() {
+    // Whether the whole call fails or only the lease's entry: retries back off from 1 s to the
+    // interval (calls at 10, 11, 13, 17, 25 and 35 s), and each failure names the message.
+    for entries in [false, true] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        let mut denied = FailingVisibility::new(backend.sqs.clone());
+        if entries {
+            denied = denied.failing_entries();
+        }
+        let denied = Arc::new(denied);
+        backend.sqs = denied.clone();
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        fx.client.events().set_enabled(&[EventKind::LeaseExtensionFailed]);
+        fx.send("denied").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 60.0;
+            c.heartbeat.interval = Some(10.0);
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(denied.calls.load(Ordering::SeqCst), 6, "entries: {entries}");
+        let events = fx.client.events().drain(100);
+        assert_eq!(events.len(), 6, "entries: {entries}: {events:?}");
+        let message_id = delivery.lease.message().message_id.as_str();
+        for event in &events {
+            assert_eq!(event.message, "failed to extend the visibility of a message; retrying");
+            assert_eq!(event.fields.get("messages"), Some(&FieldValue::from(1usize)));
+            assert_eq!(event.fields.get("sqs_message_id"), Some(&FieldValue::from(message_id)), "entries: {entries}");
+        }
+        delivery.lease.ack().await.unwrap();
+        engine.close(true).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -700,6 +794,28 @@ async fn a_settlement_after_the_visibility_ran_out_reports_a_lapse() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_settlement_just_as_the_visibility_runs_out_reports_a_lapse() {
+    // The message is visible again from the moment its visibility timeout ends.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::LeaseLapsed]);
+    fx.send("on-time").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 2.0;
+        c.heartbeat.enabled = false;
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    let visible_at = tokio::time::Instant::now() + delivery.lease.remaining_visibility();
+    tokio::time::sleep_until(visible_at).await;
+    assert_eq!(tokio::time::Instant::now(), visible_at);
+    delivery.lease.ack().await.unwrap();
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 1);
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].fields.get("overdue_seconds"), Some(&FieldValue::Float(0.0)));
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn throttled_extensions_back_off() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
@@ -721,6 +837,46 @@ async fn throttled_extensions_back_off() {
     let calls = throttled.calls.load(std::sync::atomic::Ordering::SeqCst);
     assert!((5..=6).contains(&calls), "{calls} calls");
     assert!(fx.client.events().drain(10).is_empty(), "throttling is not a configuration problem");
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_refused_for_another_reason_than_an_invalid_receipt_handle_is_retried() {
+    // The call answers, failing the lease's entry with an internal error: only an invalid receipt
+    // handle means that the lease was lost (on a FIFO queue, where SQS tells).
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(
+        FailingVisibility::new(backend.sqs.clone())
+            .with_error(AwsErrorKind::Transient, "InternalError")
+            .failing_entries()
+            .failing_calls(1),
+    );
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
+    let url = client.backend().sqs.create_queue("work.fifo", &fifo, &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.client.events().set_enabled(&[EventKind::LeaseExtensionFailed, EventKind::LeaseLost]);
+    fx.send("refused-once").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 3.0;
+        c.heartbeat.interval = Some(1.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(delivery.lease.status(), LeaseStatus::Buffered);
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["leases_lost"], 0, "{metrics:?}");
+    assert_eq!(metrics["lease_extension_failures"], 1, "{metrics:?}");
+    assert!(metrics["lease_extensions"] >= 3, "{metrics:?}");
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].kind, EventKind::LeaseExtensionFailed);
+    assert_eq!(events[0].error.as_ref().unwrap().code.as_deref(), Some("InternalError"));
+    let stored = fx.stored();
+    assert!(stored[0].in_flight);
+    assert_eq!(stored[0].receive_count, 1);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
 }
@@ -848,6 +1004,41 @@ async fn releases_are_not_overridden_by_a_heartbeat_in_flight() {
             engine.close(true).await;
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_dropped_while_stopping_waits_for_the_extension_in_flight() {
+    // A stop that aborted a long poll keeps released messages hidden until the poll is over (see
+    // `visibility_floor`): an extension that reached SQS after the release of a dropped lease
+    // would hide the message for another 30 s instead.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.orphaned_polls = true;
+    let slow = Arc::new(StuckVisibility::slow(backend.sqs.clone(), 1, Duration::from_millis(400)));
+    backend.sqs = slow.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("dropped").await;
+    let start = tokio::time::Instant::now();
+    let engine = fx.engine(|c| {
+        c.wait_time = 20.0;
+        c.min_receive_batch = Some(1);
+        c.visibility_timeout = 30.0;
+        c.heartbeat.interval = Some(1.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    until_extension_in_flight(&slow).await;
+    // The long poll that started after the receive is aborted: released messages stay hidden
+    // until about 20 s.
+    engine.stop_receiving(true).await;
+    drop(delivery);
+    tokio::time::sleep_until(start + Duration::from_secs(19)).await;
+    assert!(fx.stored()[0].in_flight, "released into the window of the aborted poll");
+    tokio::time::sleep_until(start + Duration::from_secs(25)).await;
+    assert!(!fx.stored()[0].in_flight, "hidden again by the extension that ended after the release");
+    assert_eq!(engine.stats().metrics["messages_released"], 1);
+    engine.close(true).await;
 }
 
 /// A fixture whose deletes and `SendMessage` calls take 20 s (see [`SlowSettlements`]; applied at
@@ -1200,6 +1391,60 @@ async fn heartbeats_do_not_shorten_an_explicit_extension() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn heartbeats_take_over_an_explicit_extension_when_as_little_is_left_as_after_their_own() {
+    // A heartbeat extends to 3 s and comes again a second later, with 2 s left: after an explicit
+    // extension of 20 s, the first heartbeat comes 18 s later. An earlier one would cut the
+    // extension short; a later one would leave less than a heartbeat does.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send("long").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 3.0;
+        c.heartbeat.interval = Some(1.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    delivery.lease.mark_active();
+    let extended = tokio::time::Instant::now();
+    delivery.lease.extend(Duration::from_secs(20)).await.unwrap();
+    let extensions = || engine.stats().metrics["lease_extensions"];
+    let before = extensions();
+    tokio::time::sleep_until(extended + Duration::from_millis(17_900)).await;
+    assert_eq!(extensions(), before, "a heartbeat came before the extension was down to 2 s");
+    assert!(delivery.lease.remaining_visibility() > Duration::from_secs(2));
+    tokio::time::sleep_until(extended + Duration::from_millis(18_500)).await;
+    assert_eq!(extensions(), before + 1, "no heartbeat took over with 2 s left");
+    assert!(delivery.lease.remaining_visibility() > Duration::from_secs(2));
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeats_take_over_an_extension_shorter_than_their_interval_halfway_through() {
+    // A heartbeat every 10 s would come after a 4 s extension ran out: it comes after 2 s instead.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::LeaseLapsed]);
+    fx.send("short").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 30.0;
+        c.heartbeat.interval = Some(10.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    delivery.lease.mark_active();
+    let extended = tokio::time::Instant::now();
+    delivery.lease.extend(Duration::from_secs(4)).await.unwrap();
+    tokio::time::sleep_until(extended + Duration::from_millis(3500)).await;
+    assert_eq!(engine.stats().metrics["lease_extensions"], 1);
+    assert!(delivery.lease.remaining_visibility() > Duration::from_secs(25));
+    tokio::time::sleep_until(extended + Duration::from_secs(10)).await;
+    let stored = fx.stored();
+    assert!(stored[0].in_flight);
+    assert_eq!(stored[0].receive_count, 1, "the message became visible after the extension");
+    assert_eq!(engine.stats().metrics["leases_lapsed"], 0);
+    assert!(fx.client.events().drain(10).is_empty());
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn dead_letter_and_requeue() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -1282,6 +1527,68 @@ async fn an_idle_consumer_does_not_poll_continuously() {
     fx.send("message").await;
     let engine = fx.engine(|c| c.wait_time = 0.0);
     assert_eq!(collect_within(&engine, 1, Duration::from_secs(2)).await.len(), 1);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_polling_goes_on_after_empty_receives() {
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|c| c.wait_time = 0.0);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(receives(&engine) >= 3, "{} receive calls in 5 s", receives(&engine));
+    fx.send("later").await;
+    assert_eq!(collect_within(&engine, 1, Duration::from_secs(2)).await.len(), 1);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_received_while_receiving_stops_are_released_at_once() {
+    // A graceful stop waits for the long poll in flight: what it brings is not handed out, and is
+    // made visible again right away instead of after the visibility timeout.
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|c| c.wait_time = 20.0);
+    tokio::time::sleep(Duration::from_millis(100)).await; // the long poll is in flight
+    let stopping = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.stop_receiving(false).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 0..3 {
+        fx.send(&format!("late{i}")).await;
+    }
+    stopping.await.unwrap();
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["messages_received"], 0, "{metrics:?}");
+    assert_eq!(metrics["messages_released"], 3, "{metrics:?}");
+    let stored = fx.stored();
+    assert_eq!(stored.len(), 3);
+    assert!(stored.iter().all(|message| !message.in_flight && message.receive_count == 1), "{stored:?}");
+    assert!(engine.drain_buffered().is_empty());
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_beyond_those_asked_for_are_released_at_once() {
+    // SQS never answers a receive with more messages than it asked for; if it did, the engine
+    // would hold messages it has no in-flight slot for.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(OversizedReceives::new(backend.sqs.clone()));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    for i in 0..3 {
+        fx.send(&format!("m{i}")).await;
+    }
+    let engine = fx.engine(|c| c.max_in_flight = 1);
+    let delivery = collect(&engine, 1).await.remove(0);
+    let metrics = engine.stats().metrics;
+    assert_eq!(metrics["messages_received"], 1, "{metrics:?}");
+    assert_eq!(metrics["messages_released"], 2, "{metrics:?}");
+    let stored = fx.stored();
+    let in_flight = stored.iter().filter(|message| message.in_flight).count();
+    assert_eq!(in_flight, 1, "{stored:?}");
+    delivery.lease.ack().await.unwrap();
     engine.close(true).await;
 }
 
@@ -1633,6 +1940,27 @@ async fn pause_and_resume() {
     engine.resume();
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pausing_ends_the_extra_receive_loops_at_once() {
+    // An extra loop whose receive returns after a pause ends instead of waiting for in-flight slots
+    // (here up to 5 s) that it would not use while paused.
+    let (fx, slow) = slow_receive_fixture(Duration::from_millis(100), 40).await;
+    let engine = fx.engine(|c| {
+        c.max_in_flight = 20;
+        c.extra_poller_slots = 10;
+        c.receive_batch_wait = 5.0;
+    });
+    // At 100 ms the first receive came back full and an extra loop started: two receives are
+    // in flight until 200 ms, and fill every in-flight slot.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(slow.receives.active(), 2);
+    engine.pause();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(engine.stats().metrics["buffered"], 30);
+    assert_eq!(engine.stats().metrics["pollers"], 1, "the extra loop still runs");
     engine.close(true).await;
 }
 
