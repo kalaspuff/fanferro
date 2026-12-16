@@ -165,8 +165,8 @@ pub enum Error {
     /// message is too large even with its payload offloaded (its attributes and the pointer).
     #[error("{}", too_large(*size, *limit, *offloaded))]
     MessageTooLarge {
-        /// Encoded size in bytes (body plus attributes; with `offloaded`, the pointer plus
-        /// attributes).
+        /// Encoded size in bytes (body plus attributes; with `offloaded`, the attributes, and the
+        /// pointer when the payload was uploaded already: the least the message would take).
         size: usize,
         /// The applicable limit.
         limit: usize,
@@ -287,8 +287,8 @@ impl From<AwsError> for Error {
 fn too_large(size: usize, limit: usize, offloaded: bool) -> String {
     if offloaded {
         format!(
-            "message too large even with its payload offloaded: its attributes and the payload pointer take {size} \
-             bytes, over the limit of {limit} bytes; send fewer or smaller attributes"
+            "message too large even with its payload offloaded: its attributes (and the pointer to the payload) take at \
+             least {size} bytes, over the limit of {limit} bytes; send fewer or smaller attributes"
         )
     } else {
         format!(
