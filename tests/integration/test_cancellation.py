@@ -18,7 +18,7 @@ import fanferro
 from fanferro.testing import drain, wait_for
 from tests.helpers import OrderCreated
 
-MAX_STEPS = 400  # far more than any of these operations takes on the memory broker
+MAX_STEPS = 400  # more than any of these operations takes on the memory broker of an idle machine
 
 
 async def cancel_after(operation: Callable[[], Awaitable[Any]], steps: int) -> bool:
@@ -63,13 +63,22 @@ async def still_works(client: fanferro.Client, queue: fanferro.Queue) -> None:
 
 
 async def every_step(client: fanferro.Client, queue: fanferro.Queue, operation: Callable[[], Awaitable[Any]]) -> int:
+    """Cancels ``operation`` after each of 0 to ``MAX_STEPS`` loop iterations, until it completes.
+
+    Operations that wait on the native core count loop iterations while Tokio threads work: on a
+    loaded machine they can take more than ``MAX_STEPS``, so one that has not completed by then
+    runs once more without being cancelled, and must complete in time.
+    """
     for steps in range(MAX_STEPS):
         completed = await cancel_after(operation, steps)
         await nothing_left(client)
         if completed:
             await still_works(client, queue)
             return steps
-    raise AssertionError(f"the operation did not complete within {MAX_STEPS} loop iterations")
+    await asyncio.wait_for(operation(), timeout=30)
+    await nothing_left(client)
+    await still_works(client, queue)
+    return MAX_STEPS
 
 
 async def test_cancelled_publishes(memory_client: fanferro.Client, name: Any) -> None:
