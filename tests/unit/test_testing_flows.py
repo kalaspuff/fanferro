@@ -384,3 +384,47 @@ async def test_memory_clients_that_create_nothing_leave_buckets_alone() -> None:
     async with client:
         with pytest.raises(fanferro.FanferroError, match="NoSuchBucket"):
             await jobs.send({"text": "y" * 300_000})
+
+
+# -- the memory broker's S3 -----------------------------------------------------------------------
+
+
+async def test_memory_broker_buckets_and_objects_for_tests() -> None:
+    # A claim check offloaded by another account's service: the bucket belongs to that account,
+    # and the publisher (their client) and the consumer (ours) each name it as the owner.
+    broker = fanferro.MemoryBroker()
+    theirs = "111122223333"
+    broker.create_bucket("their-payloads", owner=theirs)
+    broker.create_bucket("their-payloads", owner=theirs)  # already there: nothing to do
+    with pytest.raises(fanferro.AwsError, match="BucketAlreadyExists"):
+        broker.create_bucket("their-payloads")
+    publisher = memory_client(
+        broker=broker,
+        large_payloads=fanferro.LargePayloads("their-payloads", threshold=1024, bucket_owner=theirs),
+    )
+    consumer_client = memory_client(
+        broker=broker,
+        payload_fetch=fanferro.PayloadFetch(
+            allowed_buckets=["their-payloads"], bucket_owners={"their-payloads": theirs}
+        ),
+    )
+    big = {"lines": "x" * 5000}
+    async with publisher, consumer_client:
+        await publisher.queue("jobs").send(big)
+        [key] = broker.object_keys("their-payloads")
+        assert broker.object_keys("their-payloads", prefix="nothing/") == []
+        stored = broker.get_object("their-payloads", key)
+        assert stored is not None
+        assert b"xxxx" in stored
+        received = await drain(consumer_client.queue("jobs"))
+        assert [message.json() for message in received] == [big]
+
+    # Objects an application reads itself (an uploaded file an S3 notification announces).
+    broker.create_bucket("uploads")
+    broker.put_object("uploads", "incoming/a.jpg", b"\xff\xd8")
+    assert broker.get_object("uploads", "incoming/a.jpg") == b"\xff\xd8"
+    assert broker.get_object("uploads", "incoming/missing.jpg") is None
+    with pytest.raises(fanferro.ResourceNotFoundError, match="NoSuchBucket"):
+        broker.put_object("missing", "k", b"")
+    with pytest.raises(fanferro.ResourceNotFoundError, match="NoSuchBucket"):
+        broker.get_object("missing", "k")

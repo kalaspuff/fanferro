@@ -462,6 +462,11 @@ async def test_flow() -> None:
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
   `fanferro.testing.MemoryBroker()` share queues, topics and buckets; run a pipeline's consumers in
   order (`await first.run_until_idle(pending=True)`, then the next).
+* S3 in tests: `broker.create_bucket(name, owner="111122223333")` makes a bucket of another
+  account (a claim check another account's service offloads: its `LargePayloads(bucket_owner=...)`
+  and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
+  object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
+  and `broker.object_keys(bucket, prefix=...)` show what is stored.
 * Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
   `client.stop()` and `await task`.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`
