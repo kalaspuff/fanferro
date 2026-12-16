@@ -195,3 +195,33 @@ async fn settlements_that_cannot_wait_are_sent_before_the_linger_ends() {
     queue.close();
     settling.await.unwrap();
 }
+
+#[test]
+fn failed_entries_the_sender_did_not_cause_are_retryable() {
+    let entry = |code: &str, sender_fault| BatchEntryError { code: code.into(), message: None, sender_fault };
+    assert!(entry_error("DeleteMessageBatch", &entry("SomethingNew", false)).is_retryable());
+    assert!(!entry_error("DeleteMessageBatch", &entry("SomethingNew", true)).is_retryable());
+    assert!(!entry_error("DeleteMessageBatch", &entry("ReceiptHandleIsInvalid", true)).is_retryable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throttled_visibility_change_is_sent_again() {
+    // Throttling says for sure that SQS did not apply the call (unlike a 5xx or a timeout).
+    let fx = Fixture::new([]).await;
+    let handles = fx.received(1).await;
+    let Fixture { mut context, .. } = fx;
+    let mut backend = context.client.backend().clone();
+    let throttled = Arc::new(
+        crate::backend::testing::FailingVisibility::new(backend.sqs.clone())
+            .with_error(AwsErrorKind::Throttling, "ThrottlingException")
+            .until(tokio::time::Instant::now() + Duration::from_millis(50)),
+    );
+    backend.sqs = throttled.clone();
+    context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (sender, receiver) = oneshot::channel();
+    let command =
+        SettleCommand::new(handles[0].clone(), SettleKind::Visibility(Duration::ZERO), Some(Reply::Channel(sender)));
+    flush(&context, vec![command]).await;
+    assert!(receiver.await.unwrap().is_ok(), "the release was sent again after the throttling");
+    assert!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
