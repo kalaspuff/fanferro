@@ -139,3 +139,49 @@ async fn failures_retrying_cannot_fix_are_reported_at_once() {
     assert_eq!(fx.calls(), [2]);
     assert_eq!(fx.stored(), 2);
 }
+
+/// Queues a delete of `receipt_handle`; returns the receiver of its outcome.
+fn queue_delete(
+    queue: &SettleQueue,
+    receipt_handle: String,
+    configure: impl FnOnce(&mut SettleCommand),
+) -> oneshot::Receiver<Result<()>> {
+    let (sender, receiver) = oneshot::channel();
+    let mut command = SettleCommand::new(receipt_handle, SettleKind::Delete, Some(Reply::Channel(sender)));
+    configure(&mut command);
+    assert!(queue.push(command).is_ok());
+    receiver
+}
+
+#[tokio::test(start_paused = true)]
+async fn settlements_that_cannot_wait_are_sent_before_the_linger_ends() {
+    let mut fx = Fixture::new([]).await;
+    fx.context.linger = Duration::from_secs(10);
+    let handles = fx.received(4).await;
+    let Fixture { context, .. } = fx;
+    let queue = Arc::new(SettleQueue::default());
+    let settling = tokio::spawn(settle_loop(context, queue.clone()));
+    let soon = Duration::from_secs(1);
+
+    // Two handlers wait for a settlement each: the second awaited one completes the batch.
+    let first = queue_delete(&queue, handles[0].clone(), |command| {
+        command.awaited = true;
+        command.waiting_handlers = Some(2);
+    });
+    tokio::task::yield_now().await;
+    let second = queue_delete(&queue, handles[1].clone(), |command| command.awaited = true);
+    let sent = tokio::time::timeout(soon, async { (first.await, second.await) }).await;
+    let (first, second) = sent.expect("the batch is sent once both awaited settlements are queued");
+    assert!(first.unwrap().is_ok() && second.unwrap().is_ok());
+
+    // An urgent settlement sends what lingers.
+    let lingering = queue_delete(&queue, handles[2].clone(), |_| {});
+    tokio::task::yield_now().await;
+    let urgent = queue_delete(&queue, handles[3].clone(), |command| command.urgent = true);
+    let sent = tokio::time::timeout(soon, async { (lingering.await, urgent.await) }).await;
+    let (lingering, urgent) = sent.expect("an urgent settlement does not wait for the linger");
+    assert!(lingering.unwrap().is_ok() && urgent.unwrap().is_ok());
+
+    queue.close();
+    settling.await.unwrap();
+}
