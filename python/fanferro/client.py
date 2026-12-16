@@ -477,8 +477,8 @@ class Client:
         task = self._pump_task
         self._pump_task = None
         self._pump_users = 0
-        if task is None:
-            return
+        if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+            return  # nothing to wait for (a task of an event loop that ended, cancelled with it)
         if self._core_client is not None:
             self._core_client.wake_events()
         try:
