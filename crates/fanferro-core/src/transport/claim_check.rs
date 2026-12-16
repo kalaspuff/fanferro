@@ -824,6 +824,66 @@ mod tests {
         );
         assert!(PayloadPointer::parse_fanferro(r#"{"fanferro":"claim-check/v9","url":"x"}"#).is_err());
         assert!(PayloadPointer::parse_fanferro(r#"{"fanferro":"claim-check/v1"}"#).is_err());
+        // S3 coordinates need both the bucket and the key.
+        for half in [r#"{"fanferro":"claim-check/v1","bucket":"b"}"#, r#"{"fanferro":"claim-check/v1","key":"k"}"#] {
+            let error = PayloadPointer::parse_fanferro(half).unwrap_err();
+            assert!(error.to_string().contains("neither bucket/key nor url"), "{half}: {error}");
+        }
+    }
+
+    #[test]
+    fn offload_settings_default_to_256_kib_under_fanferro_slash() {
+        let settings: OffloadSettings = serde_json::from_str(r#"{"bucket": "b"}"#).unwrap();
+        assert_eq!(settings.key_prefix, "fanferro/");
+        assert_eq!(settings.threshold, 256 * 1024);
+        assert!(!settings.always);
+        assert_eq!(settings.max_bytes, Some(64 << 20));
+        assert!((settings.presign_ttl - 86_400.0).abs() < f64::EPSILON);
+        settings.validate().unwrap();
+        // Up to 5 GiB, the most S3 stores with one upload, may be allowed.
+        assert!(OffloadSettings { max_bytes: Some(5 << 30), ..settings.clone() }.validate().is_ok());
+        assert!(OffloadSettings { max_bytes: Some((5 << 30) + 1), ..settings.clone() }.validate().is_err());
+        assert_eq!(OffloadSettings { max_bytes: None, ..settings }.payload_limit(), 5 << 30);
+    }
+
+    #[test]
+    fn uploads_ask_for_the_settings_encryption_and_storage_class() {
+        let kms = EncryptionSettings::Kms { key_id: Some("alias/payloads".into()), bucket_key: true };
+        for (encryption, expected) in [
+            (EncryptionSettings::BucketDefault, ObjectEncryption::BucketDefault),
+            (EncryptionSettings::S3, ObjectEncryption::S3Managed),
+            (kms, ObjectEncryption::Kms { key_id: Some("alias/payloads".into()), bucket_key: true }),
+        ] {
+            let settings =
+                OffloadSettings { encryption, storage_class: Some("INTELLIGENT_TIERING".into()), ..settings("b") };
+            let options = settings.put_options("ab12".into());
+            assert_eq!(options.encryption, expected);
+            assert_eq!(options.sha256.as_deref(), Some("ab12"));
+            assert_eq!(options.content_type.as_deref(), Some("application/octet-stream"));
+            assert_eq!(options.storage_class.as_deref(), Some("INTELLIGENT_TIERING"));
+            assert!(options.metadata.is_empty());
+        }
+    }
+
+    #[test]
+    fn s3_express_labels_name_a_zone() {
+        for label in ["s3express-usw2-az1", "s3express-fips-use1-az4", "s3express-control"] {
+            assert!(is_s3_express_label(label), "{label}");
+        }
+        for label in ["s3express-", "s3express-usw2_az1", "s3express-USW2-az1", "s3express", "s3-express-usw2-az1"] {
+            assert!(!is_s3_express_label(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn url_hosts_match_exactly_or_below_a_wildcard() {
+        assert!(host_matches("payloads.example.com", "payloads.example.com"));
+        assert!(host_matches(" Payloads.Example.com ", "payloads.example.com"));
+        assert!(!host_matches("payloads.example.com", "evil.example"));
+        assert!(!host_matches("payloads.example.com", "payloads.example.com.evil.example"));
+        assert!(host_matches("*.example.com", "payloads.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+        assert!(!host_matches("*.example.com", "evilexample.com"));
     }
 
     #[test]
@@ -832,6 +892,11 @@ mod tests {
         assert!(OffloadSettings { bucket: String::new(), ..settings("b") }.validate().is_err());
         assert!(OffloadSettings { format: PointerFormat::AwsExtended, ..settings("b") }.validate().is_err());
         assert!(OffloadSettings { presign_ttl: 8.0 * 24.0 * 3600.0, ..settings("b") }.validate().is_err());
+        // Presigned URLs live from a second to 7 days.
+        for (ttl, valid) in [(1.0, true), (604_800.0, true), (604_801.0, false), (0.0, false)] {
+            let result = OffloadSettings { presign_ttl: ttl, ..settings("b") }.validate();
+            assert_eq!(result.is_ok(), valid, "{ttl}: {result:?}");
+        }
     }
 
     #[tokio::test]
@@ -881,6 +946,14 @@ mod tests {
         for prefer in [FetchPreference::S3, FetchPreference::Url] {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
+        }
+        // Only S3's answer that the object is gone takes precedence: otherwise the error of the
+        // method tried last is reported (here, from a consumer that may not read the bucket).
+        let refused = FetchSettings { allowed_buckets: vec!["other".into()], ..fetch_settings() };
+        for (prefer, refusal_last) in [(FetchPreference::S3, false), (FetchPreference::Url, true)] {
+            let settings = FetchSettings { prefer, ..refused.clone() };
+            let error = fetch(&backend, &settings, &pointer).await.unwrap_err().to_string();
+            assert_eq!(error.contains("refusing to read a payload"), refusal_last, "{prefer:?}: {error}");
         }
     }
 

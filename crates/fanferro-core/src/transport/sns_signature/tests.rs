@@ -187,12 +187,24 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
         "https://sns.us-west-2.amazonaws.com:8443/a.pem",
         "https://sns.us-west-2.amazonaws.com/a.pem?x=1",
         "https://sns.us-west-2.amazonaws.com/?Action=Unsubscribe",
+        "https://sns.us-west-2.amazonaws.com/SimpleNotificationService-a.txt",
+        "https://sns.us-west-2.amazonaws.com/",
+        "https://sns.us-west-2.amazonaws.com/SimpleNotificationService-a.pem#x",
         "https://169.254.169.254/latest/meta-data/a.pem",
         "not a url",
     ] {
         assert!(check(url, TOPIC).unwrap_err().contains("untrusted SigningCertURL"), "{url}");
     }
     assert!(check(CERT_URL, "arn:aws:sns:us-west-2.evil:1:t").is_err(), "a region that is not a DNS label");
+    // Not even on the endpoint its region names: a region that is not a DNS label is no region.
+    for (region, url) in [
+        ("us-west-2.evil", "https://sns.us-west-2.evil.amazonaws.com/a.pem"),
+        ("EU-WEST-1", "https://sns.EU-WEST-1.amazonaws.com/a.pem"),
+        ("eu_west_1", "https://sns.eu_west_1.amazonaws.com/a.pem"),
+    ] {
+        let error = check(url, &format!("arn:aws:sns:{region}:1:t")).unwrap_err();
+        assert!(error.contains("the SNS endpoint of the topic's region"), "{region}: {error}");
+    }
     assert!(check(CERT_URL, "not an arn").is_err());
 }
 
@@ -313,6 +325,73 @@ fn der_elements_are_read_within_their_input() {
         assert_eq!(der_element(truncated), None, "{truncated:?}");
     }
     assert!(!is_rsa_encryption(&[0x30, 0x00]));
+}
+
+#[test]
+fn der_lengths_of_one_to_four_bytes_are_read() {
+    let contents = [0xab; 300];
+    let element = |length: &[u8]| [&[0x30], length, &contents[..]].concat();
+    // Long-form lengths, big-endian (a 2048-bit key's SubjectPublicKeyInfo has 0x82 0x01 0x22).
+    for (length, expected) in [
+        (&[0x82, 0x01, 0x00][..], 256),
+        (&[0x82, 0x01, 0x22], 290),
+        (&[0x81, 0x80], 128),
+        (&[0x81, 0x00], 0),
+        (&[0x84, 0x00, 0x00, 0x01, 0x00], 256),
+    ] {
+        let input = element(length);
+        assert_eq!(der_element(&input), Some((0x30, &contents[..expected])), "{length:x?}");
+    }
+    // A length whose bytes end the input.
+    assert_eq!(der_element(&[0x30, 0x81, 0x00]), Some((0x30, &[][..])));
+    // 0x80 (an indefinite length, which DER does not have) and lengths of more than four bytes are
+    // refused, even with the input to read.
+    for length in [&[0x80][..], &[0x85, 0x00, 0x00, 0x00, 0x00, 0x01]] {
+        assert_eq!(der_element(&element(length)), None, "{length:x?}");
+    }
+}
+
+#[test]
+fn the_certificate_cache_is_cleared_when_full() {
+    let key = Arc::new(SigningKey::from_pem(CERTIFICATE.as_bytes()).unwrap());
+    let cache = CertificateCache::default();
+    let url = |i: usize| format!("https://sns.us-west-2.amazonaws.com/{i}.pem");
+    for i in 0..MAX_CACHED_CERTIFICATES {
+        cache.insert(&url(i), key.clone());
+    }
+    assert_eq!(cache.0.lock().len(), MAX_CACHED_CERTIFICATES);
+    assert!((0..MAX_CACHED_CERTIFICATES).all(|i| cache.get(&url(i)).is_some()));
+    cache.insert(&url(MAX_CACHED_CERTIFICATES), key);
+    assert_eq!(cache.0.lock().len(), 1);
+    assert!(cache.get(&url(MAX_CACHED_CERTIFICATES)).is_some());
+}
+
+/// Serves a certificate (PEM) at every URL, failing as the HTTP client does when it is larger than
+/// the caller takes.
+#[derive(Debug)]
+struct Limited(String);
+
+#[async_trait]
+impl HttpFetch for Limited {
+    async fn get(&self, _url: &str, max_bytes: usize) -> crate::error::Result<Bytes> {
+        if self.0.len() > max_bytes {
+            return Err(Error::Http(format!("the body exceeds {max_bytes} bytes")));
+        }
+        Ok(Bytes::from(self.0.clone()))
+    }
+}
+
+#[tokio::test]
+async fn signing_certificates_of_up_to_64_kib_are_fetched() {
+    let document = notification("1", NOTIFICATION_SHA1);
+    // PEM text outside the certificate's lines is skipped.
+    let padded = |size: usize| format!("{}\n{CERTIFICATE}", "x".repeat(size - CERTIFICATE.len() - 1));
+    let mut backend = MemoryBroker::new("us-west-2", "123456789012").backend();
+    backend.http = Arc::new(Limited(padded(64 * 1024)));
+    verify(&backend, &CertificateCache::default(), &document).await.unwrap();
+    backend.http = Arc::new(Limited(padded(64 * 1024 + 1)));
+    let error = verify(&backend, &CertificateCache::default(), &document).await.unwrap_err();
+    assert!(error.to_string().contains("cannot fetch the signing certificate"), "{error}");
 }
 
 /// How long a verification takes, with the certificate cached (about 25 µs for a 2048-bit key
