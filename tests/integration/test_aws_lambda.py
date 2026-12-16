@@ -27,7 +27,7 @@ class _Context:
         return int(self.remaining * 1000)
 
 
-def _failed(response: dict[str, Any]) -> list[str]:
+def _failed(response: fanferro.aws_lambda.SqsBatchResponse) -> list[str]:
     return [item["itemIdentifier"] for item in response["batchItemFailures"]]
 
 

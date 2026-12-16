@@ -26,7 +26,6 @@ import contextvars
 import dataclasses
 import datetime
 import functools
-import signal
 import time
 from collections import deque
 from types import EllipsisType
@@ -81,7 +80,7 @@ if TYPE_CHECKING:
     from fanferro.resources import Queue
     from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, Route, RouteDecorator, Router
 
-    type _Failure = tuple[Exception, TracebackType | None]
+    type _Failure = tuple[BaseException, TracebackType | None]
     """A batch message's error, with the traceback it had in the batch handler."""
 
 __all__ = ["Consumer", "Duplicate"]
@@ -1125,15 +1124,7 @@ class Consumer:
         :class:`~fanferro.errors.AccessDeniedError`...), so that the process ends and is restarted.
         """
         await self.start()
-        loop = asyncio.get_running_loop()
-        installed: list[signal.Signals] = []
-        if install_signal_handlers:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, self.request_stop)
-                    installed.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    break
+        remove_signal_handler = self._client._on_signals(self.request_stop) if install_signal_handlers else None
         try:
             assert self._stop_event is not None
             await self._stop_event.wait()
@@ -1145,8 +1136,8 @@ class Consumer:
                 else:
                     await self.stop()
             finally:
-                for sig in installed:
-                    loop.remove_signal_handler(sig)
+                if remove_signal_handler is not None:
+                    remove_signal_handler()
         if self._failure is not None:
             raise self._failure
 
@@ -1190,12 +1181,29 @@ class Consumer:
                         return
                     self._last_activity = time.monotonic()
                 if now >= deadline:
-                    raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds")
+                    busy = await self._still_busy(len(self._tasks), engine_in_flight, pending)
+                    raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds: {busy}")
                 if not idle:
                     self._last_activity = now
                 await asyncio.sleep(min(0.05, idle_for / 4))
         finally:
             await self.stop()
+
+    async def _still_busy(self, handlers: int, in_flight: int, pending: bool) -> str:
+        """What kept :meth:`run_until_idle` from returning, for its timeout error."""
+        if handlers or in_flight:
+            return f"{handlers} handler call(s) running, {in_flight} message(s) in flight in the consumer"
+        try:
+            counts = await self.queue.approximate_count()
+        except Exception as error:  # noqa: BLE001 - only describes the timeout
+            return f"the queue's counts could not be read ({type(error).__name__})"
+        busy = f"the queue holds {counts.visible} visible message(s)"
+        if pending:
+            busy += (
+                f", {counts.in_flight} in flight and {counts.delayed} delayed (waiting for a retry's backoff,"
+                " an idempotency postponement's retry_delay or a send's delay; pending=True waits for them)"
+            )
+        return busy
 
     async def stop(
         self, *, drain_timeout: Duration | EllipsisType | None = ..., abort_receives: bool | None = None
@@ -1410,6 +1418,39 @@ class Consumer:
     # -- dispatching -----------------------------------------------------------------------
 
     async def _dispatch_loop(self) -> None:
+        try:
+            await self._dispatch_deliveries()
+        except asyncio.CancelledError:
+            if not self._stopping:
+                # Cancelled while nothing stops the consumer: its event loop is ending
+                # (asyncio.run cancels every task left). Without this, the engine would go on
+                # receiving and extending leases for as long as the process lives.
+                await self._abandon()
+            raise
+
+    async def _abandon(self) -> None:
+        """Closes the engine of a consumer whose event loop ends while it runs, as a stop would."""
+        self._stopping = True
+        self._state = "stopping"
+        engine = self._engine
+        release = self.shutdown_policy.release_unfinished
+        if not release:
+            # Before the cancelled handlers drop their deliveries, which would release them.
+            engine.leave_unsettled()
+        try:
+            try:
+                with contextlib.suppress(Exception):
+                    await engine.stop_receiving(True)  # no waiting for the long poll in flight
+            finally:
+                with contextlib.suppress(Exception):
+                    await engine.close(release)
+        finally:
+            self._close_batchers()
+            self._client._unregister_consumer(self)
+            self._client._release_pump()
+            self._state = "stopped"
+
+    async def _dispatch_deliveries(self) -> None:
         engine = self._engine
         while not self._stopping:
             self._dispatched = (time.monotonic(), time.time())
@@ -1668,7 +1709,11 @@ class Consumer:
                         message.outcome = "released"
                         await delivery.release()
                 raise
-            except Exception as exc:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                # The process is ending, or the coroutine is being closed (it must not await then):
+                # like a cancellation, the message stays unfinished.
+                raise
+            except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
                 error = exc
                 telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
@@ -1900,7 +1945,9 @@ class Consumer:
                     except HandlerCancelledError as error:
                         outcomes = [(error, error.__traceback__)] * len(messages)
                         error = None  # no cycle through this frame
-                except Exception as error:  # noqa: BLE001 - every message of the batch fails with it
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
+                except BaseException as error:  # noqa: BLE001 - every message of the batch fails with it
                     outcomes = [(error, error.__traceback__)] * len(messages)
                     error = None  # no cycle through this frame
             finally:

@@ -353,6 +353,10 @@ begins and the call returns at once, since the stop waits for that handler too.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
 
+A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
+stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
+messages are released (`release_unfinished`) instead of staying leased while the process lives.
+
 ## Consume middleware
 
 ```python
