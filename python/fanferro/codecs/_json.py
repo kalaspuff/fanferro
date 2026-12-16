@@ -60,6 +60,8 @@ class JsonCodec(SettingsEquality):
     def encode(self, value: Any) -> EncodedBody:
         try:
             data = self._dumps(value)
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
         except (TypeError, ValueError) as error:
             raise EncodeError(f"cannot encode {type(value).__name__} as JSON: {error}") from error
         return EncodedBody(data.encode() if isinstance(data, str) else data, self.content_type)
@@ -88,9 +90,17 @@ class JsonCodec(SettingsEquality):
             raise DecodeError(f"expected a JSON object, got {type(value).__name__}")
         if expected in (list, Sequence) and not isinstance(value, list):
             raise DecodeError(f"expected a JSON array, got {type(value).__name__}")
-        int_as_float = expected is float and isinstance(value, int) and not isinstance(value, bool)
-        if expected in (str, int, float, bool) and not isinstance(value, expected) and not int_as_float:
-            raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
+        if expected in (str, int, float, bool):
+            # A bool is an int in Python: true is not an int here, as in the dataclass codec.
+            if isinstance(value, bool) != (expected is bool):
+                raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
+            if expected is float and isinstance(value, int):
+                try:
+                    return float(value)
+                except OverflowError:  # an integer of more than about 300 digits
+                    raise DecodeError("the number is too large for a float") from None
+            if not isinstance(value, expected):
+                raise DecodeError(f"expected {expected.__name__}, got {type(value).__name__}")
         return value
 
     def type_name(self, target: Any) -> str | None:

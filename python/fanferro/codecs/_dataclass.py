@@ -30,6 +30,7 @@ from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
     SettingsEquality,
+    _json_key,
     is_json_content_type,
     loads_json,
     media_type,
@@ -276,13 +277,43 @@ _KEY_PARSERS: dict[type, Callable[[str], Any]] = {
 }
 
 
-def _key_converter(target: Any) -> _Converter:
-    convert_key = _converter(target)
-    parse = _KEY_PARSERS.get(target) if isinstance(target, type) else None
-    if isinstance(target, type) and issubclass(target, enum.Enum):
+def _key_type(target: Any) -> Any:
+    """The type a key annotation stands for: ``NewType``, ``Annotated`` and ``type`` aliases unwrapped."""
+    while True:
+        if isinstance(target, typing.TypeAliasType):
+            target = target.__value__
+        elif isinstance(target, typing.NewType):
+            target = target.__supertype__
+        elif typing.get_origin(target) is typing.Annotated:
+            target = typing.get_args(target)[0]
+        else:
+            return target
+
+
+def _key_parser(target: Any) -> Callable[[str], Any] | None:
+    """How a key of ``target`` is read back from the string encoding wrote (``None``: as it is)."""
+    target = _key_type(target)
+    if typing.get_origin(target) is typing.Literal:
+        # Encoding writes the value of a literal the converter takes (enum members by their value).
+        by_text = {
+            text: to_jsonable(arg.value if isinstance(arg, enum.Enum) else arg)
+            for arg in typing.get_args(target)
+            if not isinstance(arg, str)
+            for text in {_json_key(arg), _json_key(arg).lower()}
+        }
+        return by_text.__getitem__ if by_text else None
+    if not isinstance(target, type):
+        return None
+    if issubclass(target, enum.Enum):
         # By value; fanferro 0.5 wrote members of (str, Enum) and (int, Enum) classes by name.
         by_text = {str(member): member for member in target} | {str(member.value): member for member in target}
-        parse = by_text.__getitem__
+        return by_text.__getitem__
+    return _KEY_PARSERS.get(target)
+
+
+def _key_converter(target: Any) -> _Converter:
+    convert_key = _converter(target)
+    parse = _key_parser(target)
     if parse is None:
         return convert_key
 
@@ -541,10 +572,12 @@ class DataclassCodec(SettingsEquality):
 
     def encode(self, value: Any) -> EncodedBody:
         try:
-            data = _ENCODER.encode(to_jsonable(value))
+            data = _ENCODER.encode(to_jsonable(value)).encode()
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
         except (TypeError, ValueError) as error:
             raise EncodeError(f"cannot encode {type(value).__name__}: {error}") from error
-        return EncodedBody(data.encode(), self.content_type)
+        return EncodedBody(data, self.content_type)
 
     def can_decode(self, target: Any, content_type: str | None) -> bool:
         if (

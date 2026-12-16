@@ -293,6 +293,31 @@ def test_keys_that_encoding_writes_as_strings_are_converted_back() -> None:
         convert({"by_id": {"x": "a"}, "by_ratio": {}, "by_flag": {}, "by_level": {}, "by_color": {}}, Counts)
 
 
+type Ratio = float
+
+
+def test_keys_of_new_types_aliases_and_literals_are_converted_back() -> None:
+    # Encoding wrote them, but decoding parsed only keys of the classes themselves: a dict keyed by
+    # a NewType of int (`dict[UserId, str]`) failed with "expected an integer, got str".
+    @dataclasses.dataclass
+    class Keyed:
+        by_user: dict[UserId, str]
+        by_ratio: dict[Ratio, int]
+        by_size: dict[Annotated[int, "meta"], int]
+        by_number: dict[Literal[1, 2], int]
+        by_flag: dict[Literal[True], int]
+        by_level: dict[Literal[Level.LOW], int]
+
+    keyed = Keyed({UserId(7): "a"}, {0.5: 1}, {3: 4}, {2: 1}, {True: 1}, {Level.LOW: 1})
+    from fanferro.codecs import CodecRegistry
+
+    registry = CodecRegistry()
+    encoded = registry.encode(keyed)
+    assert registry.decode(encoded.data, Keyed, encoded.content_type) == keyed
+    with pytest.raises(DecodeError, match=r"^\$\.by_number\.3: expected one of \(1, 2\), got a str value$"):
+        convert({**json.loads(encoded.data), "by_number": {"3": 1}}, Keyed)
+
+
 class Point(typing.NamedTuple):
     x: int
     y: int = 0
