@@ -122,7 +122,7 @@ def _parameter_stars(tree: ast.Module) -> set[Position]:
 
 def mutants(path: Path, lines: list[tuple[int, int]] | None = None) -> list[Mutant]:
     """The mutants of ``path`` (within ``lines``, inclusive ranges) that compile, in source order."""
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8")
     tree = ast.parse(text)
     spans = _skipped_spans(tree)
     keyword_only = _parameter_stars(tree)
@@ -225,26 +225,30 @@ def run(arguments: argparse.Namespace, target: Path, found: list[Mutant]) -> int
         print(f"the tests do not pass without mutants ({status})", file=sys.stderr)
         return 1
     results = out / "results.jsonl"
-    done = {json.loads(line)["id"] for line in results.read_text().splitlines()} if results.exists() else set()
+    done = (
+        {json.loads(line)["id"] for line in results.read_text(encoding="utf-8").splitlines()}
+        if results.exists()
+        else set()
+    )
     pending = [mutant for mutant in found if mutant.id not in done]
     print(f"{len(pending)} of {len(found)} mutants to test", flush=True)
-    original = target.read_text()
+    original = target.read_text(encoding="utf-8")
     relative = target.relative_to(ROOT)
     text = original
 
     def test(mutant: Mutant) -> tuple[Mutant, str]:
         copy = copies.get()
         try:
-            (copy / relative).write_text(mutant.source)
+            (copy / relative).write_text(mutant.source, encoding="utf-8")
             try:
                 return mutant, _run_tests(copy, tests, pytest_args, arguments.timeout)
             finally:
-                (copy / relative).write_text(original)
+                (copy / relative).write_text(original, encoding="utf-8")
         finally:
             copies.put(copy)
 
     counts: dict[str, int] = {}
-    with concurrent.futures.ThreadPoolExecutor(arguments.workers) as pool, results.open("a") as log:
+    with concurrent.futures.ThreadPoolExecutor(arguments.workers) as pool, results.open("a", encoding="utf-8") as log:
         for future in concurrent.futures.as_completed([pool.submit(test, mutant) for mutant in pending]):
             mutant, status = future.result()
             counts[status] = counts.get(status, 0) + 1
@@ -271,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     target = (ROOT / arguments.file).resolve()
     found = mutants(target, _parse_lines(arguments.lines))
-    text = target.read_text()
+    text = target.read_text(encoding="utf-8")
     if arguments.command == "list":
         for mutant in found:
             print(mutant.describe(text))
@@ -286,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not arguments.out:
                 parser.error("apply needs --out, the root of a copy of the repository")
-            (Path(arguments.out) / target.relative_to(ROOT)).write_text(mutant.source)
+            (Path(arguments.out) / target.relative_to(ROOT)).write_text(mutant.source, encoding="utf-8")
         return 0
     if not arguments.out:
         parser.error("run needs --out")

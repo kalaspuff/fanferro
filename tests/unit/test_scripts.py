@@ -383,7 +383,8 @@ def test_python_mutants_leave_annotations_strings_and_keyword_markers_alone(tmp_
         '    """not 1 < 2"""\n'
         "    if value is not None and value > cap:\n"
         '        return cap * 2 if "a" in "abc" else not cap\n'
-        "    return value\n"
+        "    return value\n",
+        encoding="utf-8",
     )
     found = mutate_python.mutants(module)
     assert [(mutant.line, mutant.old, mutant.new) for mutant in found] == [
