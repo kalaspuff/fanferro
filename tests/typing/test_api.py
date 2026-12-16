@@ -416,3 +416,12 @@ def test_errors_and_aws_events_are_typed() -> None:
     assert_type(message.body.records, tuple[aws.S3EventRecord, ...])
     assert_type(aws.EventBridgeMetadata.of(message), aws.EventBridgeMetadata | None)
     assert aws.EventBridgeMetadata.of(message) is None
+
+
+def test_telemetry_providers_are_typed() -> None:
+    from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
+    from opentelemetry.trace import NoOpTracerProvider, TracerProvider
+
+    telemetry = fanferro.Telemetry(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
+    assert_type(telemetry.tracer_provider, TracerProvider | None)
+    assert_type(telemetry.meter_provider, MeterProvider | None)
