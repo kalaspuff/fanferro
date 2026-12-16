@@ -107,7 +107,8 @@ async def handle(message: fanferro.Message[Job]) -> None:
 Also `requeue(delay=...)`, `dead_letter(reason)`, `release()`, `discard(reason)`. With
 `auto_ack=False`, unsettled messages are left to time out: heartbeats stop and the handler slot is
 free when the handler ends, and the message can still be settled (by a task the handler started)
-until its visibility timeout runs out.
+until its visibility timeout runs out, while the consumer runs: once it stopped, settlements raise
+`ShutdownError` and the message comes back when its visibility timeout ends.
 
 An explicit `await message.ack()` (or any other settlement) inside a handler resolves once SQS
 confirmed it, and the handler keeps its concurrency slot until then. Returning instead hands the
@@ -348,6 +349,8 @@ A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
+begins and the call returns at once, since the stop waits for that handler too.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
 

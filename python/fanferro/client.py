@@ -400,11 +400,19 @@ class Client:
     async def close(self) -> None:
         """Stops running consumers (concurrently), flushes events and waits for async hooks.
 
-        Closes the client also inside nested ``async with client`` blocks.
+        Called by a consumer's handler, it begins that consumer's stop, which waits for the
+        handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
+        once the consumer stopped. Closes the client also inside nested ``async with client``
+        blocks.
         """
-        stops = await asyncio.gather(
-            *(consumer.stop() for consumer in list(self._running_consumers)), return_exceptions=True
-        )
+        consumers = list(self._running_consumers)
+        if any(consumer._within_handler() for consumer in consumers):
+            for consumer in consumers:
+                consumer._begin_stop_now()
+            # Kept: the loop holds tasks weakly.
+            self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
+            return
+        stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         if self._entered:
             self._entered = 0
@@ -414,6 +422,15 @@ class Client:
         await self.events.flush()
         if failure is not None:
             raise failure
+
+    async def _close_after_stops(self) -> None:
+        """Closes the client in a task of its own (see :meth:`close` called by a handler)."""
+        try:
+            await self.close()
+        except Exception as error:  # noqa: BLE001 - nobody awaits this task: report the failure
+            self.events.emit(EventKind.CONSUMER_ERROR, "closing the client failed", exception=error)
+
+    _closing: asyncio.Task[None] | None = None
 
     # -- events ----------------------------------------------------------------------------
 

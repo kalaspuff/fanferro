@@ -331,6 +331,35 @@ async def test_client_close_is_immediate_and_keeps_events(memory_client: fanferr
     assert "consumer.stopped" in kinds, "the engine's last event is dispatched before close() returns"
 
 
+@pytest.mark.parametrize("call", ["consumer.stop", "client.close"])
+async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, name: Any, call: str) -> None:
+    # Regression: the stop waited for the handler that awaited it, so it hung until the drain
+    # timeout (forever with drain_timeout=None), then cancelled the handler and released its message.
+    queue = memory_client.queue(name("stop-inside"))
+    consumer = memory_client.consumer(queue, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=None))
+    returned: list[str] = []
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        await (consumer.stop() if call == "consumer.stop" else memory_client.close())
+        returned.append(consumer.state)
+
+    kinds: list[str] = []
+    memory_client.on("*", lambda event: kinds.append(event.kind.value))
+    await memory_client.__aenter__()
+    await queue.send(OrderCreated(order_id=1))
+    await asyncio.wait_for(consumer.run(install_signal_handlers=False), 10)
+    assert (await queue.approximate_count()).total == 0  # acked, not released
+    if call == "client.close":  # completes once the consumer stopped, without another close()
+        assert memory_client._closing is not None
+        await asyncio.wait_for(memory_client._closing, 10)
+    else:
+        await memory_client.close()
+    assert kinds[-1] == "consumer.stopped"
+    assert returned == ["stopping"]
+    assert consumer.state == "stopped"
+
+
 async def test_nested_client_blocks_close_the_client_once(memory_client: fanferro.Client, name: Any) -> None:
     # Regression: the inner block's exit stopped the consumer the outer block ran, and the event
     # pump, so the outer block went on with no messages handled and no hooks called.
