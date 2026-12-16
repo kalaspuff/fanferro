@@ -185,6 +185,98 @@ def test_in_memory_idempotency_store_validates_max_entries(value: object, error:
         InMemoryIdempotencyStore(max_entries=value)  # type: ignore[arg-type]
 
 
+async def test_in_memory_idempotency_store_keeps_one_key_with_max_entries_1() -> None:
+    store = InMemoryIdempotencyStore(max_entries=1)
+    await store.complete("a", ttl=100)
+    assert await store.claim("a", lock_ttl=10) is Claim.COMPLETED
+    await store.complete("b", ttl=100)
+    assert len(store) == 1
+    assert await store.claim("b", lock_ttl=10) is Claim.COMPLETED
+
+
+async def test_in_memory_idempotency_store_keys_expire_at_their_deadline() -> None:
+    now = [0.0]
+    store = InMemoryIdempotencyStore(clock=lambda: now[0])
+    await store.claim("claimed", lock_ttl=10)
+    await store.complete("done", ttl=20)
+    now[0] = 10.0
+    assert await store.claim("claimed", lock_ttl=10) is Claim.ACQUIRED, "a claim ends at its deadline"
+    now[0] = 20.0
+    assert await store.claim("done", lock_ttl=10) is Claim.ACQUIRED, "a completion ends at its deadline"
+
+
+async def test_in_memory_idempotency_store_forgets_expired_keys_every_sweep_interval() -> None:
+    now = [0.0]
+    store = InMemoryIdempotencyStore(clock=lambda: now[0], sweep_interval=60)
+    await store.complete("old", ttl=10)
+    now[0] = 30.0
+    await store.claim("a", lock_ttl=100)
+    assert len(store) == 2, "expired keys are kept until the next sweep"
+    now[0] = 60.0
+    await store.claim("b", lock_ttl=100)
+    assert len(store) == 2, "the sweep at 60 forgot the expired key"
+    await store.complete("c", ttl=1)
+    now[0] = 100.0
+    await store.claim("d", lock_ttl=100)
+    assert len(store) == 4, "the next sweep is due a sweep_interval later, at 120"
+    now[0] = 120.0
+    await store.claim("e", lock_ttl=100)
+    assert len(store) == 4
+
+
+def test_idempotency_defaults_match_the_documentation() -> None:
+    middleware = idempotent()
+    assert (middleware.ttl, middleware.lock_ttl, middleware.retry_delay) == (7 * 24 * 3600, 15 * 60, 30)
+    assert isinstance(middleware.store, InMemoryIdempotencyStore)
+    store = InMemoryIdempotencyStore()
+    assert (store._sweep_interval, store._max_entries) == (60, 100_000)
+
+
+async def test_idempotency_stores_may_answer_with_strings() -> None:
+    class StringStore:
+        answer = "acquired"
+
+        async def claim(self, key: str, *, lock_ttl: float) -> str:
+            return self.answer
+
+        async def complete(self, key: str, *, ttl: float) -> None:
+            pass
+
+        async def release(self, key: str) -> None:
+            pass
+
+    handled: list[str] = []
+
+    async def handler(message: fanferro.Message[object]) -> None:
+        handled.append(message.id)
+
+    store = StringStore()
+    middleware = idempotent(store)
+    await middleware(build_message({}, id="m"), handler)
+    assert handled == ["m"]
+    store.answer = "completed"
+    with pytest.raises(Duplicate):
+        await middleware(build_message({}, id="m"), handler)
+    store.answer = "in_progress"
+    with pytest.raises(_Postpone) as postponed:
+        await middleware(build_message({}, id="m"), handler)
+    assert postponed.value.delay == 30
+    assert handled == ["m"]
+
+
+async def test_idempotency_keys_hash_only_ids_longer_than_200_characters() -> None:
+    store = InMemoryIdempotencyStore()
+
+    async def handler(message: fanferro.Message[object]) -> None:
+        pass
+
+    await idempotent(store)(build_message({}, id="x" * 200), handler)
+    await idempotent(store)(build_message({}, id="y" * 201), handler)
+    kept, hashed = list(store._completed)
+    assert kept.endswith(":" + "x" * 200)
+    assert re.fullmatch(r".*:sha256:[0-9a-f]{64}", hashed), hashed
+
+
 async def test_concurrent_claims_retry() -> None:
     middleware = idempotent(retry_delay=7)
     started = asyncio.Event()
