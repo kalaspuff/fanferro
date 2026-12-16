@@ -60,7 +60,6 @@ from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.client import Client
 from fanferro.codecs import CodecRegistry
 from fanferro.consumer import Consumer
-from fanferro.errors import LeaseError
 from fanferro.message_types import MessageTypes
 from fanferro.messages import (
     _HIDDEN_ATTRIBUTES,
@@ -533,7 +532,7 @@ def _built(consumer: Consumer, message: Message[Any] | object) -> Message[Any]:
         elif not isinstance(built.delivery, FakeDelivery):
             raise TypeError("dispatch() takes a message from build_message(), not a received message")
         if built.settled:
-            raise LeaseError(f"message {built.id} was already settled ({built.outcome})")
+            raise built._already_settled()
         return built
     return build_message(message, codecs=consumer._client.codecs, queue=consumer.queue.name)
 
