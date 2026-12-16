@@ -2,13 +2,14 @@
 //! one after another (as an operator would run them again after an error) while SQS throttles and
 //! slows calls, fails batch entries and loses the answers of calls that applied ([`ChaosSqs`]).
 //! Checked: no message is lost; a message is moved twice only when an answer was lost or a delete
-//! was reported failed; each report's `moved` counts what reached the destination; on FIFO queues
+//! was reported failed; each report's `moved` counts what reached the destination during its run
+//! (more arrives only where the answer of a send that applied was lost); on FIFO queues
 //! (where entries fail only with their whole call) each group arrives in order.
 //!
 //! The clock is paused. `FANFERRO_SOAK_SEEDS=100` runs seeds 1-100, `FANFERRO_SOAK_SEED=7` one,
 //! and `FANFERRO_SOAK_MESSAGES` sets the messages per run, as for the consumer soak.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -81,8 +82,32 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
         if runs > 200 {
             chaos.set_rates(ChaosRates::NONE);
         }
+        let stored = broker.queue_messages(&target).unwrap();
+        let stored_before = stored.len();
+        let in_target: BTreeSet<String> = stored.into_iter().map(|message| message.body).collect();
+        // Messages moved before whose delete did not apply: a FIFO queue drops them as duplicates.
+        let moved_before =
+            broker.queue_messages(&dlq).unwrap().iter().filter(|message| in_target.contains(&message.body)).count();
+        let lost_before = chaos.counts.lost_answers.load(Ordering::Relaxed);
         match client.redrive(&dlq, &options).await {
             Ok(report) => {
+                // What reached the target during this run: every message counted as moved (but
+                // those a FIFO queue deduplicated), and more only where the answer of a send that
+                // applied was lost (up to ten a batch).
+                let arrived = broker.queue_messages(&target).unwrap().len() - stored_before;
+                let lost = chaos.counts.lost_answers.load(Ordering::Relaxed) - lost_before;
+                assert!(
+                    report.moved <= arrived + moved_before && arrived <= report.moved + 10 * lost,
+                    "seed {seed} (fifo: {fifo}): run {runs} reported {} moved, {arrived} arrived, \
+                     {moved_before} moved before, {lost} answers lost",
+                    report.moved
+                );
+                assert_eq!(
+                    report.destinations.values().sum::<usize>(),
+                    report.moved,
+                    "seed {seed} (fifo: {fifo}): moved per destination"
+                );
+                assert!(report.destinations.keys().all(|url| *url == target), "seed {seed}");
                 moved += report.moved;
                 not_deleted += report.not_deleted.len();
             }
