@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 
 import fanferro
+from fanferro import testing
 from fanferro.aws_lambda import sqs_handler
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
@@ -251,7 +252,6 @@ async def test_consumers_keep_every_message_under_faults(
 async def test_lambda_batches_report_exactly_their_failures(name: Any) -> None:
     """The Lambda (external) mode: every record a handler failed, and only those, is reported back
     as a batch item failure, whatever the mix of outcomes and failures."""
-    from fanferro import testing
 
     client = testing.memory_client()
     queue = client.queue(name("lambda"))
@@ -303,3 +303,97 @@ def lambda_record(queue: fanferro.Queue, order_id: int) -> dict[str, Any]:
         "md5OfMessageAttributes": None,
         "awsRegion": "us-east-1",
     }
+
+
+@pytest.mark.parametrize("seed", [1, 2])
+async def test_fifo_groups_are_handled_in_order_under_faults(
+    client_factory: ClientFactory, backend: str, name: Any, seed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a FIFO queue, while handlers fail and time out and consumers are stopped mid-flight, a
+    message is handled only once the earlier messages of its group are done (succeeded or
+    dead-lettered), never two of a group at once, and every message is done in the end."""
+    logger = logging.getLogger("fanferro")
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "handlers", [logging.NullHandler()])
+    client = client_factory()
+    base = name("fifo")
+    queue = client.queue(
+        f"{base}.fifo",
+        attributes=fanferro.QueueAttributes(visibility_timeout=3),
+        dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq.fifo", max_receive_count=1000),
+    )
+    rng = random.Random(seed)
+    count = messages_per_round(backend) // 2
+    groups = 1 + seed * 2
+    group_of = {order_id: f"g{order_id % groups}" for order_id in range(count)}
+    succeeded: set[int] = set()
+    running: Counter[str] = Counter()
+    overlaps: list[tuple[str, int]] = []
+    early: list[tuple[int, int]] = []  # (message handled, earlier message of its group not done)
+    attempts: Counter[int] = Counter()
+
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        order_id = message.body.order_id
+        group = group_of[order_id]
+        assert message.group_id == group
+        attempts[order_id] += 1
+        if running[group]:
+            overlaps.append((group, order_id))
+        early.extend(
+            (order_id, earlier) for earlier in range(order_id % groups, order_id, groups) if earlier not in succeeded
+        )
+        running[group] += 1
+        try:
+            roll = rng.random()
+            if roll < 0.10:
+                raise HandlerFailedError(f"order {order_id}")
+            if roll < 0.13:
+                await asyncio.sleep(5)  # past the handler timeout
+            await asyncio.sleep(rng.random() * 0.02)
+            succeeded.add(order_id)
+        finally:
+            running[group] -= 1
+
+    async with client:
+        for start in range(0, count, 10):
+            chunk = range(start, min(start + 10, count))
+            for group in sorted({group_of[order_id] for order_id in chunk}):
+                mine = [OrderCreated(order_id=order_id) for order_id in chunk if group_of[order_id] == group]
+                await queue.send_batch(mine, group_id=group)
+        dead: dict[int, int] = {}
+        deadline = time.monotonic() + 60 + count
+        while set(range(count)) - succeeded - set(dead):
+            if time.monotonic() > deadline:
+                missing = sorted(set(range(count)) - succeeded - set(dead))[:20]
+                raise AssertionError(f"not done: {missing}, queue {await queue.approximate_count()}")
+            consumer = client.consumer(
+                queue,
+                handle,
+                concurrency=rng.choice([1, 4, 16]),
+                wait_time=1,
+                handler_timeout=0.5,
+                retry=fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0.05)),
+                shutdown=fanferro.ShutdownPolicy(
+                    drain_timeout=rng.choice([0, 0.2, 2]), cancel_timeout=2, abort_receives=rng.random() < 0.7
+                ),
+            )
+            await consumer.start()
+            stop_at = time.monotonic() + rng.random() * 1.5
+            while time.monotonic() < stop_at and set(range(count)) - succeeded - set(dead):  # noqa: ASYNC110
+                await asyncio.sleep(0.05)
+            await consumer.stop()
+            assert consumer.stats().engine.in_flight == 0
+            client._forget(consumer)  # the client keeps the consumers it created
+            # Drained rather than peeked: a peek of a FIFO queue sees ten messages of a group at most.
+            assert queue.dead_letter_queue is not None
+            for message in await testing.drain(queue.dead_letter_queue):
+                info = message.dead_letter_info
+                dead[message.json()["order_id"]] = info.attempt or 0 if info else 0
+    assert not overlaps, f"two messages of a group handled at once: {overlaps[:10]}"
+    # A message handled before an earlier one of its group was done: only when that one was
+    # dead-lettered (possibly without being handled again, after receives that a stop handed back).
+    out_of_order = [(order_id, earlier) for order_id, earlier in early if earlier not in dead]
+    assert not out_of_order, f"handled before an earlier message of its group: {out_of_order[:10]}"
+    early_dead = {order_id: attempt for order_id, attempt in dead.items() if attempt < 3}
+    assert not early_dead, f"dead-lettered early: {early_dead}"
+    print(f"fifo soak ({backend}, seed {seed}): {len(succeeded)} succeeded, {len(dead)} dead-lettered")
