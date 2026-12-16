@@ -293,6 +293,23 @@ pub(crate) enum BatchFailure {
     /// The call succeeds, but the service reports every entry as failed with a retryable
     /// `InternalError`.
     Entries,
+    /// The service reports the entry at this position as failed (a retryable `InternalError`) and
+    /// stores the others.
+    Entry(usize),
+}
+
+/// Sends `entries` without the one at `position`, which is reported failed in its place.
+async fn without_entry<E, T, F>(mut entries: Vec<E>, position: usize, send: F) -> Result<BatchResult<T>>
+where
+    F: AsyncFnOnce(Vec<E>) -> Result<BatchResult<T>>,
+{
+    if position >= entries.len() {
+        return send(entries).await;
+    }
+    entries.remove(position);
+    let mut results = if entries.is_empty() { Vec::new() } else { send(entries).await? };
+    results.insert(position, failed_entries(1).pop().expect("one failed entry"));
+    Ok(results)
 }
 
 fn failed_entries<T>(count: usize) -> BatchResult<T> {
@@ -345,6 +362,12 @@ impl SqsApi for ThrottledBatches {
                     Err(AwsError::new("sqs", "SendMessageBatch", AwsErrorKind::Throttling, "Rate exceeded").into())
                 }
                 BatchFailure::Entries => Ok(failed_entries(entries.len())),
+                BatchFailure::Entry(position) => {
+                    without_entry(entries, position, async |entries| {
+                        self.inner.send_message_batch(queue_url, entries).await
+                    })
+                    .await
+                }
             };
         }
         self.inner.send_message_batch(queue_url, entries).await
@@ -488,6 +511,10 @@ impl SnsApi for ThrottledPublishBatches {
                     Err(AwsError::new("sns", "PublishBatch", AwsErrorKind::Throttling, "Rate exceeded").into())
                 }
                 BatchFailure::Entries => Ok(failed_entries(entries.len())),
+                BatchFailure::Entry(position) => {
+                    without_entry(entries, position, async |entries| self.inner.publish_batch(topic_arn, entries).await)
+                        .await
+                }
             };
         }
         self.calls.lock().push(entries.iter().map(|entry| entry.trace_header.clone()).collect());
@@ -1028,7 +1055,7 @@ pub(crate) struct ChaosCounts {
 }
 
 /// SQS that fails, throttles and slows calls at random (from a seed, so that a run can be repeated
-/// on a paused clock), for soak tests of the consumer.
+/// on a paused clock), for soak tests of the consumer and the publisher.
 #[derive(Debug)]
 pub(crate) struct ChaosSqs {
     inner: Arc<dyn SqsApi>,
@@ -1155,7 +1182,13 @@ impl SqsApi for ChaosSqs {
         self.inner.send_message(queue_url, request).await
     }
     async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
-        self.inner.send_message_batch(queue_url, entries).await
+        let (passed, failed) = self.split(entries);
+        let results = self
+            .batch("SendMessageBatch", async {
+                if passed.is_empty() { Ok(Vec::new()) } else { self.inner.send_message_batch(queue_url, passed).await }
+            })
+            .await?;
+        Ok(self.merge(&failed, results))
     }
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
         self.maybe_slow().await;
