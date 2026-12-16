@@ -976,6 +976,40 @@ fn numbers_are_stored_without_leading_and_trailing_zeros() {
     }
 }
 
+proptest::proptest! {
+    #[test]
+    fn normalised_numbers_keep_their_value(
+        sign in "[-+]?",
+        integer in "[0-9]{0,6}",
+        point in proptest::bool::ANY,
+        fraction in "[0-9]{0,6}",
+        exponent in proptest::option::of((proptest::sample::select(vec!["e", "E"]), "[-+]?", 0..40u32)),
+    ) {
+        let text = format!(
+            "{sign}{integer}{}{fraction}{}",
+            if point { "." } else { "" },
+            exponent.map(|(e, sign, value)| format!("{e}{sign}{value}")).unwrap_or_default()
+        );
+        let Some(stored) = normalized_number(&text) else {
+            // Refused only when it is no decimal number.
+            proptest::prop_assert!(integer.is_empty() && fraction.is_empty(), "{}", text);
+            return Ok(());
+        };
+        let parse = |text: &str| text.parse::<f64>().unwrap();
+        proptest::prop_assert_eq!(parse(&text), parse(&stored), "{} stored as {}", text, stored);
+        // Plain notation, without a plus sign, leading zeros, trailing fraction zeros or -0.
+        proptest::prop_assert!(!stored.contains(['e', 'E', '+']), "{}", stored);
+        let unsigned = stored.strip_prefix('-').unwrap_or(&stored);
+        proptest::prop_assert!(unsigned != "0" || !stored.starts_with('-'), "{}", stored);
+        let (whole, part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+        proptest::prop_assert!(whole == "0" || !whole.starts_with('0'), "{}", stored);
+        proptest::prop_assert!(!whole.is_empty() && !part.ends_with('0'), "{}", stored);
+        proptest::prop_assert!(!unsigned.ends_with('.'), "{}", stored);
+        let again = normalized_number(&stored);
+        proptest::prop_assert_eq!(again.as_deref(), Some(stored.as_str()));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn number_attributes_come_back_normalised_with_their_md5() {
     // docs/parity M1: SQS returns `1.50` as `1.5`; SendMessage reports the MD5 of the attributes as
