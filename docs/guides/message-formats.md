@@ -17,6 +17,12 @@ enum members, `type` aliases, generic dataclasses, named tuples from objects or 
 fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...), `bytes`, `str`, JSON
 data. Library codecs only activate when the library is imported by your application.
 
+The dataclass codec writes datetimes, dates and times in ISO 8601, UUIDs and Decimals as strings
+(Decimals keep their precision), and timedeltas as ISO 8601 durations of days and seconds, exact to
+the microsecond (`P1DT3600.5S`, `-PT0.000001S`), the form pydantic and msgspec read. It reads ISO
+8601 durations as pydantic and msgspec write them, and numbers of seconds, which fanferro wrote
+until it moved to durations after fanferro 0.10.1 ([ADR 0018](../adr/0018-timedeltas-are-iso-8601-durations.md)).
+
 Decoding is driven by the handler's annotation: `Message[Order]` decodes into `Order` with the
 first codec that supports that type and the message's content type. Protobuf classes accept both
 binary and protobuf-JSON payloads. Containers and unions decode with the codec of the types they

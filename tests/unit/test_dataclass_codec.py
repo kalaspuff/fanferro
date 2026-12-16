@@ -28,8 +28,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from fanferro._utils import printable
+from fanferro.codecs._base import iso_duration, parse_duration
 from fanferro.codecs._dataclass import _kind, convert
 from fanferro.errors import DecodeError
+from tests.helpers import examples
 
 
 class Color(enum.Enum):
@@ -162,6 +164,14 @@ KNOWN: list[tuple[Any, Any]] = [
     ("12:30:00", datetime.time),
     ("2026-01-01", datetime.date),
     (90.5, datetime.timedelta),
+    (90, datetime.timedelta),
+    ("90.5", datetime.timedelta),
+    ("P1DT1.5S", datetime.timedelta),
+    ("-PT0.000001S", datetime.timedelta),
+    ("PT", datetime.timedelta),
+    ("P1e3D", datetime.timedelta),
+    (True, datetime.timedelta),
+    ([1], datetime.timedelta),
     ("x", datetime.timedelta),
     ("1.5e3", decimal.Decimal),
     ("abc", decimal.Decimal),
@@ -543,7 +553,8 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
         if target is datetime.time:
             return datetime.time.fromisoformat(value)
         if target is datetime.timedelta:
-            return datetime.timedelta(seconds=float(value))
+            # ISO 8601 durations since ADR 0018 (and seconds, as before); tested below.
+            return parse_duration(value)
         if target is uuid.UUID:
             return uuid.UUID(str(value))
         if target is decimal.Decimal:
@@ -562,3 +573,84 @@ def _reference_convert_class(value: Any, target: type[object], path: str) -> Any
     if isinstance(value, expected):
         return value
     raise DecodeError(f"{path}: cannot convert {type(value).__name__} to {target.__name__}")
+
+
+# -- timedeltas (ADR 0018) ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("span", "text"),
+    [
+        (datetime.timedelta(0), "PT0S"),
+        (datetime.timedelta(seconds=90, microseconds=500_000), "PT90.5S"),
+        (datetime.timedelta(days=1, seconds=1, microseconds=5), "P1DT1.000005S"),
+        (datetime.timedelta(days=400), "P400D"),
+        (datetime.timedelta(microseconds=-1), "-PT0.000001S"),
+        (datetime.timedelta(days=-1, seconds=5), "-PT86395S"),
+        (datetime.timedelta(days=99_421, microseconds=1), "P99421DT0.000001S"),
+        (datetime.timedelta.max, "P999999999DT86399.999999S"),
+        (datetime.timedelta.min, "-P999999999D"),
+    ],
+)
+def test_timedeltas_are_written_as_iso_8601_durations(span: datetime.timedelta, text: str) -> None:
+    assert iso_duration(span) == text
+    assert parse_duration(text) == span
+
+
+@pytest.mark.parametrize(
+    ("value", "span"),
+    [
+        # What fanferro wrote before ADR 0018: float seconds (and integers).
+        (90.5, datetime.timedelta(seconds=90.5)),
+        (-3, datetime.timedelta(seconds=-3)),
+        ("90.5", datetime.timedelta(seconds=90.5)),
+        # What pydantic and msgspec write and read.
+        ("P2739726Y9DT23H59M59.999999S", datetime.timedelta.max),
+        ("-P2739726Y9D", datetime.timedelta.min),
+        ("PT1M30.5S", datetime.timedelta(seconds=90.5)),
+        ("P0D", datetime.timedelta(0)),
+        ("P1W", datetime.timedelta(days=7)),
+        ("P1M", datetime.timedelta(days=30)),
+        ("P0.5D", datetime.timedelta(hours=12)),
+        ("PT1,5S", datetime.timedelta(seconds=1.5)),
+        ("+PT1H", datetime.timedelta(hours=1)),
+        ("pt1s", datetime.timedelta(seconds=1)),
+        # Fractions of a microsecond round half to even.
+        ("PT0.0000005S", datetime.timedelta(0)),
+        ("PT0.0000015S", datetime.timedelta(microseconds=2)),
+    ],
+)
+def test_durations_and_seconds_are_read(value: object, span: datetime.timedelta) -> None:
+    assert parse_duration(value) == span
+
+
+@pytest.mark.parametrize(
+    ("value", "error"),
+    [
+        ("P", ValueError),
+        ("PT", ValueError),
+        ("P1DT", ValueError),
+        ("PT-1S", ValueError),
+        ("P1S", ValueError),
+        ("PT1D", ValueError),
+        ("P1DP", ValueError),
+        ("P\u0661D", ValueError),  # an Arabic-Indic digit
+        ("P1000000000D", OverflowError),
+        ("PT86400000000000S", OverflowError),
+        ("nan", ValueError),
+        ("", ValueError),
+        (True, TypeError),
+        (None, TypeError),
+        ([1], TypeError),
+    ],
+)
+def test_what_is_no_duration_is_refused(value: object, error: type[Exception]) -> None:
+    with pytest.raises(error):
+        parse_duration(value)
+
+
+@settings(max_examples=examples(300))
+@given(st.timedeltas() | st.sampled_from([datetime.timedelta.min, datetime.timedelta.max]))
+def test_every_timedelta_reads_back_exactly(span: datetime.timedelta) -> None:
+    assert parse_duration(iso_duration(span)) == span
+    assert convert(json.loads(json.dumps(iso_duration(span))), datetime.timedelta) == span

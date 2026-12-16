@@ -902,6 +902,83 @@ async def sqs_roundtrip(probe: Probe) -> None:
     )
 
 
+# Number values at and beyond the range SQS documents (zero, or 10^-128 to 10^+126 in absolute
+# value): fanferro refuses those beyond before the network (#361, docs/parity M12), so they are sent
+# with boto3. `1e+16` and `1e+300` are how fanferro writes such floats (exponent notation).
+NUMBER_RANGE_CASES = (
+    "1E+126",
+    "-1E+126",
+    "1E+127",
+    "-1E+127",
+    "1" + "0" * 126,
+    "1" + "0" * 127,
+    "1E-128",
+    "-1E-128",
+    "1E-129",
+    "0E-200",
+    "1e+16",
+    "1e+300",
+    "1e-300",
+)
+
+
+@scenario("sqs.number_range", targets=("ministack", "localstack", "aws"))
+async def sqs_number_range(probe: Probe) -> None:
+    """Number attributes at and beyond the documented range, sent to SQS and published to SNS raw."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    client = probe.client()
+    queue = client.queue(probe.name("numbers"))
+    topic = client.topic(probe.name("numbers-topic"))
+    client.subscription(topic, queue, raw_message_delivery=True)
+    await client.provision()
+    sqs = probe.target.boto3_client("sqs")
+    sns = probe.target.boto3_client("sns")
+
+    async def call(key: str, function: Callable[..., Any], **arguments: Any) -> bool:
+        try:
+            await asyncio.to_thread(function, **arguments)
+        except (BotoCoreError, ClientError) as error:
+            response = getattr(error, "response", {}).get("Error", {})
+            probe.fact(key, {"code": response.get("Code"), "message": response.get("Message")})
+            return False
+        probe.fact(key, "ok")
+        return True
+
+    async with Collector(probe, client, [queue]) as collector:
+        await warm_up(probe, topic, collector, queue)
+        canaries = len(collector[queue])
+        accepted = 0
+        for index, number in enumerate(NUMBER_RANGE_CASES):
+            attributes = {"n": {"DataType": "Number", "StringValue": number}}
+            key = f"{index:02d}"  # the facts' normaliser masks long digit runs: cases go by index
+            accepted += await call(
+                f"send.{key}",
+                sqs.send_message,
+                QueueUrl=queue.url,
+                MessageBody=f"sqs-{key}",
+                MessageAttributes=attributes,
+            )
+            accepted += await call(
+                f"publish.{key}", sns.publish, TopicArn=topic.arn, Message=f"sns-{key}", MessageAttributes=attributes
+            )
+        await collector.wait(lambda: len(collector[queue]) >= canaries + accepted)
+    probe.fact("info.cases", {f"{index:02d}": _number_case(number) for index, number in enumerate(NUMBER_RANGE_CASES)})
+    probe.fact(
+        "received",
+        sorted(
+            (message.data.decode(), _number_case(str(message.raw_attributes["n"].value)))
+            for message in collector[queue]
+            if "n" in message.raw_attributes
+        ),
+    )
+
+
+def _number_case(number: str) -> str:
+    """A number as a fact: long ones as their first digit and length (digit runs are masked)."""
+    return number if len(number) <= 10 else f"{number[0]} and {len(number) - 1} more digits"
+
+
 @scenario("sqs.bodies")
 async def sqs_bodies(probe: Probe) -> None:
     """Bodies of every kind: text, binary, characters SQS refuses, an empty string, JSON scalars."""

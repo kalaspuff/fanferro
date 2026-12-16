@@ -156,3 +156,22 @@ async def test_in_flight_limits_beyond_the_engines_bound_raise_configuration_err
     with pytest.raises(fanferro.ConfigurationError, match=r"max_in_flight \(concurrency \+ prefetch\) must be at most"):
         await consumer.start()
     await client.close()
+
+
+def test_large_payloads_defaults_match_the_documentation() -> None:
+    core = fanferro.LargePayloads("bucket").to_core()
+    assert core["key_prefix"] == "fanferro/"
+    assert core["threshold"] == 256 * 1024
+    assert core["max_bytes"] == 64 * 1024 * 1024
+    assert core["presign_ttl"] == 24 * 3600
+    assert (core["always"], core["reference"], core["format"]) == (False, "s3", "fanferro")
+    assert (core["encryption"], core["storage_class"]) == ({"mode": "bucket_default"}, None)
+    kms = fanferro.LargePayloads("bucket", encryption=fanferro.Kms("alias/payloads")).to_core()["encryption"]
+    assert kms["bucket_key"] is True
+
+
+def test_large_payloads_bucket_names_may_have_63_characters_with_their_prefix() -> None:
+    payloads = fanferro.LargePayloads("b" * 55)
+    assert payloads.bucket_name("staging-") == "staging-" + "b" * 55
+    with pytest.raises(fanferro.ConfigurationError, match="64 characters; S3 allows 63"):
+        payloads.bucket_name("staging1-")
