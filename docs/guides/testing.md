@@ -143,6 +143,61 @@ broker.put_object("uploads", "incoming/photo.jpg", b"...")
 assert broker.object_keys("uploads", prefix="incoming/") == ["incoming/photo.jpg"]
 ```
 
+### When AWS fails partway
+
+`broker.fail(action, code=...)` makes the broker's calls of an IAM action fail with an AWS error
+code, so that a test can check how code behaves when AWS fails (a throttled publish, a receive whose
+queue is gone, a claim check whose upload is denied) without patching fanferro:
+
+```python
+broker = fanferro.MemoryBroker()
+client = fanferro.testing.memory_client(broker=broker)
+relay = fanferro.outbox.OutboxRelay(client, fanferro.outbox.InMemoryOutbox())
+
+with broker.fail("sns:Publish", code="Throttling", times=2) as fault:  # retryable, as on AWS
+    assert await relay.run_once() == 0  # throttled: the record stays for the next round
+    assert await relay.run_once() == 0
+    assert await relay.run_once() == 1  # published
+assert fault.failures == 2
+
+# A redrive that stops partway: the second receive from the dead-letter queue is denied.
+with broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq", after=1):
+    try:
+        await client.queue("orders-dlq").redrive()
+    except fanferro.RedriveError as error:
+        print(f"moved {error.result.moved} before {error.__cause__}")
+```
+
+* `action` is an IAM action: `"sqs:SendMessage"` (which covers `SendMessageBatch`, as IAM does),
+  `"sqs:ReceiveMessage"`, `"sqs:DeleteMessage"`, `"sqs:ChangeMessageVisibility"`, `"sns:Publish"`,
+  `"s3:PutObject"`, `"s3:GetObject"` (also the download of a presigned claim-check URL),
+  `"s3:DeleteObject"`, the provisioning calls (`"sqs:CreateQueue"`, `"sns:Subscribe"`,
+  `"sqs:GetQueueAttributes"`...), or every action of a service (`"sqs:*"`). An unknown name is a
+  `ValidationError` that lists them.
+* `code` is the AWS error code, classified as fanferro classifies AWS's answers: `ThrottlingException`,
+  `Throttling` (SNS) and `SlowDown` (S3) raise `ThrottledError`, `InternalError` and
+  `ServiceUnavailable` an `AwsError`, all with `retryable=True`; `AWS.SimpleQueueService.NonExistentQueue`,
+  `NotFound` and `NoSuchBucket` raise `ResourceNotFoundError`, `AccessDenied` `AccessDeniedError`,
+  and these are not retryable. The HTTP `status` is AWS's for the code (400 for most SQS errors, 503
+  for `SlowDown`), or `status=`; `message=` replaces the default message.
+* `times=n` fails n calls and then lets calls through (default: every call until it is cleared),
+  `after=n` lets n calls through first, and `resource=` fails only the calls to one queue, topic or
+  bucket (by its full name, with the client's prefix). Several faults may match a call: the first
+  added fails it.
+* The returned `InjectedFault` clears the fault when its `with` block ends, or with `fault.clear()`;
+  `broker.clear_faults()` and `broker.reset()` clear them all. `fault.calls` counts the calls it
+  matched while active, `fault.failures` those it failed, and `fault.active` tells whether it may
+  still fail calls.
+* Each injected fault fails one call as its caller sees it. On AWS, the SDK retries throttling and
+  server errors a few times first (`AwsRetry`), so `times=1` stands for a call that failed even
+  after those retries.
+* A fault fails whole calls, not single entries of a batch.
+
+Errors come from the broker as they would from AWS. Don't construct `AwsError`, `RedriveError` or
+other fanferro exceptions in tests to stand in for them: their constructors are not part of the API
+(an `AwsError` made in Python has no code, status or retry classification), and a fault gives the
+real exception with every attribute set.
+
 ### Messages as other producers send them
 
 `queue.send()` and `topic.publish()` add fanferro's attributes (`fanferro.id`, `fanferro.type` for

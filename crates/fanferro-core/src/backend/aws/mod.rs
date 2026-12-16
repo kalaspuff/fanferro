@@ -6,7 +6,7 @@
 //! adds its own retries on top only where the SDK cannot (partial batch failures, the
 //! receive loop, settlement).
 
-mod errors;
+pub(crate) mod errors;
 mod s3;
 mod sns;
 mod sqs;

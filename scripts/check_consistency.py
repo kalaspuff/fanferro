@@ -106,6 +106,8 @@ def stub_matches_native_module() -> Iterator[str]:
         for member in sorted(runtime_members - stub_members):
             yield f"python/fanferro/_core.pyi: `{class_name}.{member}` is missing"
         for member in sorted(stub_members - runtime_members - {"__init__", "__eq__", "__hash__"}):
+            if member.startswith("__") and member in vars(runtime_object):
+                continue  # a special method the stub declares (__enter__, __exit__)
             yield f"python/fanferro/_core.pyi: `{class_name}.{member}` does not exist at runtime"
 
 
