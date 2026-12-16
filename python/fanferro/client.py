@@ -351,9 +351,17 @@ class Client:
         await self.close()
 
     async def close(self) -> None:
-        """Stops running consumers (concurrently), flushes events and waits for async hooks."""
+        """Stops running consumers (concurrently), flushes events and waits for async hooks.
+
+        Called by a consumer's handler, it does not wait for that consumer's stop, which waits for
+        the handler (see :meth:`Consumer.stop`).
+        """
+        consumers = list(self._running_consumers)
+        for consumer in consumers:
+            if consumer._within_handler():
+                await consumer.stop()  # begins the stop and returns: not in a task of its own
         stops = await asyncio.gather(
-            *(consumer.stop() for consumer in list(self._running_consumers)), return_exceptions=True
+            *(consumer.stop() for consumer in consumers if not consumer._within_handler()), return_exceptions=True
         )
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         if self._entered:

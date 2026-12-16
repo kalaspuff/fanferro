@@ -331,6 +331,27 @@ async def test_client_close_is_immediate_and_keeps_events(memory_client: fanferr
     assert "consumer.stopped" in kinds, "the engine's last event is dispatched before close() returns"
 
 
+@pytest.mark.parametrize("call", ["consumer.stop", "client.close"])
+async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, name: Any, call: str) -> None:
+    # Regression: the stop waited for the handler that awaited it, so it hung until the drain
+    # timeout (forever with drain_timeout=None), then cancelled the handler and released its message.
+    queue = memory_client.queue(name("stop-inside"))
+    consumer = memory_client.consumer(queue, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=None))
+    returned: list[str] = []
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        await (consumer.stop() if call == "consumer.stop" else memory_client.close())
+        returned.append(consumer.state)
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await asyncio.wait_for(consumer.run(install_signal_handlers=False), 10)
+        assert (await queue.approximate_count()).total == 0  # acked, not released
+    assert returned == ["stopping"]
+    assert consumer.state == "stopped"
+
+
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("batched-acks"))

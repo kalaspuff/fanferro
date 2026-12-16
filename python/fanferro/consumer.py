@@ -1203,7 +1203,9 @@ class Consumer:
 
         A consumer that is starting is stopped as soon as its start completed. While a stop is in
         progress, ``stop()`` waits for it; a shorter ``drain_timeout`` or ``abort_receives=True``
-        then cuts it short (``drain_timeout=0`` stops waiting for handlers at once).
+        then cuts it short (``drain_timeout=0`` stops waiting for handlers at once). Called by one
+        of the consumer's handlers, it begins the stop and returns at once: the stop waits for that
+        handler too (like :meth:`request_stop`).
 
         Args:
             drain_timeout: Overrides the policy's drain timeout (seconds or a ``timedelta``; ``None``
@@ -1221,8 +1223,15 @@ class Consumer:
         else:
             return
         assert self._stopped is not None
+        if self._within_handler():
+            return  # the stop waits for this handler: waiting for the stop here would never end
         # Shielded: a cancelled caller must not interrupt the shutdown (it releases messages).
         await asyncio.shield(self._stopped)
+
+    def _within_handler(self) -> bool:
+        """Whether the running task is one of the consumer's message or batch tasks."""
+        task = asyncio.current_task()
+        return task is not None and task in self._tasks
 
     def _begin_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         """Moves to ``stopping`` at once (later requests see it) and runs the shutdown as a task."""
