@@ -382,3 +382,32 @@ def test_the_handler_is_a_synchronous_function_that_keeps_its_loop() -> None:
     assert loop is not None
     loop.run_until_complete(client.close())
     loop.close()
+
+
+class _Context:
+    """A Lambda context with ``remaining`` seconds left."""
+
+    def __init__(self, remaining: float) -> None:
+        self.remaining = remaining
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int(self.remaining * 1000)
+
+
+async def test_handlers_get_the_invocation_time_left_less_the_margin() -> None:
+    client = memory_client()
+    client.queue("orders")
+    seconds = {"quick": 0.2, "slow": 30.0}
+
+    async def handle(body: dict[str, str]) -> None:
+        await asyncio.sleep(seconds[body["n"]])
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, timeout_margin=1.0)
+    records = [record(json.dumps({"n": n}), message_id=n) for n in seconds]
+    # 3 s left, 1 s of margin: the quick handler finishes within its 2 s, the slow one is cancelled.
+    response = await handler.handle({"Records": records}, _Context(remaining=3.0))
+    assert response == {"batchItemFailures": [{"itemIdentifier": "slow"}]}
+    # Less time left than the margin: no handler has time to finish.
+    response = await handler.handle({"Records": records[:1]}, _Context(remaining=0.5))
+    assert response == {"batchItemFailures": [{"itemIdentifier": "quick"}]}
+    await client.close()
