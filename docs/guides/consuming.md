@@ -120,6 +120,10 @@ FIFO group's next message waits for it as usual), reports a failure as `message.
 emits a `config.warning` naming the call. Await it anyway, to keep the handler's slot until the
 settlement is confirmed and to see its errors.
 
+Settle on the consumer's event loop: in a thread without one (`asyncio.to_thread`, an executor)
+the settlement methods raise `RuntimeError` and leave the message unsettled. Return the decision
+from the thread and settle once `await asyncio.to_thread(...)` returned.
+
 ## Batch handlers
 
 Work that is cheaper in bulk (inserting rows, indexing documents, calling an API that takes
