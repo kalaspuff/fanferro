@@ -14,7 +14,6 @@ import decimal
 import enum
 import json
 import math
-import sys
 import typing
 import uuid
 from collections.abc import Callable
@@ -77,15 +76,10 @@ def _zone(offset: datetime.timedelta) -> datetime.timezone:
     return datetime.UTC if not offset else datetime.timezone(offset)
 
 
-# Fixed UTC offsets, down to the microsecond (what isoformat writes and fromisoformat reads); before
-# Python 3.14, fromisoformat drops the microseconds of an offset (00:00+00:00:00.000001 reads as
-# UTC), so there the offsets are whole seconds.
-_ZONES = st.none() | st.timedeltas(
-    min_value=datetime.timedelta(hours=-23, minutes=-59), max_value=datetime.timedelta(hours=23, minutes=59)
-).map(
-    (lambda offset: _zone(offset))
-    if sys.version_info >= (3, 14)
-    else (lambda offset: _zone(offset - datetime.timedelta(microseconds=offset.microseconds)))
+# Fixed UTC offsets of whole seconds (isoformat writes microseconds of an offset too, but
+# fromisoformat drops them before Python 3.14.x: 00:00+00:00:00.000001 reads as UTC).
+_ZONES = st.none() | st.integers(min_value=-(24 * 3600 - 1), max_value=24 * 3600 - 1).map(
+    lambda seconds: _zone(datetime.timedelta(seconds=seconds))
 )
 # Whole minutes: pydantic and msgspec write offsets as +HH:MM.
 _MINUTE_ZONES = st.none() | st.integers(min_value=-(24 * 60 - 1), max_value=24 * 60 - 1).map(
