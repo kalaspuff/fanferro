@@ -128,8 +128,10 @@ gauge of each consumer's `consumer.stats().engine` as a `fanferro.consumer.<fiel
 `{message}`), the consumer's own `consumer.stats()` counters `fanferro.consumer.duplicates`,
 `fanferro.consumer.unroutable` and `fanferro.consumer.message_decode_failures` (envelope, transport
 and codec failures) and its `fanferro.consumer.active` gauge (messages in handlers), plus
-`fanferro.client.*` counters for payloads, retries and bytes. The
-[metric reference](../reference/metrics.md) lists them all. The ones to alert on:
+`fanferro.client.*` counters for payloads, retries and bytes. The clients of a meter provider share
+these instruments: consumers of the same queue and the counters of every client are summed, and the
+counters keep what closed clients counted. The [metric reference](../reference/metrics.md) lists them
+all. The ones to alert on:
 
 - `ack_failures`, `dead_letter_failures`, `requeue_failures`: a delete failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
@@ -153,7 +155,8 @@ metrics.client.messages_published   # ClientCounters: publishing and payload cou
 metrics.consumers["orders"]         # ConsumerStats of each consumer, by name
 
 stats = consumer.stats()            # fanferro.ConsumerStats
-stats.processed, stats.failed       # also duplicates, unroutable, decode_failures, handler_seconds
+stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too)
+stats.retried, stats.discarded      # also duplicates, unroutable, decode_failures, handler_seconds
 stats.engine.messages_acked         # EngineStats: the receive engine's counters and gauges
 stats.engine.in_flight
 

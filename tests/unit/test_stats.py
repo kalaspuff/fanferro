@@ -219,3 +219,50 @@ def test_snapshots_with_read_only_mappings_convert_to_dicts() -> None:
     metrics = dataclasses.replace(metrics, consumers=MappingProxyType({}))
     assert metrics.as_dict() == {"client": metrics.client.as_dict(), "consumers": {}}
     assert type(metrics.as_dict()["consumers"]) is dict
+
+
+async def test_consumer_stats_count_retried_and_discarded_messages() -> None:
+    client = testing.memory_client()
+    queue = client.queue("stats-outcomes")
+    retry = fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0))
+    consumer = client.consumer(queue, wait_time=1, retry=retry)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        action = message.json()["action"]
+        if action == "retry" and message.attempt == 1:
+            raise fanferro.Retry("later", delay=0)
+        if action == "requeue" and message.attempt == 1:
+            raise fanferro.Requeue("again", delay=0)
+        if action == "fail" and message.attempt == 1:
+            raise ConnectionError("downstream unavailable")
+        if action == "discard":
+            raise fanferro.Discard("not needed")
+        if action == "drop":
+            await message.discard()
+
+    async with client:
+        for action in ("retry", "requeue", "fail", "discard", "drop", "ok"):
+            await queue.send({"action": action})
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_acked == 6)
+
+    stats = consumer.stats()
+    assert_type(stats.retried, int)
+    assert (stats.retried, stats.discarded) == (3, 2)
+    assert stats.failed == 3  # Retry and Requeue count as failed handler calls, Discard does not
+    assert stats.as_dict()["retried"] == 3
+
+
+async def test_dispatch_counts_retried_and_discarded_messages_too() -> None:
+    client = testing.memory_client()
+    consumer = client.consumer(client.queue("stats-dispatch"))
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if message.json()["action"] == "retry":
+            raise fanferro.Retry("later")
+        raise fanferro.Discard("not needed")
+
+    await testing.dispatch(consumer, testing.build_message({"action": "retry"}, type="x"))
+    await testing.dispatch(consumer, testing.build_message({"action": "discard"}, type="x"))
+    assert (consumer.stats().retried, consumer.stats().discarded) == (1, 1)

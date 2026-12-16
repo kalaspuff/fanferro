@@ -1,0 +1,149 @@
+"""How a consumer settles messages that failed: the retry and dead-letter policies' choices."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+import pytest
+
+import fanferro
+from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
+from fanferro.messages import AttributeInput
+from fanferro.policies import FailureAction
+from fanferro.testing import build_message, dispatch, memory_client
+
+# Retries wait the attempt's delay (2 s for attempt 2), leaving a message waits the longest.
+_BACKOFF = fanferro.Backoff(initial=1.0, maximum=60.0, multiplier=2.0, jitter=False)
+
+
+async def fails(message: fanferro.Message[Any]) -> None:
+    raise ValueError("card declined")
+
+
+@pytest.mark.parametrize(("action", "delay"), [("retry", 2.0), ("leave", 60.0)])
+async def test_exhausted_messages_are_retried_after_the_backoff_or_left_for_its_maximum(
+    action: FailureAction, delay: float
+) -> None:
+    result = await dispatch(
+        fails,
+        build_message({"id": 1}, attempt=2),
+        retry=fanferro.RetryPolicy(max_attempts=2, backoff=_BACKOFF),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted=action),
+        dead_letter_queue=True,
+    )
+    assert result.outcome == "retried"
+    assert result.calls == [("nack", {"delay": delay})]
+
+
+@pytest.mark.parametrize(("action", "delay"), [("retry", 2.0), ("leave", 60.0)])
+async def test_messages_without_a_dead_letter_queue_are_retried_or_left_as_the_policy_says(
+    action: Any, delay: float
+) -> None:
+    result = await dispatch(
+        fails,
+        build_message({"id": 1}, attempt=2),
+        retry=fanferro.RetryPolicy(max_attempts=2, backoff=_BACKOFF),
+        dead_letter=fanferro.DeadLetterPolicy(on_missing_queue=action),
+        dead_letter_queue=False,
+    )
+    assert result.outcome == "retried"
+    assert result.calls == [("nack", {"delay": delay})]
+
+
+@pytest.mark.parametrize("include_error", [True, False])
+async def test_dead_letter_details_name_the_error_only_when_the_policy_includes_it(include_error: bool) -> None:
+    result = await dispatch(
+        fails,
+        build_message({"id": 1}, attempt=2, type="orders.created"),
+        retry=fanferro.RetryPolicy(max_attempts=2),
+        dead_letter=fanferro.DeadLetterPolicy(include_error=include_error),
+        dead_letter_queue=True,
+    )
+    assert result.outcome == "dead_lettered"
+    [(call, arguments)] = result.calls
+    assert call == "dead_letter"
+    details = arguments["details"]
+    assert details["message_type"] == "orders.created"
+    assert details["attempt"] == "2"
+    if include_error:
+        assert (details["error_type"], details["error_message"]) == ("builtins.ValueError", "card declined")
+    else:
+        assert "error_type" not in details
+        assert "error_message" not in details
+
+
+async def test_a_handler_that_fails_after_settling_is_counted_and_reported_but_not_settled_again() -> None:
+    client = memory_client()
+    failures: list[fanferro.Event] = []
+    client.on("message.failed", failures.append)
+    consumer = client.consumer(client.queue("orders"))
+
+    @consumer.route
+    async def acks_then_fails(message: fanferro.Message[Any]) -> None:
+        await message.ack()
+        raise ValueError("after the ack")
+
+    result = await dispatch(consumer, {"id": 1})
+    assert result.outcome == "acked"
+    assert result.calls == [("ack", {})]
+    assert consumer.stats().failed == 1
+    [failure] = failures
+    assert failure.message == "handler failed after settling the message"
+    assert "action" not in failure.fields
+
+
+async def test_failures_count_once_each() -> None:
+    client = memory_client()
+    consumer = client.consumer(client.queue("orders"), retry=fanferro.RetryPolicy(backoff=_BACKOFF))
+    consumer.route(fails)
+    for attempt in (1, 2):
+        result = await dispatch(consumer, build_message({"id": attempt}, attempt=attempt))
+        assert result.outcome == "retried"
+    assert consumer.stats().failed == 2
+
+
+async def test_errors_classified_as_discarded_are_dropped_with_their_text_as_the_reason() -> None:
+    def discard_all(error: BaseException) -> Literal["discard"]:
+        return "discard"
+
+    retry = fanferro.RetryPolicy(classify=discard_all)
+    result = await dispatch(fails, {"id": 1}, retry=retry)
+    assert (result.outcome, result.calls) == ("discarded", [("ack", {})])
+
+    async def fails_silently(message: fanferro.Message[Any]) -> None:
+        raise ValueError
+
+    reasons: list[object] = []
+    client = memory_client()
+    client.on("message.dropped", lambda event: reasons.append(event.fields.get("reason")))
+    await dispatch(fails, {"id": 1}, retry=retry, client=client)
+    await dispatch(fails_silently, {"id": 2}, retry=retry, client=client)
+    assert reasons == ["card declined", "discarded"]
+
+
+async def _postponed(queue_name: str, attributes: dict[str, AttributeInput]) -> list[Any]:
+    """The settlement of a message whose idempotency key is claimed elsewhere."""
+    store = InMemoryIdempotencyStore()
+    assert await store.claim("taken", lock_ttl=60) is not None
+    client = memory_client()
+    consumer = client.consumer(
+        client.queue(queue_name), middleware=[idempotent(store, key=lambda message: "taken", retry_delay=7)]
+    )
+    consumer.route(fails)
+    message = build_message(
+        {"id": 1}, attempt=3, attributes=attributes, group_id="g" if ".fifo" in queue_name else None
+    )
+    return (await dispatch(consumer, message)).calls
+
+
+async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribute_is_free() -> None:
+    # A copy keeps the attempt (its receive is this attempt again); a nack would spend one.
+    nine: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(9)}
+    assert await _postponed("orders", nine) == [("requeue", {"attempt": 2, "delay": 7.0})]
+    ten_with_attempt: dict[str, AttributeInput] = {**nine, "fanferro.attempt": 3}
+    assert await _postponed("orders", ten_with_attempt) == [("requeue", {"attempt": 2, "delay": 7.0})]
+    # No room for fanferro.attempt, or a FIFO queue (a copy would go behind the group): the
+    # message is handed back.
+    ten: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(10)}
+    assert await _postponed("orders", ten) == [("nack", {"delay": 7.0})]
+    assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 7.0})]

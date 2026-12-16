@@ -227,7 +227,14 @@ class ConsumerStats(_Snapshot):
         state: The consumer's state.
         active: Messages being processed by handlers right now.
         processed: Messages whose handler returned (or that were settled by an action).
-        failed: Handler calls that raised.
+        failed: Handler calls that raised, those that raised :class:`~fanferro.Retry`,
+            :class:`~fanferro.Requeue` or :class:`~fanferro.Reject` included (not
+            :class:`~fanferro.Discard`, which counts as ``discarded``).
+        retried: Messages settled to be processed again: retried after a backoff (by the handler,
+            an exception or a failure action) or requeued as a new copy. Settlements that failed
+            are not counted (the message comes back when its visibility timeout runs out).
+        discarded: Messages deleted without being processed successfully: ``Discard``,
+            ``message.discard()`` and the ``"discard"`` failure actions.
         duplicates: Messages skipped as duplicates by the idempotency store.
         unroutable: Messages no route matched.
         decode_failures: Messages whose envelope, transport or codec could not decode them.
@@ -241,6 +248,8 @@ class ConsumerStats(_Snapshot):
     active: int
     processed: int
     failed: int
+    retried: int
+    discarded: int
     duplicates: int
     unroutable: int
     decode_failures: int

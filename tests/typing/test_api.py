@@ -28,6 +28,7 @@ from fanferro.idempotency import Claim, IdempotencyMiddleware, InMemoryIdempoten
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import (
     DispatchResult,
+    InjectedFault,
     PublishedMessage,
     QueuedMessage,
     build_message,
@@ -279,6 +280,17 @@ async def test_testing_helpers_are_typed() -> None:
     broker.put_object("typed-uploads", "incoming/a", b"data")
     assert_type(broker.get_object("typed-uploads", "incoming/a"), bytes | None)
     assert_type(broker.object_keys("typed-uploads", prefix="incoming/"), list[str])
+    with broker.fail("sns:Publish", code="ThrottlingException", times=2, resource="orders") as fault:
+        assert_type(fault, InjectedFault)
+    assert_type(fault.failures, int)
+    assert_type(fault.calls, int)
+    assert_type(fault.active, bool)
+    assert_type(fault.times, int | None)
+    assert_type(fault.resource, str | None)
+    later = broker.fail("sqs:ReceiveMessage", code="AWS.SimpleQueueService.NonExistentQueue", after=3)
+    assert_type(later, InjectedFault)
+    later.clear()
+    broker.clear_faults()
 
 
 async def test_lambda_handler_is_typed() -> None:
@@ -416,3 +428,12 @@ def test_errors_and_aws_events_are_typed() -> None:
     assert_type(message.body.records, tuple[aws.S3EventRecord, ...])
     assert_type(aws.EventBridgeMetadata.of(message), aws.EventBridgeMetadata | None)
     assert aws.EventBridgeMetadata.of(message) is None
+
+
+def test_telemetry_providers_are_typed() -> None:
+    from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
+    from opentelemetry.trace import NoOpTracerProvider, TracerProvider
+
+    telemetry = fanferro.Telemetry(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
+    assert_type(telemetry.tracer_provider, TracerProvider | None)
+    assert_type(telemetry.meter_provider, MeterProvider | None)

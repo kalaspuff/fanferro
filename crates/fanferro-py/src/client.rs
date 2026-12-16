@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fanferro_core::backend::aws::AwsConfig;
+use fanferro_core::backend::memory::faults::{Fault, FaultState};
 use fanferro_core::backend::memory::{MemoryBroker, MemoryOptions};
 use fanferro_core::backend::{BackendKind, ReceivedMessage};
 use fanferro_core::consumer::{ConsumerConfig, ConsumerEngine};
@@ -251,6 +252,100 @@ impl PyTransport {
     }
 }
 
+/// A fault injected into a `MemoryBroker` (`MemoryBroker.fail()`): what it does and has done.
+/// As a context manager, it clears the fault on exit.
+#[pyclass(name = "InjectedFault", module = "fanferro._core", frozen)]
+pub struct PyInjectedFault {
+    broker: MemoryBroker,
+    id: u64,
+    fault: Fault,
+}
+
+impl PyInjectedFault {
+    fn state(&self) -> FaultState {
+        self.broker.fault_state(self.id).unwrap_or_default()
+    }
+}
+
+#[pymethods]
+impl PyInjectedFault {
+    /// The IAM action whose calls fail.
+    #[getter]
+    fn action(&self) -> &str {
+        &self.fault.action
+    }
+
+    /// The AWS error code calls fail with.
+    #[getter]
+    fn code(&self) -> &str {
+        &self.fault.code
+    }
+
+    /// The queue, topic or bucket whose calls fail (`None`: every one).
+    #[getter]
+    fn resource(&self) -> Option<&str> {
+        self.fault.resource.as_deref()
+    }
+
+    /// How many calls fail (`None`: every one until the fault is cleared).
+    #[getter]
+    fn times(&self) -> Option<u32> {
+        self.fault.times
+    }
+
+    /// How many matching calls succeed before the first one fails.
+    #[getter]
+    fn after(&self) -> u32 {
+        self.fault.after
+    }
+
+    /// Calls that matched the fault's action and resource so far, failed or not.
+    #[getter]
+    fn calls(&self) -> u32 {
+        self.state().calls
+    }
+
+    /// Calls the fault failed so far.
+    #[getter]
+    fn failures(&self) -> u32 {
+        self.state().failures
+    }
+
+    /// Whether the fault may still fail calls (not cleared, `times` not used up).
+    #[getter]
+    fn active(&self) -> bool {
+        self.state().active
+    }
+
+    /// Clears the fault: calls no longer fail because of it.
+    fn clear(&self) {
+        self.broker.clear_fault(self.id);
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exc_info))]
+    fn __exit__(&self, _exc_info: &Bound<'_, pyo3::types::PyTuple>) {
+        self.broker.clear_fault(self.id);
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let state = self.state();
+        Ok(Repr::new(py, "InjectedFault")
+            .value(self.fault.action.as_str())?
+            .field("code", self.fault.code.as_str())?
+            .optional("resource", self.fault.resource.as_deref())?
+            .optional("times", self.fault.times)?
+            .field("after", self.fault.after)?
+            .field("calls", state.calls)?
+            .field("failures", state.failures)?
+            .field("active", state.active)?
+            .finish())
+    }
+}
+
 /// The in-memory broker (SQS/SNS/S3 semantics in-process, for tests).
 #[pyclass(name = "MemoryBroker", module = "fanferro._core", frozen)]
 pub struct PyMemoryBroker {
@@ -359,9 +454,33 @@ impl PyMemoryBroker {
         self.inner.object_keys(bucket, prefix).map_err(to_py_err)
     }
 
-    /// Deletes every queue, topic, subscription and bucket.
+    /// Deletes every queue, topic, subscription and bucket, and clears every fault.
     fn reset(&self) -> PyResult<()> {
         self.inner()?.reset();
+        Ok(())
+    }
+
+    /// Makes calls of an IAM action fail with an AWS error code (see `fanferro.testing`).
+    #[pyo3(signature = (action, *, code, message=None, status=None, resource=None, times=None, after=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn fail(
+        &self,
+        action: String,
+        code: String,
+        message: Option<String>,
+        status: Option<u16>,
+        resource: Option<String>,
+        times: Option<u32>,
+        after: u32,
+    ) -> PyResult<PyInjectedFault> {
+        let fault = Fault { action, code, message, status, resource, times, after };
+        let id = self.inner()?.fail(fault.clone()).map_err(to_py_err)?;
+        Ok(PyInjectedFault { broker: self.inner.clone(), id, fault })
+    }
+
+    /// Clears every fault.
+    fn clear_faults(&self) -> PyResult<()> {
+        self.inner()?.clear_faults();
         Ok(())
     }
 

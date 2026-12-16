@@ -365,6 +365,21 @@ async def test_peek_shows_messages_without_receiving_them() -> None:
     assert not first.in_flight
     assert not first.delayed
     assert first.dead_letter_info is None
+    assert first.id is not None
+    assert first.data == b'{"id":1}'
+
+
+async def test_peek_shows_the_fanferro_id_and_the_bytes_of_a_binary_body() -> None:
+    client = memory_client()
+    queue = client.queue("peeked-bytes")
+    async with client:
+        sent = await queue.send(b"\x00\xffbinary", type="blob")
+        await queue.send(b"text bytes", type="blob")
+        binary, text = await peek(queue)
+    assert binary.id == sent.message_id
+    assert binary.body != "\x00\xffbinary"  # stored base64-encoded
+    assert binary.data == b"\x00\xffbinary"
+    assert text.data == b"text bytes"
 
 
 async def test_peek_needs_the_memory_broker() -> None:

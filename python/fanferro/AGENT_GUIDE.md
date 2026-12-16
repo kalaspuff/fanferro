@@ -128,7 +128,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
 | Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`; the messages are invisible while the peek runs, and each peek counts as a receive), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`; a failed receive raises `RedriveError`, whose `.result` says what was moved); shell: `fanferro dlq stats\|peek\|redrive --queue-url URL` |
-| Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed`, `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
+| Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed` (`.failed` counts handler calls that raised, `Retry` included; `.retried`, `.discarded`), `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
 | Health checks | `client.health().healthy()` (liveness), `.ready()` (readiness), `.problems()` (why not); `consumer.health().last_error`, `.receive_gap`; `max_receive_failures=N` makes `run()` raise a receive error that is not retryable instead of retrying forever; consumers not running yet are neither healthy nor ready; serve probes from an `asyncio.start_server` answering 200 or 503, or, for ECS command health checks, touch a file from a thread while `client.health().healthy()` (safe from other threads) and check its age |
 | Test | `fanferro.testing.memory_client()`, `fanferro.testing.build_message(obj)`, `consumer.run_until_idle(pending=True)` (also waits for retries and delays), `testing.drain(queue)`, `testing.consume_until(consumer, cond)`, `testing.wait_for(cond)`, `testing.record_published(client)`, `testing.peek(queue)` |
 | Consume in AWS Lambda | `handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue)` (SQS event source mapping with `ReportBatchItemFailures`); test with `fanferro.testing.invoke_sqs_handler(handler, queue)` |
@@ -370,8 +370,8 @@ attempts)` for unpublished rows in insertion order (`message=fanferro.PreparedMe
 not publish); `fanferro.outbox.InMemoryOutbox` is one for tests. In tests, run a
 round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
 `run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
-from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish: patch the client's `publish_prepared` (what the relay calls) with
-pytest's `monkeypatch`.
+from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish:
+`with broker.fail("sns:Publish", code="Throttling", times=2):` around the rounds (see Testing).
 
 `prepare()` encodes the message and needs no network call once the client has provisioned the
 topic (inside `async with client:`); the first prepare of a topic not yet resolved (a client never
@@ -504,7 +504,8 @@ async def test_flow() -> None:
   at all, as a producer outside fanferro sends it: `envelope=fanferro.envelopes.Raw(content_type_attribute=None,
   type_attribute=None, id_attribute=None)`.
 * `drain()` returns messages as a consumer sees them, envelopes undone (an EventBridge event's
-  `message.json()` is its `detail`); `peek(queue)` shows the bodies as stored, to check that a
+  `message.json()` is its `detail`); `peek(queue)` shows the bodies as stored (`.data` as bytes,
+  a body sent as bytes included; `.id` is the fanferro message id), to check that a
   dead-letter queue kept a whole message.
 * A test that waits with `run_until_idle()` while the idempotency middleware postpones a copy
   needs `idempotent(retry_delay=1)` (else it waits 30 s and times out); a Lambda test invokes
@@ -518,6 +519,15 @@ async def test_flow() -> None:
   and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
   object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
+* AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
+  memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
+  of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
+  code="Throttling", times=2)` (a throttled publish, `ThrottledError`, retryable),
+  `broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq", after=1)` (a redrive
+  that stops partway with `RedriveError`), `"sqs:SendMessage"` (batches too), `"s3:PutObject"` /
+  `"s3:GetObject"` (claim-check upload or download), `"sqs:*"`. Code under test gets the exception
+  classes, codes and `retryable` it would get on AWS. Don't patch fanferro's methods or construct
+  `AwsError`/`RedriveError` yourself: their constructors are not part of the API.
 * Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
   `client.stop()` and `await task`.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`

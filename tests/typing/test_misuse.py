@@ -76,3 +76,12 @@ async def misread_lambda_responses(handler: fanferro.aws_lambda.SqsEventHandler)
     print(response["batchItemFailure"])  # type: ignore[typeddict-item]  # pyright: ignore[reportGeneralTypeIssues, reportUnknownArgumentType]  # ty: ignore[invalid-typed-dict-key]  # pyrefly: ignore[bad-typed-dict-key]
     identifier: int = response["batchItemFailures"][0]["itemIdentifier"]  # type: ignore[assignment]  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # pyrefly: ignore[bad-assignment]
     print(identifier)
+
+
+def telemetry_providers_of_the_wrong_kind() -> None:
+    fanferro.Telemetry(meter_provider="global")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+
+
+def faults_need_a_code(broker: fanferro.MemoryBroker) -> None:
+    broker.fail("sns:Publish")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[missing-argument]  # pyrefly: ignore[missing-argument]
+    broker.fail("sns:Publish", code="Throttling", times="2")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]

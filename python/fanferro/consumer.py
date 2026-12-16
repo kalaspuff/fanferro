@@ -151,11 +151,22 @@ def _report_error(message: Message[Any], text: str, error: BaseException) -> Non
 
 
 class _Stats:
-    __slots__ = ("decode_failures", "duplicates", "failed", "handler_seconds", "processed", "unroutable")
+    __slots__ = (
+        "decode_failures",
+        "discarded",
+        "duplicates",
+        "failed",
+        "handler_seconds",
+        "processed",
+        "retried",
+        "unroutable",
+    )
 
     def __init__(self) -> None:
         self.processed = 0
         self.failed = 0
+        self.retried = 0
+        self.discarded = 0
         self.duplicates = 0
         self.unroutable = 0
         self.decode_failures = 0
@@ -321,25 +332,32 @@ class _Settler:
         consumer = self._consumer
         if not self._has_dead_letter_queue():
             fallback = consumer.dead_letter_policy.on_missing_queue
+            backoff = consumer.retry_policy.backoff
+            if fallback == "discard":
+                happened = "discarded it"
+            elif fallback == "retry":
+                delay = min(backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY)
+                happened = f"retried it with backoff ({delay:g} s)"
+            else:
+                delay = min(backoff.maximum, _MAX_VISIBILITY_DELAY)
+                happened = f"retried it after the maximum backoff ({delay:g} s)"
+            # The outcome is what happened, and says so with the error of a later settlement.
+            message._settled_as = (
+                f"dead_letter() found no dead-letter queue, so on_missing_queue={fallback!r} {happened}"
+            )
             consumer._emit(
                 EventKind.CONFIG_WARNING,
-                f"cannot dead-letter message {message.id}: no dead-letter queue configured; applying {fallback!r}",
+                f"cannot dead-letter message {message.id}: no dead-letter queue configured; "
+                f"on_missing_queue={fallback!r} {happened}",
                 message=message,
                 reason=reason,
             )
             if fallback == "discard":
                 message.outcome = "discarded"
-                await self._call(message, lambda delivery: delivery.ack())
-            elif fallback == "retry":
-                message.outcome = "retried"
-                delay = min(consumer.retry_policy.backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY)
-                await self._call(message, lambda delivery: delivery.nack(delay))
+                await self.discard(message, reason)
             else:
                 message.outcome = "retried"
-                await self._call(
-                    message,
-                    lambda delivery: delivery.nack(min(consumer.retry_policy.backoff.maximum, _MAX_VISIBILITY_DELAY)),
-                )
+                await self._call(message, lambda delivery: delivery.nack(delay))
             return
         details: dict[str, str] = {"queue": consumer.queue.name, "attempt": str(message.attempt)}
         if message.type:
@@ -793,6 +811,8 @@ class Consumer:
             active=self._active,
             processed=stats.processed,
             failed=stats.failed,
+            retried=stats.retried,
+            discarded=stats.discarded,
             duplicates=stats.duplicates,
             unroutable=stats.unroutable,
             decode_failures=stats.decode_failures,
@@ -1696,10 +1716,18 @@ class Consumer:
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             slot.release()
             if self.delete_offloaded_payloads and _is_missing_payload(error):
-                return await self._payload_gone(delivery)
+                return self._counted(await self._payload_gone(delivery))
             self._stats.decode_failures += 1
-            return await self._undecodable(delivery, error)
+            return self._counted(await self._undecodable(delivery, error))
         return await self._process_message(message, slot, started)
+
+    def _counted(self, outcome: Outcome | None) -> Outcome | None:
+        """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""
+        if outcome in ("retried", "requeued"):
+            self._stats.retried += 1
+        elif outcome == "discarded":
+            self._stats.discarded += 1
+        return outcome
 
     async def _process_message(self, message: Message[Any], slot: _Slot, started: float) -> Outcome | None:
         """Handles a message built from a delivery (or by :func:`fanferro.testing.dispatch`)."""
@@ -1735,7 +1763,7 @@ class Consumer:
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
-        return None if message._settlement_failed else message.outcome
+        return self._counted(None if message._settlement_failed else message.outcome)
 
     def _settler_of(self, message: Message[Any]) -> _Settler:
         """The settler of ``message``: the consumer's, or the one :func:`fanferro.testing.dispatch` gave it."""

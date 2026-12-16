@@ -22,6 +22,11 @@
 * :func:`record_published` - records every message a client publishes (destination, body, type,
   attributes, group id) for assertions.
 * :func:`peek` - what a queue of the in-memory broker holds, without receiving it.
+* :meth:`MemoryBroker.fail() <fanferro.MemoryBroker.fail>` - makes calls of an IAM action
+  (``"sns:Publish"``, ``"sqs:SendMessage"``, ``"s3:PutObject"``...) fail with an AWS error code,
+  ``times`` times, ``after`` some calls succeed, for one queue, topic or bucket (``resource``):
+  code under test gets the exceptions it would get on AWS. It returns an :class:`InjectedFault`,
+  which clears the fault when used as a context manager.
 
 .. snippet: run
 
@@ -48,18 +53,18 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import inspect
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, cast
 
-from fanferro._core import AttributeValue, Delivery, MemoryBroker, Payload, new_message_id
+from fanferro._core import AttributeValue, Delivery, InjectedFault, MemoryBroker, Payload, new_message_id
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.client import Client
 from fanferro.codecs import CodecRegistry
 from fanferro.consumer import Consumer
-from fanferro.errors import LeaseError
 from fanferro.message_types import MessageTypes
 from fanferro.messages import (
     _HIDDEN_ATTRIBUTES,
@@ -88,6 +93,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DispatchResult",
     "FakeDelivery",
+    "InjectedFault",
     "MemoryBroker",
     "PublishRecorder",
     "PublishedMessage",
@@ -532,7 +538,7 @@ def _built(consumer: Consumer, message: Message[Any] | object) -> Message[Any]:
         elif not isinstance(built.delivery, FakeDelivery):
             raise TypeError("dispatch() takes a message from build_message(), not a received message")
         if built.settled:
-            raise LeaseError(f"message {built.id} was already settled ({built.outcome})")
+            raise built._already_settled()
         return built
     return build_message(message, codecs=consumer._client.codecs, queue=consumer.queue.name)
 
@@ -925,10 +931,32 @@ class QueuedMessage:
         }
 
     @property
+    def id(self) -> str | None:
+        """The fanferro message id (the ``fanferro.id`` attribute; ``None`` without one).
+
+        It is the ``message.id`` a consumer sees, unlike :attr:`sqs_message_id`.
+        """
+        value = self.raw_attributes.get("fanferro.id")
+        return None if value is None else str(value.value)
+
+    @property
     def type(self) -> str | None:
         """The message type fanferro sent in the ``fanferro.type`` attribute (``None`` without one)."""
         value = self.raw_attributes.get("fanferro.type")
         return None if value is None else str(value.value)
+
+    @property
+    def data(self) -> bytes:
+        """The body as bytes: a body sent as bytes reads back as those bytes.
+
+        fanferro sends a body that is not text base64-encoded (with the ``fanferro.encoding``
+        attribute), which :attr:`body` shows as it is stored; ``data`` decodes it. Like ``body``, it
+        is the encoded message in its envelope (or the SNS notification, or the claim-check pointer).
+        """
+        encoding = self.raw_attributes.get("fanferro.encoding")
+        if encoding is not None and encoding.value == "base64":
+            return base64.b64decode(self.body)
+        return self.body.encode()
 
     @property
     def dead_letter_info(self) -> DeadLetterInfo | None:
