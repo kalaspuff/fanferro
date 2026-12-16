@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
 import time
 
 import pytest
@@ -241,10 +242,27 @@ async def test_run_until_idle_with_pending_times_out_on_messages_held_elsewhere(
         held = await receive_sqs_event(queue, visibility_timeout=30)
         assert len(held["Records"]) == 1
         consumer = client.consumer(queue, handle, wait_time=1)
-        with pytest.raises(TimeoutError):
+        # The error says what is left: here a message another receiver holds.
+        expected = "the queue holds 0 visible message(s), 1 in flight and 0 delayed"
+        with pytest.raises(TimeoutError, match=re.escape(expected)):
             await consumer.run_until_idle(pending=True, idle_for=0.1, timeout=0.5)
         assert consumer.state == "stopped"
     assert seen == []
+
+
+async def test_run_until_idle_times_out_naming_running_handlers() -> None:
+    client = memory_client()
+    queue = client.queue("slow")
+    release = asyncio.Event()
+
+    async def handle(order: Order) -> None:
+        await release.wait()
+
+    async with client:
+        await queue.send(Order(1))
+        consumer = client.consumer(queue, handle, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=0))
+        with pytest.raises(TimeoutError, match=re.escape("1 handler call(s) running")):
+            await consumer.run_until_idle(idle_for=0.1, timeout=0.5)
 
 
 # -- record_published ----------------------------------------------------------------------------
