@@ -576,6 +576,23 @@ async fn failed_fifo_entries_are_not_sent_after_later_messages_of_their_group() 
         broker.queue_messages(&url).unwrap().iter().map(|message| message.body.parse().unwrap()).skip(9).collect();
     assert_eq!(stored, [20, 21, 22, 23, 24]);
     assert_eq!(client.metrics().publish_retries.get(), 1);
+
+    // A message that fails before it is sent (here: an invalid attribute) holds back the rest of
+    // its group too, not the messages of other groups.
+    let mut messages: Vec<OutgoingMessage> = (30..36)
+        .map(|i| OutgoingMessage {
+            group_id: Some(if i % 2 == 0 { "d" } else { "e" }.to_string()),
+            ..message(&format!("m{i}"), &i.to_string())
+        })
+        .collect();
+    messages[2].wire.attributes.insert("bad name".into(), AttributeValue::string("x"));
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    let failed: Vec<usize> = results.iter().enumerate().filter(|(_, r)| r.is_err()).map(|(i, _)| i).collect();
+    assert_eq!(failed, [2, 4]);
+    assert_eq!(results[4].as_ref().unwrap_err().to_string(), results[2].as_ref().unwrap_err().to_string());
+    let stored: Vec<usize> =
+        broker.queue_messages(&url).unwrap().iter().map(|message| message.body.parse().unwrap()).skip(14).collect();
+    assert_eq!(stored, [30, 31, 33, 35]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -68,8 +68,8 @@ the retries of a call before its next one, so that each message group keeps its 
 service reports as failed with retryable errors are retried, up to `publish_retry_attempts` in all.
 SQS and SNS store the entries of a FIFO batch call independently, so a FIFO entry is not retried
 once a later message of its group in the same call was stored (it would land after it), and once a
-message of a group fails, the group's messages of the later calls are not sent: they fail with its
-error. Send a group's failed messages again in order, from the first that failed.
+message of a group fails (in a call, or before it was sent: validation, an upload), the group's later
+messages are not sent: they fail with its error. Send a group's failed messages again in order, from the first that failed.
 A call that fails as a whole (throttling, a timeout, a 5xx) has been retried by the AWS SDK already
 (`aws_retry`) and is not retried again: its error becomes the result of each of its entries, as
 `publish()` raises it. If some entries still fail, `BatchPublishError` is raised after the others

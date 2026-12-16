@@ -451,6 +451,12 @@ impl Client {
         messages: Vec<OutgoingMessage>,
     ) -> Result<Vec<Result<Receipt>>> {
         let count = messages.len();
+        // FIFO groups, to hold back the rest of a group whose message fails to prepare.
+        let groups: Vec<Option<String>> = if destination.is_fifo() {
+            messages.iter().map(|message| message.group_id.clone()).collect()
+        } else {
+            Vec::new()
+        };
         // Unordered, so that a slow upload does not keep the other slots from starting theirs;
         // each result keeps its index, and `pending` is put back in input order below.
         let mut prepared: Vec<(usize, Result<Prepared>)> = futures::stream::iter(
@@ -465,10 +471,21 @@ impl Client {
         prepared.sort_unstable_by_key(|(index, _)| *index);
         let mut results: Vec<Option<Result<Receipt>>> = (0..count).map(|_| None).collect();
         let mut pending: Vec<(usize, Prepared)> = Vec::new();
+        // As after a failed send (see the lanes below): a FIFO group's messages after one that
+        // failed to prepare are not sent, so that sending it again does not put it after them.
+        let mut failed_groups: HashMap<Option<String>, Error> = HashMap::new();
         for (index, entry) in prepared {
             match entry {
-                Ok(prepared) => pending.push((index, prepared)),
-                Err(err) => results[index] = Some(Err(err)),
+                Ok(prepared) => match failed_groups.get(&prepared.group_id) {
+                    Some(error) => results[index] = Some(Err(error.clone())),
+                    None => pending.push((index, prepared)),
+                },
+                Err(err) => {
+                    if let Some(group) = groups.get(index) {
+                        failed_groups.entry(group.clone()).or_insert_with(|| err.clone());
+                    }
+                    results[index] = Some(Err(err));
+                }
             }
         }
         let retry = BatchRetry {
