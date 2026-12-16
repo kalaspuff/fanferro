@@ -124,6 +124,44 @@ def _given(**options: Any) -> dict[str, Any]:
     return {option: value for option, value in options.items() if value is not None and value is not _UNSET}
 
 
+_LOOP_SIGNALS = "_fanferro_signals"
+"""The attribute of an event loop that holds its :class:`_LoopSignals` (it lives as long as the loop)."""
+
+
+class _LoopSignals:
+    """The SIGINT/SIGTERM handlers of one event loop, shared by the runs on it (see ``Client._on_signals``)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._callbacks: list[Callable[[], None]] = []
+        self._installed: list[signal.Signals] = []
+
+    def add(self, callback: Callable[[], None]) -> Callable[[], None]:
+        if not self._callbacks:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    self._loop.add_signal_handler(sig, self._signalled)
+                    self._installed.append(sig)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    break
+        self._callbacks.append(callback)
+
+        def remove() -> None:
+            if callback not in self._callbacks:
+                return
+            self._callbacks.remove(callback)
+            if not self._callbacks:
+                for sig in self._installed:
+                    self._loop.remove_signal_handler(sig)
+                self._installed = []
+
+        return remove
+
+    def _signalled(self) -> None:
+        for callback in list(self._callbacks):
+            callback()
+
+
 class Client:
     """Entry point of fanferro: connection, resources, publishing and consumers.
 
@@ -973,43 +1011,19 @@ class Client:
     def _on_signals(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Calls ``callback`` on SIGINT and SIGTERM until the returned function is called.
 
-        The runs of the client's consumers (``client.run()``, ``consumer.run()``) share one handler
-        per signal on the running loop: each signal reaches all of them, and the handler is removed
-        when the last one ends. Where the loop cannot handle signals (Windows, not the main
-        thread), nothing is installed.
+        The runs on the running loop (``client.run()``, ``consumer.run()``, of any client) share one
+        handler per signal, kept on the loop: each signal reaches all of them, and the handler is
+        removed when the last one ends. Where the loop cannot handle signals (Windows, not the
+        main thread), nothing is installed.
         """
         loop = asyncio.get_running_loop()
-        if not self._signal_callbacks or self._signal_loop is not loop:
-            self._signal_callbacks = []
-            self._signal_loop = loop
-            self._signals = []
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                try:
-                    loop.add_signal_handler(sig, self._signalled)
-                    self._signals.append(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    break
-        callbacks = self._signal_callbacks
-        callbacks.append(callback)
+        signals = getattr(loop, _LOOP_SIGNALS, None)
+        if not isinstance(signals, _LoopSignals):
+            signals = _LoopSignals(loop)
+            with contextlib.suppress(AttributeError):  # a loop that takes no attributes: this run alone
+                setattr(loop, _LOOP_SIGNALS, signals)
+        return signals.add(callback)
 
-        def remove() -> None:
-            with contextlib.suppress(ValueError):
-                callbacks.remove(callback)
-            if not callbacks and callbacks is self._signal_callbacks:
-                for sig in self._signals:
-                    loop.remove_signal_handler(sig)
-                self._signals = []
-                self._signal_loop = None
-
-        return remove
-
-    def _signalled(self) -> None:
-        for callback in list(self._signal_callbacks):
-            callback()
-
-    _signal_callbacks: list[Callable[[], None]] = []  # noqa: RUF012 - replaced, never mutated
-    _signal_loop: asyncio.AbstractEventLoop | None = None
-    _signals: list[signal.Signals] = []  # noqa: RUF012 - replaced, never mutated
     _stop_request: Callable[[], None] | None = None
     _stop_gracefully: Callable[[], None] | None = None
     _run_targets: list[Consumer] = []  # noqa: RUF012 - replaced, never mutated
