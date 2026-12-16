@@ -112,39 +112,45 @@ async def test_max_receive_failures_stops_the_consumer_and_run_raises(client_fac
 
 
 async def test_retryable_receive_failures_do_not_stop_the_consumer() -> None:
-    client = testing.memory_client()
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
     queue = client.queue("throttled")
-    consumer = client.consumer(queue, _ignore, wait_time=1, max_receive_failures=1)
+    handled: list[int] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.append(message.json()["order_id"])
+
+    consumer = client.consumer(queue, handle, wait_time=1, max_receive_failures=2)
     async with client:
         await consumer.start()
         await wait_for(lambda: consumer.health().last_receive_at is not None)
-        engine = consumer._engine
-        # A throttled (retryable) receive, as the engine would report it.
-        throttled = fanferro.ThrottledError("sqs:ReceiveMessage failed (throttling)")
-        throttled.retryable = True  # type: ignore[attr-defined]
-        consumer._engine = _FailingHealth(engine, {"consecutive_failures": 5, "last_error": throttled})
-        await asyncio.sleep(1.2)
+        with broker.fail("sqs:ReceiveMessage", code="ThrottlingException", resource=queue.name) as fault:
+            await wait_for(lambda: consumer.health().consecutive_receive_failures >= 2, timeout=30)
+            # The dispatcher checks the rule each time it runs: let it run twice with the limit reached.
+            for _ in range(2):
+                await _dispatcher_ran_since(consumer, time.monotonic())
+                assert consumer.state == "running"
+            assert consumer.health().consecutive_receive_failures >= 2
+            assert consumer.state == "running"
+        assert fault.failures >= 2
+        await queue.send({"order_id": 1})
+        await wait_for(lambda: handled == [1], timeout=30)
         assert consumer.state == "running"
-        consumer._engine = engine
         await consumer.stop()
+
+
+async def _dispatcher_ran_since(consumer: fanferro.Consumer, since: float) -> None:
+    """Waits until the consumer's dispatcher ran after ``since`` (monotonic), or the consumer stopped."""
+
+    def ran() -> bool:
+        dispatched = consumer._dispatched
+        return consumer.state != "running" or (dispatched is not None and dispatched[0] > since)
+
+    await wait_for(ran)
 
 
 async def _ignore(message: fanferro.Message[Any]) -> None:
     pass
-
-
-class _FailingHealth:
-    """Delegates to an engine but reports the given receive health."""
-
-    def __init__(self, engine: Any, health: dict[str, Any]) -> None:
-        self._engine = engine
-        self._health = health
-
-    def receive_health(self) -> dict[str, Any]:
-        return {**self._engine.receive_health(), **self._health}
-
-    def __getattr__(self, attribute: str) -> Any:
-        return getattr(self._engine, attribute)
 
 
 def test_max_receive_failures_must_be_positive() -> None:
