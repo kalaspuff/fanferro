@@ -350,6 +350,8 @@ progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while 
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
 A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
 begins and the call returns at once, since the stop waits for that handler too.
+`async with client` blocks may nest or overlap (a component entering the application's client):
+only the exit of the last one open closes the client.
 
 ## Consume middleware
 

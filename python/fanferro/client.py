@@ -284,7 +284,7 @@ class Client:
         self._running_consumers: set[Consumer] = set()
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
-        self._entered = False
+        self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
         self._provisioned = False
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
         self._create_payload_buckets = False
@@ -336,18 +336,27 @@ class Client:
         await self._core()
 
     async def __aenter__(self) -> Self:
+        """Connects, starts dispatching events and provisions (``auto_provision``).
+
+        Blocks may nest or overlap (a component entering the application's client): each one
+        provisions, and only the exit of the last one open closes the client.
+        """
         await self._core()
-        self._entered = True
+        self._entered += 1
         self._acquire_pump()
         if self.auto_provision:
             try:
                 await self.provision()
             except BaseException:
-                await self.close()
+                await self.__aexit__()  # closes the client unless another block is open
                 raise
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
+        if self._entered > 1:
+            self._entered -= 1
+            self._release_pump()
+            return
         await self.close()
 
     async def close(self) -> None:
@@ -355,7 +364,8 @@ class Client:
 
         Called by a consumer's handler, it begins that consumer's stop, which waits for the
         handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
-        once the consumer stopped.
+        once the consumer stopped. Closes the client also inside nested ``async with client``
+        blocks.
         """
         consumers = list(self._running_consumers)
         if any(consumer._within_handler() for consumer in consumers):
@@ -367,7 +377,7 @@ class Client:
         stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         if self._entered:
-            self._entered = False
+            self._entered = 0
             self._release_pump()
         await self._stop_pump()
         self._drain_core_events()
