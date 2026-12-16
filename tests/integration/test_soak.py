@@ -28,7 +28,7 @@ import tracemalloc
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -54,6 +54,8 @@ class Ledger:
     """What the handlers saw."""
 
     rng: random.Random
+    strategy: Literal["visibility", "requeue"] = "visibility"
+    """How handlers' failures are retried (``RetryPolicy.strategy``)."""
     succeeded: set[int] = field(default_factory=set)
     attempts: Counter[int] = field(default_factory=Counter)
     running: Counter[int] = field(default_factory=Counter)
@@ -125,7 +127,9 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
             concurrency=concurrency,
             wait_time=1,
             handler_timeout=0.5,
-            retry=fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0.05)),
+            retry=fanferro.RetryPolicy(
+                max_attempts=3, backoff=fanferro.Backoff.constant(0.05), strategy=ledger.strategy
+            ),
             shutdown=fanferro.ShutdownPolicy(
                 drain_timeout=rng.choice([0, 0.2, 2]), cancel_timeout=2, abort_receives=rng.random() < 0.7
             ),
@@ -206,7 +210,8 @@ async def test_consumers_keep_every_message_under_faults(
         attributes=fanferro.QueueAttributes(visibility_timeout=3),
         dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq", max_receive_count=1000),
     )
-    ledger = Ledger(rng=random.Random(seed))
+    # Seed 2 retries by sending copies with an attempt counter, seed 1 by changing visibility.
+    ledger = Ledger(rng=random.Random(seed), strategy="requeue" if seed % 2 == 0 else "visibility")
     count = messages_per_round(backend)
     baseline: dict[str, int] = {}
     tasks = 0
