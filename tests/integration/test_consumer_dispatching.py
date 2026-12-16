@@ -190,10 +190,10 @@ async def test_handler_time_is_measured_in_stats_and_processed_events(
     async with memory_client:
         await queue.send_batch([fanferro.OutgoingMessage(body=OrderCreated(order_id=i)) for i in range(5)])
         await consume_until(consumer, lambda: consumer.stats().processed == 5, timeout=10)
-    assert 5 * 0.2 <= consumer.stats().handler_seconds < 5 * 5
+    assert 5 * 0.15 <= consumer.stats().handler_seconds < 5 * 5  # sleeps may end a little early on uvloop
     durations = [event.fields["duration"] for event in processed]
     assert len(durations) == 5
-    assert all(0.2 <= duration < 5 for duration in durations), durations
+    assert all(0.15 <= duration < 5 for duration in durations), durations
     assert all(duration == round(duration, 6) for duration in durations), "rounded to microseconds"
 
 
@@ -257,7 +257,7 @@ async def test_a_batch_handler_call_counts_as_one_active_handler_and_its_time(
     assert active == [1]
     stats = consumer.stats()
     assert stats.active == 0
-    assert 0.2 <= stats.handler_seconds < 5  # the batch's call, once (not per message)
+    assert 0.15 <= stats.handler_seconds < 5  # sleeps may end early on uvloop; the batch's call, once (not per message)
 
 
 async def test_a_batch_handler_cancelled_from_elsewhere_fails_its_messages_with_that_cancellation(
