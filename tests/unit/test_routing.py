@@ -260,3 +260,71 @@ def test_unresolvable_hints_of_a_closure_say_how_to_annotate_it() -> None:
 
     with pytest.raises(fanferro.RoutingError, match="a closure's own type parameters cannot be resolved"):
         fanferro.Router().route(Created)(make())
+
+
+async def on_annotated_funds(
+    message: fanferro.Message[typing.Annotated[FundsDeposited | FundsWithdrawn, "funds"]],
+) -> None: ...
+
+
+async def on_plain_dict(event: dict) -> None:  # type: ignore[type-arg]
+    ...
+
+
+def test_annotated_handlers_keep_their_metadata_and_admit_the_routes_type() -> None:
+    # The metadata reaches the codec (pydantic reads discriminators and constraints from it); a
+    # route's type is looked up in the annotated type, not in its metadata.
+    from fanferro.routing import inspect_handler
+
+    annotated = typing.Annotated[FundsDeposited | FundsWithdrawn, "funds"]
+    assert inspect_handler(on_annotated_funds) == (annotated, True)
+    assert inspect_handler(on_annotated_funds, FundsWithdrawn) == (FundsWithdrawn, True)
+
+
+def test_a_handler_of_a_builtin_type_keeps_it_for_a_subclass_route() -> None:
+    # A TypedDict is a dict subclass at runtime: a handler that asks for a plain dict gets one.
+    from fanferro.routing import inspect_handler
+
+    assert inspect_handler(on_plain_dict, FundsDict) == (dict, False)
+
+
+def test_callable_objects_are_routed_by_their_call_signature() -> None:
+    class Handler:
+        label: str = "handler"
+
+        async def __call__(self, order: Created) -> None: ...
+
+    router = fanferro.Router()
+    route = router.add(Handler())
+    assert (route.body_type, route.pass_message, route.message_type) == (Created, False, Created)
+
+
+def test_routes_without_a_priority_come_after_those_with_a_higher_one() -> None:
+    async def first(message: fanferro.Message[Any]) -> None: ...
+
+    async def second(message: fanferro.Message[Any]) -> None: ...
+
+    async def third(message: fanferro.Message[Any]) -> None: ...
+
+    async def fourth(message: fanferro.Message[Any]) -> None: ...
+
+    router = fanferro.Router()
+    router.add(first)
+    router.add(second, priority=1)
+    router.route()(third)
+    router.route(priority=1)(fourth)
+    assert [route.handler for route in router.routes] == [second, fourth, first, third]
+    assert [route.priority for route in router.routes] == [1, 1, 0, 0]
+
+
+def test_routes_are_frozen_and_default_to_no_priority_or_fallback() -> None:
+    route = fanferro.Route(handler=on_created, body_type=Created, pass_message=False, name="created")
+    assert (route.priority, route.fallback, route.message_type, route.matcher, route.batch) == (
+        0,
+        False,
+        None,
+        None,
+        None,
+    )
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        route.priority = 1  # type: ignore[misc]
