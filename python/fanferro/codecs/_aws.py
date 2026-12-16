@@ -7,7 +7,7 @@ from typing import Any
 
 from fanferro.aws import AwsDocument
 from fanferro.codecs._base import JSON_CONTENT_TYPE, EncodedBody, SettingsEquality, is_json_content_type, loads_json
-from fanferro.errors import DecodeError
+from fanferro.errors import DecodeError, EncodeError
 
 __all__ = ["AwsNotificationCodec"]
 
@@ -27,7 +27,11 @@ class AwsNotificationCodec(SettingsEquality):
         return isinstance(value, AwsDocument)
 
     def encode(self, value: Any) -> EncodedBody:
-        return EncodedBody(_ENCODER.encode(value.to_json()).encode(), JSON_CONTENT_TYPE)
+        try:
+            data = _ENCODER.encode(value.to_json()).encode()
+        except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
+            raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
+        return EncodedBody(data, JSON_CONTENT_TYPE)
 
     def can_decode(self, target: Any, content_type: str | None) -> bool:
         return (
