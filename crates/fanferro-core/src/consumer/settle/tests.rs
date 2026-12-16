@@ -91,13 +91,16 @@ fn kind(result: &Result<()>) -> AwsErrorKind {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_delete_call_is_retried() {
-    let fx = Fixture::new([DeleteFailure::Throttled]).await;
-    let handles = fx.received(3).await;
-    let results = fx.delete(handles).await;
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
-    assert_eq!(fx.calls(), [3, 3]);
-    assert_eq!(fx.stored(), 0);
-    assert_eq!(fx.context.metrics.delete_requests.get(), 2);
+    // Also when it may have been applied (a 5xx): deleting twice changes nothing.
+    for failure in [DeleteFailure::Throttled, DeleteFailure::Unavailable] {
+        let fx = Fixture::new([failure]).await;
+        let handles = fx.received(3).await;
+        let results = fx.delete(handles).await;
+        assert!(results.iter().all(Result::is_ok), "{failure:?}: {results:?}");
+        assert_eq!(fx.calls(), [3, 3]);
+        assert_eq!(fx.stored(), 0);
+        assert_eq!(fx.context.metrics.delete_requests.get(), 2);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -224,4 +227,24 @@ async fn a_throttled_visibility_change_is_sent_again() {
     flush(&context, vec![command]).await;
     assert!(receiver.await.unwrap().is_ok(), "the release was sent again after the throttling");
     assert!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_extension_is_not_sent_again() {
+    let fx = Fixture::new([]).await;
+    let handles = fx.received(1).await;
+    let Fixture { mut context, .. } = fx;
+    let mut backend = context.client.backend().clone();
+    let denied = Arc::new(crate::backend::testing::FailingVisibility::new(backend.sqs.clone()));
+    backend.sqs = denied.clone();
+    context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (sender, receiver) = oneshot::channel();
+    let command = SettleCommand::new(
+        handles[0].clone(),
+        SettleKind::Extend(Duration::from_secs(30)),
+        Some(Reply::Channel(sender)),
+    );
+    flush(&context, vec![command]).await;
+    assert_eq!(kind(&receiver.await.unwrap()), AwsErrorKind::AccessDenied);
+    assert_eq!(denied.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "access denied is final");
 }

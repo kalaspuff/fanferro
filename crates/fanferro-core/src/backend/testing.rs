@@ -913,6 +913,8 @@ pub(crate) enum DeleteFailure {
     Throttled,
     /// The whole call is refused (access denied: not retryable).
     Denied,
+    /// The whole call fails with a 503 (retryable; it may have been applied).
+    Unavailable,
     /// Every entry fails with a retryable `InternalError`.
     Internal,
     /// Every entry fails with `ReceiptHandleIsInvalid` (not retryable).
@@ -972,6 +974,11 @@ impl SqsApi for FailingDeletes {
             )
             .with_code("AccessDenied")
             .into()),
+            Some(DeleteFailure::Unavailable) => {
+                Err(AwsError::new("sqs", "DeleteMessageBatch", AwsErrorKind::Transient, "Service Unavailable")
+                    .with_code("ServiceUnavailable")
+                    .into())
+            }
             Some(DeleteFailure::Internal) => Ok(entries("InternalError", "internal error", false)),
             Some(DeleteFailure::InvalidReceipt) => {
                 Ok(entries("ReceiptHandleIsInvalid", "The receipt handle has expired", true))
