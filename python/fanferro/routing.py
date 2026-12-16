@@ -261,7 +261,12 @@ def _admits(annotation: Any, cls: type) -> bool:
         return _admits(typing.get_args(annotation)[0], cls)
     if isinstance(annotation, types.UnionType) or typing.get_origin(annotation) is typing.Union:
         return any(_admits(member, cls) for member in typing.get_args(annotation))
-    return isinstance(annotation, type) and not _is_generic_type(annotation) and issubclass(cls, annotation)
+    if not isinstance(annotation, type) or _is_generic_type(annotation):
+        return False
+    try:
+        return issubclass(cls, annotation)
+    except TypeError:  # TypedDicts and protocols that are not runtime-checkable refuse issubclass()
+        return False
 
 
 _SEQUENCES = (list, Sequence)

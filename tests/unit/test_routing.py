@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import typing
 from typing import Any
 
 import pydantic
@@ -208,6 +209,20 @@ async def on_model(event: pydantic.BaseModel) -> None: ...
 async def on_bytes(message: fanferro.Message[bytes]) -> None: ...
 
 
+class FundsDict(typing.TypedDict):
+    account_id: str
+
+
+class HasAccount(typing.Protocol):
+    account_id: str
+
+
+async def on_typed_dict(event: FundsDict) -> None: ...
+
+
+async def on_protocol(message: fanferro.Message[HasAccount]) -> None: ...
+
+
 async def test_a_routes_type_decides_the_body_type_when_the_handler_takes_a_supertype() -> None:
     # A handler of a union registered for each member decoded every body into the union, and
     # pydantic took its first member that validates: withdrawals arrived as deposits.
@@ -219,6 +234,10 @@ async def test_a_routes_type_decides_the_body_type_when_the_handler_takes_a_supe
     assert inspect_handler(on_any_message, FundsWithdrawn) == (FundsWithdrawn, True)
     assert inspect_handler(on_bytes, FundsWithdrawn) == (bytes, True)  # asks for the raw body
     assert inspect_handler(on_funds) == (FundsDeposited | FundsWithdrawn, True)  # no route type
+    # Classes issubclass() refuses keep the handler's annotation, as before.
+    assert inspect_handler(on_typed_dict, FundsWithdrawn) == (FundsDict, False)
+    assert inspect_handler(on_protocol, FundsWithdrawn) == (HasAccount, True)
+    fanferro.Router().route(FundsWithdrawn)(on_typed_dict)  # type: ignore[arg-type]
 
     seen: list[object] = []
 
