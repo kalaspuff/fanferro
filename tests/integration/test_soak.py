@@ -56,6 +56,8 @@ class Ledger:
     rng: random.Random
     strategy: Literal["visibility", "requeue"] = "visibility"
     """How handlers' failures are retried (``RetryPolicy.strategy``)."""
+    offload: bool = False
+    """Whether every payload is offloaded to S3, and deleted when its message is acked."""
     succeeded: set[int] = field(default_factory=set)
     attempts: Counter[int] = field(default_factory=Counter)
     running: Counter[int] = field(default_factory=Counter)
@@ -127,6 +129,7 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
             concurrency=concurrency,
             wait_time=1,
             handler_timeout=0.5,
+            delete_offloaded_payloads=ledger.offload,
             retry=fanferro.RetryPolicy(
                 max_attempts=3, backoff=fanferro.Backoff.constant(0.05), strategy=ledger.strategy
             ),
@@ -139,9 +142,11 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
         for start in range(0, len(ids), 7):
             chunk = ids[start : start + 7]
             if rng.random() < 0.5:
-                await queue.send_batch([OrderCreated(order_id=order_id) for order_id in chunk])
+                results = list((await queue.send_batch([order(order_id) for order_id in chunk])).successful)
             else:
-                await asyncio.gather(*(queue.send(OrderCreated(order_id=order_id)) for order_id in chunk))
+                sends = [queue.send(OrderCreated(order_id=i), attributes={ORDER_ID: i}) for i in chunk]
+                results = await asyncio.gather(*sends)
+            assert all((result.offloaded is not None) == ledger.offload for result in results)
 
     ordered = sorted(expected)
     publishers = [asyncio.create_task(publish(ordered[index::3])) for index in range(3)]
@@ -181,18 +186,34 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
     assert ledger.max_active <= 16
 
 
+def order(order_id: int) -> fanferro.OutgoingMessage:
+    """The message of an order: its id in an attribute too, which an offloaded payload leaves in SQS."""
+    return fanferro.OutgoingMessage(OrderCreated(order_id=order_id), attributes={ORDER_ID: order_id})
+
+
+ORDER_ID = "order-id"
+
+
 async def dead_lettered(queue: fanferro.Queue) -> dict[int, int]:
     """The order ids in the queue's dead-letter queue, with the attempt they were dead-lettered at."""
     dead_letter = queue.dead_letter_queue
     assert dead_letter is not None
     peeked = await dead_letter.peek(10_000, visibility_timeout=5, wait_time=0.2)
     return {
-        json.loads(message.body)["order_id"]: (message.dead_letter_info.attempt or 0) if message.dead_letter_info else 0
+        order_id_of(message): (message.dead_letter_info.attempt or 0) if message.dead_letter_info else 0
         for message in peeked
     }
 
 
-@pytest.mark.parametrize("seed", [1, 2])
+def order_id_of(message: fanferro.PeekedMessage) -> int:
+    """The order id of a peeked message: from its attribute, or its body when it has none."""
+    attribute = message.raw_attributes.get(ORDER_ID)
+    if attribute is not None:
+        return int(attribute.value)
+    return json.loads(message.body)["order_id"]
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
 async def test_consumers_keep_every_message_under_faults(
     client_factory: ClientFactory, backend: str, name: Any, seed: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -201,8 +222,13 @@ async def test_consumers_keep_every_message_under_faults(
     logger = logging.getLogger("fanferro")
     monkeypatch.setattr(logger, "propagate", False)
     monkeypatch.setattr(logger, "handlers", [logging.NullHandler()])
-    client = client_factory()
     base = name("soak")
+    # Seed 2 retries by sending copies with an attempt counter, seeds 1 and 3 by changing
+    # visibility; seed 3 offloads every payload and deletes it when its message is acked, so a
+    # copy whose payload is gone is skipped as a duplicate: it must have been handled before.
+    ledger = Ledger(rng=random.Random(seed), strategy="requeue" if seed % 2 == 0 else "visibility", offload=seed == 3)
+    payloads = fanferro.LargePayloads(name("payloads"), always=True, create_bucket=True) if ledger.offload else None
+    client = client_factory(large_payloads=payloads)
     # A stop that aborts the long poll leaves it to SQS (and MiniStack), which may still hand it
     # messages: they come back after this visibility timeout, their receive count raised.
     queue = client.queue(
@@ -210,8 +236,6 @@ async def test_consumers_keep_every_message_under_faults(
         attributes=fanferro.QueueAttributes(visibility_timeout=3),
         dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq", max_receive_count=1000),
     )
-    # Seed 2 retries by sending copies with an attempt counter, seed 1 by changing visibility.
-    ledger = Ledger(rng=random.Random(seed), strategy="requeue" if seed % 2 == 0 else "visibility")
     count = messages_per_round(backend)
     baseline: dict[str, int] = {}
     tasks = 0
