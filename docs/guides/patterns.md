@@ -115,6 +115,11 @@ second, the default `ttl` of 7 days would be 60 million ids (about 12 GB) with `
 Give the in-memory store a shorter `ttl`, such as `idempotent(ttl=timedelta(hours=1))`: duplicates
 from publishers and redeliveries after a lost delete usually arrive within minutes.
 
+The message id is the publisher's (`fanferro.id`, stable across its retries). Messages without one
+(AWS notifications, producers outside fanferro) get the SQS message id, and AWS's own duplicate
+notifications arrive as separate SQS messages with ids of their own: key those on the body, such as
+an S3 event record's bucket, key and `sequencer` (or version id), with `key=`.
+
 ## Fan-out with filtering
 
 One topic, one queue per consumer service; each subscription filters what it needs:

@@ -147,6 +147,10 @@ profile, then instance metadata. If none provides one, connecting fails with
 `async with client:`, `await client.connect()` or the first operation, so this error appears
 there, not when `Client(...)` is constructed. Set `region=` explicitly in multi-region code.
 
+Without `endpoint_url=`, the SDK takes the endpoint from `AWS_ENDPOINT_URL` when it is set, as
+boto3 and the AWS CLI do, else AWS's. fanferro does not infer anything else from it: a client for an
+emulator still needs `verify_sns_signatures=False` (emulators do not sign SNS notifications).
+
 Without `account_id=`, fanferro looks the account id up once with STS `GetCallerIdentity` when it
 needs it (topic ARNs, assumed queue URLs). Pass `account_id=` to skip that call. For
 cross-account queues pass `owner_account_id=` to `client.queue`.

@@ -158,6 +158,18 @@ await queue.send(s3_notification, envelope=fanferro.envelopes.AwsNotifications()
 await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")  # decode error
 ```
 
+A text or JSON body with no attributes at all, as a producer outside fanferro sends it, goes with a
+`Raw` envelope that writes none (`fanferro.id` included):
+
+```python
+bare = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+await queue.send("plain text", envelope=bare)
+```
+
+`drain()` returns messages as a consumer sees them, with envelopes undone (an EventBridge event's
+`message.json()` is its `detail`); `peek(queue)` shows each body as stored, to check that a
+dead-letter queue kept the whole message.
+
 A long poll that a stopping consumer aborts ends with the connection on the broker. SQS goes on
 serving it until its wait time ends, and a message sent meanwhile goes to it and stays invisible for
 its visibility timeout. `MemoryBroker(orphaned_polls=True)` models that, to test shutdowns and

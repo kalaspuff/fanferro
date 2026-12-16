@@ -25,9 +25,10 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,
    and ≥ twice it on FIFO queues (the FIFO default is 20).
 5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`: the inbox pattern in the
-   handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer), and
+   handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer; AWS
+   notifications have no publisher id, so key those on the body with `idempotent(key=...)`), and
    non-blocking. Dependencies go in through closures: `consumer.route(T)(make_handler(db))`.
-6. Return to ack; raise to retry; `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop (logged as a
+6. Return to ack; raise to retry (every retry, `Retry` included, counts toward `max_attempts`); `fanferro.Reject` = dead-letter now; `fanferro.Discard` = drop (logged as a
    warning: return for routine skips). Bodies that do not decode and messages no route matches (untyped ones
    included) are dead-lettered too (`DeadLetterPolicy`).
    Bulk work (inserts, indexing, batch APIs): a batch route, `@consumer.route(T, batch=fanferro.Batch(max_size=100, max_wait=0.5))`
@@ -55,7 +56,7 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
    `testing.peek(queue)` (in-memory queue contents, nothing received), and the broker's S3 with
    `MemoryBroker.create_bucket(name, owner=...)` (another account's bucket too), `put_object`, `get_object`, `object_keys`; handler unit tests with
    `fanferro.testing.build_message(obj, attempt=..., topic=...)`, routers and outcomes with
-   `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`, with `verify_sns_signatures=False`: MiniStack does not sign SNS notifications, which consumers verify by default; the memory broker signs them, and `fanferro.MemoryBroker.sign_sns_document(json)` signs one a test crafts).
+   `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`, or `AWS_ENDPOINT_URL`, which the SDK reads, with `verify_sns_signatures=False` either way: MiniStack does not sign SNS notifications, which consumers verify by default; the memory broker signs them, and `fanferro.MemoryBroker.sign_sns_document(json)` signs one a test crafts).
    Lambda functions: build the handler in a function of the client, and test it with `memory_client()` and
    `fanferro.testing.invoke_sqs_handler(handler, queue)`. Fast retries in tests:
    `RetryPolicy(backoff=fanferro.Backoff.immediate())` (delays are whole seconds). AWS notifications as AWS

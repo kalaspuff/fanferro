@@ -685,7 +685,9 @@ async def drain(
     Runs a consumer of the queue's client with a handler that keeps every message, until the queue
     is idle (:meth:`Consumer.run_until_idle <fanferro.Consumer.run_until_idle>`). The bodies are not
     decoded into classes: read them with ``message.json()`` or ``message.data`` (the encoded bytes),
-    ``message.type`` and ``message.attributes``. Useful to assert on what reached a queue, a
+    ``message.type`` and ``message.attributes``. They are payloads as a consumer sees them, with
+    SNS wrapping, claim checks and envelopes undone (an EventBridge event's ``message.json()`` is
+    its ``detail``); :func:`peek` shows the bodies as stored. Useful to assert on what reached a queue, a
     dead-letter queue included::
 
         assert queue.dead_letter_queue is not None
