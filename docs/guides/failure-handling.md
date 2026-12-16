@@ -84,7 +84,10 @@ is 20 for FIFO queues, and a consumer warns when it is below twice `max_attempts
 
 The consumer finds the DLQ from `DeadLetterPolicy(queue=...)`, the queue's `DeadLetterQueue`
 declaration, or the queue's `RedrivePolicy`. Without one, `on_missing_queue` applies
-(`"leave"`: retry with maximum backoff; `"retry"`; `"discard"`).
+(`"leave"`: retry with maximum backoff; `"retry"`; `"discard"`), with a `config.warning` event that
+says which. The message's `outcome` is then what happened (`"retried"` or `"discarded"`, and a
+discard emits `message.dropped`), and a later settlement's `LeaseError` says that `dead_letter()`
+found no dead-letter queue.
 
 ## Messages that never reach a handler
 

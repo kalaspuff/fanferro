@@ -321,25 +321,32 @@ class _Settler:
         consumer = self._consumer
         if not self._has_dead_letter_queue():
             fallback = consumer.dead_letter_policy.on_missing_queue
+            backoff = consumer.retry_policy.backoff
+            if fallback == "discard":
+                happened = "discarded it"
+            elif fallback == "retry":
+                delay = min(backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY)
+                happened = f"retried it with backoff ({delay:g} s)"
+            else:
+                delay = min(backoff.maximum, _MAX_VISIBILITY_DELAY)
+                happened = f"retried it after the maximum backoff ({delay:g} s)"
+            # The outcome is what happened, and says so with the error of a later settlement.
+            message._settled_as = (
+                f"dead_letter() found no dead-letter queue, so on_missing_queue={fallback!r} {happened}"
+            )
             consumer._emit(
                 EventKind.CONFIG_WARNING,
-                f"cannot dead-letter message {message.id}: no dead-letter queue configured; applying {fallback!r}",
+                f"cannot dead-letter message {message.id}: no dead-letter queue configured; "
+                f"on_missing_queue={fallback!r} {happened}",
                 message=message,
                 reason=reason,
             )
             if fallback == "discard":
                 message.outcome = "discarded"
-                await self._call(message, lambda delivery: delivery.ack())
-            elif fallback == "retry":
-                message.outcome = "retried"
-                delay = min(consumer.retry_policy.backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY)
-                await self._call(message, lambda delivery: delivery.nack(delay))
+                await self.discard(message, reason)
             else:
                 message.outcome = "retried"
-                await self._call(
-                    message,
-                    lambda delivery: delivery.nack(min(consumer.retry_policy.backoff.maximum, _MAX_VISIBILITY_DELAY)),
-                )
+                await self._call(message, lambda delivery: delivery.nack(delay))
             return
         details: dict[str, str] = {"queue": consumer.queue.name, "attempt": str(message.attempt)}
         if message.type:

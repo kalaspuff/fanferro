@@ -1051,3 +1051,50 @@ async def test_an_untyped_message_that_no_route_matches_says_why(memory_client: 
     assert "has no type" in texts[None]
     assert "when= routes and the default route" in texts[None]
     assert texts["unknown.type"] == "no route matched the message"
+
+
+@pytest.mark.parametrize(
+    ("fallback", "outcome", "explanation"),
+    [
+        ("leave", "retried", "retried it after the maximum backoff"),
+        ("retry", "retried", "retried it with backoff"),
+        ("discard", "discarded", "discarded it"),
+    ],
+)
+async def test_dead_letter_without_a_dead_letter_queue_says_what_happened(
+    memory_client: fanferro.Client, name: Any, fallback: Any, outcome: str, explanation: str
+) -> None:
+    # #399: the outcome said "retried" and a later settlement failed with "already settled
+    # (retried)", which read as if the handler had retried the message.
+    queue = memory_client.queue(name("no-dlq"))
+    events: list[fanferro.Event] = []
+    memory_client.on(["config.warning", "message.dropped", "message.processed"], events.append)
+    policy = fanferro.DeadLetterPolicy(on_missing_queue=fallback)
+    consumer = memory_client.consumer(queue, wait_time=1, dead_letter=policy)
+    errors: list[tuple[str, str | None]] = []
+
+    @consumer.default
+    async def handle(message: fanferro.Message[bytes]) -> None:
+        await message.dead_letter("bad")
+        try:
+            message.ack()
+        except fanferro.LeaseError as error:
+            errors.append((str(error), message.outcome))
+
+    async with memory_client:
+        await queue.send(b"x", type="x")
+        await consume_until(consumer, lambda: bool(errors) and any(e.kind == "message.processed" for e in events))
+    ((text, seen),) = errors
+    assert seen == outcome
+    assert f"already settled ({outcome}: dead_letter() found no dead-letter queue" in text
+    assert f"on_missing_queue={fallback!r} {explanation}" in text
+    warning = next(event for event in events if event.message.startswith("cannot dead-letter"))
+    assert f"on_missing_queue={fallback!r} {explanation}" in warning.message
+    processed = next(event for event in events if event.kind == "message.processed")
+    assert processed.fields["outcome"] == outcome
+    dropped = [event for event in events if event.kind == "message.dropped"]
+    assert len(dropped) == (fallback == "discard")
+    stats = consumer.stats().engine
+    assert (stats.messages_retried, stats.messages_acked, stats.messages_dead_lettered) == (
+        (0, 1, 0) if fallback == "discard" else (1, 0, 0)
+    )
