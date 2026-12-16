@@ -149,6 +149,10 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # A task cancelled before it started never awaited its coroutine: close it, or Python
+        # warns that it was never awaited (closing one that ran is a no-op).
+        for coroutine in coroutines:
+            coroutine.close()
     for outcome in outcomes:
         if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
             raise outcome

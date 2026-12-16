@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import gc
 import json
 import re
+import warnings
 from collections import OrderedDict
 from collections.abc import Awaitable, Sequence
 from pathlib import Path
@@ -17,7 +19,7 @@ from fanferro import _core
 from fanferro.__main__ import main
 from fanferro.consumer import Duplicate, _Postpone
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
-from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, _together
 from fanferro.testing import build_message, drain, wait_for
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -535,6 +537,26 @@ class _Overlap:
             return await call
         finally:
             self.running -= 1
+
+
+async def test_an_outbox_round_that_stops_early_leaves_no_coroutine_unawaited() -> None:
+    # Found by tests/unit/test_properties_stores.py: when one part of a round raised (an exception
+    # the round does not catch, such as KeyboardInterrupt) before the others had started, their
+    # coroutines were never awaited, and Python warned so as it collected them.
+    started: list[str] = []
+
+    async def fails() -> None:
+        raise RuntimeError("the store went away")
+
+    async def publishes() -> None:
+        started.append("publishes")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeError, match="store went away"):
+            await _together([fails(), publishes()])
+        gc.collect()
+    assert started == []
 
 
 async def test_an_outbox_round_publishes_fifo_groups_at_once(
