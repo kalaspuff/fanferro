@@ -13,9 +13,12 @@
 //! * S3: buckets and objects, presigned URLs (`memory://` scheme, resolvable only by the
 //!   in-memory HTTP fetcher).
 //!
+//! Calls can be made to fail as AWS would fail them, for tests (see [`faults`]).
+//!
 //! IAM policies and KMS are accepted as attributes but not enforced. Time uses
 //! `tokio::time::Instant`, so tests can pause and advance the clock.
 
+pub mod faults;
 pub mod filter_policy;
 mod sns_signing;
 mod store;
@@ -51,6 +54,7 @@ use crate::types::attributes::{
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
 use crate::util::whole_seconds;
+use faults::{Fault, FaultState, Faults, queue_name, subscription_topic, topic_name};
 use filter_policy::{FilterPolicy, FilterScope};
 use store::{Dedup, Messages, StoredMessage};
 
@@ -298,6 +302,7 @@ struct Inner {
     region: String,
     account: String,
     options: MemoryOptions,
+    faults: Faults,
 }
 
 /// How many resources a [`MemoryBroker`] holds (see [`MemoryBroker::resource_counts`]).
@@ -372,6 +377,7 @@ impl MemoryBroker {
                 region: region.into(),
                 account: account.into(),
                 options,
+                faults: Faults::default(),
             }),
         }
     }
@@ -501,9 +507,37 @@ impl MemoryBroker {
         Ok(found.objects.keys().filter(|key| key.starts_with(prefix)).cloned().collect())
     }
 
-    /// Removes every queue, topic, subscription and bucket.
+    /// Removes every queue, topic, subscription and bucket, and clears every fault.
     pub fn reset(&self) {
         *self.inner.state.lock() = State::default();
+        self.inner.faults.clear_all();
+    }
+
+    /// Makes calls fail as `fault` says, until it is used up or cleared, and returns its id (see
+    /// [`faults`]).
+    ///
+    /// # Errors
+    ///
+    /// A validation error for an unknown action, a blank code, `times` of 0 or a status that is
+    /// not an HTTP error status.
+    pub fn fail(&self, fault: Fault) -> Result<u64> {
+        self.inner.faults.add(fault)
+    }
+
+    /// What the fault `id` has done so far (`None` for an id this broker never returned, or one
+    /// cleared long ago).
+    pub fn fault_state(&self, id: u64) -> Option<FaultState> {
+        self.inner.faults.state(id)
+    }
+
+    /// Clears the fault `id`: calls no longer fail because of it.
+    pub fn clear_fault(&self, id: u64) {
+        self.inner.faults.clear(id);
+    }
+
+    /// Clears every fault.
+    pub fn clear_faults(&self) {
+        self.inner.faults.clear_all();
     }
 }
 
@@ -1096,6 +1130,7 @@ impl MemorySqs {
 #[async_trait]
 impl SqsApi for MemorySqs {
     async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
+        self.0.faults.check("sqs", "SendMessage", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         enqueue(
             &mut state,
@@ -1116,6 +1151,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
+        self.0.faults.check("sqs", "SendMessageBatch", Some(queue_name(queue_url)))?;
         if entries.is_empty() || entries.len() > 10 {
             return Err(invalid("sqs", "SendMessageBatch", "a batch must contain 1-10 entries"));
         }
@@ -1159,6 +1195,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
+        self.0.faults.check("sqs", "ReceiveMessage", Some(queue_name(&request.queue_url)))?;
         let deadline = Instant::now() + request.wait_time.min(Duration::from_secs(20));
         let mut poll = PollInFlight {
             inner: self.0.clone(),
@@ -1174,6 +1211,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
+        self.0.faults.check("sqs", "DeleteMessageBatch", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         // Aborted polls catch up first: a message this delete unblocks is theirs as of now.
         serve_orphans(&mut state, queue_url, Instant::now());
@@ -1208,6 +1246,7 @@ impl SqsApi for MemorySqs {
         queue_url: &str,
         entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
+        self.0.faults.check("sqs", "ChangeMessageVisibilityBatch", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let now = Instant::now();
         // Aborted polls catch up first: a message this change releases (or unblocks) is theirs as
@@ -1279,6 +1318,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        self.0.faults.check("sqs", "GetQueueUrl", Some(name))?;
         let state = self.0.state.lock();
         state
             .queues
@@ -1289,6 +1329,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
+        self.0.faults.check("sqs", "GetQueueAttributes", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let now = Instant::now();
         serve_orphans(&mut state, queue_url, now);
@@ -1303,6 +1344,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn create_queue(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.0.faults.check("sqs", "CreateQueue", Some(name))?;
         let fifo_attribute = attributes.get("FifoQueue").map(String::as_str) == Some("true");
         // Only a queue created with FifoQueue=true may (and must) end with .fifo.
         let base = if fifo_attribute { name.strip_suffix(".fifo") } else { Some(name) };
@@ -1390,6 +1432,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn set_queue_attributes(&self, queue_url: &str, attributes: &StringMap) -> Result<()> {
+        self.0.faults.check("sqs", "SetQueueAttributes", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let queue = state.queues.get(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
         let fifo = queue.fifo;
@@ -1414,17 +1457,20 @@ impl SqsApi for MemorySqs {
     }
 
     async fn list_queue_tags(&self, queue_url: &str) -> Result<StringMap> {
+        self.0.faults.check("sqs", "ListQueueTags", Some(queue_name(queue_url)))?;
         let state = self.0.state.lock();
         Ok(state.queues.get(queue_url).ok_or_else(|| queue_not_found("ListQueueTags"))?.tags.clone())
     }
 
     async fn tag_queue(&self, queue_url: &str, tags: &StringMap) -> Result<()> {
+        self.0.faults.check("sqs", "TagQueue", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("TagQueue"))?.tags.extend(tags.clone());
         Ok(())
     }
 
     async fn delete_queue(&self, queue_url: &str) -> Result<()> {
+        self.0.faults.check("sqs", "DeleteQueue", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let queue = state.queues.remove(queue_url).ok_or_else(|| queue_not_found("DeleteQueue"))?;
         queue.notify.notify_waiters();
@@ -1435,6 +1481,7 @@ impl SqsApi for MemorySqs {
     }
 
     async fn purge_queue(&self, queue_url: &str) -> Result<()> {
+        self.0.faults.check("sqs", "PurgeQueue", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("PurgeQueue"))?;
         let now = Instant::now();
@@ -1819,6 +1866,7 @@ impl MemorySns {
 #[async_trait]
 impl SnsApi for MemorySns {
     async fn publish(&self, topic_arn: &str, request: PublishRequest) -> Result<PublishOutput> {
+        self.0.faults.check("sns", "Publish", Some(topic_name(topic_arn)))?;
         self.check_region("Publish", topic_arn)?;
         let notification = Notification::prepare(&self.0, topic_arn, &request);
         let mut state = self.0.state.lock();
@@ -1826,6 +1874,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn publish_batch(&self, topic_arn: &str, entries: Vec<PublishRequest>) -> Result<BatchResult<PublishOutput>> {
+        self.0.faults.check("sns", "PublishBatch", Some(topic_name(topic_arn)))?;
         self.check_region("PublishBatch", topic_arn)?;
         if entries.is_empty() || entries.len() > 10 {
             return Err(sns_invalid("PublishBatch", "a batch must contain 1-10 entries"));
@@ -1853,6 +1902,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn create_topic(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.0.faults.check("sns", "CreateTopic", Some(name))?;
         let fifo = attributes.get("FifoTopic").map(String::as_str) == Some("true");
         // Only a topic created with FifoTopic=true may (and must) end with .fifo.
         let base = if fifo { name.strip_suffix(".fifo") } else { Some(name) };
@@ -1904,6 +1954,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn get_topic_attributes(&self, topic_arn: &str) -> Result<StringMap> {
+        self.0.faults.check("sns", "GetTopicAttributes", Some(topic_name(topic_arn)))?;
         self.check_region("GetTopicAttributes", topic_arn)?;
         let state = self.0.state.lock();
         let topic = state.topics.get(topic_arn).ok_or_else(|| topic_not_found("GetTopicAttributes"))?;
@@ -1917,6 +1968,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn set_topic_attribute(&self, topic_arn: &str, name: &str, value: &str) -> Result<()> {
+        self.0.faults.check("sns", "SetTopicAttributes", Some(topic_name(topic_arn)))?;
         self.check_region("SetTopicAttributes", topic_arn)?;
         if name == "FifoTopic" {
             return Err(sns_invalid("SetTopicAttributes", "Invalid parameter: AttributeName"));
@@ -1929,12 +1981,14 @@ impl SnsApi for MemorySns {
     }
 
     async fn list_topic_tags(&self, topic_arn: &str) -> Result<StringMap> {
+        self.0.faults.check("sns", "ListTagsForResource", Some(topic_name(topic_arn)))?;
         self.check_region("ListTagsForResource", topic_arn)?;
         let state = self.0.state.lock();
         Ok(state.topics.get(topic_arn).ok_or_else(|| topic_not_found("ListTagsForResource"))?.tags.clone())
     }
 
     async fn tag_topic(&self, topic_arn: &str, tags: &StringMap) -> Result<()> {
+        self.0.faults.check("sns", "TagResource", Some(topic_name(topic_arn)))?;
         self.check_region("TagResource", topic_arn)?;
         let mut state = self.0.state.lock();
         state.topics.get_mut(topic_arn).ok_or_else(|| topic_not_found("TagResource"))?.tags.extend(tags.clone());
@@ -1942,6 +1996,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn delete_topic(&self, topic_arn: &str) -> Result<()> {
+        self.0.faults.check("sns", "DeleteTopic", Some(topic_name(topic_arn)))?;
         self.check_region("DeleteTopic", topic_arn)?;
         let mut state = self.0.state.lock();
         state.topics.remove(topic_arn);
@@ -1956,6 +2011,7 @@ impl SnsApi for MemorySns {
         endpoint: &str,
         attributes: &StringMap,
     ) -> Result<String> {
+        self.0.faults.check("sns", "Subscribe", Some(topic_name(topic_arn)))?;
         self.check_region("Subscribe", topic_arn)?;
         for (name, value) in attributes {
             validate_subscription_attribute(name, value)?;
@@ -2002,6 +2058,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn list_subscriptions_by_topic(&self, topic_arn: &str) -> Result<Vec<SubscriptionInfo>> {
+        self.0.faults.check("sns", "ListSubscriptionsByTopic", Some(topic_name(topic_arn)))?;
         self.check_region("ListSubscriptionsByTopic", topic_arn)?;
         let state = self.0.state.lock();
         if !state.topics.contains_key(topic_arn) {
@@ -2021,6 +2078,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn get_subscription_attributes(&self, subscription_arn: &str) -> Result<StringMap> {
+        self.0.faults.check("sns", "GetSubscriptionAttributes", Some(subscription_topic(subscription_arn)))?;
         let state = self.0.state.lock();
         let subscription = state
             .subscriptions
@@ -2044,6 +2102,7 @@ impl SnsApi for MemorySns {
     }
 
     async fn set_subscription_attribute(&self, subscription_arn: &str, name: &str, value: &str) -> Result<()> {
+        self.0.faults.check("sns", "SetSubscriptionAttributes", Some(subscription_topic(subscription_arn)))?;
         validate_subscription_attribute(name, value)?;
         let mut state = self.0.state.lock();
         let subscription = state
@@ -2068,11 +2127,13 @@ impl SnsApi for MemorySns {
     }
 
     async fn unsubscribe(&self, subscription_arn: &str) -> Result<()> {
+        self.0.faults.check("sns", "Unsubscribe", Some(subscription_topic(subscription_arn)))?;
         self.0.state.lock().subscriptions.remove(subscription_arn);
         Ok(())
     }
 
     async fn confirm_subscription(&self, topic_arn: &str, _token: &str) -> Result<String> {
+        self.0.faults.check("sns", "ConfirmSubscription", Some(topic_name(topic_arn)))?;
         self.check_region("ConfirmSubscription", topic_arn)?;
         let state = self.0.state.lock();
         state
@@ -2163,6 +2224,7 @@ impl ObjectStoreApi for MemoryObjects {
         options: &PutOptions,
         expected_owner: Option<&str>,
     ) -> Result<()> {
+        self.0.faults.check("s3", "PutObject", Some(bucket))?;
         if let Some(expected) = &options.sha256
             && !hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(expected)
         {
@@ -2190,6 +2252,7 @@ impl ObjectStoreApi for MemoryObjects {
         max_bytes: usize,
         expected_owner: Option<&str>,
     ) -> Result<Bytes> {
+        self.0.faults.check("s3", "GetObject", Some(bucket))?;
         let mut state = self.0.state.lock();
         let found = Self::bucket(&mut state, bucket, expected_owner, "GetObject")?;
         let object = found.ok_or_else(|| no_such_bucket("GetObject"))?.objects.get(key).ok_or_else(|| {
@@ -2205,6 +2268,7 @@ impl ObjectStoreApi for MemoryObjects {
     }
 
     async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()> {
+        self.0.faults.check("s3", "DeleteObject", Some(bucket))?;
         let mut state = self.0.state.lock();
         if let Some(found) = Self::bucket(&mut state, bucket, expected_owner, "DeleteObject")? {
             found.objects.remove(key);
@@ -2218,10 +2282,12 @@ impl ObjectStoreApi for MemoryObjects {
     }
 
     async fn bucket_exists(&self, bucket: &str, expected_owner: Option<&str>) -> Result<bool> {
+        self.0.faults.check("s3", "HeadBucket", Some(bucket))?;
         Ok(Self::bucket(&mut self.0.state.lock(), bucket, expected_owner, "HeadBucket")?.is_some())
     }
 
     async fn create_bucket(&self, bucket: &str) -> Result<()> {
+        self.0.faults.check("s3", "CreateBucket", Some(bucket))?;
         let mut state = self.0.state.lock();
         match state.buckets.get(bucket) {
             Some(found) if found.owner != self.0.account => Err(bucket_already_exists()),

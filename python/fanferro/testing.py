@@ -22,6 +22,11 @@
 * :func:`record_published` - records every message a client publishes (destination, body, type,
   attributes, group id) for assertions.
 * :func:`peek` - what a queue of the in-memory broker holds, without receiving it.
+* :meth:`MemoryBroker.fail() <fanferro.MemoryBroker.fail>` - makes calls of an IAM action
+  (``"sns:Publish"``, ``"sqs:SendMessage"``, ``"s3:PutObject"``...) fail with an AWS error code,
+  ``times`` times, ``after`` some calls succeed, for one queue, topic or bucket (``resource``):
+  code under test gets the exceptions it would get on AWS. It returns an :class:`InjectedFault`,
+  which clears the fault when used as a context manager.
 
 .. snippet: run
 
@@ -54,7 +59,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, cast
 
-from fanferro._core import AttributeValue, Delivery, MemoryBroker, Payload, new_message_id
+from fanferro._core import AttributeValue, Delivery, InjectedFault, MemoryBroker, Payload, new_message_id
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.client import Client
 from fanferro.codecs import CodecRegistry
@@ -87,6 +92,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DispatchResult",
     "FakeDelivery",
+    "InjectedFault",
     "MemoryBroker",
     "PublishRecorder",
     "PublishedMessage",
