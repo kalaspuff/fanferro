@@ -370,8 +370,8 @@ attempts)` for unpublished rows in insertion order (`message=fanferro.PreparedMe
 not publish); `fanferro.outbox.InMemoryOutbox` is one for tests. In tests, run a
 round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
 `run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
-from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish: patch the client's `publish_prepared` (what the relay calls) with
-pytest's `monkeypatch`.
+from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish:
+`with broker.fail("sns:Publish", code="Throttling", times=2):` around the rounds (see Testing).
 
 `prepare()` encodes the message and needs no network call once the client has provisioned the
 topic (inside `async with client:`); the first prepare of a topic not yet resolved (a client never
@@ -519,6 +519,15 @@ async def test_flow() -> None:
   and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
   object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
+* AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
+  memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
+  of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
+  code="Throttling", times=2)` (a throttled publish, `ThrottledError`, retryable),
+  `broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq", after=1)` (a redrive
+  that stops partway with `RedriveError`), `"sqs:SendMessage"` (batches too), `"s3:PutObject"` /
+  `"s3:GetObject"` (claim-check upload or download), `"sqs:*"`. Code under test gets the exception
+  classes, codes and `retryable` it would get on AWS. Don't patch fanferro's methods or construct
+  `AwsError`/`RedriveError` yourself: their constructors are not part of the API.
 * Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
   `client.stop()` and `await task`.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`

@@ -208,3 +208,54 @@ def test_fields_have_no_truth_value(field: m.Field) -> None:
         _ = field and m.attribute("region").exists()
     with pytest.raises(TypeError, match=NO_TRUTH_VALUE):
         _ = not field
+
+
+def test_text_compares_with_text_as_text() -> None:
+    # Numbers in text equal numbers by value, but two texts are compared as written.
+    msg = build_message({"version": "1.0"}, attributes={"version": "1.0"}, headers={"version": "1.0"})
+    for field in (m.attribute("version"), m.header("version"), m.body("version")):
+        assert not (field == "1")(msg)
+        assert (field != "1")(msg)
+        assert not field.is_in("1", "1.00")(msg)
+        assert (field == "1.0")(msg)
+        assert (field == 1)(msg)
+
+
+def test_startswith_and_endswith_match_only_text_with_that_affix() -> None:
+    msg = message()
+    assert (m.message_type().endswith(".created"))(msg)
+    assert not (m.message_type().endswith(".cancelled"))(msg)
+    assert not (m.message_type().startswith("payments."))(msg)
+    assert not (m.header("priority").endswith("5"))(msg)
+    assert not (m.header("priority").startswith("5"))(msg)
+    assert not (m.header("missing").endswith(""))(msg)
+
+
+def test_custom_tests_see_present_values_only() -> None:
+    msg = message()
+    seen: list[object] = []
+
+    def is_five(value: object) -> bool:
+        seen.append(value)
+        return value == 5
+
+    assert (m.header("priority").test(is_five))(msg)
+    assert not (m.header("schema").test(is_five))(msg)
+    assert not (m.header("missing").test(lambda _value: True))(msg)
+    assert seen == [5, "v3"]
+    assert repr(m.header("priority").test(is_five, "is five")) == "header('priority') is five"
+
+
+def test_cloudevents_fields_match_their_values_and_are_missing_when_absent() -> None:
+    present: Any = SimpleNamespace(source="/orders", subject="order-1", group_id="tenant-a")
+    absent: Any = SimpleNamespace(source=None, subject=None, group_id=None)
+    for field, value in ((m.source(), "/orders"), (m.subject(), "order-1"), (m.group_id(), "tenant-a")):
+        assert (field == value)(present)
+        assert not (field.missing())(present)
+        assert (field.missing())(absent)
+        assert not (field == value)(absent)
+
+
+def test_missing_is_falsy() -> None:
+    assert not m.MISSING
+    assert bool(m.MISSING) is False

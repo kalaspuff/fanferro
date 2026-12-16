@@ -1661,3 +1661,117 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
         }
     }
 }
+
+// -- fault injection -----------------------------------------------------------------------------
+
+fn aws_of(error: &Error) -> &AwsError {
+    error.aws().unwrap_or_else(|| panic!("not an AWS error: {error}"))
+}
+
+#[tokio::test]
+async fn a_fault_fails_its_action_times_times_after_after_calls() {
+    let (broker, backend) = broker();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fault = Fault { times: Some(2), after: 1, ..Fault::new("sqs:SendMessage", "ThrottlingException") };
+    let id = broker.fail(fault).unwrap();
+    backend.sqs.send_message(&url, send("first")).await.unwrap();
+    let error = backend.sqs.send_message(&url, send("second")).await.unwrap_err();
+    let aws = aws_of(&error);
+    assert_eq!((aws.service, aws.operation, aws.kind), ("sqs", "SendMessage", AwsErrorKind::Throttling));
+    assert_eq!((aws.code.as_deref(), aws.status), (Some("ThrottlingException"), Some(400)));
+    assert!(aws.request_id.is_some());
+    assert!(error.is_retryable());
+    // sqs:SendMessage authorizes SendMessageBatch too, as on AWS.
+    let error = backend.sqs.send_message_batch(&url, vec![send("third")]).await.unwrap_err();
+    assert_eq!(aws_of(&error).operation, "SendMessageBatch");
+    assert_eq!(broker.fault_state(id), Some(FaultState { calls: 3, failures: 2, active: false }));
+    backend.sqs.send_message(&url, send("fourth")).await.unwrap();
+    // Receives are another action: untouched.
+    assert_eq!(backend.sqs.receive_messages(receive(&url, 10, None)).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_fault_can_be_limited_to_a_resource_and_cleared() {
+    let (broker, backend) = broker();
+    let a = backend.sqs.create_queue("a", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let b = backend.sqs.create_queue("b", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fault = Fault {
+        resource: Some("b".into()),
+        ..Fault::new("sqs:ReceiveMessage", "AWS.SimpleQueueService.NonExistentQueue")
+    };
+    let id = broker.fail(fault).unwrap();
+    backend.sqs.receive_messages(receive(&a, 1, None)).await.unwrap();
+    let error = backend.sqs.receive_messages(receive(&b, 1, None)).await.unwrap_err();
+    assert!(error.is_not_found());
+    assert_eq!(aws_of(&error).status, Some(400)); // SQS answers a missing queue with 400
+    assert!(!error.is_retryable());
+    broker.fail(Fault::new("sqs:*", "InternalError")).unwrap();
+    broker.clear_fault(id);
+    let error = backend.sqs.receive_messages(receive(&b, 1, None)).await.unwrap_err();
+    assert_eq!((aws_of(&error).kind, aws_of(&error).status), (AwsErrorKind::Transient, Some(500)));
+    assert_eq!(broker.fault_state(id).map(|state| (state.failures, state.active)), Some((1, false)));
+    broker.clear_faults();
+    backend.sqs.receive_messages(receive(&b, 1, None)).await.unwrap();
+}
+
+#[tokio::test]
+async fn faults_fail_sns_and_s3_calls_with_their_services_statuses() {
+    let (broker, backend) = broker();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    broker.fail(Fault { times: Some(1), ..Fault::new("sns:Publish", "Throttling") }).unwrap();
+    let request = PublishRequest { message: "x".into(), ..PublishRequest::default() };
+    let error = backend.sns.publish(&topic, request.clone()).await.unwrap_err();
+    assert_eq!((aws_of(&error).service, aws_of(&error).kind), ("sns", AwsErrorKind::Throttling));
+    backend.sns.publish(&topic, request).await.unwrap();
+
+    broker.create_bucket("bucket", None).unwrap();
+    broker.fail(Fault { times: Some(1), ..Fault::new("s3:PutObject", "SlowDown") }).unwrap();
+    broker.fail(Fault { times: Some(1), ..Fault::new("s3:GetObject", "AccessDenied") }).unwrap();
+    let options = PutOptions::default();
+    let error = backend.objects.put_object("bucket", "k", Bytes::from_static(b"d"), &options, None).await.unwrap_err();
+    assert_eq!((aws_of(&error).kind, aws_of(&error).status), (AwsErrorKind::Throttling, Some(503)));
+    backend.objects.put_object("bucket", "k", Bytes::from_static(b"d"), &options, None).await.unwrap();
+    // A presigned URL's download is a GetObject too.
+    let url = backend.objects.presign_get("bucket", "k", Duration::from_secs(60)).await.unwrap();
+    let error = backend.http.get(&url, 1024).await.unwrap_err();
+    assert_eq!((aws_of(&error).kind, aws_of(&error).status), (AwsErrorKind::AccessDenied, Some(403)));
+    assert_eq!(backend.http.get(&url, 1024).await.unwrap(), Bytes::from_static(b"d"));
+}
+
+#[test]
+fn faults_are_validated() {
+    let (broker, _) = broker();
+    for fault in [
+        Fault::new("sqs:SendMessages", "ThrottlingException"),
+        Fault::new("SendMessage", "ThrottlingException"),
+        Fault::new("dynamodb:*", "ThrottlingException"),
+        Fault::new("sqs:SendMessage", " "),
+        Fault { times: Some(0), ..Fault::new("sqs:SendMessage", "ThrottlingException") },
+        Fault { status: Some(200), ..Fault::new("sqs:SendMessage", "ThrottlingException") },
+    ] {
+        let error = broker.fail(fault.clone()).unwrap_err();
+        assert!(matches!(error, Error::Validation(_)), "{fault:?}: {error}");
+    }
+    // An unknown code is classified by its status, as the AWS adapter classifies it.
+    let id = broker.fail(Fault { status: Some(503), ..Fault::new("sqs:SendMessage", "Whatever") }).unwrap();
+    assert_eq!(broker.fault_state(id), Some(FaultState { calls: 0, failures: 0, active: true }));
+    broker.reset();
+    assert_eq!(broker.fault_state(id).map(|state| state.active), Some(false));
+}
+
+#[tokio::test]
+async fn a_fault_of_a_topic_fails_the_calls_about_its_subscriptions() {
+    let (broker, backend) = broker();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let queue_arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+    let subscription = backend.sns.subscribe(&topic, "sqs", &queue_arn, &StringMap::new()).await.unwrap();
+    broker.fail(Fault { resource: Some("other".into()), ..Fault::new("sns:Unsubscribe", "InternalError") }).unwrap();
+    let id = broker.fail(Fault { resource: Some("t".into()), ..Fault::new("sns:*", "AuthorizationError") }).unwrap();
+    let error = backend.sns.get_subscription_attributes(&subscription).await.unwrap_err();
+    assert_eq!(aws_of(&error).kind, AwsErrorKind::AccessDenied);
+    let error = backend.sns.unsubscribe(&subscription).await.unwrap_err();
+    assert_eq!(aws_of(&error).code.as_deref(), Some("AuthorizationError"));
+    broker.clear_fault(id);
+    backend.sns.unsubscribe(&subscription).await.unwrap();
+}
