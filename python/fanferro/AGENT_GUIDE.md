@@ -52,6 +52,9 @@ compact reference for writing applications with it. Print it with `fanferro guid
    (EventBridge or a hook's direct SQS/SNS notifications), `HealthEvent`. Also `CloudWatchAlarm`
    (SNS) and `CloudWatchAlarmStateChange` (EventBridge), `LambdaInvocationRecord` (destinations);
    Lambda dead letters are typed `aws.lambda.dead_letter` (`aws.LambdaDeadLetter.of(message)`).
+   A queue S3 or an EventBridge rule sends to directly needs a queue policy allowing
+   `sqs:SendMessage` to `s3.amazonaws.com` or `events.amazonaws.com` (with an `aws:SourceArn`
+   condition): fanferro does not provision it, so create it with the bucket or rule.
 10. **Test with `fanferro.testing.memory_client()`**, end to end with MiniStack.
 
 ## Minimal service
@@ -326,11 +329,13 @@ what consumers download by default: `PayloadFetch.max_bytes`) raise `MessageTooL
 anything is uploaded; raise both together for larger ones (`None`: up to S3's 5 GiB).
 `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
-whose object expired or was deleted for another reason. Consumers fetch presigned URLs from S3
+whose object expired or was deleted for another reason. Settings per destination: `client.topic(name, large_payloads=LargePayloads(...))` (and
+`client.queue`) override the client's, which suits a publisher module that another service
+imports. Consumers fetch presigned URLs from S3
 endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read (or delete)
 payloads only in the buckets their client offloads to itself (its `large_payloads` and those of
 its topics and queues): a consumer of payloads that other services offload sets
-`PayloadFetch(allowed_buckets=["their-bucket"])` (`["*"]` for any bucket), or their messages fail
+`fanferro.Client(payload_fetch=fanferro.PayloadFetch(allowed_buckets=["their-bucket"]))` (`["*"]` for any bucket), or their messages fail
 to decode. S3 calls for payloads require the bucket to belong to the client's own account
 (`ExpectedBucketOwner`): a bucket of another account of yours needs
 `LargePayloads(bucket_owner="111122223333")` on publishers and
@@ -354,7 +359,7 @@ async with db.transaction():
     )
 
 relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implements OutboxStore
-asyncio.create_task(relay.run())  # separate worker
+asyncio.create_task(relay.run())  # next to the consumers; a relay-only process: `async with client: await relay.run()`
 ```
 
 An `OutboxStore` has four methods: `claim_batch(limit)` returns `OutboxRecord(id, message,
@@ -363,7 +368,8 @@ attempts)` for unpublished rows in insertion order (`message=fanferro.PreparedMe
 `mark_abandoned(record, error)`, and may define `release(records)` (claims a cancelled round did
 not publish); `fanferro.outbox.InMemoryOutbox` is one for tests. In tests, run a
 round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
-`run()`; a failing publish: patch the client's `publish_prepared` (what the relay calls) with
+`run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
+from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish: patch the client's `publish_prepared` (what the relay calls) with
 pytest's `monkeypatch`.
 
 `prepare()` encodes the message and needs no network call once the client has provisioned the
@@ -482,8 +488,8 @@ async def test_flow() -> None:
         # consume_until(consumer, lambda: len(seen) == 2), wait_for(cond), peek(queue): no receive
 ```
 
-* pytest runs these `async def` tests with pytest-asyncio and `asyncio_mode = "auto"` in
-  `[tool.pytest.ini_options]`.
+* pytest runs these `async def` tests with pytest-asyncio and `asyncio_mode = "auto"` (and
+  `asyncio_default_fixture_loop_scope = "function"`) in `[tool.pytest.ini_options]`.
 * Retries in tests: `RetryPolicy(backoff=fanferro.Backoff.immediate())`. Delays are whole seconds
   (SQS's visibility timeouts are), so `Backoff.constant(0.1)` still waits a second per retry.
 * Messages as others send them: `queue.send()` adds fanferro's attributes (`fanferro.id`,
