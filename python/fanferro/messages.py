@@ -313,6 +313,7 @@ class Message[T]:
         "_handed_back",
         "_json",
         "_settled",
+        "_settled_as",
         "_settlement_failed",
         "_settlements",
         "_settler",
@@ -358,6 +359,7 @@ class Message[T]:
         """How the message was settled (``None`` while unsettled)."""
         self._settler = settler
         self._settled = False
+        self._settled_as: str | None = None  # how the outcome came about, when not as asked
         self._settlement_failed = False  # a settlement call raised (see the consumer's _Settler)
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
@@ -388,6 +390,7 @@ class Message[T]:
         message.outcome = None
         message._settler = settler
         message._settled = False
+        message._settled_as = None
         message._settlement_failed = False
         message._settlements = None
         message._slot = None
@@ -571,9 +574,14 @@ class Message[T]:
         """Whether the message has been settled."""
         return self._settled
 
+    def _already_settled(self) -> LeaseError:
+        """The error of a second settlement: says how the first one settled the message."""
+        how = f"{self.outcome}: {self._settled_as}" if self._settled_as else self.outcome
+        return LeaseError(f"message {self.id} was already settled ({how})")
+
     def _begin(self, outcome: Outcome) -> Settler | None:
         if self._settled:
-            raise LeaseError(f"message {self.id} was already settled ({self.outcome})")
+            raise self._already_settled()
         self._check_loop(outcome)
         self._settled = True
         self.outcome = outcome
@@ -663,7 +671,7 @@ class Message[T]:
         """
         timeout = seconds(timeout, "timeout")
         if self._settled:
-            raise LeaseError(f"message {self.id} was already settled ({self.outcome})")
+            raise self._already_settled()
         self._check_loop("extend")
         settler = self._settler
         return self._start("extend", settler.extend(self, timeout) if settler is not None else None)
