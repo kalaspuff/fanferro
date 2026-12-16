@@ -618,3 +618,16 @@ impl Drop for Lease {
 pub(crate) fn is_lost(error: &Error) -> bool {
     error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::ReceiptHandleInvalid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn details_are_truncated_at_a_character_boundary() {
+        assert_eq!(truncate("short", 1024), "short");
+        assert_eq!(truncate(&"a".repeat(2000), 1024), format!("{}…", "a".repeat(1024)));
+        // 341 three-byte characters fit in 1024 bytes; the 342nd would be cut in half.
+        assert_eq!(truncate(&"€".repeat(400), 1024), format!("{}…", "€".repeat(341)));
+    }
+}
