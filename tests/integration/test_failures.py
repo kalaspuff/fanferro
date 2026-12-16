@@ -425,6 +425,46 @@ async def test_a_handler_cancelled_by_stopping_is_not_a_failure(memory_client: f
     assert consumer.stats().failed == 0
 
 
+class _LibraryTimeout(BaseException):
+    """Like the timeouts of some libraries (gevent's, for one): a BaseException, not an Exception."""
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["handler", "batch handler"])
+async def test_a_handler_raising_a_base_exception_fails_like_any_other(
+    memory_client: fanferro.Client, name: Any, batch: bool
+) -> None:
+    # Regression: only Exceptions were failures; a BaseException left the message to the lease's
+    # safety net (released at once, no backoff, no message.failed event, an unretrieved task error).
+    # (GeneratorExit is not one of them: it closes a coroutine, which must not await any more.)
+    queue = queue_with_dlq(memory_client, name("base-exception"))
+    attempts: list[int] = []
+    failures: list[fanferro.Event] = []
+    memory_client.on("message.failed", failures.append)
+    consumer = memory_client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(backoff=FAST_RETRY))
+
+    async def fail_first(message: fanferro.Message[OrderCreated]) -> None:
+        attempts.append(message.attempt)
+        if message.attempt == 1:
+            raise _LibraryTimeout("timed out")
+
+    if batch:
+
+        @consumer.route(OrderCreated, batch=fanferro.Batch(max_size=1, max_wait=0.1))
+        async def handle_batch(messages: list[fanferro.Message[OrderCreated]]) -> None:
+            for message in messages:
+                await fail_first(message)
+
+    else:
+        consumer.route(OrderCreated)(fail_first)
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_acked == 1)
+    assert attempts == [1, 2]
+    assert [type(event.exception) for event in failures] == [_LibraryTimeout]
+    assert consumer.stats().engine.messages_retried == 1
+
+
 async def test_idempotent_consumer(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("idempotent"))

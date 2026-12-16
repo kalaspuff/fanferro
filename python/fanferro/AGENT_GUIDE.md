@@ -454,9 +454,8 @@ async def test_flow() -> None:
   `fanferro.type`), and AWS notifications are recognised only without them, so put S3, SES or
   EventBridge bodies (a `dict` or JSON text, or a `fanferro.aws` class: an EventBridge event's
   class is sent wrapped in its event) on a queue with
-  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (from a client with
-  `telemetry=fanferro.Telemetry.disabled()` on the same broker where a test checks traces: trace
-  attributes would put the consumer's span under the test's `send` span). A body that does not
+  `await queue.send(body, envelope=fanferro.envelopes.AwsNotifications())` (no attributes at all,
+  trace context included, as AWS sends them: the consumer's span starts a trace of its own). A body that does not
   decode: `await queue.send(b"{oops", type="billing.invoice_paid.v1", content_type="application/json")`
   (bytes are sent as `application/octet-stream` otherwise).
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
@@ -500,7 +499,7 @@ event source mapping would, awaits `handler.handle(event)` and deletes the recor
 not list. `await handler.handle({"Records": [...]})` takes an event built by hand. A batch route
 gets the records of an invocation that it matches in one batch (`Batch.max_wait` is not waited for).
 
-The function returns `batchItemFailures`: acked, discarded, dead-lettered and requeued records are
+The function returns `batchItemFailures` (typed `fanferro.aws_lambda.SqsBatchResponse`): acked, discarded, dead-lettered and requeued records are
 left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the
 backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`

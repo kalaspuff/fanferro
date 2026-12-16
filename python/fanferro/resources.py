@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
     AttributeValue,
+    AwsNotificationsEnvelope,
     MetadataProtobufEnvelope,
     Payload,
     TomodachiJSONEnvelope,
@@ -327,7 +328,12 @@ class _Destination(_Resource):
             raise ValidationError(f"publishing to FIFO {self.kind} {self.name!r} requires group_id")
         _refuse_unencodable_text(message)
         envelope = message.envelope or self.envelope
-        trace_attributes = client._telemetry.inject(message, envelope)
+        # AWS services send their notifications without trace context (and without attributes):
+        # those sent as they do (tests that put S3 or EventBridge events on a queue) carry none, so
+        # their consumer's span does not join the sender's trace.
+        trace_attributes = (
+            None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
+        )
         codec = message.codec if message.codec is not None else self._codec
         if isinstance(codec, str):
             codec = client.codecs.by_name(codec)

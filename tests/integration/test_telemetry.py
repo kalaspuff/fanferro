@@ -98,6 +98,34 @@ async def test_trace_propagation(otel: Any, carrier: Carrier, name: Any) -> None
     await client.close()
 
 
+async def test_aws_notifications_are_sent_without_trace_context(otel: Any, name: Any) -> None:
+    # The AwsNotifications envelope sends a body as an AWS service does (tests put S3 and
+    # EventBridge events on queues with it): no attributes, so no trace context either, and the
+    # consumer's span starts a trace of its own rather than joining the test's.
+    tracer_provider, exporter, meter_provider, _ = otel
+    telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    client = testing.memory_client(telemetry=telemetry)
+    queue = client.queue(name("notified"))
+    seen: list[fanferro.aws.S3Event] = []
+    consumer = client.consumer(queue, wait_time=1)
+
+    @consumer.route(fanferro.aws.S3Event)
+    async def handle(event: fanferro.aws.S3Event) -> None:
+        seen.append(event)
+
+    notification = {"Service": "Amazon S3", "Event": "s3:TestEvent", "Bucket": "uploads"}
+    async with client:
+        with tracer_provider.get_tracer("test").start_as_current_span("test"):
+            await queue.send(notification, envelope=fanferro.envelopes.AwsNotifications())
+        [stored] = await testing.peek(queue)
+        assert stored.raw_attributes == {}
+        await consume_until(consumer, lambda: len(seen) == 1)
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    producer, process = spans[f"send {queue.name}"], spans[f"process {queue.name}"]
+    assert process.parent is None
+    assert process.context.trace_id != producer.context.trace_id
+
+
 async def test_every_consumer_statistic_is_exported(otel: Any, name: Any) -> None:
     """Each number of consumer.stats() and its engine is an observable fanferro.consumer.* instrument."""
     _, _, meter_provider, reader = otel

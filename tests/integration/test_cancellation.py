@@ -1,0 +1,131 @@
+"""Cancelling the operations of the API at every step leaves the client working and nothing behind.
+
+Each operation is cancelled after 0, 1, 2... iterations of the event loop, until it completes
+without being cancelled; after each cancellation the client must publish and consume as before,
+and no task of the operation may be left. Run with ``-W error`` (CI does) so that a "Task was
+destroyed but it is pending" or an unretrieved exception fails them.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+import pytest
+
+import fanferro
+from fanferro.testing import drain, wait_for
+from tests.helpers import OrderCreated
+
+MAX_STEPS = 400  # far more than any of these operations takes on the memory broker
+
+
+async def cancel_after(operation: Callable[[], Awaitable[Any]], steps: int) -> bool:
+    """Runs ``operation`` and cancels it after ``steps`` loop iterations; whether it completed first."""
+    task = asyncio.ensure_future(operation())
+    for _ in range(steps):
+        if task.done():
+            break
+        await asyncio.sleep(0)
+    if task.done():
+        task.result()
+        return True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    return False
+
+
+async def nothing_left(client: fanferro.Client) -> None:
+    """Waits until the client's consumers stopped and no task is left (a cancelled stop() completes)."""
+    current = asyncio.current_task()
+
+    def leftovers() -> list[asyncio.Task[Any]]:
+        return [task for task in asyncio.all_tasks() if task is not current and task.get_name() != "fanferro-events"]
+
+    def settled() -> bool:
+        running = [consumer for consumer in client.consumers if consumer.state not in ("created", "stopped")]
+        return not running and not leftovers()
+
+    try:
+        await wait_for(settled, timeout=10, interval=0.001)
+    except TimeoutError:
+        states = [consumer.state for consumer in client.consumers]
+        raise AssertionError(f"left behind: {leftovers()}, consumers {states}") from None
+
+
+async def still_works(client: fanferro.Client, queue: fanferro.Queue) -> None:
+    await queue.send(OrderCreated(order_id=-1))
+    received = await drain(queue, timeout=10)
+    assert -1 in [message.json()["order_id"] for message in received]
+    await nothing_left(client)
+
+
+async def every_step(client: fanferro.Client, queue: fanferro.Queue, operation: Callable[[], Awaitable[Any]]) -> int:
+    for steps in range(MAX_STEPS):
+        completed = await cancel_after(operation, steps)
+        await nothing_left(client)
+        if completed:
+            await still_works(client, queue)
+            return steps
+    raise AssertionError(f"the operation did not complete within {MAX_STEPS} loop iterations")
+
+
+async def test_cancelled_publishes(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("publishes"))
+    topic = memory_client.topic(name("publishes-topic"))
+    memory_client.subscription(topic, queue)
+    async with memory_client:
+        await every_step(memory_client, queue, lambda: queue.send(OrderCreated(order_id=1)))
+        await every_step(memory_client, queue, lambda: topic.publish(OrderCreated(order_id=1)))
+        batch = [OrderCreated(order_id=index) for index in range(12)]
+        await every_step(memory_client, queue, lambda: queue.publish_batch(batch))
+        await every_step(memory_client, queue, lambda: topic.publish_batch(batch))
+        await every_step(memory_client, queue, queue.approximate_count)
+
+
+async def test_cancelled_consumer_starts_and_stops(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("starts"))
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        await asyncio.sleep(0.01)
+
+    async def start_and_stop() -> None:
+        await queue.send(OrderCreated(order_id=1))
+        try:
+            await consumer.start()
+            await asyncio.sleep(0)
+        finally:
+            await consumer.stop()  # shielded: a cancelled stop() completes on its own
+
+    async def stopped_start() -> None:
+        try:
+            await consumer.start()
+        finally:
+            # A cancelled start leaves the consumer stopped, or started: stop it either way.
+            await asyncio.shield(consumer.stop())
+
+    async with memory_client:
+        await every_step(memory_client, queue, stopped_start)
+        await every_step(memory_client, queue, start_and_stop)
+
+
+async def test_cancelled_client_entries(name: Any) -> None:
+    client = fanferro.testing.memory_client()
+    queue = client.queue(name("entries"), dead_letter=fanferro.DeadLetterQueue(name("entries-dlq")))
+
+    async def enter() -> None:
+        await client.__aenter__()
+
+    for steps in range(MAX_STEPS):
+        completed = await cancel_after(enter, steps)
+        async with client:
+            await nothing_left(client)
+            if completed:
+                await still_works(client, queue)
+        if completed:
+            await client.close()
+            break

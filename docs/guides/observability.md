@@ -109,6 +109,8 @@ offloaded payloads).
 
 Context is injected from the current span (your web request's span if tracing is off for
 fanferro), so `Telemetry(tracing=False)` still propagates. `Telemetry.disabled()` turns everything off.
+Messages sent with the `AwsNotifications` envelope (an AWS service's notification, as tests send
+them) carry no trace context, as AWS sends them.
 
 With `opentelemetry-api` installed but no SDK configured (a common transitive dependency), spans
 and metrics would record nothing, so fanferro skips them, and propagation runs only while a span is

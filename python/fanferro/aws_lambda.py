@@ -15,7 +15,7 @@ the records that are to come back as ``batchItemFailures``::
     async def on_order(order: OrderPlaced) -> None: ...
 
 
-    handler = fanferro.aws_lambda.sqs_handler(client, router)  # def handler(event, context) -> dict
+    handler = fanferro.aws_lambda.sqs_handler(client, router)  # handler(event, context) -> SqsBatchResponse
 
 How outcomes map to the response:
 
@@ -44,7 +44,7 @@ invocation returns (Lambda freezes the environment afterwards).
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, overload
 
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.consumer import Consumer
@@ -64,7 +64,19 @@ if TYPE_CHECKING:
     from fanferro.policies import DeadLetterPolicy, RetryPolicy
     from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, RouteDecorator
 
-__all__ = ["LambdaContext", "SqsEventHandler", "sqs_handler"]
+__all__ = ["BatchItemFailure", "LambdaContext", "SqsBatchResponse", "SqsEventHandler", "sqs_handler"]
+
+
+class BatchItemFailure(TypedDict):
+    """A record Lambda is to return to the queue: its SQS message id."""
+
+    itemIdentifier: str
+
+
+class SqsBatchResponse(TypedDict):
+    """The response of a function with ``ReportBatchItemFailures``: the records to return to the queue."""
+
+    batchItemFailures: list[BatchItemFailure]
 
 
 class LambdaContext(Protocol):
@@ -183,14 +195,14 @@ class SqsEventHandler:
 
     # -- invocation ------------------------------------------------------------------------
 
-    def __call__(self, event: Mapping[str, Any], context: LambdaContext | Any = None) -> dict[str, Any]:
+    def __call__(self, event: Mapping[str, Any], context: LambdaContext | Any = None) -> SqsBatchResponse:
         """Processes one SQS event (the Lambda function's handler); see :meth:`handle`."""
         loop = self._loop
         if loop is None or loop.is_closed():
             loop = self._loop = asyncio.new_event_loop()
         return loop.run_until_complete(self.handle(event, context))
 
-    async def handle(self, event: Mapping[str, Any], context: LambdaContext | Any = None) -> dict[str, Any]:
+    async def handle(self, event: Mapping[str, Any], context: LambdaContext | Any = None) -> SqsBatchResponse:
         """Processes the records of one SQS event and returns the response for Lambda.
 
         Args:
