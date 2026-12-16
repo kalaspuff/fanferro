@@ -478,4 +478,6 @@ impl<'a> Redrive<'a> {
 }
 
 #[cfg(test)]
+mod soak;
+#[cfg(test)]
 mod tests;
