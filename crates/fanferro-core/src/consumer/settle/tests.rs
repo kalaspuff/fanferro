@@ -158,6 +158,7 @@ async fn settlements_that_cannot_wait_are_sent_before_the_linger_ends() {
     let mut fx = Fixture::new([]).await;
     fx.context.linger = Duration::from_secs(10);
     let handles = fx.received(4).await;
+    let more = fx.received(10).await;
     let Fixture { context, .. } = fx;
     let queue = Arc::new(SettleQueue::default());
     let settling = tokio::spawn(settle_loop(context, queue.clone()));
@@ -181,6 +182,15 @@ async fn settlements_that_cannot_wait_are_sent_before_the_linger_ends() {
     let sent = tokio::time::timeout(soon, async { (lingering.await, urgent.await) }).await;
     let (lingering, urgent) = sent.expect("an urgent settlement does not wait for the linger");
     assert!(lingering.unwrap().is_ok() && urgent.unwrap().is_ok());
+
+    // A full batch is sent at once, however the loop saw the settlements before it.
+    let mut replies = Vec::new();
+    for handle in more {
+        replies.push(queue_delete(&queue, handle, |_| {}));
+        tokio::task::yield_now().await;
+    }
+    let sent = tokio::time::timeout(soon, futures::future::join_all(replies)).await;
+    assert!(sent.expect("a full batch does not wait for the linger").into_iter().all(|reply| reply.is_ok()));
 
     queue.close();
     settling.await.unwrap();
