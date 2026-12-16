@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
+import subprocess
+import sys
+import textwrap
 import weakref
 from typing import Any
 
@@ -17,7 +21,13 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 import fanferro
 from fanferro.envelopes import Raw
 from fanferro.messages import OutgoingMessage
-from fanferro.telemetry import _NO_SPAN, TelemetryRuntime
+from fanferro.telemetry import (
+    _CLIENT_INSTRUMENTS,
+    _CONSUMER_INSTRUMENTS,
+    _ENGINE_INSTRUMENTS,
+    _NO_SPAN,
+    TelemetryRuntime,
+)
 from fanferro.testing import memory_client
 
 
@@ -147,3 +157,70 @@ async def test_closed_clients_are_freed_although_their_instruments_stay_register
     assert runtime() is None
     if meter_provider is not None:
         meter_provider.shutdown()
+
+
+GLOBAL_PROVIDER_CLIENTS = """
+import asyncio, gc, json, logging
+from opentelemetry import metrics
+from opentelemetry.metrics import _internal as metrics_internal
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from fanferro.testing import memory_client
+
+logging.basicConfig(level=logging.WARNING)
+proxy = metrics_internal._PROXY_METER_PROVIDER
+
+def instruments():
+    return [len(meter._instruments) for meter in proxy._meters]
+
+async def client():
+    client = memory_client()
+    async with client:
+        await client.queue("q").send(b"x", type="x")
+    return client
+
+async def main():
+    for _ in range(20):  # a client per job, closed and freed, before an SDK is configured
+        await client()
+    gc.collect()
+    before_sdk = instruments()
+    early = await client()
+    reader = InMemoryMetricReader()
+    metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+    late = await client()
+    [point] = [
+        point
+        for resource_metrics in reader.get_metrics_data().resource_metrics
+        for scope in resource_metrics.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "fanferro.client.bytes_published"
+        for point in metric.data.data_points
+    ]
+    print(json.dumps({
+        "before_sdk": before_sdk,
+        "after_sdk": instruments(),
+        "bytes_published": point.value,
+        "expected": early.metrics().client.bytes_published + late.metrics().client.bytes_published,
+    }))
+
+asyncio.run(main())
+"""
+
+
+def test_clients_of_the_global_provider_share_one_set_of_instruments() -> None:
+    # Regression (#397): each client added a meter with its ~40 instruments to the API's proxy
+    # provider, never removed. A fresh interpreter, since the proxy forwards to the SDK set for good.
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(GLOBAL_PROVIDER_CLIENTS)],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""  # no warning (of a duplicate instrument, say)
+    found = json.loads(result.stdout)
+    one_set = 4 + len(_ENGINE_INSTRUMENTS) + len(_CONSUMER_INSTRUMENTS) + len(_CLIENT_INSTRUMENTS)
+    assert found["before_sdk"] == found["after_sdk"] == [one_set]
+    # The clients created before and after the SDK report through the instruments the proxy forwards.
+    assert found["bytes_published"] == found["expected"] > 0
