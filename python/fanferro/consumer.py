@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     from fanferro.resources import Queue
     from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, Route, RouteDecorator, Router
 
-    type _Failure = tuple[Exception, TracebackType | None]
+    type _Failure = tuple[BaseException, TracebackType | None]
     """A batch message's error, with the traceback it had in the batch handler."""
 
 __all__ = ["Consumer", "Duplicate"]
@@ -1671,7 +1671,11 @@ class Consumer:
                         message.outcome = "released"
                         await delivery.release()
                 raise
-            except Exception as exc:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                # The process is ending, or the coroutine is being closed (it must not await then):
+                # like a cancellation, the message stays unfinished.
+                raise
+            except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
                 error = exc
                 telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
@@ -1903,7 +1907,9 @@ class Consumer:
                     except HandlerCancelledError as error:
                         outcomes = [(error, error.__traceback__)] * len(messages)
                         error = None  # no cycle through this frame
-                except Exception as error:  # noqa: BLE001 - every message of the batch fails with it
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
+                except BaseException as error:  # noqa: BLE001 - every message of the batch fails with it
                     outcomes = [(error, error.__traceback__)] * len(messages)
                     error = None  # no cycle through this frame
             finally:

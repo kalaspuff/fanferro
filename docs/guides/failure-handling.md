@@ -24,7 +24,10 @@ A handler that raises `asyncio.CancelledError` while the consumer is not cancell
 a task or future that something else cancelled) fails like any other handler: the consumer raises
 `HandlerCancelledError` in its place (the `CancelledError` is its `__cause__`) and the steps above
 decide. Only a cancellation of the message's task, when the consumer stops past its drain timeout,
-releases the message unfinished.
+releases the message unfinished. Exceptions that do not derive from `Exception` (the
+`BaseException` timeouts of some libraries) are failures too; only `KeyboardInterrupt` and
+`SystemExit` (the process is ending) and `GeneratorExit` (the coroutine is being closed) end the
+handler like a cancellation.
 
 A message whose processing fails outside these steps (a bug in fanferro or in a consume middleware's
 failure path, reported as `consumer.error`) is retried after the backoff of its attempt, so that
