@@ -160,6 +160,10 @@ mod tests {
         for attempt in 0..10 {
             assert!(jittered.delay(attempt) <= jittered.ceiling(attempt));
         }
+        // Full jitter: delays are spread below the ceiling (all 50 at the ceiling is chance 0).
+        assert!((0..50).any(|_| jittered.delay(3) < jittered.ceiling(3)));
+        let zero = Backoff::new(Duration::ZERO, Duration::ZERO);
+        assert_eq!(zero.delay(5), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

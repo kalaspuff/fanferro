@@ -91,13 +91,16 @@ fn kind(result: &Result<()>) -> AwsErrorKind {
 
 #[tokio::test(start_paused = true)]
 async fn a_failed_delete_call_is_retried() {
-    let fx = Fixture::new([DeleteFailure::Throttled]).await;
-    let handles = fx.received(3).await;
-    let results = fx.delete(handles).await;
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
-    assert_eq!(fx.calls(), [3, 3]);
-    assert_eq!(fx.stored(), 0);
-    assert_eq!(fx.context.metrics.delete_requests.get(), 2);
+    // Also when it may have been applied (a 5xx): deleting twice changes nothing.
+    for failure in [DeleteFailure::Throttled, DeleteFailure::Unavailable] {
+        let fx = Fixture::new([failure]).await;
+        let handles = fx.received(3).await;
+        let results = fx.delete(handles).await;
+        assert!(results.iter().all(Result::is_ok), "{failure:?}: {results:?}");
+        assert_eq!(fx.calls(), [3, 3]);
+        assert_eq!(fx.stored(), 0);
+        assert_eq!(fx.context.metrics.delete_requests.get(), 2);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -138,4 +141,112 @@ async fn failures_retrying_cannot_fix_are_reported_at_once() {
     assert!(results.iter().all(|result| kind(result) == AwsErrorKind::AccessDenied), "{results:?}");
     assert_eq!(fx.calls(), [2]);
     assert_eq!(fx.stored(), 2);
+}
+
+/// Queues a delete of `receipt_handle`; returns the receiver of its outcome.
+fn queue_delete(
+    queue: &SettleQueue,
+    receipt_handle: String,
+    configure: impl FnOnce(&mut SettleCommand),
+) -> oneshot::Receiver<Result<()>> {
+    let (sender, receiver) = oneshot::channel();
+    let mut command = SettleCommand::new(receipt_handle, SettleKind::Delete, Some(Reply::Channel(sender)));
+    configure(&mut command);
+    assert!(queue.push(command).is_ok());
+    receiver
+}
+
+#[tokio::test(start_paused = true)]
+async fn settlements_that_cannot_wait_are_sent_before_the_linger_ends() {
+    let mut fx = Fixture::new([]).await;
+    fx.context.linger = Duration::from_secs(10);
+    let handles = fx.received(4).await;
+    let more = fx.received(10).await;
+    let Fixture { context, .. } = fx;
+    let queue = Arc::new(SettleQueue::default());
+    let settling = tokio::spawn(settle_loop(context, queue.clone()));
+    let soon = Duration::from_secs(1);
+
+    // Two handlers wait for a settlement each: the second awaited one completes the batch.
+    let first = queue_delete(&queue, handles[0].clone(), |command| {
+        command.awaited = true;
+        command.waiting_handlers = Some(2);
+    });
+    tokio::task::yield_now().await;
+    let second = queue_delete(&queue, handles[1].clone(), |command| command.awaited = true);
+    let sent = tokio::time::timeout(soon, async { (first.await, second.await) }).await;
+    let (first, second) = sent.expect("the batch is sent once both awaited settlements are queued");
+    assert!(first.unwrap().is_ok() && second.unwrap().is_ok());
+
+    // An urgent settlement sends what lingers.
+    let lingering = queue_delete(&queue, handles[2].clone(), |_| {});
+    tokio::task::yield_now().await;
+    let urgent = queue_delete(&queue, handles[3].clone(), |command| command.urgent = true);
+    let sent = tokio::time::timeout(soon, async { (lingering.await, urgent.await) }).await;
+    let (lingering, urgent) = sent.expect("an urgent settlement does not wait for the linger");
+    assert!(lingering.unwrap().is_ok() && urgent.unwrap().is_ok());
+
+    // A full batch is sent at once, however the loop saw the settlements before it.
+    let mut replies = Vec::new();
+    for handle in more {
+        replies.push(queue_delete(&queue, handle, |_| {}));
+        tokio::task::yield_now().await;
+    }
+    let sent = tokio::time::timeout(soon, futures::future::join_all(replies)).await;
+    assert!(sent.expect("a full batch does not wait for the linger").into_iter().all(|reply| reply.is_ok()));
+
+    queue.close();
+    settling.await.unwrap();
+}
+
+#[test]
+fn failed_entries_the_sender_did_not_cause_are_retryable() {
+    let entry = |code: &str, sender_fault| BatchEntryError { code: code.into(), message: None, sender_fault };
+    assert!(entry_error("DeleteMessageBatch", &entry("SomethingNew", false)).is_retryable());
+    assert!(!entry_error("DeleteMessageBatch", &entry("SomethingNew", true)).is_retryable());
+    assert!(!entry_error("DeleteMessageBatch", &entry("ReceiptHandleIsInvalid", true)).is_retryable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throttled_visibility_change_is_sent_again() {
+    // Throttling says for sure that SQS did not apply the call (unlike a 5xx or a timeout).
+    let fx = Fixture::new([]).await;
+    let handles = fx.received(1).await;
+    let Fixture { mut context, .. } = fx;
+    let mut backend = context.client.backend().clone();
+    let throttled = Arc::new(
+        crate::backend::testing::FailingVisibility::new(backend.sqs.clone())
+            .with_error(AwsErrorKind::Throttling, "ThrottlingException")
+            .until(tokio::time::Instant::now() + Duration::from_millis(50)),
+    );
+    backend.sqs = throttled.clone();
+    context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (sender, receiver) = oneshot::channel();
+    let command =
+        SettleCommand::new(handles[0].clone(), SettleKind::Visibility(Duration::ZERO), Some(Reply::Channel(sender)));
+    flush(&context, vec![command]).await;
+    assert!(receiver.await.unwrap().is_ok(), "the release was sent again after the throttling");
+    assert!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_extension_is_not_sent_again() {
+    let fx = Fixture::new([]).await;
+    let handles = fx.received(1).await;
+    let Fixture { mut context, .. } = fx;
+    let mut backend = context.client.backend().clone();
+    let denied = Arc::new(crate::backend::testing::FailingVisibility::new(backend.sqs.clone()));
+    backend.sqs = denied.clone();
+    context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    // Without jitter the second call comes 100 ms later, after the throttling ended.
+    context.backoff.jitter = false;
+    let (sender, receiver) = oneshot::channel();
+    let command = SettleCommand::new(
+        handles[0].clone(),
+        SettleKind::Extend(Duration::from_secs(30)),
+        Some(Reply::Channel(sender)),
+    );
+    flush(&context, vec![command]).await;
+    assert_eq!(kind(&receiver.await.unwrap()), AwsErrorKind::AccessDenied);
+    assert_eq!(denied.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "access denied is final");
 }

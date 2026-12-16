@@ -342,3 +342,40 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
     }
     report
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::AwsError;
+
+    fn error() -> Error {
+        Error::from(AwsError::new("sqs", "ChangeMessageVisibilityBatch", AwsErrorKind::Transient, "failed"))
+    }
+
+    #[test]
+    fn a_round_names_the_message_only_when_one_extension_failed() {
+        let second = Duration::from_secs(1);
+        let mut one = RoundReport::default();
+        one.failed(1, Some("a"), &error(), second);
+        assert_eq!((one.failed, one.failed_message.as_deref()), (1, Some("a")));
+        one.failed(1, Some("b"), &error(), second);
+        assert_eq!((one.failed, one.failed_message.as_deref()), (2, None));
+        let mut chunk = RoundReport::default();
+        chunk.failed(3, None, &error(), second);
+        assert_eq!((chunk.failed, chunk.failed_message.as_deref()), (3, None));
+
+        // A round merges the reports of its calls.
+        let single = |id| {
+            let mut report = RoundReport::default();
+            report.failed(1, Some(id), &error(), second);
+            report
+        };
+        let mut round = RoundReport::default();
+        round.merge(RoundReport::default());
+        assert!(round.error.is_none());
+        round.merge(single("a"));
+        assert_eq!((round.failed, round.failed_message.as_deref()), (1, Some("a")));
+        round.merge(single("b"));
+        assert_eq!((round.failed, round.failed_message.as_deref()), (2, None));
+    }
+}
