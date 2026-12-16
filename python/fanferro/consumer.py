@@ -81,7 +81,7 @@ if TYPE_CHECKING:
     from fanferro.resources import Queue
     from fanferro.routing import BatchHandler, BatchRouteDecorator, Handler, Route, RouteDecorator, Router
 
-    type _Failure = tuple[Exception, TracebackType | None]
+    type _Failure = tuple[BaseException, TracebackType | None]
     """A batch message's error, with the traceback it had in the batch handler."""
 
 __all__ = ["Consumer", "Duplicate"]
