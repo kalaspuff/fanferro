@@ -147,7 +147,8 @@ protocol issue), fix, keep the test.
   `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
   Python's are in `tests/unit/test_properties_*.py` (hypothesis: codecs, matchers and routing,
   option validation, stats, the in-memory idempotency store against a model, outbox relays under
-  publish and store failures), a few hundred examples each (about 6 s in all); search longer with
+  publish and store failures, messages sent and received through each envelope), a few hundred
+  examples each (about 7 s in all); search longer with
   `FANFERRO_HYPOTHESIS_SCALE=50 uv run pytest tests/unit -k properties -n 4`. Keep what they find
   as example-based regression tests too.
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
