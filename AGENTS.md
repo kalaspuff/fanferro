@@ -142,9 +142,11 @@ protocol issue), fix, keep the test.
   `#[tokio::test(start_paused = true)]` for anything time-related: tests run instantly and deterministically.
 * Property-based tests: Rust's in `crates/fanferro-core/src/properties/` (proptest: every envelope,
   the transport, SNS notifications, claim-check pointers, filter policies, text and attribute
-  rules). A decoder or parser of received data gets a property there: any input is refused
-  without a panic, and what is written reads back. CI runs 256 cases each; search longer with
-  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
+  rules, and the memory broker's SQS queues against a model of SQS: sends, receives, long polls,
+  aborted polls, deletes, visibility changes, FIFO groups, deduplication and a redrive policy). A
+  decoder or parser of received data gets a property there: any input is refused without a panic,
+  and what is written reads back. CI runs 256 cases each; search longer with
+  `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (a few minutes).
   Python's are in `tests/unit/test_properties_*.py` (hypothesis: codecs, matchers and routing,
   option validation, stats, the in-memory idempotency store against a model, outbox relays under
   publish and store failures), a few hundred examples each (about 6 s in all); search longer with
