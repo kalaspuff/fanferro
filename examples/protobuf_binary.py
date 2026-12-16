@@ -2,7 +2,7 @@
 
 Any generated protobuf class works the same way (here: well-known types, so no codegen is needed).
 The message type defaults to the protobuf full name, e.g. ``google.protobuf.Struct``.
-Run: uv run python examples/protobuf_binary.py
+Run: uv run python -m examples.protobuf_binary
 """
 
 from __future__ import annotations

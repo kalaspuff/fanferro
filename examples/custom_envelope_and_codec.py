@@ -2,7 +2,7 @@
 
 * ``LegacyEnvelope`` reads/writes the JSON format of an older system (``{"event": ..., "payload": ...}``).
 * ``CsvCodec`` encodes rows of a dataclass as CSV text.
-Run: uv run python examples/custom_envelope_and_codec.py
+Run: uv run python -m examples.custom_envelope_and_codec
 """
 
 from __future__ import annotations

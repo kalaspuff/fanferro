@@ -205,7 +205,7 @@ protocol issue), fix, keep the test.
   depend on another having run, in the same process or before it, and wall-clock bounds must
   leave room for a loaded machine.
 * Prefer asserting on events, `consumer.stats()`, `queue.approximate_count()` over sleeping.
-  Helpers: `tests/helpers.py` (`consume_until`, `drain_queue`, `wait_for`).
+  Helpers: `fanferro.testing` (`wait_for`, `consume_until`, `drain`, `peek`, `record_published`).
 * Time-sensitive tests: keep visibility timeouts ≥ 2 s and use generous `wait_for` timeouts; a test
   that is flaky on MiniStack usually reveals a real protocol subtlety (see ADR 0007).
 * Real AWS is the reference, not MiniStack (ADR 0011): `docs/parity/README.md` lists how AWS,

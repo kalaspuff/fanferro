@@ -2,7 +2,7 @@
 
 ``client.run()`` handles SIGINT/SIGTERM: the first signal drains in-flight messages (up to the
 shutdown policy's timeout), a second one stops immediately.
-Run: uv run python examples/worker_service.py   (stops by itself after the demo messages)
+Run: uv run python -m examples.worker_service   (stops by itself after the demo messages)
 """
 
 from __future__ import annotations

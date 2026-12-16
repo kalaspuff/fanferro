@@ -1,7 +1,7 @@
 """Testing: unit-test handlers with ``build_message`` and ``dispatch``, and flows with the in-memory broker.
 
 In your project, put functions like these in pytest test modules (async tests need
-``pytest-asyncio`` or ``anyio``). Run: uv run python examples/testing_handlers.py
+``pytest-asyncio`` or ``anyio``). Run: uv run python -m examples.testing_handlers
 """
 
 from __future__ import annotations

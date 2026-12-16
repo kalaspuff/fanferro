@@ -1,7 +1,7 @@
 """Routing by message type, version header, attributes and body fields.
 
 Producers evolve messages over time; consumers route each version to the right handler.
-Run: uv run python examples/routing_versions.py
+Run: uv run python -m examples.routing_versions
 """
 
 from __future__ import annotations

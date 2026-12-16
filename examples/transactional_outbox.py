@@ -5,7 +5,7 @@
    is stable, so consumers deduplicate with the idempotency middleware or FIFO deduplication).
 
 The same shape works with PostgreSQL (``SELECT ... FOR UPDATE SKIP LOCKED``), see
-docs/guides/patterns.md. Run: uv run python examples/transactional_outbox.py
+docs/guides/patterns.md. Run: uv run python -m examples.transactional_outbox
 """
 
 from __future__ import annotations

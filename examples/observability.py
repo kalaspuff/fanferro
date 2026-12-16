@@ -1,6 +1,6 @@
 """Observability: event logging configuration, event hooks, OpenTelemetry and on-demand metrics.
 
-Run: uv run python examples/observability.py
+Run: uv run python -m examples.observability
 """
 
 from __future__ import annotations

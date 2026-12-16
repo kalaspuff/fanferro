@@ -1,13 +1,14 @@
 """Shared setup for the examples.
 
-Every example runs against the in-memory broker by default, so it works without AWS or Docker:
+Every example runs against the in-memory broker by default, so it works without AWS or Docker. Run
+them as modules from the root of the repository (they import ``examples._common``):
 
-    uv run python examples/quickstart.py
+    uv run python -m examples.quickstart
 
 Point them at MiniStack (``ministack`` from the dev dependencies) or AWS with environment variables:
 
-    FANFERRO_ENDPOINT_URL=http://localhost:4566 uv run python examples/quickstart.py
-    FANFERRO_USE_AWS=1 AWS_REGION=eu-west-1 uv run python examples/quickstart.py
+    FANFERRO_ENDPOINT_URL=http://localhost:4566 uv run python -m examples.quickstart
+    FANFERRO_USE_AWS=1 AWS_REGION=eu-west-1 uv run python -m examples.quickstart
 """
 
 from __future__ import annotations

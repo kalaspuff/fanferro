@@ -3,7 +3,7 @@
 SQS delivers at least once and producers may publish twice, so the handler records the message id
 in the same database transaction as its own writes. A unique constraint makes duplicates harmless.
 For a ready-made middleware (Redis/DynamoDB/SQL store of your choice) see
-``fanferro.idempotency.IdempotencyMiddleware``. Run: uv run python examples/idempotent_consumer.py
+``fanferro.idempotency.IdempotencyMiddleware``. Run: uv run python -m examples.idempotent_consumer
 """
 
 from __future__ import annotations
