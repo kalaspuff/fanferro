@@ -74,7 +74,9 @@ A call that fails as a whole (throttling, a timeout, a 5xx) has been retried by 
 (`aws_retry`) and is not retried again: its error becomes the result of each of its entries, as
 `publish()` raises it. If some entries still fail, `BatchPublishError` is raised after the others
 were sent (`error.result.failed` lists them).
-Pass `raise_on_failure=False` to inspect `result.failed`. The options of a batch apply to the plain
+Pass `raise_on_failure=False` to inspect `result.failed`. Cancelling a `send()`, `publish()` or batch
+(a timeout, a cancelled task) does not take back what was under way: messages whose call had started
+may still arrive, so treat a cancelled publish like a failed one that may have been sent. The options of a batch apply to the plain
 bodies; an `OutgoingMessage` in the batch keeps its own.
 
 ## FIFO
