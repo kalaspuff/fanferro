@@ -147,10 +147,18 @@ protocol issue), fix, keep the test.
   `PROPTEST_CASES=100000 cargo test -p fanferro-core --lib properties` (about a minute).
 * The consumer soak (`crates/fanferro-core/src/consumer/soak.rs`) runs seeded consumers on the
   memory broker while `backend/testing.rs`'s `ChaosSqs` throttles, slows and fails calls (and loses
-  answers of calls that applied), and checks the invariants: no message lost, no duplicate a lapsed
-  lease or failed settlement does not explain, bounded in-flight, a timely close. CI runs three
-  seeds; search longer with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p
-  fanferro-core --lib consumer::soak -- --nocapture` (a failure prints each duplicate's history).
+  answers of calls that applied), restarts consumers mid-flight and uses FIFO queues in some seeds,
+  and checks the invariants: no message lost, no duplicate a lapsed lease or failed settlement does
+  not explain, FIFO order, bounded in-flight, a timely close. CI runs five seeds; search longer
+  with `FANFERRO_SOAK_SEEDS=500 FANFERRO_SOAK_MESSAGES=2000 cargo test -p fanferro-core --lib
+  consumer::soak -- --nocapture` (a failure prints each duplicate's history).
+* The Python soak (`tests/integration/test_soak.py`, memory broker and MiniStack) publishes from
+  several tasks while handlers fail and time out and consumers are stopped mid-flight, and checks
+  that every message succeeds or is dead-lettered after its attempts, that stops keep to their
+  policy, and, from the third round on, that tasks, threads, file descriptors and traced memory stay
+  flat; it also checks the Lambda handler's batch item failures. CI runs one round; search longer
+  with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py
+  -n 4` (and `FANFERRO_TEST_EVENT_LOOP=uvloop`).
 * Python integration tests use the `client_factory` fixture → each scenario runs on the memory
   broker and on MiniStack. Use unique resource names (`name` fixture) and `wait_time=1`.
 * CI runs pytest in parallel (`-n auto --dist worksteal`, one MiniStack per worker): a test must not

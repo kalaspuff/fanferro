@@ -17,6 +17,8 @@ description: Default workflow for any change to the fanferro library (Rust core,
      others in `crates/fanferro-core/src/properties/` (proptest), besides the example test.
    - Consumer engine changes (leases, heartbeats, settlement, shutdown): run the soak for a few
      hundred seeds too (AGENTS.md, testing guidance); a duplicate or lost message it finds is a bug.
+     Changes to the Python consumer, its shutdown or the Lambda handler: run the Python soak
+     (`tests/integration/test_soak.py`) for a few rounds, on uvloop too.
 3. **Implement** following the surrounding style (docstrings, typed, small functions, clear errors).
    Rust: no `unsafe`, no locks across `.await`, map AWS errors with `map_sdk_error`.
    Python: PEP 695 generics, `from __future__ import annotations`, no new required dependencies.

@@ -23,6 +23,12 @@ description: Run and write fanferro end-to-end tests against MiniStack (AWS emul
 * A test that only fails on MiniStack usually means real AWS behaves the same way: check the AWS
   docs and model it in the memory broker too (example: orphaned long polls, ADR 0007).
 * For interop, boto3 is a test dependency: produce/consume with boto3 to verify wire formats.
+* MiniStack (1.6.1) serves a long poll the client aborted until its wait time ends, like SQS: a
+  consumer stopped with `abort_receives=True` can leave a message invisible for its visibility
+  timeout, its receive count raised (an attempt used). `tests/integration/test_soak.py` stops
+  consumers mid-flight on MiniStack and gives its queue a 3 s visibility timeout for this; run it
+  for a few rounds after changing shutdown (`FANFERRO_SOAK_ROUNDS=5 uv run pytest
+  tests/integration/test_soak.py -k ministack`).
 
 ## Parity with real AWS (`scripts/probe_backends.py`)
 
