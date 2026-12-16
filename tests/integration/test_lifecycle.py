@@ -344,10 +344,18 @@ async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, n
         await (consumer.stop() if call == "consumer.stop" else memory_client.close())
         returned.append(consumer.state)
 
-    async with memory_client:
-        await queue.send(OrderCreated(order_id=1))
-        await asyncio.wait_for(consumer.run(install_signal_handlers=False), 10)
-        assert (await queue.approximate_count()).total == 0  # acked, not released
+    kinds: list[str] = []
+    memory_client.on("*", lambda event: kinds.append(event.kind.value))
+    await memory_client.__aenter__()
+    await queue.send(OrderCreated(order_id=1))
+    await asyncio.wait_for(consumer.run(install_signal_handlers=False), 10)
+    assert (await queue.approximate_count()).total == 0  # acked, not released
+    if call == "client.close":  # completes once the consumer stopped, without another close()
+        assert memory_client._closing is not None
+        await asyncio.wait_for(memory_client._closing, 10)
+    else:
+        await memory_client.close()
+    assert kinds[-1] == "consumer.stopped"
     assert returned == ["stopping"]
     assert consumer.state == "stopped"
 

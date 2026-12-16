@@ -1228,6 +1228,11 @@ class Consumer:
         # Shielded: a cancelled caller must not interrupt the shutdown (it releases messages).
         await asyncio.shield(self._stopped)
 
+    def _begin_stop_now(self) -> None:
+        """Begins a stop with the policy's defaults without waiting for it (see :meth:`stop`)."""
+        if self._state == "running":
+            self._begin_stop(..., None)
+
     def _within_handler(self) -> bool:
         """Whether the running task is one of the consumer's message or batch tasks."""
         task = asyncio.current_task()
