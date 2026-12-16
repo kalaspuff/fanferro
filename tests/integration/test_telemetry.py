@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
+import logging
+import weakref
 from collections.abc import Iterator
 from typing import Any
 
@@ -191,6 +194,97 @@ async def test_every_consumer_statistic_is_exported(otel: Any, name: Any) -> Non
         [point] = exported[f"fanferro.consumer.{metric}"].data.data_points
         assert point.value == getattr(stats, field) == (0 if field == "active" else 1), field
     await client.close()
+
+
+def readings(reader: InMemoryMetricReader) -> dict[str, dict[str | None, float]]:
+    """The data points of each instrument, by queue (``None``: no attributes): one per queue."""
+    data = reader.get_metrics_data()
+    assert data is not None
+    found: dict[str, dict[str | None, float]] = {}
+    for resource_metrics in data.resource_metrics:
+        for scope in resource_metrics.scope_metrics:
+            for metric in scope.metrics:
+                points = found.setdefault(metric.name, {})
+                for point in metric.data.data_points:
+                    queue = dict(point.attributes or {}).get("messaging.destination.name")
+                    assert queue is None or isinstance(queue, str)
+                    assert queue not in points, f"{metric.name} has two data points for {queue}"
+                    points[queue] = getattr(point, "value", 0)
+    return found
+
+
+async def test_clients_of_a_meter_provider_report_through_one_set_of_instruments(
+    otel: Any, name: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Regression (#397): each client registered its own observable instruments, which an SDK meter
+    # answers with the instruments it already has, dropping the new callbacks: only the first client
+    # of a meter provider was reported, and nothing once it was freed.
+    caplog.set_level(logging.WARNING, logger="opentelemetry")
+    _, _, meter_provider, reader = otel
+    telemetry = fanferro.Telemetry(meter_provider=meter_provider, tracing=False)
+    queue_name = name("shared")
+    closed_bytes = 0
+    for order_id in range(3):  # a client per job, closed and freed
+        async with testing.memory_client(telemetry=telemetry) as client:
+            await client.queue(queue_name).send(OrderCreated(order_id=order_id))
+            closed_bytes += client.metrics().client.bytes_published
+    del client
+    gc.collect()
+    assert closed_bytes > 0
+    assert readings(reader)["fanferro.client.bytes_published"] == {None: closed_bytes}
+
+    async def consuming(count: int) -> tuple[fanferro.Client, fanferro.Consumer]:
+        # Two live clients consume queues of the same name (one broker each).
+        client = testing.memory_client(telemetry=telemetry)
+        await client.__aenter__()
+        queue = client.queue(queue_name)
+        consumer = client.consumer(queue, wait_time=1)
+        consumer.route(OrderCreated)(_ignore)
+        for order_id in range(count):
+            await queue.send(OrderCreated(order_id=order_id))
+        await consumer.start()
+        await testing.wait_for(lambda: consumer.stats().processed == count)
+        return client, consumer
+
+    first, first_consumer = await consuming(2)
+    second, second_consumer = await consuming(3)
+    try:
+        live_bytes = first.metrics().client.bytes_published + second.metrics().client.bytes_published
+        observed = readings(reader)
+        assert observed["fanferro.consumer.messages_received"] == {queue_name: 5}
+        assert observed["fanferro.consumer.available_permits"] == {
+            queue_name: first_consumer.stats().engine.available_permits
+            + second_consumer.stats().engine.available_permits
+        }
+        assert observed["fanferro.client.bytes_published"] == {None: closed_bytes + live_bytes}
+
+        # A closed client is freed; its counters keep counting in the totals, its gauges no longer.
+        await first.close()
+        runtime = weakref.ref(first._telemetry)
+        del first, first_consumer
+        gc.collect()
+        assert runtime() is None
+        observed = readings(reader)
+        assert observed["fanferro.consumer.messages_received"] == {queue_name: 5}
+        assert observed["fanferro.consumer.available_permits"] == {
+            queue_name: second_consumer.stats().engine.available_permits
+        }
+        assert observed["fanferro.client.bytes_published"] == {None: closed_bytes + live_bytes}
+
+        # A consumer started again counts from zero: the total keeps what it counted before.
+        await second_consumer.stop()
+        await second.queue(queue_name).send(OrderCreated(order_id=9))
+        await second_consumer.start()
+        await testing.wait_for(lambda: readings(reader)["fanferro.consumer.messages_acked"] == {queue_name: 6})
+        assert second_consumer.stats().engine.messages_acked == 1
+        assert readings(reader)["fanferro.consumer.messages_received"] == {queue_name: 6}
+    finally:
+        await second.close()
+    assert [record.getMessage() for record in caplog.records if record.name.startswith("opentelemetry")] == []
+
+
+async def _ignore(order: OrderCreated) -> None:
+    pass
 
 
 async def test_each_publish_carries_its_own_trace_context(otel: Any, name: Any) -> None:

@@ -5,8 +5,13 @@
 With an OpenTelemetry `MeterProvider` (see [observability](../guides/observability.md#metrics)),
 fanferro records the messaging semantic convention instruments and observes its own counters and
 gauges. Without one, the same numbers are on `consumer.stats().engine` (`fanferro.stats.EngineStats`)
-and `client.metrics().client` (`fanferro.stats.ClientCounters`). Counters count since the consumer
-or client was created; gauges are current values, observed as up-down counters.
+and `client.metrics().client` (`fanferro.stats.ClientCounters`). Gauges are current values,
+observed as up-down counters.
+
+The clients of a meter provider report through one set of instruments, made when the first of
+them is created: their observations with the same attributes are summed. Counters are totals
+that never fall: they keep what consumers and clients counted after they are closed and freed,
+and what a consumer counted before it was started again (its engine then counts from zero).
 
 ## Recorded instruments
 
@@ -22,8 +27,8 @@ Attributes: `messaging.system`, `messaging.destination.name` (and `messaging.ope
 
 ## Consumer statistics
 
-One observation per consumer, with the attributes `messaging.system` (`aws_sqs`) and
-`messaging.destination.name` (the queue).
+One observation per queue, with the attributes `messaging.system` (`aws_sqs`) and
+`messaging.destination.name` (the queue): the sum over the consumers of queues of that name.
 
 | `EngineStats` field | Instrument | Kind | Unit | Description |
 | --- | --- | --- | --- | --- |
@@ -73,6 +78,8 @@ the same attributes:
 `fanferro.consumer.decode_failures` is the engine's, which counts transport failures only.
 
 ## Client counters
+
+One observation, without attributes: the sum over the clients of the meter provider.
 
 | `ClientCounters` field | Instrument | Unit | Description |
 | --- | --- | --- | --- |

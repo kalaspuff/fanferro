@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -227,6 +228,264 @@ _CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# The observable instruments of a meter provider, by provider (see _shared_metrics). Explicit
+# providers are held weakly; one that takes no weak references (or no hash) is held for good, by id.
+_SHARED_METRICS: weakref.WeakKeyDictionary[Any, _SharedMetrics] = weakref.WeakKeyDictionary()
+_SHARED_METRICS_HELD: dict[int, tuple[Any, _SharedMetrics]] = {}
+_SHARED_METRICS_LOCK = threading.Lock()
+
+
+def _registered(provider: Any) -> _SharedMetrics | None:
+    try:
+        return _SHARED_METRICS.get(provider)
+    except TypeError:
+        held = _SHARED_METRICS_HELD.get(id(provider))
+        return held[1] if held is not None and held[0] is provider else None
+
+
+def _shared_metrics(otel: dict[str, Any], version: str, explicit: Any) -> _SharedMetrics:
+    """The instruments of ``explicit`` or of the global meter provider, created on first use.
+
+    OpenTelemetry cannot unregister an instrument, and an SDK meter hands back the instrument it
+    already has for a name (dropping the new callbacks), so every client of a meter provider reports
+    through one set of instruments (#397).
+    """
+    metrics = otel["metrics"]
+    provider = explicit if explicit is not None else metrics.get_meter_provider()
+    with _SHARED_METRICS_LOCK:
+        # set_meter_provider() makes the API's proxy forward the instruments created on it to the SDK's
+        # provider: clients created before and after it share those.
+        proxy = getattr(otel["metrics_internal"], "_PROXY_METER_PROVIDER", None)
+        if proxy is not None and provider is not proxy and getattr(proxy, "_real_meter_provider", None) is provider:
+            shared = _registered(proxy)
+            if shared is not None:
+                return shared
+        shared = _registered(provider)
+        if shared is None:
+            meter = metrics.get_meter(INSTRUMENTATION_NAME, version, meter_provider=provider)
+            shared = _SharedMetrics(meter, metrics.Observation)
+            try:
+                _SHARED_METRICS[provider] = shared
+            except TypeError:
+                _SHARED_METRICS_HELD[id(provider)] = (provider, shared)
+        return shared
+
+
+@dataclass(slots=True)
+class _Source:
+    """The counters last observed from a consumer or a client (its telemetry runtime)."""
+
+    ref: weakref.ref[Any]
+    queue: str | None
+    values: dict[str, int] = field(default_factory=dict)
+    engine: int | None = None  # id() of the consumer's engine the values came from
+
+
+class _SharedMetrics:
+    """The instruments of one meter provider, which every client using it reports through.
+
+    The observable instruments' callbacks read the consumers and client counters of the live
+    runtimes of the provider (held weakly, so that a closed client is freed: #388), and make one
+    observation per attribute set: consumers of the same queue name, in one client or in several,
+    are summed, and so are the counters of every client (they carry no attributes).
+
+    Observable counters report totals, which must never fall. A consumer or client that is gone
+    (freed) would take its counts out of the sum, and so would a consumer started again (its new
+    engine counts from zero). So the last value of each counter is kept by source, and moved into a
+    retired total of its attribute set when the source goes, or when a consumer's engine is
+    replaced. Stopping a consumer and closing a client record their final values (they may be freed
+    before the next collection). A source whose statistics cannot be read (or that has not started)
+    counts with its last values. Gauges are current values: they sum the live sources only.
+
+    Collections may run on an exporter's thread while the event loop registers consumers and
+    records final values, so both take a lock.
+    """
+
+    __slots__ = (
+        "_consumer_counters",
+        "_engine_counters",
+        "_observation",
+        "_retired",
+        "_runtimes",
+        "_sources",
+        "instruments",
+        "lock",
+    )
+
+    def __init__(self, meter: Any, observation: Any) -> None:
+        self.lock = threading.Lock()
+        self._observation = observation
+        self._runtimes: weakref.WeakSet[TelemetryRuntime] = weakref.WeakSet()
+        self._sources: dict[int, _Source] = {}
+        self._retired: dict[str, dict[str | None, int]] = {}
+        self.instruments: dict[str, Any] = {
+            "sent": meter.create_counter(
+                "messaging.client.sent.messages", unit="{message}", description="Messages sent or published."
+            ),
+            "operation_duration": meter.create_histogram(
+                "messaging.client.operation.duration", unit="s", description="Duration of publish operations."
+            ),
+            "consumed": meter.create_counter(
+                "messaging.client.consumed.messages", unit="{message}", description="Messages received."
+            ),
+            "process_duration": meter.create_histogram(
+                "messaging.process.duration", unit="s", description="Duration of message processing."
+            ),
+        }
+        consumer_instruments = [
+            (metric, metric, kind, unit, description, True) for metric, kind, unit, description in _ENGINE_INSTRUMENTS
+        ] + [(*instrument, False) for instrument in _CONSUMER_INSTRUMENTS]
+        # (instrument, field, whether of the engine's statistics) of each consumer counter.
+        self._consumer_counters: list[tuple[str, str, bool]] = []
+        for stat, metric, kind, unit, description, engine in consumer_instruments:
+            name = f"fanferro.consumer.{metric}"
+            if kind == "counter":
+                self._consumer_counters.append((name, stat, engine))
+            create = meter.create_observable_counter if kind == "counter" else meter.create_observable_up_down_counter
+            create(
+                name,
+                callbacks=[self._consumer_callback(name, stat, engine=engine, counter=kind == "counter")],
+                unit=unit,
+                description=description,
+            )
+        self._engine_counters = frozenset(name for name, _, engine in self._consumer_counters if engine)
+        for metric, unit, description in _CLIENT_INSTRUMENTS:
+            meter.create_observable_counter(
+                f"fanferro.client.{metric}",
+                callbacks=[self._client_callback(f"fanferro.client.{metric}", metric)],
+                unit=unit,
+                description=description,
+            )
+
+    def add(self, runtime: TelemetryRuntime) -> None:
+        """Reports the consumers and client counters of ``runtime`` from now on."""
+        with self.lock:
+            self._runtimes.add(runtime)
+
+    def observe_consumer(self, consumer: Any) -> None:
+        """Records the final counters of a consumer that stopped, as a collection would."""
+        with self.lock:
+            self._retire_gone()
+            entry, stats = self._read_consumer(consumer)
+            if entry is not None and stats is not None:
+                for name, stat, engine in self._consumer_counters:
+                    self._track(entry, name, getattr(stats.engine if engine else stats, stat))
+
+    def observe_client(self, runtime: TelemetryRuntime) -> None:
+        """Records the final counters of a client that closed, as a collection would."""
+        if runtime._client_metrics is None:
+            return
+        try:
+            counters = runtime._client_metrics()
+        except Exception:  # noqa: BLE001 - never break a close for metrics
+            return
+        with self.lock:
+            self._retire_gone()
+            entry = self._entry(runtime, None)
+            for metric, _, _ in _CLIENT_INSTRUMENTS:
+                self._track(entry, f"fanferro.client.{metric}", counters[metric])
+
+    def _consumer_callback(self, name: str, stat: str, *, engine: bool, counter: bool) -> Callable[[Any], list[Any]]:
+        def callback(_options: Any) -> list[Any]:
+            totals: dict[str | None, int] = {}
+            with self.lock:
+                self._retire_gone()
+                for runtime in list(self._runtimes):
+                    for consumer in list(runtime._consumers):
+                        entry, stats = self._read_consumer(consumer)
+                        if entry is None:
+                            continue
+                        value = None if stats is None else getattr(stats.engine if engine else stats, stat)
+                        if counter:
+                            value = self._track(entry, name, value)
+                        if value is not None:
+                            totals[entry.queue] = totals.get(entry.queue, 0) + value
+                if counter:
+                    for queue, value in self._retired.get(name, {}).items():
+                        totals[queue] = totals.get(queue, 0) + value
+            observation = self._observation
+            return [
+                observation(value, {"messaging.destination.name": queue, "messaging.system": "aws_sqs"})
+                for queue, value in totals.items()
+            ]
+
+        return callback
+
+    def _client_callback(self, name: str, metric: str) -> Callable[[Any], list[Any]]:
+        def callback(_options: Any) -> list[Any]:
+            total: int | None = None
+            with self.lock:
+                self._retire_gone()
+                for runtime in list(self._runtimes):
+                    if runtime._client_metrics is None:
+                        continue  # not connected yet
+                    try:
+                        value: int | None = runtime._client_metrics()[metric]
+                    except Exception:  # noqa: BLE001 - never break metric collection
+                        value = None
+                    value = self._track(self._entry(runtime, None), name, value)
+                    if value is not None:
+                        total = (total or 0) + value
+                retired = self._retired.get(name, {}).get(None)
+                if retired is not None:
+                    total = (total or 0) + retired
+            return [] if total is None else [self._observation(total, {})]
+
+        return callback
+
+    def _read_consumer(self, consumer: Any) -> tuple[_Source | None, Any]:
+        """The entry of ``consumer`` and its statistics (``None``: not started, or unreadable)."""
+        try:
+            entry = self._entry(consumer, consumer.queue_name)
+        except Exception:  # noqa: BLE001 - never break metric collection
+            return None, None
+        try:
+            engine = consumer._engine
+            stats = consumer.stats()
+        except Exception:  # noqa: BLE001 - never break metric collection
+            return entry, None
+        if engine is None or consumer._engine is not engine or stats.engine.state == "created":
+            return entry, None  # not started yet (or starting again just now): nothing new to report
+        if entry.engine != id(engine):
+            if entry.engine is not None:
+                # Started again: the new engine counts from zero, so keep what the last one counted.
+                for name in self._engine_counters & entry.values.keys():
+                    self._retire_value(name, entry.queue, entry.values.pop(name))
+            entry.engine = id(engine)
+        return entry, stats
+
+    def _entry(self, source: Any, queue: str | None) -> _Source:
+        entry = self._sources.get(id(source))
+        if entry is None or entry.ref() is not source:
+            if entry is not None:
+                self._retire(entry)  # another source had this id and is gone
+            entry = self._sources[id(source)] = _Source(weakref.ref(source), queue)
+        return entry
+
+    def _track(self, entry: _Source, name: str, value: int | None) -> int | None:
+        """Records the value of counter ``name``; ``None`` (unreadable) gives the last one."""
+        last = entry.values.get(name)
+        if value is None:
+            return last
+        if last is not None and value < last:
+            self._retire_value(name, entry.queue, last)  # counts from zero again (not expected)
+        entry.values[name] = value
+        return value
+
+    def _retire_gone(self) -> None:
+        gone = [key for key, entry in self._sources.items() if entry.ref() is None]
+        for key in gone:
+            self._retire(self._sources.pop(key))
+
+    def _retire(self, entry: _Source) -> None:
+        for name, value in entry.values.items():
+            self._retire_value(name, entry.queue, value)
+
+    def _retire_value(self, name: str, queue: str | None, value: int) -> None:
+        retired = self._retired.setdefault(name, {})
+        retired[queue] = retired.get(queue, 0) + value
+
+
 class TelemetryRuntime:
     """The live telemetry objects of a client (internal)."""
 
@@ -235,7 +494,7 @@ class TelemetryRuntime:
         self._otel = _import_otel()
         self._version = version
         self._tracer: Any = None
-        self._meter: Any = None
+        self._metrics: _SharedMetrics | None = None
         self._instruments: dict[str, Any] = {}
         # Metric attributes of successful operations, by destination (built once, never mutated).
         self._attributes: dict[tuple[str, str], dict[str, str]] = {}
@@ -303,87 +562,31 @@ class TelemetryRuntime:
 
     def _setup_metrics(self) -> None:
         assert self._otel is not None
-        metrics = self._otel["metrics"]
-        self._meter = metrics.get_meter(INSTRUMENTATION_NAME, self._version, meter_provider=self.config.meter_provider)
-        meter = self._meter
-        self._instruments = {
-            "sent": meter.create_counter(
-                "messaging.client.sent.messages", unit="{message}", description="Messages sent or published."
-            ),
-            "operation_duration": meter.create_histogram(
-                "messaging.client.operation.duration", unit="s", description="Duration of publish operations."
-            ),
-            "consumed": meter.create_counter(
-                "messaging.client.consumed.messages", unit="{message}", description="Messages received."
-            ),
-            "process_duration": meter.create_histogram(
-                "messaging.process.duration", unit="s", description="Duration of message processing."
-            ),
-        }
-        observation = metrics.Observation
-        # The callbacks stay registered with the meter (the API cannot remove them), so they must not
-        # keep this runtime alive: it holds the client's core (its SDK clients and connection pool).
-        runtime = weakref.ref(self)
-
-        def consumer_callback(stat: str, *, engine: bool) -> Callable[[Any], list[Any]]:
-            def callback(_options: Any) -> list[Any]:
-                this = runtime()
-                if this is None:
-                    return []
-                observations = []
-                for consumer in list(this._consumers):
-                    try:
-                        stats = consumer.stats()
-                    except Exception:  # noqa: BLE001, S112 - never break metric collection
-                        continue
-                    if stats.engine.state == "created":
-                        continue  # not started yet: nothing to report
-                    observations.append(
-                        observation(
-                            getattr(stats.engine if engine else stats, stat),
-                            {"messaging.destination.name": consumer.queue_name, "messaging.system": "aws_sqs"},
-                        )
-                    )
-                return observations
-
-            return callback
-
-        consumer_instruments = [
-            (metric, metric, kind, unit, description, True) for metric, kind, unit, description in _ENGINE_INSTRUMENTS
-        ] + [(*instrument, False) for instrument in _CONSUMER_INSTRUMENTS]
-        for stat, metric, kind, unit, description, engine in consumer_instruments:
-            create = meter.create_observable_counter if kind == "counter" else meter.create_observable_up_down_counter
-            create(
-                f"fanferro.consumer.{metric}",
-                callbacks=[consumer_callback(stat, engine=engine)],
-                unit=unit,
-                description=description,
-            )
-
-        def client_callback(metric: str) -> Callable[[Any], list[Any]]:
-            def callback(_options: Any) -> list[Any]:
-                this = runtime()
-                if this is None or this._client_metrics is None:
-                    return []
-                try:
-                    return [observation(this._client_metrics()[metric], {})]
-                except Exception:  # noqa: BLE001 - never break metric collection
-                    return []
-
-            return callback
-
-        for metric, unit, description in _CLIENT_INSTRUMENTS:
-            meter.create_observable_counter(
-                f"fanferro.client.{metric}", callbacks=[client_callback(metric)], unit=unit, description=description
-            )
+        self._metrics = _shared_metrics(self._otel, self._version, self.config.meter_provider)
+        self._instruments = dict(self._metrics.instruments)
+        self._metrics.add(self)
 
     def watch_consumer(self, consumer: Any) -> None:
         """Exposes a consumer's statistics through observable instruments."""
-        self._consumers.add(consumer)
+        if self._metrics is None:
+            self._consumers.add(consumer)
+            return
+        with self._metrics.lock:  # a collection may be reading them on another thread
+            self._consumers.add(consumer)
 
     def watch_client(self, metrics: Callable[[], Mapping[str, int]]) -> None:
         """Exposes client statistics through observable instruments."""
         self._client_metrics = metrics
+
+    def consumer_stopped(self, consumer: Any) -> None:
+        """Keeps the final counters of a stopped consumer in the instruments' totals."""
+        if self._metrics is not None and not self._noop_metrics():
+            self._metrics.observe_consumer(consumer)
+
+    def client_closed(self) -> None:
+        """Keeps the final counters of a closed client in the instruments' totals."""
+        if self._metrics is not None and not self._noop_metrics():
+            self._metrics.observe_client(self)
 
     def record_publish(
         self, destination: str, kind: str, duration: float, count: int, error: BaseException | None
