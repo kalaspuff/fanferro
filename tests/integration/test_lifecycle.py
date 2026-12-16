@@ -360,6 +360,35 @@ async def test_a_handler_can_stop_its_consumer(memory_client: fanferro.Client, n
     assert consumer.state == "stopped"
 
 
+async def test_handlers_that_ignore_cancellation_are_reported(memory_client: fanferro.Client, name: Any) -> None:
+    queue = memory_client.queue(name("stubborn"))
+    errors: list[fanferro.Event] = []
+    memory_client.on("consumer.error", errors.append)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    consumer = memory_client.consumer(
+        queue, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.2)
+    )
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue  # swallows the cancellation
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await asyncio.wait_for(started.wait(), 10)
+        await consumer.stop()
+        assert [event.fields["in_flight"] for event in errors] == [1]
+        assert "still running" in errors[0].message
+        release.set()
+
+
 async def test_acks_are_batched(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("batched-acks"))

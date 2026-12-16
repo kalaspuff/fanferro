@@ -447,12 +447,58 @@ impl MemoryBroker {
         Ok(document.to_string())
     }
 
-    /// Creates a bucket that another account owns (S3 bucket names are global: a name the
-    /// application expects to be its own may belong to someone else). The broker's clients can use
-    /// it unless they check its owner.
-    pub fn create_bucket_owned_by(&self, bucket: &str, owner: &str) {
+    /// Creates a bucket, owned by `owner` (the broker's account when `None`), as infrastructure
+    /// created outside the application would: for tests of claim checks, S3 notifications and
+    /// buckets of other accounts. Creating a bucket that exists with the same owner does nothing.
+    ///
+    /// # Errors
+    ///
+    /// `BucketAlreadyExists` if the bucket exists with another owner.
+    pub fn create_bucket(&self, bucket: &str, owner: Option<&str>) -> Result<()> {
+        let owner = owner.unwrap_or(&self.inner.account);
         let mut state = self.inner.state.lock();
-        state.buckets.entry(bucket.to_string()).or_default().owner = owner.to_string();
+        match state.buckets.get(bucket) {
+            Some(found) if found.owner != owner => Err(bucket_already_exists()),
+            Some(_) => Ok(()),
+            None => {
+                state.buckets.insert(bucket.to_string(), Bucket { owner: owner.to_string(), objects: BTreeMap::new() });
+                Ok(())
+            }
+        }
+    }
+
+    /// Stores an object in a bucket, replacing one with the same key, whoever owns the bucket.
+    ///
+    /// # Errors
+    ///
+    /// `NoSuchBucket` if the bucket does not exist.
+    pub fn put_object(&self, bucket: &str, key: &str, data: Bytes) -> Result<()> {
+        let mut state = self.inner.state.lock();
+        let found = state.buckets.get_mut(bucket).ok_or_else(|| no_such_bucket("PutObject"))?;
+        found.objects.insert(key.to_string(), StoredObject { data });
+        Ok(())
+    }
+
+    /// The data of an object, or `None` if the bucket has no object with the key.
+    ///
+    /// # Errors
+    ///
+    /// `NoSuchBucket` if the bucket does not exist.
+    pub fn get_object(&self, bucket: &str, key: &str) -> Result<Option<Bytes>> {
+        let state = self.inner.state.lock();
+        let found = state.buckets.get(bucket).ok_or_else(|| no_such_bucket("GetObject"))?;
+        Ok(found.objects.get(key).map(|object| object.data.clone()))
+    }
+
+    /// The keys of a bucket's objects that start with `prefix`, in order.
+    ///
+    /// # Errors
+    ///
+    /// `NoSuchBucket` if the bucket does not exist.
+    pub fn object_keys(&self, bucket: &str, prefix: &str) -> Result<Vec<String>> {
+        let state = self.inner.state.lock();
+        let found = state.buckets.get(bucket).ok_or_else(|| no_such_bucket("ListObjectsV2"))?;
+        Ok(found.objects.keys().filter(|key| key.starts_with(prefix)).cloned().collect())
     }
 
     /// Removes every queue, topic, subscription and bucket.
@@ -2038,6 +2084,17 @@ impl SnsApi for MemorySns {
     }
 }
 
+fn bucket_already_exists() -> Error {
+    aws_error(
+        "s3",
+        "CreateBucket",
+        AwsErrorKind::InvalidRequest,
+        "BucketAlreadyExists",
+        "The requested bucket name is not available. The bucket namespace is shared by all users of the system. \
+         Please select a different name and try again.",
+    )
+}
+
 fn no_such_bucket(operation: &'static str) -> Error {
     aws_error("s3", operation, AwsErrorKind::NotFound, "NoSuchBucket", "The specified bucket does not exist")
 }
@@ -2167,14 +2224,7 @@ impl ObjectStoreApi for MemoryObjects {
     async fn create_bucket(&self, bucket: &str) -> Result<()> {
         let mut state = self.0.state.lock();
         match state.buckets.get(bucket) {
-            Some(found) if found.owner != self.0.account => Err(aws_error(
-                "s3",
-                "CreateBucket",
-                AwsErrorKind::InvalidRequest,
-                "BucketAlreadyExists",
-                "The requested bucket name is not available. The bucket namespace is shared by all users of the \
-                 system. Please select a different name and try again.",
-            )),
+            Some(found) if found.owner != self.0.account => Err(bucket_already_exists()),
             Some(_) => Ok(()),
             None => {
                 let owner = self.0.account.clone();

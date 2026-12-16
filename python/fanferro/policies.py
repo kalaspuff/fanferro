@@ -209,7 +209,8 @@ class ShutdownPolicy:
        messages, step 4).
     2. In-flight handlers get ``drain_timeout`` seconds to finish (``None`` waits forever); a
        ``consumer.draining`` event reports progress every ``progress_interval`` seconds.
-    3. Still-running handlers are cancelled and get ``cancel_timeout`` seconds to unwind.
+    3. Still-running handlers are cancelled and get ``cancel_timeout`` seconds to unwind (a
+       ``consumer.error`` event reports those still running then).
     4. Unfinished messages are released (``release_unfinished``) or left to time out.
 
     The timeouts are given in seconds or as a ``timedelta`` and kept as float seconds.
