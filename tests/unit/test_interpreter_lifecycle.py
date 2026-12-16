@@ -201,3 +201,59 @@ def test_fork_while_runtime_threads_complete_futures_does_not_hang_the_child() -
     """)
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["forks", "True", "hung", "0"], result.stdout + result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_child_refuses_what_its_parent_created_instead_of_reporting_its_state() -> None:
+    # Regression: a MemoryBroker created before fork() could deadlock the child (a runtime thread of
+    # the parent may have held its lock), and a consumer's stats(), health() and pause() in the
+    # child read the parent's state: an inherited consumer looked healthy and running.
+    result = run_python("""
+        import asyncio
+        import os
+        import warnings
+        import fanferro
+        from fanferro.testing import memory_client
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # "multi-threaded process" fork warning
+
+        async def start():
+            client = memory_client()
+            queue = client.queue("q")
+            consumer = client.consumer(queue, wait_time=1)
+
+            @consumer.default
+            async def handle(message: fanferro.Message[bytes]) -> None: ...
+
+            await client.__aenter__()
+            await consumer.start()
+            return client, consumer
+
+        loop = asyncio.new_event_loop()
+        client, consumer = loop.run_until_complete(start())
+        pid = os.fork()
+        if pid == 0:
+            refused = []
+            for name, call in [
+                ("broker", lambda: client.broker.queue_urls()),
+                ("new client of the broker", lambda: asyncio.run(memory_client(broker=client.broker).connect())),
+                ("stats", consumer.stats),
+                ("health", consumer.health),
+                ("pause", consumer.pause),
+                ("metrics", client.metrics),
+            ]:
+                try:
+                    call()
+                except fanferro.ShutdownError as error:
+                    refused.append(name if "before fork()" in str(error) else f"{name}: {error}")
+            print(refused, "before fork()" in repr(client.broker), flush=True)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        print("child exit status", os.waitstatus_to_exitcode(status), consumer.stats().state, flush=True)
+        loop.run_until_complete(client.close())
+    """)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "['broker', 'new client of the broker', 'stats', 'health', 'pause', 'metrics'] True",
+        "child exit status 0 running",
+    ], result.stdout + result.stderr
