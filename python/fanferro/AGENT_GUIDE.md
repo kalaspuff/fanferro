@@ -46,7 +46,11 @@ compact reference for writing applications with it. Print it with `fanferro guid
    unwrapped: annotate handlers with the model of their `detail` (type `aws.<service>.<event>` for
    AWS services, the `detail-type` otherwise);
    `fanferro.aws.EventBridgeMetadata.of(message)` has the account, region and resources. Typed
-   AWS events: `S3ObjectEvent`, `ScheduledEvent`, `EcsTaskStateChange`,
+   AWS events: `S3ObjectEvent`, `ScheduledEvent` (no fields: take `Message[aws.ScheduledEvent]`
+   and read `message.time`, when the rule fired, and the rule's ARN in
+   `EventBridgeMetadata.of(message).resources`), `EcsTaskStateChange` (no task exit code: per
+   container, `failed_containers` has the non-zero ones; `container(name)`, `cluster_name`,
+   `stop_code`, `stopped_reason`),
    `StepFunctionsExecutionStatusChange`, `Ec2SpotInstanceInterruptionWarning`,
    `Ec2InstanceRebalanceRecommendation`, `Ec2InstanceStateChange`, `AutoScalingLifecycleAction`
    (EventBridge or a hook's direct SQS/SNS notifications), `HealthEvent`. Also `CloudWatchAlarm`

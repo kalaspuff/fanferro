@@ -429,6 +429,11 @@ def test_errors_and_aws_events_are_typed() -> None:
     assert_type(aws.EventBridgeMetadata.of(message), aws.EventBridgeMetadata | None)
     assert aws.EventBridgeMetadata.of(message) is None
 
+    task = aws.EcsTaskStateChange(task_arn="arn:aws:ecs:eu-north-1:111122223333:task/c/t", last_status="STOPPED")
+    assert_type(task.cluster_name, str | None)
+    assert_type(task.failed_containers, tuple[aws.EcsContainer, ...])
+    assert_type(task.container("web"), aws.EcsContainer | None)
+
 
 def test_telemetry_providers_are_typed() -> None:
     from opentelemetry.metrics import MeterProvider, NoOpMeterProvider

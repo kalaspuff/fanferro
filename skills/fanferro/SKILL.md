@@ -46,7 +46,10 @@ in code: `await dlq.peek()`, `await dlq.redrive()`).
    `SesBounceNotification`, `SesComplaintNotification`, `SesDeliveryNotification` (other SES
    events: `SesNotification`). EventBridge events: the body is the `detail`; type
    `aws.<service>.<event>`, or the `detail-type` for other sources. Typed: `S3ObjectEvent`,
-   `ScheduledEvent`, `EcsTaskStateChange`, `StepFunctionsExecutionStatusChange`, EC2
+   `ScheduledEvent` (empty: handle `Message[aws.ScheduledEvent]`, `message.time` is when the rule
+   fired, `EventBridgeMetadata.of(message).resources` its ARN), `EcsTaskStateChange` (exit codes
+   per container: `failed_containers`, `container(name)`; `cluster_name`, `stop_code`),
+   `StepFunctionsExecutionStatusChange`, EC2
    Spot/rebalance/state events, `AutoScalingLifecycleAction`, `HealthEvent`, `CloudWatchAlarm`,
    `CloudWatchAlarmStateChange`, `LambdaInvocationRecord`; Lambda dead letters are
    `aws.lambda.dead_letter`.
