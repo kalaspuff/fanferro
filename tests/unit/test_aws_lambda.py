@@ -297,8 +297,9 @@ async def test_records_of_another_queue_are_refused() -> None:
     with pytest.raises(fanferro.ConfigurationError, match="this handler consumes 'payments'"):
         await handler.handle({"Records": [RAW]})
     nameless = fanferro.aws_lambda.sqs_handler(client, handle)
-    with pytest.raises(fanferro.ConfigurationError, match="names no queue"):
-        await nameless.handle({"Records": [{**RAW, "eventSourceARN": ""}]})
+    for arn in ("", "arn:aws:sqs", "urn:aws:sqs:us-east-1:000000000000:orders", "arn:aws:sns:us-east-1:0:orders"):
+        with pytest.raises(fanferro.ConfigurationError, match="names no queue"):
+            await nameless.handle({"Records": [{**RAW, "eventSourceARN": arn}]})
     await client.close()
 
 
@@ -382,3 +383,44 @@ def test_the_handler_is_a_synchronous_function_that_keeps_its_loop() -> None:
     assert loop is not None
     loop.run_until_complete(client.close())
     loop.close()
+
+
+class _Context:
+    """A Lambda context with ``remaining`` seconds left."""
+
+    def __init__(self, remaining: float) -> None:
+        self.remaining = remaining
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int(self.remaining * 1000)
+
+
+async def test_handlers_get_the_invocation_time_left_less_the_margin() -> None:
+    client = memory_client()
+    client.queue("orders")
+    seconds = {"quick": 0.2, "slow": 30.0}
+
+    async def handle(body: dict[str, str]) -> None:
+        await asyncio.sleep(seconds[body["n"]])
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, timeout_margin=1.0)
+    records = [record(json.dumps({"n": n}), message_id=n) for n in seconds]
+    # 3 s left, 1 s of margin: the quick handler finishes within its 2 s, the slow one is cancelled.
+    response = await handler.handle({"Records": records}, _Context(remaining=3.0))
+    assert response == {"batchItemFailures": [{"itemIdentifier": "slow"}]}
+    # Less time left than the margin: no handler has time to finish.
+    response = await handler.handle({"Records": records[:1]}, _Context(remaining=0.5))
+    assert response == {"batchItemFailures": [{"itemIdentifier": "quick"}]}
+    await client.close()
+
+
+def test_handler_defaults_match_the_documentation() -> None:
+    async def handle(body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(memory_client(), handle)
+    assert handler.timeout_margin == 1.0
+    assert handler.report_batch_item_failures is True
+    options = handler._options
+    assert (options["concurrency"], options["strict_ordering"]) == (10, True)
+    assert (options["auto_confirm_subscriptions"], options["delete_offloaded_payloads"]) == (False, False)
