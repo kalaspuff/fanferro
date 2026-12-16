@@ -238,6 +238,8 @@ async fn a_refused_extension_is_not_sent_again() {
     let denied = Arc::new(crate::backend::testing::FailingVisibility::new(backend.sqs.clone()));
     backend.sqs = denied.clone();
     context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    // Without jitter the second call comes 100 ms later, after the throttling ended.
+    context.backoff.jitter = false;
     let (sender, receiver) = oneshot::channel();
     let command = SettleCommand::new(
         handles[0].clone(),
