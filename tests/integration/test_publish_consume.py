@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import decimal
 import gc
 import json
 import sys
@@ -958,6 +959,25 @@ async def test_numbers_of_more_than_38_digits_are_refused_before_sending(
         await queue.send({"x": 1}, attributes={"n": int("1" * 38)})
         messages = await drain(queue)
     assert [message.attribute("n") for message in messages] == [int("1" * 38)]
+
+
+@pytest.mark.parametrize("value", [decimal.Decimal("1E+127"), 10**130, 1e300, decimal.Decimal("-1E-129"), 1e-300])
+async def test_numbers_outside_the_documented_range_are_refused_before_sending(
+    client_factory: ClientFactory, name: Any, value: float | decimal.Decimal
+) -> None:
+    # #361: SQS documents Number values from 10^-128 to 10^+126 in absolute value, or zero.
+    client = client_factory()
+    queue = client.queue(name("range"))
+    topic = client.topic(name("range-topic"))
+    async with client:
+        with pytest.raises(fanferro.ValidationError, match="send it as a String attribute"):
+            await queue.send({"x": 1}, attributes={"n": value})
+        with pytest.raises(fanferro.ValidationError, match="send it as a String attribute"):
+            await topic.publish({"x": 1}, attributes={"n": value})
+        await queue.send({"x": 1}, attributes={"n": str(value)})
+        await queue.send({"x": 2}, attributes={"n": decimal.Decimal("1E+126"), "m": decimal.Decimal("-1E-128")})
+        messages = await drain(queue)
+    assert sorted(message.raw_attributes["n"].value for message in messages) == sorted([str(value), "1E+126"])
 
 
 class LegacyEnvelope:

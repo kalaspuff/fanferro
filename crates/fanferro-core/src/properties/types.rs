@@ -7,7 +7,7 @@ use time::format_description::well_known::Rfc3339;
 use super::{any_attribute, any_time};
 use crate::envelope::decode_tomodachi_topic;
 use crate::types::arn::{Arn, parse_queue_url};
-use crate::types::attributes::{significant_digits, validate_attribute_name};
+use crate::types::attributes::{number_within_range, significant_digits, validate_attribute_name};
 use crate::types::text::{as_sqs_safe_text, is_sqs_safe_char, is_sqs_safe_text};
 
 /// Text with the characters SQS refuses mixed in.
@@ -41,12 +41,51 @@ proptest! {
         let _ = validate_attribute_name(&name);
         let _ = value.validate(&name);
         let _ = significant_digits(&name);
+        let _ = number_within_range(&name);
     }
 
     #[test]
     fn significant_digits_ignore_zeros_around_them(digits in "[1-9]([0-9]{0,40}[1-9])?", zeros in 0usize..5, point in any::<bool>()) {
         let padded = format!("{}{}{}", "0".repeat(zeros), digits, if point { format!(".{}", "0".repeat(zeros)) } else { String::new() });
         prop_assert_eq!(significant_digits(&padded), Some(digits.len()));
+    }
+
+    #[test]
+    fn numbers_within_range_agree_with_their_float_value(
+        digits in "[1-9][0-9]{0,37}",
+        exponent in -200i64..200,
+        negative in any::<bool>(),
+        leading in 0usize..3,
+        point in 0usize..40,
+    ) {
+        // #361: away from the bounds, a float tells the order of magnitude well enough.
+        let point = point.min(digits.len());
+        let text = format!(
+            "{}{}{}.{}E{}",
+            if negative { "-" } else { "" },
+            "0".repeat(leading),
+            &digits[..point],
+            &digits[point..],
+            exponent
+        );
+        let magnitude = text.parse::<f64>().unwrap().abs().log10().floor();
+        prop_assume!(magnitude.is_finite() && (magnitude - 126.0).abs() > 1.0 && (magnitude + 128.0).abs() > 1.0);
+        prop_assert_eq!(number_within_range(&text), (-128.0..126.0).contains(&magnitude), "{}", text);
+    }
+
+    #[test]
+    fn numbers_at_the_bounds_are_within_range(zeros in 0usize..4, negative in any::<bool>()) {
+        let sign = if negative { "-" } else { "" };
+        let zeros = "0".repeat(zeros);
+        for (text, within) in [
+            (format!("{sign}1.{zeros}E+126"), true),
+            (format!("{sign}{zeros}1E-128"), true),
+            (format!("{sign}1.{zeros}1E+126"), false),
+            (format!("{sign}9.{zeros}9E-129"), false),
+            (format!("{sign}0.{zeros}E+9999"), true),
+        ] {
+            prop_assert_eq!(number_within_range(&text), within, "{}", text);
+        }
     }
 
     #[test]
