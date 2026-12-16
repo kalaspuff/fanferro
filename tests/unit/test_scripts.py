@@ -368,3 +368,33 @@ def test_release_notes_of_the_current_version_exist() -> None:
     version = cargo["workspace"]["package"]["version"]
     notes = load("release_notes").section((SCRIPTS.parent / "CHANGELOG.md").read_text(encoding="utf-8"), version)
     assert notes, f"CHANGELOG.md needs a section for {version}"
+
+
+def test_python_mutants_leave_annotations_strings_and_keyword_markers_alone(tmp_path: Path) -> None:
+    mutate_python = load("mutate_python")
+    module = tmp_path / "module.py"
+    module.write_text(
+        "from __future__ import annotations\n"
+        "from typing import TYPE_CHECKING\n"
+        "if TYPE_CHECKING:\n"
+        "    X = 1 + 2\n"
+        "type Pair[T] = tuple[T, T] | None\n"
+        "def limit[T: int | str](value: int | None = None, *, cap: int = 3) -> int | None:\n"
+        '    """not 1 < 2"""\n'
+        "    if value is not None and value > cap:\n"
+        '        return cap * 2 if "a" in "abc" else not cap\n'
+        "    return value\n"
+    )
+    found = mutate_python.mutants(module)
+    assert [(mutant.line, mutant.old, mutant.new) for mutant in found] == [
+        (6, "3", "4"),  # the default, not the annotations, type parameters or the `*`
+        (8, "not", ""),
+        (8, "and", "or"),
+        (8, ">", ">="),
+        (9, "*", "/"),
+        (9, "2", "3"),
+        (9, "in", "not in"),
+        (9, "not", ""),
+    ]
+    assert "if value is None and" in found[1].source
+    assert [mutant.id for mutant in mutate_python.mutants(module, [(9, 9)])] == [0, 1, 2, 3]
