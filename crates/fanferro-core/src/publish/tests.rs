@@ -2,7 +2,9 @@ use bytes::Bytes;
 
 use super::*;
 use crate::backend::memory::MemoryBroker;
-use crate::backend::testing::{BatchFailure, SlowBatches, SlowUploads, ThrottledBatches, ThrottledPublishBatches};
+use crate::backend::testing::{
+    BatchFailure, Digest, SlowBatches, SlowUploads, ThrottledBatches, ThrottledPublishBatches, WrongDigests,
+};
 use crate::backend::{ReceiveRequest, StringMap};
 use crate::client::ClientConfig;
 use crate::transport::OffloadSettings;
@@ -802,4 +804,121 @@ fn destinations_are_addressed_by_queue_url_or_topic_arn() {
         max_message_size: None,
     };
     assert_eq!(topic.address(), "arn:aws:sns:us-east-1:000000000000:t");
+}
+
+/// A client with `config` that verifies digests, on a queue (FIFO if `fifo`) whose first `wrong`
+/// sends answer with a wrong `digest`.
+async fn wrong_digests(
+    digest: Digest,
+    wrong: usize,
+    fifo: bool,
+    config: ClientConfig,
+) -> (MemoryBroker, Client, std::sync::Arc<WrongDigests>, Destination) {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let sqs = std::sync::Arc::new(WrongDigests::new(backend.sqs.clone(), digest, wrong));
+    backend.sqs = sqs.clone();
+    let config = ClientConfig { verify_md5: true, ..config };
+    let client = Client::with_backend(backend, config).unwrap();
+    let (name, attributes) = if fifo {
+        ("q.fifo", StringMap::from([("FifoQueue".to_string(), "true".to_string())]))
+    } else {
+        ("q", StringMap::new())
+    };
+    let url = client.backend().sqs.create_queue(name, &attributes, &StringMap::new()).await.unwrap();
+    let destination = Destination::Queue { url, fifo, content_based_deduplication: false, max_message_size: None };
+    (broker, client, sqs, destination)
+}
+
+fn with_attribute(id: &str) -> OutgoingMessage {
+    let mut outgoing = message(id, "x");
+    outgoing.wire.attributes.insert("tenant".into(), AttributeValue::string("acme"));
+    outgoing
+}
+
+#[tokio::test(start_paused = true)]
+async fn sends_whose_digests_do_not_match_are_sent_again() {
+    // Right digests: sent once.
+    let (_, client, sqs, destination) = wrong_digests(Digest::Body, 0, false, ClientConfig::default()).await;
+    client.publish(&destination, with_attribute("m")).await.unwrap();
+    assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(client.metrics().publish_retries.get(), 0);
+    // A wrong digest of the body, or of the attributes: sent again.
+    for digest in [Digest::Body, Digest::Attributes] {
+        let (_, client, sqs, destination) = wrong_digests(digest, 1, false, ClientConfig::default()).await;
+        client.publish(&destination, with_attribute("m")).await.unwrap();
+        assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 2, "{digest:?}");
+        assert_eq!(client.metrics().publish_retries.get(), 1, "{digest:?}");
+    }
+    // A message without attributes has no attribute digest to compare.
+    let (_, client, sqs, destination) = wrong_digests(Digest::Attributes, 1, false, ClientConfig::default()).await;
+    client.publish(&destination, message("m", "x")).await.unwrap();
+    assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sends_whose_digests_never_match_fail_after_the_publish_attempts() {
+    let config = ClientConfig {
+        publish_retry: crate::retry::RetrySettings { max_attempts: 3, ..Default::default() },
+        ..ClientConfig::default()
+    };
+    let (_, client, sqs, destination) = wrong_digests(Digest::Body, usize::MAX, false, config).await;
+    let publishing = client.publish(&destination, message("m", "x"));
+    let error =
+        tokio::time::timeout(Duration::from_secs(600), publishing).await.expect("retried without end").unwrap_err();
+    assert!(matches!(error, Error::Checksum(_)), "{error}");
+    assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(client.metrics().publish_retries.get(), 2);
+    assert_eq!(client.metrics().publish_failures.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn digests_of_fifo_sends_are_not_compared() {
+    // A FIFO queue answers a deduplicated send with the digests of the message it stored first.
+    let (_, client, sqs, destination) = wrong_digests(Digest::Body, usize::MAX, true, ClientConfig::default()).await;
+    let mut outgoing = message("m", "x");
+    outgoing.group_id = Some("g".into());
+    client.publish(&destination, outgoing.clone()).await.unwrap();
+    let results = client.publish_batch(&destination, vec![outgoing]).await.unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(sqs.sends.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[test]
+fn failed_entries_not_blamed_on_the_sender_are_retryable() {
+    let entry = |code: &str, sender_fault| {
+        let failed =
+            crate::backend::BatchEntryError { code: code.into(), message: Some("failed".into()), sender_fault };
+        let error = entry_error("sqs", "SendMessageBatch", &failed);
+        let aws = error.aws().unwrap();
+        assert_eq!(aws.code.as_deref(), Some(code));
+        aws.kind
+    };
+    let invalid = crate::backend::aws::classify(Some("InvalidParameterValue"), None, None);
+    assert!(!invalid.is_retryable());
+    // The sender's fault: as its code says.
+    assert_eq!(entry("InvalidParameterValue", true), invalid);
+    // Not the sender's fault: retryable, whatever the code; a retryable kind is kept.
+    assert_eq!(entry("InvalidParameterValue", false), crate::error::AwsErrorKind::Transient);
+    assert_eq!(entry("ThrottlingException", false), crate::error::AwsErrorKind::Throttling);
+}
+
+#[tokio::test]
+async fn content_based_deduplication_is_left_to_the_queue() {
+    // The message id is not sent as the deduplication id: copies of a body with other ids are
+    // duplicates, and an id that SQS would refuse as a deduplication id is fine.
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let attributes = StringMap::from([
+        ("FifoQueue".to_string(), "true".to_string()),
+        ("ContentBasedDeduplication".to_string(), "true".to_string()),
+    ]);
+    let url = client.backend().sqs.create_queue("q.fifo", &attributes, &StringMap::new()).await.unwrap();
+    let destination =
+        Destination::Queue { url: url.clone(), fifo: true, content_based_deduplication: true, max_message_size: None };
+    for id in ["order 1", "order 2"] {
+        let mut outgoing = message(id, "same body");
+        outgoing.group_id = Some("g".into());
+        client.publish(&destination, outgoing).await.unwrap();
+    }
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 1);
 }
