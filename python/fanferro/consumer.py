@@ -1386,6 +1386,32 @@ class Consumer:
     # -- dispatching -----------------------------------------------------------------------
 
     async def _dispatch_loop(self) -> None:
+        try:
+            await self._dispatch_deliveries()
+        except asyncio.CancelledError:
+            if not self._stopping:
+                # Cancelled while nothing stops the consumer: its event loop is ending
+                # (asyncio.run cancels every task left). Without this, the engine would go on
+                # receiving and extending leases for as long as the process lives.
+                await self._abandon()
+            raise
+
+    async def _abandon(self) -> None:
+        """Closes the engine of a consumer whose event loop ends while it runs, as a stop would."""
+        self._stopping = True
+        self._state = "stopping"
+        engine = self._engine
+        try:
+            with contextlib.suppress(Exception):
+                await engine.stop_receiving(True)  # no waiting for the long poll in flight
+                await engine.close(self.shutdown_policy.release_unfinished)
+        finally:
+            self._close_batchers()
+            self._client._unregister_consumer(self)
+            self._client._release_pump()
+            self._state = "stopped"
+
+    async def _dispatch_deliveries(self) -> None:
         engine = self._engine
         while not self._stopping:
             self._dispatched = (time.monotonic(), time.time())

@@ -345,6 +345,9 @@ A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
+stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
+messages are released (`release_unfinished`) instead of staying leased while the process lives.
 
 ## Consume middleware
 
