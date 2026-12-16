@@ -305,6 +305,10 @@ fn chunking_respects_count_and_size() {
     let entries: Vec<(usize, Prepared)> = (0..4).map(|i| (i, prepared(400))).collect();
     let chunks = chunk_by_size(entries, 1000);
     assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
+    // Entries that fill a batch exactly share it.
+    let entries: Vec<(usize, Prepared)> = (0..4).map(|i| (i, prepared(500))).collect();
+    let chunks = chunk_by_size(entries, 1000);
+    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
 }
 
 #[tokio::test(start_paused = true)]
