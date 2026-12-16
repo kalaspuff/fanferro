@@ -5,6 +5,7 @@ import datetime
 import decimal
 import enum
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -35,6 +36,7 @@ from fanferro.codecs import (
     to_jsonable,
 )
 from fanferro.codecs._base import loads_json
+from fanferro.testing import memory_client
 
 
 class Color(enum.Enum):
@@ -346,6 +348,43 @@ def test_text_that_utf8_cannot_encode_raises_an_encode_error(registry: CodecRegi
             registry.encode(value)
         assert "\udce9" not in str(raised.value), "values are not quoted"
     assert registry.encode("caf\u00e9").data == "caf\u00e9".encode()
+
+
+_LONE = "caf\udce9"
+
+
+@pytest.mark.parametrize(
+    ("options", "where"),
+    [
+        ({"attributes": {"a": _LONE}}, "attribute 'a'"),
+        ({"attributes": {_LONE: "v"}}, "the name of an attribute"),
+        ({"headers": {"h": _LONE}}, "header 'h'"),
+        ({"headers": {_LONE: "v"}}, "the name of a header"),
+        ({"type": _LONE}, "the message's type"),
+        ({"id": _LONE}, "the message's id"),
+        ({"subject": _LONE}, "the message's subject"),
+        ({"source": _LONE}, "the message's source"),
+        ({"data_schema": _LONE}, "the message's data_schema"),
+        ({"content_type": _LONE}, "the message's content_type"),
+        ({"deduplication_id": _LONE, "group_id": "g"}, "the message's deduplication_id"),
+        ({"group_id": _LONE}, "the message's group_id"),
+        ({"trace_header": _LONE}, "the message's trace_header"),
+    ],
+)
+async def test_text_that_utf8_cannot_encode_in_a_message_raises_a_validation_error(
+    options: dict[str, Any], where: str
+) -> None:
+    # pyo3's UnicodeEncodeError came from the native layer, quoting the character (#347).
+    client = memory_client()
+    queue = client.queue("text.fifo")
+    async with client:
+        merged: dict[str, Any] = {"group_id": "g", **options}
+        for publish in (queue.send, queue.prepare):
+            with pytest.raises(
+                fanferro.errors.ValidationError, match=f"^{re.escape(where)} is not valid text"
+            ) as raised:
+                await publish({}, **merged)
+            assert "\udce9" not in str(raised.value), "values are not quoted"
 
 
 _JSON_VALUES = st.recursive(

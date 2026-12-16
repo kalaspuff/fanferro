@@ -325,6 +325,7 @@ class _Destination(_Resource):
             message.group_id = self._group_id(message) if callable(self._group_id) else self._group_id
         if self.fifo and not message.group_id:
             raise ValidationError(f"publishing to FIFO {self.kind} {self.name!r} requires group_id")
+        _refuse_unencodable_text(message)
         envelope = message.envelope or self.envelope
         trace_attributes = client._telemetry.inject(message, envelope)
         codec = message.codec if message.codec is not None else self._codec
@@ -1231,3 +1232,47 @@ def _redrive_target(attributes: Mapping[str, str]) -> str | None:
     except (ValueError, AttributeError):
         return None
     return target if isinstance(target, str) else None
+
+
+_TEXT_FIELDS = (
+    "type",
+    "id",
+    "subject",
+    "source",
+    "data_schema",
+    "content_type",
+    "group_id",
+    "deduplication_id",
+    "sns_subject",
+    "trace_header",
+)
+"""The string fields of an outgoing message (besides attributes and headers)."""
+
+
+def _encodable(text: str) -> bool:
+    if text.isascii():
+        return True
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _refuse_unencodable_text(message: OutgoingMessage) -> None:
+    """Raises ValidationError for a string UTF-8 cannot encode (a lone surrogate), naming where it is.
+
+    The native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
+    The value is not quoted: it is the sender's.
+    """
+    problem = " is not valid text: it has a lone surrogate, which UTF-8 cannot encode"
+    for field in _TEXT_FIELDS:
+        value = getattr(message, field)
+        if isinstance(value, str) and not _encodable(value):
+            raise ValidationError(f"the message's {field}{problem}")
+    for kind, article, items in (("attribute", "an", message.attributes), ("header", "a", message.headers)):
+        for name, value in items.items():
+            if isinstance(name, str) and not _encodable(name):
+                raise ValidationError(f"the name of {article} {kind}{problem}")
+            if isinstance(value, str) and not _encodable(value):
+                raise ValidationError(f"{kind} {name!r}{problem}")
