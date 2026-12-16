@@ -115,7 +115,8 @@ metric_set! {
         /// ChangeMessageVisibilityBatch calls made to settle messages (retries, releases,
         /// explicit extensions; heartbeats are counted as `lease_extensions`).
         visibility_requests: Counter,
-        /// Messages received.
+        /// Messages received and leased to the consumer (not those a receive returned after the
+        /// consumer began to stop, or beyond its permits, which are released at once).
         messages_received: Counter,
         /// Messages deleted after processing.
         messages_acked: Counter,
@@ -134,7 +135,9 @@ metric_set! {
         messages_dead_lettered: Counter,
         /// Dead-letter forwards that failed.
         dead_letter_failures: Counter,
-        /// Messages released (made visible again) without processing: releases that succeeded.
+        /// Messages released (made visible again) without processing: releases that succeeded,
+        /// including those of messages released as soon as they were received, which
+        /// `messages_received` does not count.
         messages_released: Counter,
         /// Releases that failed (the message becomes visible again when its visibility timeout
         /// runs out instead).
