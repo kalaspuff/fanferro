@@ -151,11 +151,22 @@ def _report_error(message: Message[Any], text: str, error: BaseException) -> Non
 
 
 class _Stats:
-    __slots__ = ("decode_failures", "duplicates", "failed", "handler_seconds", "processed", "unroutable")
+    __slots__ = (
+        "decode_failures",
+        "discarded",
+        "duplicates",
+        "failed",
+        "handler_seconds",
+        "processed",
+        "retried",
+        "unroutable",
+    )
 
     def __init__(self) -> None:
         self.processed = 0
         self.failed = 0
+        self.retried = 0
+        self.discarded = 0
         self.duplicates = 0
         self.unroutable = 0
         self.decode_failures = 0
@@ -793,6 +804,8 @@ class Consumer:
             active=self._active,
             processed=stats.processed,
             failed=stats.failed,
+            retried=stats.retried,
+            discarded=stats.discarded,
             duplicates=stats.duplicates,
             unroutable=stats.unroutable,
             decode_failures=stats.decode_failures,
@@ -1690,6 +1703,14 @@ class Consumer:
         return self._client.codecs.decode(message.data, target, content_type)
 
     async def _process(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
+        outcome = await self._process_delivery(delivery, slot)
+        if outcome in ("retried", "requeued"):
+            self._stats.retried += 1
+        elif outcome == "discarded":
+            self._stats.discarded += 1
+        return outcome
+
+    async def _process_delivery(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
         started = monotonic()
         try:
             message = self._build_message(delivery)

@@ -65,6 +65,8 @@ the same attributes:
 | `active` | `fanferro.consumer.active` | gauge | `{message}` | Messages being processed by handlers right now. |
 | `duplicates` | `fanferro.consumer.duplicates` | counter | `{message}` | Messages skipped as duplicates by the idempotency store. |
 | `unroutable` | `fanferro.consumer.unroutable` | counter | `{message}` | Messages no route matched. |
+| `retried` | `fanferro.consumer.retried` | counter | `{message}` | Messages settled to be processed again: retried after a backoff (by the handler, an exception or a failure action) or requeued as a new copy. Settlements that failed are not counted (the message comes back when its visibility timeout runs out). |
+| `discarded` | `fanferro.consumer.discarded` | counter | `{message}` | Messages deleted without being processed successfully: `Discard`, `message.discard()` and the `"discard"` failure actions. |
 | `decode_failures` | `fanferro.consumer.message_decode_failures` | counter | `{message}` | Messages whose envelope, transport or codec could not decode them. |
 
 `processed`, `failed` and `handler_seconds` have no instrument of their own:

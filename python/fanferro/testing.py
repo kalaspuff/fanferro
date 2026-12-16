@@ -48,6 +48,7 @@ Example::
 from __future__ import annotations
 
 import asyncio
+import base64
 import datetime
 import inspect
 import time
@@ -925,10 +926,32 @@ class QueuedMessage:
         }
 
     @property
+    def id(self) -> str | None:
+        """The fanferro message id (the ``fanferro.id`` attribute; ``None`` without one).
+
+        It is the ``message.id`` a consumer sees, unlike :attr:`sqs_message_id`.
+        """
+        value = self.raw_attributes.get("fanferro.id")
+        return None if value is None else str(value.value)
+
+    @property
     def type(self) -> str | None:
         """The message type fanferro sent in the ``fanferro.type`` attribute (``None`` without one)."""
         value = self.raw_attributes.get("fanferro.type")
         return None if value is None else str(value.value)
+
+    @property
+    def data(self) -> bytes:
+        """The body as bytes: a body sent as bytes reads back as those bytes.
+
+        fanferro sends a body that is not text base64-encoded (with the ``fanferro.encoding``
+        attribute), which :attr:`body` shows as it is stored; ``data`` decodes it. Like ``body``, it
+        is the encoded message in its envelope (or the SNS notification, or the claim-check pointer).
+        """
+        encoding = self.raw_attributes.get("fanferro.encoding")
+        if encoding is not None and encoding.value == "base64":
+            return base64.b64decode(self.body)
+        return self.body.encode()
 
     @property
     def dead_letter_info(self) -> DeadLetterInfo | None:
