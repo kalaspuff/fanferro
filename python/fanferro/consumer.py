@@ -1189,12 +1189,29 @@ class Consumer:
                         return
                     self._last_activity = time.monotonic()
                 if now >= deadline:
-                    raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds")
+                    busy = await self._still_busy(len(self._tasks), engine_in_flight, pending)
+                    raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds: {busy}")
                 if not idle:
                     self._last_activity = now
                 await asyncio.sleep(min(0.05, idle_for / 4))
         finally:
             await self.stop()
+
+    async def _still_busy(self, handlers: int, in_flight: int, pending: bool) -> str:
+        """What kept :meth:`run_until_idle` from returning, for its timeout error."""
+        if handlers or in_flight:
+            return f"{handlers} handler call(s) running, {in_flight} message(s) in flight in the consumer"
+        try:
+            counts = await self.queue.approximate_count()
+        except Exception as error:  # noqa: BLE001 - only describes the timeout
+            return f"the queue's counts could not be read ({type(error).__name__})"
+        busy = f"the queue holds {counts.visible} visible message(s)"
+        if pending:
+            busy += (
+                f", {counts.in_flight} in flight and {counts.delayed} delayed (waiting for a retry's backoff,"
+                " an idempotency postponement's retry_delay or a send's delay; pending=True waits for them)"
+            )
+        return busy
 
     async def stop(
         self, *, drain_timeout: Duration | EllipsisType | None = ..., abort_receives: bool | None = None
