@@ -347,6 +347,8 @@ A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
 starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+`async with client` blocks may nest or overlap (a component entering the application's client):
+only the exit of the last one open closes the client.
 
 ## Consume middleware
 
