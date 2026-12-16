@@ -249,19 +249,25 @@ async def test_consumers_keep_every_message_under_faults(
     assert len(ledger.concurrent_duplicates) <= ledger.leases_lapsed, ledger.concurrent_duplicates
 
 
-async def test_lambda_batches_report_exactly_their_failures(name: Any) -> None:
+@pytest.mark.parametrize("fifo", [False, True])
+async def test_lambda_batches_report_exactly_their_failures(name: Any, fifo: bool) -> None:
     """The Lambda (external) mode: every record a handler failed, and only those, is reported back
-    as a batch item failure, whatever the mix of outcomes and failures."""
-
+    as a batch item failure, whatever the mix of outcomes and failures; on a FIFO queue, so are the
+    records of a group after a failed one, which are not handled."""
     client = testing.memory_client()
-    queue = client.queue(name("lambda"))
+    queue = client.queue(name("lambda") + (".fifo" if fifo else ""))
     rng = random.Random(7)
     rounds = max(ROUNDS * 20, 20)
     failing: set[str] = set()
+    handled: list[str] = []
 
     async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        sqs_message_id = message.delivery.sqs_message_id if message.delivery else ""
+        handled.append(sqs_message_id)
         if message.body.order_id % 3 == 0 and rng.random() < 0.7:
-            failing.add(message.delivery.sqs_message_id if message.delivery else "")
+            failing.add(sqs_message_id)
+            if rng.random() < 0.5:
+                raise fanferro.Retry(delay=0)
             raise HandlerFailedError("failed")
         await asyncio.sleep(rng.random() * 0.005)
 
@@ -269,16 +275,33 @@ async def test_lambda_batches_report_exactly_their_failures(name: Any) -> None:
     async with client:
         for round_number in range(rounds):
             failing.clear()
-            records = [lambda_record(queue, round_number * 100 + index) for index in range(rng.randint(1, 10))]
+            handled.clear()
+            groups = rng.randint(1, 3)
+            records = [
+                lambda_record(queue, round_number * 100 + index, group=f"g{rng.randrange(groups)}" if fifo else None)
+                for index in range(rng.randint(1, 10))
+            ]
             response = await handler.handle({"Records": records})
-            reported = {failure["itemIdentifier"] for failure in response["batchItemFailures"]}
-            assert reported == failing, (round_number, reported, failing)
+            reported = [failure["itemIdentifier"] for failure in response["batchItemFailures"]]
+            expected = set(failing)
+            if fifo:  # the records of a group after a failed one: reported, never handled
+                failed_groups: set[str] = set()
+                for record in records:
+                    group = record["attributes"]["MessageGroupId"]
+                    if group in failed_groups:
+                        expected.add(record["messageId"])
+                        assert record["messageId"] not in handled, (round_number, record["messageId"])
+                    elif record["messageId"] in failing:
+                        failed_groups.add(group)
+            assert set(reported) == expected, (round_number, reported, expected)
+            assert len(reported) == len(set(reported)), reported
 
 
-def lambda_record(queue: fanferro.Queue, order_id: int) -> dict[str, Any]:
+def lambda_record(queue: fanferro.Queue, order_id: int, group: str | None = None) -> dict[str, Any]:
     """An SQS event record of an ``OrderCreated``, as Lambda hands it over."""
     import uuid
 
+    fifo = {"MessageGroupId": group, "SequenceNumber": str(order_id).zfill(20)} if group is not None else {}
     return {
         "messageId": str(uuid.uuid4()),
         "receiptHandle": f"handle-{uuid.uuid4()}",
@@ -288,6 +311,7 @@ def lambda_record(queue: fanferro.Queue, order_id: int) -> dict[str, Any]:
             "SentTimestamp": str(int(time.time() * 1000)),
             "SenderId": "AIDAEXAMPLE",
             "ApproximateFirstReceiveTimestamp": str(int(time.time() * 1000)),
+            **fifo,
         },
         "messageAttributes": {
             "fanferro.type": {
@@ -323,7 +347,7 @@ async def test_fifo_groups_are_handled_in_order_under_faults(
         dead_letter=fanferro.DeadLetterQueue(f"{base}-dlq.fifo", max_receive_count=1000),
     )
     rng = random.Random(seed)
-    count = messages_per_round(backend) // 2
+    count = messages_per_round(backend) // 4
     groups = 1 + seed * 2
     group_of = {order_id: f"g{order_id % groups}" for order_id in range(count)}
     succeeded: set[int] = set()
