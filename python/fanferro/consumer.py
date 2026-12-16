@@ -41,7 +41,7 @@ from fanferro._core import (
     TomodachiJSONEnvelope,
     TomodachiProtobufEnvelope,
 )
-from fanferro._utils import Duration, optional_seconds, seconds
+from fanferro._utils import Duration, check_choice, optional_seconds, seconds
 from fanferro.actions import Discard, HandlerAction, Reject, Requeue, Retry
 from fanferro.batching import BatchResult
 from fanferro.codecs import is_json_content_type, media_type
@@ -573,6 +573,16 @@ class Consumer:
         delete_offloaded_payloads: bool = False,
         max_receive_failures: int | None = None,
     ) -> None:
+        integers = {"concurrency": concurrency, "batch_size": batch_size, "pollers": pollers}
+        optional = {
+            "prefetch": prefetch,
+            "min_receive_batch": min_receive_batch,
+            "max_pollers": max_pollers,
+            "max_receive_failures": max_receive_failures,
+        }
+        for option, value in [*integers.items(), *((k, v) for k, v in optional.items() if v is not None)]:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{option} must be an integer, got {type(value).__name__}")
         if concurrency < 1:
             raise ConfigurationError("concurrency must be at least 1")
         if prefetch is not None and prefetch < 0:
@@ -605,6 +615,9 @@ class Consumer:
             raise ConfigurationError(f"settle_linger must be between 0 and 1 second, got {settle_linger}")
         if max_receive_failures is not None and max_receive_failures < 1:
             raise ConfigurationError(f"max_receive_failures must be at least 1 (or None), got {max_receive_failures}")
+        check_choice(ordering, "ordering", ("auto", "fifo", "none"))
+        if isinstance(rate_limit, bool) or not isinstance(rate_limit, RateLimit | int | float | None):
+            raise TypeError(f"rate_limit must be a number, a RateLimit or None, got {type(rate_limit).__name__}")
         self._client = client
         self.queue = queue
         self.router = router

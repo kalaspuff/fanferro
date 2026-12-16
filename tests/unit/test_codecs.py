@@ -240,6 +240,18 @@ def test_plain_values(registry: CodecRegistry) -> None:
         registry.decode(b"\xff", str, "text/plain")
 
 
+def test_plain_numbers_decode_into_their_types(registry: CodecRegistry) -> None:
+    # The JSON codec returned true for int (bool is an int in Python) and the int 3 for float,
+    # where the dataclass codec refuses the one and converts the other.
+    assert type(registry.decode(b"3", float, "application/json")) is float
+    assert type(registry.decode(b"3", int, "application/json")) is int
+    for data, target in ((b"true", int), (b"false", float), (b"1", bool)):
+        with pytest.raises(fanferro.DecodeError, match=f"expected {target.__name__}, got"):
+            registry.decode(data, target, "application/json")
+    with pytest.raises(fanferro.DecodeError, match="too large for a float"):
+        registry.decode(b"1" + b"0" * 400, float, "application/json")
+
+
 def test_no_codec(registry: CodecRegistry) -> None:
     class Opaque:
         pass
@@ -324,6 +336,16 @@ def test_registry_order_and_helpers() -> None:
     assert isinstance(
         CodecRegistry([TextCodec(), BytesCodec(), DataclassCodec()]).decoder_for(Item, None), DataclassCodec
     )
+
+
+def test_text_that_utf8_cannot_encode_raises_an_encode_error(registry: CodecRegistry) -> None:
+    # A lone surrogate has no UTF-8 encoding: the text and dataclass codecs let UnicodeEncodeError
+    # escape, which `except fanferro.EncodeError` (as the other codecs raise) did not catch.
+    for value in ("caf\udce9", Item("caf\udce9"), {"name": "caf\udce9"}):
+        with pytest.raises(fanferro.EncodeError, match="as UTF-8: surrogates not allowed") as raised:
+            registry.encode(value)
+        assert "\udce9" not in str(raised.value), "values are not quoted"
+    assert registry.encode("caf\u00e9").data == "caf\u00e9".encode()
 
 
 _JSON_VALUES = st.recursive(

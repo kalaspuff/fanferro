@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -201,6 +202,12 @@ class TestCodec:
         assert registry.decode(encoded.data, aws.S3Event, "application/json") == event
         with pytest.raises(fanferro.DecodeError, match="not valid JSON"):
             registry.decode(b"{", aws.S3Event, "application/json")
+        # A lone surrogate has no UTF-8 encoding: EncodeError, as the other codecs raise.
+        record = dataclasses.replace(event.records[0], event_name="caf\udce9")
+        unencodable = dataclasses.replace(event, records=(record,))
+        with pytest.raises(fanferro.EncodeError, match="as UTF-8: surrogates not allowed") as raised:
+            registry.encode(unencodable)
+        assert "\udce9" not in str(raised.value), "values are not quoted"
 
     async def test_handlers_get_typed_bodies(self) -> None:
         received: list[aws.SesBounceNotification] = []

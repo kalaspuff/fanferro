@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
@@ -124,6 +125,47 @@ def test_comparisons_with_nan_values_do_not_match() -> None:
         assert not (field <= 1)(msg)
         assert not (field == 1)(msg)
     assert (m.attribute("score") == "nan")(msg)
+
+
+def test_booleans_are_not_the_numbers_one_and_zero() -> None:
+    # Python's True == 1 and False == 0 made `== True` match the number 1, `== False` the number 0
+    # and a header `true` compare as 1 (`>= 1`).
+    msg = build_message({"flag": True, "count": 1}, attributes={"one": 1, "zero": 0}, headers={"replay": True})
+    for field in (m.attribute("one"), m.body("count")):
+        assert not (field == True)(msg)  # noqa: E712
+        assert (field != True)(msg)  # noqa: E712
+        assert not field.is_in(True)(msg)
+    assert not (m.attribute("zero") == False)(msg)  # noqa: E712
+    for field in (m.body("flag"), m.header("replay")):
+        assert not (field == 1)(msg)
+        assert not (field >= 1)(msg)
+        assert not (field > 0)(msg)
+        assert (field == True)(msg)  # noqa: E712
+        assert (field == "true")(msg)
+
+
+def test_numbers_in_text_equal_numbers_by_value() -> None:
+    # "1.0" <= 1 and "1.0" >= 1 matched (by value), but "1.0" == 1 did not (by text).
+    msg = build_message({"total": "2.50"}, attributes={"version": "1.0", "count": 2}, headers={"n": "00"})
+    assert (m.attribute("version") == 1)(msg)
+    assert not (m.attribute("version") != 1)(msg)
+    assert (m.body("total") == Decimal("2.5"))(msg)
+    assert (m.body("total") == 2.5)(msg)
+    assert (m.header("n") == 0)(msg)
+    assert (m.attribute("count") == "2.0")(msg)
+    assert not (m.attribute("version") == 2)(msg)
+    assert not (m.attribute("count") == "two")(msg)
+
+
+def test_matchers_do_not_raise_for_any_value() -> None:
+    # A Number attribute "sNaN" (a signaling NaN) raised decimal.InvalidOperation from ==, and
+    # contains() on a Binary attribute raised ValueError for an int beyond a byte.
+    msg = build_message({}, attributes={"score": Decimal("sNaN"), "blob": b"\x01"})
+    assert not (m.attribute("score") == 1)(msg)
+    assert (m.attribute("score") != 1)(msg)
+    assert not m.attribute("score").is_in(1, "x")(msg)
+    assert not m.attribute("blob").contains(300)(msg)
+    assert m.attribute("blob").contains(1)(msg)
 
 
 NO_TRUTH_VALUE = re.escape("combine matchers with &, | and ~")

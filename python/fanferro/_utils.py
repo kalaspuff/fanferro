@@ -6,39 +6,46 @@ import asyncio
 import inspect
 import weakref
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any
 
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-__all__ = ["LoopLocal", "maybe_await", "optional_seconds", "seconds"]
+__all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds"]
 
 type Duration = float | int | timedelta
 
 
-@overload
-def seconds(value: Duration, name: str) -> float: ...
-@overload
-def seconds(value: None, name: str) -> None: ...
-def seconds(value: Duration | None, name: str) -> float | None:
-    """Converts a number of seconds or a ``timedelta`` to float seconds (validating it)."""
-    if value is None:
-        return None
+def seconds(value: Duration, name: str) -> float:
+    """Converts a number of seconds or a ``timedelta`` to float seconds (validating it).
+
+    ``None`` is refused like other types (:func:`optional_seconds` keeps it): an option without a
+    "none" meaning that took it failed only where it was used.
+    """
     if isinstance(value, timedelta):
         value = value.total_seconds()
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise TypeError(f"{name} must be a number of seconds or a timedelta, got {type(value).__name__}")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:  # an integer of more than about 300 digits
+        raise ConfigurationError(f"{name} must be a number of seconds a float can hold, got a larger integer") from None
     if result < 0 or result != result:  # negative or NaN
         raise ConfigurationError(f"{name} must be a non-negative number of seconds, got {value!r}")
     return result
 
 
+def check_choice(value: object, name: str, choices: tuple[object, ...]) -> None:
+    """Rejects a value of a ``Literal`` option that is not one of its ``choices``."""
+    if value not in choices:
+        raise ConfigurationError(f"{name} must be one of {', '.join(map(repr, choices))}; got {value!r}")
+
+
 def optional_seconds(value: Duration | None, name: str) -> float | None:
     """Like :func:`seconds` but keeps ``None``."""
-    return seconds(value, name)
+    return None if value is None else seconds(value, name)
 
 
 async def maybe_await[T](value: T | Awaitable[T]) -> T:

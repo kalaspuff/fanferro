@@ -100,7 +100,7 @@ created.
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `name` | queue name | Name used in events and metrics |
-| `concurrency` | `10` | Handlers running at the same time |
+| `concurrency` | `10` | Handlers running at the same time (with `prefetch`, at most 10,000,000 messages in flight) |
 | `prefetch` | `min(batch_size, concurrency) × pollers` | Extra messages leased ahead (a receive batch per poller; by default each extra receive loop adds one batch while it runs); at least the largest `Batch.max_size` of the batch routes when not set |
 | `batch_size` | `10` | Messages per receive call (1-10) |
 | `min_receive_batch` | `batch_size` (FIFO: 1) | Free slots a poller waits for before receiving (1 to `batch_size`) |

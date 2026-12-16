@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::backend::Backend;
 use crate::backend::aws::{self, AwsConfig};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::events::EventBus;
 use crate::metrics::ClientMetrics;
 use crate::retry::RetrySettings;
@@ -16,6 +16,10 @@ use crate::transport::{FetchSettings, OffloadSettings, Transport};
 fn default_event_capacity() -> usize {
     10_000
 }
+
+/// The largest event buffer: the bound of the channel that holds the events (Tokio's semaphores
+/// panic beyond it).
+pub const MAX_EVENT_CAPACITY: usize = tokio::sync::Semaphore::MAX_PERMITS;
 
 /// Client-wide settings (deserialized from the Python configuration).
 #[derive(Clone, Debug, Deserialize)]
@@ -101,6 +105,12 @@ impl Client {
 
     /// Creates a client over an existing backend (e.g. the in-memory broker).
     pub fn with_backend(backend: Backend, config: ClientConfig) -> Result<Self> {
+        if config.event_capacity > MAX_EVENT_CAPACITY {
+            return Err(Error::config(format!(
+                "event_buffer must be at most {MAX_EVENT_CAPACITY}, got {}",
+                config.event_capacity
+            )));
+        }
         let transport = Transport::new(backend.clone(), config.offload.clone(), config.fetch.clone())?;
         config.publish_retry.backoff()?;
         Ok(Self {
@@ -157,5 +167,25 @@ impl Client {
     /// The account id of the caller (cached).
     pub async fn account_id(&self) -> Result<String> {
         self.inner.backend.identity.account_id().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::memory::MemoryBroker;
+
+    #[tokio::test]
+    async fn event_buffers_beyond_the_channel_bound_are_refused() {
+        // The channel's semaphore panicked ("a semaphore may not have more than MAX_PERMITS
+        // permits"), and the panic reached Python as pyo3's PanicException.
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        for capacity in [MAX_EVENT_CAPACITY + 1, usize::MAX] {
+            let config = ClientConfig { event_capacity: capacity, ..ClientConfig::default() };
+            let error = Client::with_backend(broker.backend(), config).unwrap_err();
+            assert!(error.to_string().contains("event_buffer must be at most"), "{error}");
+        }
+        let config = ClientConfig { event_capacity: MAX_EVENT_CAPACITY, ..ClientConfig::default() };
+        assert!(Client::with_backend(broker.backend(), config).is_ok());
     }
 }
