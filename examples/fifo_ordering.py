@@ -3,7 +3,7 @@
 Messages with the same group id (here: the account) are processed strictly in order, one at a
 time; different groups are processed concurrently. Publishing the same message id twice within
 five minutes is deduplicated by SNS/SQS.
-Run: uv run python examples/fifo_ordering.py
+Run: uv run python -m examples.fifo_ordering
 """
 
 from __future__ import annotations

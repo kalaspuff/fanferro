@@ -1,6 +1,6 @@
 """Quickstart: a topic fanning out to a queue, a typed consumer, and graceful shutdown.
 
-Run: uv run python examples/quickstart.py
+Run: uv run python -m examples.quickstart
 """
 
 from __future__ import annotations

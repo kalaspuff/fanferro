@@ -2,7 +2,7 @@
 
 Consumers download payloads transparently. With ``reference="both"`` the pointer also carries a
 presigned URL, so consumers without S3 permissions (other teams, other accounts) can read it.
-Run: uv run python examples/large_payloads.py
+Run: uv run python -m examples.large_payloads
 """
 
 from __future__ import annotations
