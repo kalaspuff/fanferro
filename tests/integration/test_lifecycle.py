@@ -12,7 +12,6 @@ import fanferro
 import fanferro.client as client_module
 import fanferro.consumer as consumer_module
 from fanferro.testing import consume_until, wait_for
-from fanferro.testing import memory_client as memory_client_of
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
 
@@ -603,7 +602,7 @@ async def test_a_signal_stops_every_run_on_the_loop(memory_client: fanferro.Clie
     # Regression: each run() replaced the loop's SIGTERM handler, so a signal stopped only the last
     # one started, and the first run() to end removed the handler of the others (the next signal
     # killed the process without a drain). Runs of another client on the loop share it too.
-    other = memory_client_of()
+    other = fanferro.testing.memory_client()
     consumers = [
         client.consumer(client.queue(name(f"signals-{index}")), wait_time=1)
         for index, client in enumerate([memory_client, memory_client, memory_client, other])
