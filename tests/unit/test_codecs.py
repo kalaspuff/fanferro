@@ -378,11 +378,11 @@ async def test_text_that_utf8_cannot_encode_in_a_message_raises_a_validation_err
     client = memory_client()
     queue = client.queue("text.fifo")
     async with client:
+        merged: dict[str, Any] = {"group_id": "g", **options}
         for publish in (queue.send, queue.prepare):
             with pytest.raises(
                 fanferro.errors.ValidationError, match=f"^{re.escape(where)} is not valid text"
             ) as raised:
-                merged: dict[str, Any] = {"group_id": "g", **options}
                 await publish({}, **merged)
             assert "\udce9" not in str(raised.value), "values are not quoted"
 
