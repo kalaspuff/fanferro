@@ -632,3 +632,34 @@ async def test_resolving_subscriptions_of_one_queue_at_once_keeps_every_topic_al
     for topic in topics:
         await topic.publish({"n": 1})
     assert (await queue.approximate_count()).visible == len(topics)
+
+
+async def test_queue_policies_keep_every_topic_when_reads_lag_writes(name: Any) -> None:
+    # SQS may answer GetQueueAttributes with a policy from before a recent change for up to a
+    # minute: a subscription that wrote back such a policy dropped the topics granted just before
+    # it, and SNS then dropped their messages. The in-memory broker plays that lag.
+    broker = fanferro.MemoryBroker()
+    broker.lag_queue_attributes(60)
+    client = fanferro.testing.memory_client(broker=broker)
+    topics = [client.topic(name("topic")) for _ in range(3)]
+    queue = client.queue(name("queue"))
+    dead_letter = client.queue(name("dlq"))
+    for topic in topics[:2]:
+        client.subscription(topic, queue, dead_letter_queue=dead_letter)
+    reports = await client.provision()
+    grants = [
+        action
+        for report in reports
+        if isinstance(report, fanferro.ProvisioningReport)
+        for action in report.actions
+        if action.startswith("allowed")
+    ]
+    assert len(grants) == len(set(grants)) == 4, grants  # each topic once for each queue
+    async with client:
+        # A late subscription, resolved by its topic's publish.
+        client.subscription(topics[2], queue)
+        await topics[2].publish({"n": 2})
+
+        broker.lag_queue_attributes(0)  # the policies as SQS stores them once the changes propagated
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {topic.arn for topic in topics}
+        assert _topics_allowed_by_fanferro(await dead_letter.get_attributes()) == {topic.arn for topic in topics[:2]}

@@ -54,6 +54,8 @@ impl Client {
             Err(err) => return Ok(report.failed(err)),
         };
 
+        // The subscribed queue's attributes, once its policy allows the topic.
+        let mut subscriber = None;
         let (subscription_arn, mut attributes) = match existing {
             Some(subscription) => {
                 report.status = ProvisionStatus::Found;
@@ -72,12 +74,14 @@ impl Client {
             }
             None if spec.policy.create => {
                 // Grant access before subscribing so no early message is rejected.
-                if spec.manage_queue_policy
-                    && let Err(err) = self
+                if spec.manage_queue_policy {
+                    match self
                         .ensure_topic_permission(&spec.queue_url, &spec.queue_arn, &spec.topic_arn, &mut report)
                         .await
-                {
-                    return Ok(report.failed(err));
+                    {
+                        Ok(queue_attributes) => subscriber = Some(queue_attributes),
+                        Err(err) => return Ok(report.failed(err)),
+                    }
                 }
                 match self.backend().sns.subscribe(&spec.topic_arn, "sqs", &spec.queue_arn, &spec.attributes).await {
                     Ok(subscription_arn) => {
@@ -137,13 +141,16 @@ impl Client {
             }
         }
 
-        // The subscribed queue's attributes, when they were read anyway.
-        let mut subscriber = None;
         if spec.manage_queue_policy {
             let may_write = spec.policy.create || spec.policy.update;
+            // The subscribed queue's policy allows the topic already when it was granted before
+            // subscribing: reading it again so soon could answer with the policy from before.
+            let granted = subscriber.is_some();
             let targets = std::iter::once((spec.queue_url.clone(), spec.queue_arn.clone()))
-                .chain(spec.dead_letter_queue_url.clone().zip(spec.dead_letter_queue_arn.clone()));
-            for (index, (queue_url, queue_arn)) in targets.enumerate() {
+                .filter(|_| !granted)
+                .map(|target| (0, target))
+                .chain(spec.dead_letter_queue_url.clone().zip(spec.dead_letter_queue_arn.clone()).map(|t| (1, t)));
+            for (index, (queue_url, queue_arn)) in targets {
                 if may_write {
                     match self.ensure_topic_permission(&queue_url, &queue_arn, &spec.topic_arn, &mut report).await {
                         Ok(queue_attributes) if index == 0 => subscriber = Some(queue_attributes),
@@ -151,7 +158,7 @@ impl Client {
                         Err(err) => return Ok(report.failed(err)),
                     }
                 } else {
-                    match self.queue_attributes(&queue_url).await {
+                    match self.queue_attributes_to_change(&queue_url, &queue_arn).await {
                         Ok(queue_attributes) => {
                             let allowed = queue_attributes
                                 .get("Policy")
@@ -211,12 +218,14 @@ impl Client {
         topic_arn: &str,
         report: &mut Report<SubscriptionInfo>,
     ) -> Result<StringMap> {
-        let mut attributes = self.queue_attributes(queue_url).await?;
+        let _turn = self.inner.queue_policies.turn(queue_arn).await;
+        let mut attributes = self.queue_attributes_to_change(queue_url, queue_arn).await?;
         if let Some(policy) =
             policy_doc::with_topic_permission(attributes.get("Policy").map(String::as_str), queue_arn, topic_arn)?
         {
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             self.backend().sqs.set_queue_attributes(queue_url, &update).await?;
+            self.inner.queue_policies.granted(queue_arn, policy_doc::topic_statement(queue_arn, topic_arn));
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
             self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
@@ -338,7 +347,8 @@ impl Client {
                 }
             }
         };
-        let attributes = match self.queue_attributes(&queue_url).await {
+        let _turn = self.inner.queue_policies.turn(queue_arn).await;
+        let attributes = match self.queue_attributes_to_change(&queue_url, queue_arn).await {
             Ok(attributes) => attributes,
             Err(err) if err.is_not_found() => return Ok(false),
             Err(err) => return Err(err),
@@ -350,6 +360,7 @@ impl Client {
         };
         let update = StringMap::from([("Policy".to_string(), policy)]);
         self.backend().sqs.set_queue_attributes(&queue_url, &update).await?;
+        self.inner.queue_policies.revoked(queue_arn, &policy_doc::statement_id(topic_arn));
         self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
             e.field("topic_arn", topic_arn).field("revoked", true)
         });

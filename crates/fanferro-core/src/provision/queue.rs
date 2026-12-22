@@ -169,8 +169,25 @@ impl Client {
             }
         };
 
+        // A policy of the spec is written whole: from reading the queue's policy to writing it, no
+        // other change of it by this client may come in between (see `recent_writes`).
+        let derived_arn = arn::parse_queue_url(&url).map(|(account, _)| arn::queue_arn(self.region(), &account, &name));
+        let _turn = match &derived_arn {
+            Ok(queue_arn) if desired.contains_key("Policy") => Some(self.inner.queue_policies.turn(queue_arn).await),
+            _ => None,
+        };
+        if report.status == ProvisionStatus::Created
+            && let (Some(policy), Ok(queue_arn)) = (desired.get("Policy"), &derived_arn)
+        {
+            self.inner.queue_policies.wrote_policy(queue_arn, policy);
+        }
         let attributes = match self.backend().sqs.get_queue_attributes(&url).await {
-            Ok(attributes) => attributes,
+            Ok(mut attributes) => {
+                if let Some(queue_arn) = attributes.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()) {
+                    self.inner.queue_policies.merge_into(&queue_arn, &mut attributes);
+                }
+                attributes
+            }
             Err(err) if err.is_not_found() && spec.url.is_some() && !spec.policy.create => {
                 report.status = ProvisionStatus::Missing;
                 return Ok(report);
@@ -212,6 +229,11 @@ impl Client {
                     if let Err(err) = self.backend().sqs.set_queue_attributes(&url, &updates).await {
                         report.drift.extend(drift);
                         return Ok(report.failed(err));
+                    }
+                    if let (Some(policy), Some(queue_arn)) =
+                        (updates.get("Policy"), current.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()))
+                    {
+                        self.inner.queue_policies.wrote_policy(&queue_arn, policy);
                     }
                     report.actions.push(format!(
                         "updated attributes: {}",

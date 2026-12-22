@@ -794,3 +794,171 @@ async fn statements_of_topics_that_no_longer_deliver_are_pruned() {
     assert!(!allows(&client, &queue, &audit).await && !allows(&client, &queue, &orders).await);
     assert!(client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap().is_empty());
 }
+
+/// SQS may answer `GetQueueAttributes` with attributes from before a recent `SetQueueAttributes`
+/// (for up to 60 seconds): provisioning must not write back a policy read that way without the
+/// statements it has just written.
+mod stale_reads {
+    use std::time::Duration;
+
+    use super::*;
+
+    const LAG: Duration = Duration::from_secs(60);
+
+    fn lagging_client() -> Client {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        broker.lag_queue_attributes(LAG);
+        Client::with_backend(broker.backend(), ClientConfig::default()).unwrap()
+    }
+
+    fn spec(topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> SubscriptionSpec {
+        let mut attributes = StringMap::new();
+        if let Some(dead_letter) = dead_letter {
+            attributes.insert("RedrivePolicy".into(), format!(r#"{{"deadLetterTargetArn":"{}"}}"#, dead_letter.arn));
+        }
+        SubscriptionSpec {
+            topic_arn: topic.arn.clone(),
+            queue_arn: queue.arn.clone(),
+            queue_url: queue.url.clone(),
+            attributes,
+            manage_queue_policy: true,
+            dead_letter_queue_url: dead_letter.map(|queue| queue.url.clone()),
+            dead_letter_queue_arn: dead_letter.map(|queue| queue.arn.clone()),
+            policy: ensure(),
+        }
+    }
+
+    fn grants(report: &Report<SubscriptionInfo>) -> usize {
+        report.actions.iter().filter(|action| action.starts_with("allowed")).count()
+    }
+
+    /// The policy as SQS stores it once every write has propagated.
+    async fn settled_policy(client: &Client, queue: &QueueInfo) -> serde_json::Value {
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
+        serde_json::from_str(&client.queue_attributes(&queue.url).await.unwrap()["Policy"]).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn topics_subscribed_one_after_another_keep_their_permissions() {
+        let client = lagging_client();
+        let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+        let (audit, dead_letter) = topic_and_queue(&client, "audit", "listener-dlq").await;
+        let (orders, _) = topic_and_queue(&client, "orders", "unused").await;
+        let mut reports = Vec::new();
+        for (topic, dead_letter) in [(&events, Some(&dead_letter)), (&audit, Some(&dead_letter)), (&orders, None)] {
+            reports.push(client.ensure_subscription(&spec(topic, &queue, dead_letter)).await.unwrap());
+        }
+
+        let policy = settled_policy(&client, &queue).await;
+        for topic in [&events, &audit, &orders] {
+            assert!(policy_doc::allows_topic(&policy, &queue.arn, &topic.arn), "{} lost: {policy}", topic.arn);
+        }
+        let policy = settled_policy(&client, &dead_letter).await;
+        for topic in [&events, &audit] {
+            assert!(policy_doc::allows_topic(&policy, &dead_letter.arn, &topic.arn), "{} lost: {policy}", topic.arn);
+        }
+        // Each queue's permission is granted once, not again after Subscribe.
+        for (report, expected) in reports.iter().zip([2, 2, 1]) {
+            assert_eq!(report.status, ProvisionStatus::Created);
+            assert_eq!(grants(report), expected, "{:?}", report.actions);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provisioning_again_while_reads_lag_writes_nothing() {
+        let client = lagging_client();
+        let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+        let (_, dead_letter) = topic_and_queue(&client, "audit", "listener-dlq").await;
+        client.ensure_subscription(&spec(&events, &queue, Some(&dead_letter))).await.unwrap();
+        let report = client.ensure_subscription(&spec(&events, &queue, Some(&dead_letter))).await.unwrap();
+        assert_eq!(report.status, ProvisionStatus::Found);
+        assert_eq!(grants(&report), 0, "{:?}", report.actions);
+        let read_only = SubscriptionSpec { policy: ProvisionPolicy::default(), ..spec(&events, &queue, None) };
+        assert!(client.ensure_subscription(&read_only).await.unwrap().drift.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revoking_keeps_permissions_granted_just_before() {
+        let client = lagging_client();
+        let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+        let (audit, _) = topic_and_queue(&client, "audit", "unused").await;
+        let subscription = client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap();
+        client.ensure_subscription(&spec(&audit, &queue, None)).await.unwrap();
+        let revoked = client
+            .delete_subscription(&subscription.resource.unwrap().arn, Some(&SubscriptionTargets::default()))
+            .await
+            .unwrap();
+        assert_eq!(revoked, [queue.arn.as_str()]);
+        let policy = settled_policy(&client, &queue).await;
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
+        assert!(!policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "{policy}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_policies_and_permissions_written_in_turn_keep_each_other() {
+        let client = lagging_client();
+        let (events, _) = topic_and_queue(&client, "events", "unused").await;
+        let (audit, _) = topic_and_queue(&client, "audit", "unused-too").await;
+        let own = r#"{"Version":"2012-10-17","Statement":[{"Sid":"auditor","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sqs:GetQueueAttributes","Resource":"*"}]}"#;
+        let queue_spec = QueueSpec {
+            name: Some("listener".into()),
+            attributes: attrs(&[("Policy", own)]),
+            policy: ensure(),
+            ..QueueSpec::default()
+        };
+        let queue = client.ensure_queue(&queue_spec).await.unwrap().resource.unwrap();
+        client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap();
+        // The queue's own statements change right after the permission was granted...
+        let changed = own.replace("sqs:GetQueueAttributes", "sqs:*");
+        let changed_spec = QueueSpec { attributes: attrs(&[("Policy", &changed)]), ..queue_spec.clone() };
+        let report = client.ensure_queue(&changed_spec).await.unwrap();
+        assert_eq!(report.status, ProvisionStatus::Updated, "{:?}", report.actions);
+        // ...and another topic is subscribed right after that.
+        client.ensure_subscription(&spec(&audit, &queue, None)).await.unwrap();
+        // Provisioning the queue again while the reads lag changes nothing.
+        let report = client.ensure_queue(&changed_spec).await.unwrap();
+        assert_eq!(report.status, ProvisionStatus::Found, "{:?}", report.actions);
+
+        let policy = settled_policy(&client, &queue).await;
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "{policy}");
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
+        assert!(policy.to_string().contains("sqs:*") && !policy.to_string().contains("sqs:GetQueueAttributes"));
+        assert!(client.ensure_queue(&changed_spec).await.unwrap().drift.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_broker_answers_with_attributes_from_before_recent_writes() {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let sqs = broker.backend().sqs;
+        let url = sqs.create_queue("lagging", &attrs(&[("VisibilityTimeout", "10")]), &StringMap::new()).await.unwrap();
+        broker.lag_queue_attributes(Duration::from_secs(5));
+        sqs.set_queue_attributes(&url, &attrs(&[("VisibilityTimeout", "20")])).await.unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        sqs.set_queue_attributes(&url, &attrs(&[("VisibilityTimeout", "30")])).await.unwrap();
+        let read = async || sqs.get_queue_attributes(&url).await.unwrap()["VisibilityTimeout"].clone();
+        assert_eq!(read().await, "10");
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(read().await, "20");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(read().await, "30");
+        broker.lag_queue_attributes(Duration::ZERO);
+        sqs.set_queue_attributes(&url, &attrs(&[("VisibilityTimeout", "40")])).await.unwrap();
+        assert_eq!(read().await, "40");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_are_merged_only_while_they_may_be_propagating() {
+        let client = lagging_client();
+        let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+        let (audit, _) = topic_and_queue(&client, "audit", "unused").await;
+        client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap();
+        // Long after, another tool removes the statement (the policy as SQS stores it now has none).
+        tokio::time::advance(super::super::recent_writes::PROPAGATION).await;
+        client.backend().sqs.set_queue_attributes(&queue.url, &attrs(&[("Policy", "")])).await.unwrap();
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
+        client.ensure_subscription(&spec(&audit, &queue, None)).await.unwrap();
+        let policy = settled_policy(&client, &queue).await;
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
+        assert!(!policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "not this client's to restore: {policy}");
+    }
+}

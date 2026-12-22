@@ -157,6 +157,80 @@ pub fn allows_topic(policy: &Value, queue_arn: &str, topic_arn: &str) -> bool {
     })
 }
 
+/// The statement fanferro adds to the policy of `queue_arn` to let `topic_arn` send to it.
+pub fn topic_statement(queue_arn: &str, topic_arn: &str) -> Value {
+    json!({
+        "Sid": statement_id(topic_arn),
+        "Effect": "Allow",
+        "Principal": {"Service": "sns.amazonaws.com"},
+        "Action": "sqs:SendMessage",
+        "Resource": queue_arn,
+        "Condition": {"ArnEquals": {"aws:SourceArn": topic_arn}},
+    })
+}
+
+/// The id (`Sid`) of a statement, if it has one.
+pub fn sid_of(statement: &Value) -> Option<&str> {
+    statement_sid(statement)
+}
+
+/// Removes the statements with the id `sid` from a policy document.
+pub fn remove_statement(policy: &mut Value, sid: &str) {
+    let Some(object) = policy.as_object_mut() else { return };
+    let Some(statements) = object.get("Statement") else { return };
+    let kept: Vec<Value> =
+        as_list(statements).into_iter().filter(|statement| statement_sid(statement) != Some(sid)).cloned().collect();
+    object.insert("Statement".into(), Value::Array(kept));
+}
+
+/// The policy `read` from SQS with what this client wrote to it recently (see
+/// `provision::recent_writes`): `written`, the policy the queue's spec set, in place of the
+/// statements that are not fanferro's (fanferro's statements of both are kept), then each of
+/// `added` (statements fanferro added) that it lacks. `None` when that changes nothing, or when
+/// `read` is not a JSON object.
+pub fn with_recent_writes(read: Option<&str>, written: Option<&Value>, added: &[&Value]) -> Option<String> {
+    let read = match read.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => Some(serde_json::from_str::<Value>(text).ok().filter(Value::is_object)?),
+        None => None,
+    };
+    let mut document = match (written, &read) {
+        (Some(written), _) => {
+            let mut document = written.clone();
+            let mut statements: Vec<Value> =
+                document.get("Statement").map(as_list).unwrap_or_default().into_iter().cloned().collect();
+            let theirs = read.as_ref().and_then(|read| read.get("Statement")).map(as_list).unwrap_or_default();
+            for statement in theirs {
+                let managed = statement_sid(statement).is_some_and(|sid| sid.starts_with(MANAGED_SID_PREFIX));
+                if managed && !statements.iter().any(|existing| statement_sid(existing) == statement_sid(statement)) {
+                    statements.push(statement.clone());
+                }
+            }
+            document.as_object_mut()?.insert("Statement".into(), Value::Array(statements));
+            document
+        }
+        (None, Some(read)) => read.clone(),
+        (None, None) => json!({"Version": "2012-10-17", "Statement": []}),
+    };
+    let object = document.as_object_mut()?;
+    let mut statements: Vec<Value> =
+        object.get("Statement").map(as_list).unwrap_or_default().into_iter().cloned().collect();
+    let before = statements.len();
+    for statement in added {
+        if !statements.iter().any(|existing| statement_sid(existing) == statement_sid(statement)) {
+            statements.push((*statement).clone());
+        }
+    }
+    if statements.len() != before || written.is_some() {
+        object.insert("Statement".into(), Value::Array(statements));
+    }
+    let empty = object.get("Statement").map(as_list).is_none_or(|statements| statements.is_empty());
+    match &read {
+        Some(read) if *read == document => None,
+        None if empty => None,
+        _ => Some(document.to_string()),
+    }
+}
+
 /// Returns the policy with a statement allowing `topic_arn`, or `None` if it already allows it.
 pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &str) -> Result<Option<String>> {
     let mut document = match policy.map(str::trim).filter(|p| !p.is_empty()) {
@@ -168,14 +242,7 @@ pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &
         return Ok(None);
     }
     let sid = statement_id(topic_arn);
-    let statement = json!({
-        "Sid": sid,
-        "Effect": "Allow",
-        "Principal": {"Service": "sns.amazonaws.com"},
-        "Action": "sqs:SendMessage",
-        "Resource": queue_arn,
-        "Condition": {"ArnEquals": {"aws:SourceArn": topic_arn}},
-    });
+    let statement = topic_statement(queue_arn, topic_arn);
     let object = document.as_object_mut().ok_or_else(|| Error::validation("queue policy must be a JSON object"))?;
     object.entry("Version").or_insert_with(|| json!("2012-10-17"));
     let mut statements: Vec<Value> =
@@ -346,5 +413,43 @@ mod tests {
         assert!(managed_topics(&theirs).is_empty());
         assert_eq!(without_topic_permission(&theirs, TOPIC), None);
         assert_eq!(without_topic_permission("not json", TOPIC), None);
+    }
+
+    #[test]
+    fn recent_writes_are_merged_into_stale_reads() {
+        const OTHER: &str = "arn:aws:sns:us-east-1:111111111111:other";
+        let granted = topic_statement(QUEUE, TOPIC);
+        let other = topic_statement(QUEUE, OTHER);
+        let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        // A read from before the grant: the statement is added back, to no policy or to one.
+        let merged = parse(&with_recent_writes(None, None, &[&granted]).unwrap());
+        assert!(allows_topic(&merged, QUEUE, TOPIC));
+        let theirs = r#"{"Version":"2012-10-17","Statement":{"Sid":"theirs","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}}"#;
+        let merged = with_recent_writes(Some(theirs), None, &[&granted]).unwrap();
+        assert!(allows_topic(&parse(&merged), QUEUE, TOPIC) && merged.contains("theirs"), "{merged}");
+        // A read that shows the writes, or nothing written: nothing to merge.
+        assert_eq!(with_recent_writes(Some(&merged), None, &[&granted]), None);
+        assert_eq!(with_recent_writes(Some(theirs), None, &[]), None);
+        assert_eq!(with_recent_writes(None, None, &[]), None);
+        assert_eq!(with_recent_writes(Some("not json"), None, &[&granted]), None);
+
+        // The spec's own policy as written replaces what is not fanferro's, fanferro's statements
+        // of the read stay.
+        let read = with_topic_permission(Some(theirs), QUEUE, OTHER).unwrap().unwrap();
+        let written = parse(&theirs.replace("sqs:ReceiveMessage", "sqs:GetQueueAttributes"));
+        let merged = parse(&with_recent_writes(Some(&read), Some(&written), &[&granted]).unwrap());
+        assert!(allows_topic(&merged, QUEUE, TOPIC) && allows_topic(&merged, QUEUE, OTHER), "{merged}");
+        assert!(
+            merged.to_string().contains("sqs:GetQueueAttributes") && !merged.to_string().contains("ReceiveMessage")
+        );
+        assert_eq!(merged["Statement"].as_array().unwrap().len(), 3);
+        // ...and those it was written with, which a read from before it lacks.
+        let mut written = parse(&with_topic_permission(Some(&written.to_string()), QUEUE, OTHER).unwrap().unwrap());
+        let merged = parse(&with_recent_writes(Some(theirs), Some(&written), &[]).unwrap());
+        assert!(allows_topic(&merged, QUEUE, OTHER) && !allows_topic(&merged, QUEUE, TOPIC));
+        assert!(with_recent_writes(Some(&written.to_string()), Some(&written), &[&other]).is_none());
+        remove_statement(&mut written, &statement_id(OTHER));
+        assert!(!allows_topic(&written, QUEUE, OTHER));
+        assert_eq!(written["Statement"].as_array().unwrap().len(), 1);
     }
 }

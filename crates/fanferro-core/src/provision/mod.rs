@@ -15,6 +15,7 @@
 pub mod drift;
 pub mod policy_doc;
 mod queue;
+pub(crate) mod recent_writes;
 mod subscription;
 mod topic;
 
@@ -349,6 +350,14 @@ impl Client {
     /// Reads all attributes of a queue.
     pub async fn queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
         self.inner.backend.sqs.get_queue_attributes(queue_url).await
+    }
+
+    /// Reads all attributes of a queue, with what this client wrote to its policy recently merged
+    /// into its `Policy` (see [`recent_writes`]): the base of a change of the policy.
+    pub(crate) async fn queue_attributes_to_change(&self, queue_url: &str, queue_arn: &str) -> Result<StringMap> {
+        let mut attributes = self.queue_attributes(queue_url).await?;
+        self.inner.queue_policies.merge_into(queue_arn, &mut attributes);
+        Ok(attributes)
     }
 
     /// Reads all attributes of a topic.

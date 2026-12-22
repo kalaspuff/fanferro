@@ -60,6 +60,33 @@ is resolved: by `client.provision()`, `subscription.resolve()`, a consumer start
 resolving late subscriptions. Two at once could otherwise drop the statement the other has just
 added, and SNS would silently drop that topic's messages.
 
+SQS can answer a read of a queue's attributes with their values from before a recent change: AWS
+documents that a change "can take up to 60 seconds for most of the attributes to propagate". A
+policy read that way and written back with another statement would drop the statement added just
+before. So a client remembers for two minutes the statements it added to each queue's policy, and
+the `policy` of the queue's spec it wrote, and adds them to every policy it reads to change (a
+statement it removed since stays removed); a subscription granted before subscribing is not read
+again. Within one client, any number of subscriptions, consumers starting and queue updates in a
+row keep every topic's permission.
+
+What remains possible:
+
+* **Two processes changing one queue's policy within a minute of each other** can drop each other's
+  statements: SQS has no conditional write, and a read cannot tell a stale policy from one another
+  process wrote. Replicas of one service subscribe the same topics, and their last write holds all
+  of them, so they converge; services that subscribe *different* topics to a shared queue, or a
+  queue `policy` changed in one deployment while another subscribes, can race. Provision a queue's
+  subscriptions from one place (the service that consumes it, or one deployment step), or
+  provision again a minute later: each run adds back what is missing, and a `verify`-only run
+  (`Provisioning(create=False, update=False)`) reports a missing permission as drift
+  (`QueuePolicy(<queue arn>)`).
+* **A statement removed and then read back stale within a minute** (`subscription.delete()`
+  followed at once by another subscription of the same queue) can come back: an extra permission
+  for a topic that no longer delivers to the queue, never a lost one; `await
+  queue.prune_topic_permissions()` removes it.
+* Other attributes (`RedrivePolicy`, KMS settings, topic and subscription attributes) are written
+  whole from the spec rather than changed from what is read, so a stale read only repeats a write.
+
 `subscription.delete()` unsubscribes and, with `manage_queue_policy`, removes the statements that
 subscribing added for its topic, from its queue and its dead-letter queue, unless another
 subscription of that topic still delivers to the queue (as its endpoint or its dead-letter queue):
