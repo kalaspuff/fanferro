@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import enum
 import time
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
@@ -1068,7 +1068,8 @@ class Queue(_Destination):
             wait_time: Long polling wait of each receive.
 
         Raises:
-            RedriveError: When receiving from this queue fails (its cause): the messages moved
+            RedriveError: When receiving from this queue fails (its cause), a filter holds 100,000
+                messages that stay, or the client is closed meanwhile: the messages moved
                 until then stay moved, and its ``result`` says what the redrive did.
             ValidationError: For invalid arguments, or a filter on a queue with a redrive policy.
         """
@@ -1083,17 +1084,17 @@ class Queue(_Destination):
         info = await self.resolve()
         target_url = (await target.resolve()).url if target is not None else None
         core = await self._client._core()
-        with self._released_on_close():
-            report = await core.redrive(
-                info.url,
-                to=target_url,
-                limit=limit,
-                max_per_second=None if max_per_second is None else float(max_per_second),
-                reset_attempts=reset_attempts,
-                visibility_timeout=visibility,
-                wait_time=wait,
-                **filters,
-            )
+        self._client._redrives_started = True  # client.close() stops it
+        report = await core.redrive(
+            info.url,
+            to=target_url,
+            limit=limit,
+            max_per_second=None if max_per_second is None else float(max_per_second),
+            reset_attempts=reset_attempts,
+            visibility_timeout=visibility,
+            wait_time=wait,
+            **filters,
+        )
         result = RedriveResult.from_core(report)
         error = report["error"]
         if error is not None:
@@ -1134,13 +1135,15 @@ class Queue(_Destination):
             types: Delete only messages of these types (classes or type names, see :meth:`redrive`).
             reason: Delete only messages fanferro dead-lettered for exactly this reason.
             limit: How many messages to delete at most (default: all that match).
-            dry_run: Only count what matches. A dry run receives the messages like a real one.
+            dry_run: Only count what matches. A dry run receives the messages like a real one, but on a
+                FIFO queue it sees the front of each message group only (see
+                :attr:`DeleteMessagesResult.matched <fanferro.DeleteMessagesResult.matched>`).
             visibility_timeout: How long received messages stay hidden if the process dies; while
                 this runs, it is extended.
             wait_time: Long polling wait of each receive.
 
         Raises:
-            DeleteMessagesError: When receiving fails (its cause): the messages deleted until then
+            DeleteMessagesError: For the reasons of :meth:`redrive`: the messages deleted until then
                 are gone, and its ``result`` says how many.
             ValidationError: Without ``types`` or ``reason``, for invalid arguments, or on a queue
                 with a redrive policy of its own.
@@ -1157,10 +1160,10 @@ class Queue(_Destination):
         wait = seconds(wait_time, "wait_time")
         info = await self.resolve()
         core = await self._client._core()
-        with self._released_on_close():
-            report = await core.delete_messages(
-                info.url, limit=limit, dry_run=dry_run, visibility_timeout=visibility, wait_time=wait, **filters
-            )
+        self._client._redrives_started = True  # client.close() stops it
+        report = await core.delete_messages(
+            info.url, limit=limit, dry_run=dry_run, visibility_timeout=visibility, wait_time=wait, **filters
+        )
         result = DeleteMessagesResult.from_core(report, dry_run=dry_run)
         error = report["error"]
         if error is not None:
@@ -1199,15 +1202,6 @@ class Queue(_Destination):
             if isinstance(envelope, _BUILTIN_ENVELOPES)
         ]
         return {"types": names, "reason": reason, "envelopes": envelopes}
-
-    @contextlib.contextmanager
-    def _released_on_close(self) -> Generator[None]:
-        """Has ``client.close()`` wait for the release of the messages when the block is cancelled."""
-        try:
-            yield
-        except asyncio.CancelledError:
-            self._client._redrive_cancelled = True
-            raise
 
     async def purge(self) -> None:
         """Deletes every message in the queue (:meth:`delete_messages`: those of some types)."""

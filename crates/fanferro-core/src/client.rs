@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::backend::Backend;
@@ -83,6 +84,8 @@ pub(crate) struct ClientInner {
     /// Redrives and filtered deletes in progress: tasks of their own, so that cancelling the caller
     /// neither splits a send from its delete nor leaves messages hidden (see [`crate::redrive`]).
     pub(crate) background: TaskTracker,
+    /// Stops the tasks of `background` ([`Client::stop_background`] replaces it).
+    pub(crate) background_stop: parking_lot::Mutex<CancellationToken>,
 }
 
 /// Entry point of the core. Cheap to clone.
@@ -128,6 +131,7 @@ impl Client {
                 config,
                 sns_certificates: CertificateCache::default(),
                 background,
+                background_stop: parking_lot::Mutex::default(),
             }),
         })
     }
@@ -141,9 +145,11 @@ impl Client {
         sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await
     }
 
-    /// Waits until redrives and deletes whose caller went away (was cancelled) finished their
-    /// current step and released the messages they held.
-    pub async fn wait_background(&self) {
+    /// Stops the redrives and deletes in progress and waits until they, and those whose caller went
+    /// away (was cancelled) before, finished their current step and released the messages they held.
+    /// Those with a caller report [`Error::Shutdown`]. New ones can be started afterwards.
+    pub async fn stop_background(&self) {
+        std::mem::take(&mut *self.inner.background_stop.lock()).cancel();
         self.inner.background.wait().await;
     }
 

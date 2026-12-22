@@ -149,11 +149,17 @@ def _failure_json(failure: RedriveFailure) -> dict[str, Any]:
 
 
 def _print_left(result: RedriveResult | DeleteMessagesResult) -> None:
+    from fanferro.redrive import DeleteMessagesResult
+
     if result.skipped:
         print(f"skipped {result.skipped} message(s) that did not match (still in the queue)")
     if result.unreached != 0:
         count = "an unknown number of" if result.unreached is None else f"about {result.unreached}"
-        print(f"did not reach {count} message(s) behind others of their FIFO message group that stay")
+        print(f"did not reach {count} message(s) behind others of their FIFO message group")
+        if isinstance(result, DeleteMessagesResult) and result.dry_run:
+            print("  deleting the messages in front of them may bring up more to delete")
+    if result.unreleased:
+        print(f"could not make {result.unreleased} message(s) visible again: they reappear within minutes")
 
 
 def _failure_line(failure: RedriveFailure) -> str:
@@ -177,6 +183,7 @@ async def _delete(queue: Queue, args: argparse.Namespace) -> int:
             "matched": result.matched,
             "skipped": result.skipped,
             "unreached": result.unreached,
+            "unreleased": result.unreleased,
             "not_deleted": [_failure_json(failure) for failure in result.not_deleted],
         }
         print(json.dumps(document, indent=2))
@@ -245,6 +252,7 @@ async def _dlq(args: argparse.Namespace) -> int:
                         "destinations": result.destinations,
                         "skipped": result.skipped,
                         "unreached": result.unreached,
+                        "unreleased": result.unreleased,
                         "not_moved": [_failure_json(failure) for failure in result.not_moved],
                         "not_deleted": [_failure_json(failure) for failure in result.not_deleted],
                     },

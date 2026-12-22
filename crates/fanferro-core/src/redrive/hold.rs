@@ -16,13 +16,24 @@ use tokio_util::sync::CancellationToken;
 use super::BATCH;
 use crate::backend::{ReceivedMessage, VisibilityChange};
 use crate::client::Client;
-use crate::retry::sleep_or_cancel;
+use crate::consumer::settle::may_have_applied;
+use crate::error::AwsErrorKind;
+use crate::publish::entry_error;
+use crate::retry::{Backoff, sleep_or_cancel};
 
 /// Visibility calls in flight at once.
 const CONCURRENT_CALLS: usize = 10;
+/// How many held messages the visibility timeout grows with by a second. Extending every message in
+/// half of it then takes no more than 50 calls a second, which leaves room for slow calls and stays
+/// below the 300 a second of a FIFO queue.
+pub(super) const HELD_PER_SECOND: usize = 250;
+/// Times a throttled release is tried.
+const RELEASE_ATTEMPTS: u32 = 8;
 
 struct Held {
     receipt_handle: String,
+    /// The visibility timeout it was last given.
+    timeout: Duration,
     /// When the message becomes visible again unless it is extended.
     visible_at: Instant,
 }
@@ -54,6 +65,7 @@ impl Hold {
     pub(super) fn take(&self, message: &ReceivedMessage) -> bool {
         let held = Held {
             receipt_handle: message.receipt_handle.clone(),
+            timeout: self.visibility_timeout,
             visible_at: Instant::now() + self.visibility_timeout,
         };
         self.messages.lock().insert(message.message_id.clone(), held).is_none()
@@ -65,8 +77,8 @@ impl Hold {
         messages.get(&message.message_id).map_or(&message.receipt_handle, |held| &held.receipt_handle).clone()
     }
 
-    /// Forgets a message that was deleted.
-    pub(super) fn deleted(&self, message_id: &str) {
+    /// Forgets a message that was deleted, or released.
+    pub(super) fn forget(&self, message_id: &str) {
         self.messages.lock().remove(message_id);
     }
 
@@ -76,8 +88,8 @@ impl Hold {
         let tick = (self.visibility_timeout / 8).clamp(Duration::from_millis(100), Duration::from_secs(5));
         while sleep_or_cancel(tick, stop).await {
             let now = Instant::now();
-            let due =
-                self.handles(|held| held.visible_at > now && held.visible_at - now <= self.visibility_timeout / 2);
+            let due = self.handles(|held| held.visible_at > now && held.visible_at - now <= held.timeout / 2);
+            let timeout = self.timeout();
             // A stuck call must not keep the next round from the other messages.
             let patience = (self.visibility_timeout / 4).max(Duration::from_secs(1));
             self.each_batch(due, |batch| async move {
@@ -85,7 +97,7 @@ impl Hold {
                     return;
                 }
                 let started = Instant::now();
-                let change = self.change_visibility(&batch, self.visibility_timeout);
+                let change = self.change_visibility(&batch, timeout);
                 let Ok(Ok(results)) = tokio::time::timeout(patience, change).await else { return };
                 let mut messages = self.messages.lock();
                 for ((id, handle), result) in batch.into_iter().zip(results) {
@@ -93,7 +105,8 @@ impl Hold {
                         && let Some(held) = messages.get_mut(&id)
                         && held.receipt_handle == handle
                     {
-                        held.visible_at = started + self.visibility_timeout;
+                        held.timeout = timeout;
+                        held.visible_at = started + timeout;
                     }
                 }
             })
@@ -101,16 +114,61 @@ impl Hold {
         }
     }
 
-    /// Makes the held messages visible again. Best effort: one whose call fails comes back when its
-    /// visibility timeout runs out. A message whose timeout ran out already is left alone: it is
-    /// visible, and a standard queue would apply the old receipt handle to a consumer's receive.
-    pub(super) async fn release(&self) {
+    /// Makes the held messages visible again and returns how many may still be hidden: those whose call
+    /// failed, which come back when their visibility timeout runs out. A throttled call is tried
+    /// again; one that may have been applied is not, as the message could be another consumer's by
+    /// then, and a standard queue takes earlier receipt handles. For the same reason a message whose
+    /// timeout ran out is left alone: it is visible.
+    pub(super) async fn release(&self) -> usize {
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        let mut attempt = 0;
+        let mut waiting = self.handles(|_| true);
+        loop {
+            attempt += 1;
+            let throttled = Mutex::new(Vec::new());
+            self.each_batch(waiting, |batch| self.release_batch(batch, &throttled)).await;
+            waiting = throttled.into_inner();
+            if waiting.is_empty() || attempt >= RELEASE_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(backoff.delay(attempt)).await;
+        }
         let now = Instant::now();
-        let held = self.handles(|held| held.visible_at > now);
-        self.each_batch(held, |batch| async move {
-            let _ = self.change_visibility(&batch, Duration::ZERO).await;
-        })
-        .await;
+        self.messages.lock().values().filter(|held| held.visible_at > now).count()
+    }
+
+    /// Releases the messages of a batch that are still held; those that were throttled go to `throttled`.
+    async fn release_batch(&self, mut batch: Vec<(String, String)>, throttled: &Mutex<Vec<(String, String)>>) {
+        {
+            let (now, messages) = (Instant::now(), self.messages.lock());
+            batch.retain(|(id, _)| messages.get(id).is_some_and(|held| held.visible_at > now));
+        }
+        if batch.is_empty() {
+            return;
+        }
+        let results = match self.change_visibility(&batch, Duration::ZERO).await {
+            Ok(results) => results
+                .into_iter()
+                .map(|result| result.map_err(|e| entry_error("sqs", "ChangeMessageVisibilityBatch", &e)))
+                .collect(),
+            Err(error) => vec![Err(error); batch.len()],
+        };
+        for (message, result) in batch.into_iter().zip(results) {
+            match result {
+                Ok(()) => self.forget(&message.0),
+                // It is visible, or gone.
+                Err(error) if error.aws().is_some_and(|e| e.kind == AwsErrorKind::ReceiptHandleInvalid) => {
+                    self.forget(&message.0);
+                }
+                Err(error) if error.is_retryable() && !may_have_applied(&error) => throttled.lock().push(message),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The visibility timeout extensions give, by the number of messages held.
+    pub(super) fn timeout(&self) -> Duration {
+        self.visibility_timeout.max(Duration::from_secs((self.len() / HELD_PER_SECOND) as u64))
     }
 
     fn handles(&self, wanted: impl Fn(&Held) -> bool) -> Vec<(String, String)> {

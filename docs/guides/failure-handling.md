@@ -147,7 +147,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   is a new SQS message.)
 * It is deleted from the dead-letter queue once it was sent (one whose delete fails is then in
   both queues, counted in `result.moved` and listed in `result.not_deleted`). FIFO messages keep
-  their message group and their order within it.
+  their message group and their order within it: each call to a FIFO queue carries one message of a
+  group, so a queue whose messages share one group is moved more slowly.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
   send) stay in the dead-letter queue, visible again, and are listed in `result.not_moved` with the
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong.
@@ -180,7 +181,9 @@ deleted = await dlq.delete_messages(types=["inventory.reserved.v1"], reason="ret
 * `reason` is the reason fanferro recorded (`message.dead_letter_info.reason`), compared exactly;
   messages SQS's redrive policy moved have none. With both, a message must match both.
 * `delete_messages` refuses to run without either; `purge()` empties a queue. With `dry_run=True` it
-  only counts, receiving the messages as a real run does. The payload of a deleted message that was
+  only counts, receiving the messages as a real run does. On a FIFO queue a dry run sees the front of
+  each message group only: a real run deletes that, and then what it finds behind it (`unreached`
+  counts it, whether it matches or not). The payload of a deleted message that was
   offloaded stays in S3 (a lifecycle rule expires it), since copies of the message in other queues may
   point to it. Payloads are not fetched to find the type either.
 * `limit` counts the messages moved or deleted, and `max_per_second` those moved, not the ones
@@ -192,9 +195,11 @@ visible again when the run ends. They stay the same messages, with their id, bod
 sent time (retention goes on counting from it). This has consequences:
 
 * **They are hidden while it runs**, from consumers and other runs. They are released however the run
-  ends: done, at its `limit`, by an error, or cancelled, when it finishes the batch in progress and
-  releases the rest in the background (`client.close()` waits for that, up to 30 seconds). If the
-  process is killed, they reappear after `visibility_timeout` (60 seconds; extended while it runs).
+  ends: done, at its `limit`, by an error, or cancelled, when it finishes the batch it is sending or
+  deleting and releases the rest in the background. `client.close()` stops the runs in progress and
+  waits for that, up to 30 seconds. Those whose release fails are counted in `result.unreleased` and
+  reappear, like all of them if the process is killed, after `visibility_timeout`: 60 seconds, extended
+  while the run goes on, and growing to several minutes when it holds tens of thousands.
 * **Their receive count goes up** by one, as with a peek. A queue with a redrive policy of its own
   would move them on because of it, so a filter on one is a `ValidationError`.
 * **SQS allows about 120,000 messages in flight** per queue, then returns no more. A run that holds
@@ -206,7 +211,8 @@ sent time (retention goes on counting from it). This has consequences:
   are in `result.not_moved`, and `result.unreached` says about how many were not seen at all. A redrive
   to a standard queue, and a delete, take the matching messages that were received (a delete leaves the
   order of the others as it was) and count the rest in `unreached`. `result.ok` is false unless
-  `unreached` is 0 (`None`: SQS did not say). Move or delete what is in front to get further.
+  `unreached` is 0 (`None`: SQS did not say). Move or delete what is in front to get further. The count is SQS's
+  `ApproximateNumberOfMessages`, which can lag behind a run that has just moved many messages.
 
 Peek, redrive and delete are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
@@ -227,8 +233,8 @@ fanferro dlq delete --queue-url ... --type orders.placed.v1 --yes   # deletes it
 
 `--type` can be repeated, and `--reason "retries exhausted"` filters by reason. `fanferro dlq delete`
 needs one of the two, and deletes nothing without `--yes`. Both commands exit with 1 when messages they
-should have moved or deleted were left behind, or were out of reach on a FIFO queue; skipped messages
-are not a failure.
+should have moved or deleted were left behind, were out of reach on a FIFO queue, or could not be made
+visible again; skipped messages are not a failure.
 
 SQS's own "Start DLQ redrive" (`StartMessageMoveTask`) also moves messages back, but it keeps
 `fanferro.dead-letter` and `fanferro.attempt`, and whether it moves messages a consumer sent to the

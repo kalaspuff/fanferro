@@ -196,6 +196,7 @@ fn redrive_report_to_py(py: Python<'_>, report: &RedriveReport) -> PyResult<Py<P
     dict.set_item("not_deleted", not_moved_to_py(py, &report.not_deleted)?)?;
     dict.set_item("skipped", report.skipped)?;
     dict.set_item("unreached", report.unreached)?;
+    dict.set_item("unreleased", report.unreleased)?;
     dict.set_item("error", report.error.as_ref().map(|error| to_py_err_with(py, error).into_value(py)))?;
     dict.into_py_any(py)
 }
@@ -208,6 +209,7 @@ fn delete_report_to_py(py: Python<'_>, report: &DeleteReport) -> PyResult<Py<PyA
     dict.set_item("skipped", report.skipped)?;
     dict.set_item("not_deleted", not_moved_to_py(py, &report.not_deleted)?)?;
     dict.set_item("unreached", report.unreached)?;
+    dict.set_item("unreleased", report.unreleased)?;
     dict.set_item("error", report.error.as_ref().map(|error| to_py_err_with(py, error).into_value(py)))?;
     dict.into_py_any(py)
 }
@@ -939,10 +941,10 @@ impl PyCoreClient {
     }
 
     /// Waits until redrives and deletes that were cancelled released their messages (awaitable).
-    fn wait_background<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn stop_background<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         future_into_py(py, async move {
-            client.wait_background().await;
+            client.stop_background().await;
             fanferro_core::Result::Ok(())
         })
     }

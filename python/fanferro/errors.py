@@ -164,8 +164,9 @@ class RedriveError(FanferroError):
     """A redrive stopped before the queue was empty: a receive failed (the cause, ``__cause__``).
 
     A redrive with a filter also stops when it holds 100,000 messages that stay: SQS hands out no
-    more than about 120,000 at a time. The messages moved until then stay moved. Inspect
-    :attr:`result` for what the redrive did, such as the messages it left in both queues
+    more than about 120,000 at a time. So does one whose client is closed.
+    The messages moved until then stay moved. Inspect :attr:`result` for what the redrive did, such
+    as the messages it left in both queues
     (:attr:`RedriveResult.not_deleted
     <fanferro.RedriveResult.not_deleted>`), and run it again.
     """

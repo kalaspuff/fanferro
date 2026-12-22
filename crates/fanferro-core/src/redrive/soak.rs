@@ -4,7 +4,7 @@
 //! Checked: no message is lost; a message is moved twice only when an answer was lost or a delete
 //! was reported failed; each report's `moved` counts what reached the destination during its run
 //! (more arrives only where the answer of a send that applied was lost); on FIFO queues
-//! (where entries fail only with their whole call) each group arrives in order.
+//! each group arrives in order, also when SQS fails an entry of a call.
 //!
 //! With a filter ([`filtered`]), redrives and deletes of one message type, some of them dropped
 //! midway, take only that type: every other message is still the same message, once, in its place,
@@ -42,10 +42,7 @@ fn env_number(name: &str) -> Option<u64> {
 async fn run(seed: u64, messages: usize, fifo: bool) {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
-    // Entries of a FIFO batch fail on their own only rarely, and then nothing can keep their group
-    // in order (a later entry of the group in the same call was stored): left out there.
-    let rates = if fifo { ChaosRates { entry_error: 0.0, ..RATES } } else { RATES };
-    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), rates, seed));
+    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, seed));
     backend.sqs = chaos.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let direct = broker.backend().sqs;
@@ -173,8 +170,7 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
     let what = format!("seed {seed} (fifo: {fifo}, delete: {delete})");
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
-    let rates = if fifo { ChaosRates { entry_error: 0.0, ..RATES } } else { RATES };
-    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), rates, seed));
+    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, seed));
     backend.sqs = chaos.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let direct = broker.backend().sqs;
@@ -264,7 +260,7 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
             }
         };
         dropped += usize::from((taken, skipped, clean) == (1, 0, false));
-        client.wait_background().await;
+        client.stop_background().await;
         assert_eq!(stay(broker.queue_messages(&dlq).unwrap()), others, "{what}: run {runs} changed what should stay");
         assert!(skipped <= others.len(), "{what}: {skipped} skipped, a message counted twice");
         if runs > 40 {

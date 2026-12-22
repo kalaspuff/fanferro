@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::hold::HELD_PER_SECOND;
 use super::*;
 use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
@@ -630,7 +631,7 @@ async fn a_dropped_redrive_finishes_its_batch_and_releases_the_rest() {
         let options =
             RedriveOptions { to: Some(target.clone()), filter: only("x"), max_per_second: Some(6.0), ..options() };
         let dropped = tokio::time::timeout(Duration::from_millis(millis), client.redrive(&dlq, &options)).await;
-        client.wait_background().await;
+        client.stop_background().await;
         let (moved, left) = (bodies(&broker, &target), bodies(&broker, &dlq));
         assert_eq!(moved.len() + left.len(), 60, "after {millis} ms: {dropped:?}");
         assert!(moved.iter().all(|body| !left.contains(body)), "after {millis} ms: a message is in both queues");
@@ -682,4 +683,121 @@ async fn a_run_ends_when_held_messages_keep_coming_back() {
     assert_eq!((report.skipped, report.deleted), (8, 0), "each message counts once: {report:?}");
     assert!(report.error.unwrap().to_string().contains("longer visibility_timeout"));
     assert_eq!(bodies(&broker, &dlq).len(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_run_leaves_what_its_last_receive_brings() {
+    for redrive in [false, true] {
+        let (broker, client) = client();
+        let (dlq, target) = filled(&client, "", []).await;
+        let wait_time = Duration::from_secs(20);
+        let run = async {
+            if redrive {
+                let options = RedriveOptions {
+                    to: Some(target.clone()),
+                    filter: only("x"),
+                    wait_time,
+                    ..RedriveOptions::default()
+                };
+                client.redrive(&dlq, &options).await.map(drop)
+            } else {
+                client.delete_messages(&dlq, &DeleteOptions { wait_time, ..delete("x") }).await.map(drop)
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), run).await.unwrap_err();
+        client.backend().sqs.send_message(&dlq, typed("late", "x")).await.unwrap();
+        client.stop_background().await;
+        assert_eq!(bodies(&broker, &dlq), ["late"], "redrive: {redrive}");
+        assert_eq!(in_flight(&broker, &dlq), 0, "redrive: {redrive}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_background_stops_runs_that_have_a_caller() {
+    let (broker, client) = client();
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    let options =
+        RedriveOptions { to: Some(target.clone()), filter: only("x"), max_per_second: Some(1.0), ..options() };
+    let (report, ()) = tokio::join!(client.redrive(&dlq, &options), async {
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        client.stop_background().await;
+        assert_eq!(in_flight(&broker, &dlq), 0);
+    });
+    let report = report.unwrap();
+    assert!(matches!(report.error, Some(Error::Shutdown(_))), "{report:?}");
+    assert_eq!(report.moved, bodies(&broker, &target).len());
+    assert_eq!(report.moved + bodies(&broker, &dlq).len(), 60);
+    // The client still works.
+    let options = RedriveOptions { to: Some(target.clone()), filter: only("x"), ..self::options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!(bodies(&broker, &target).len(), 20);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_throttled_release_is_tried_again_and_a_failed_one_reported() {
+    use crate::backend::testing::FailingVisibility;
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let throttling = FailingVisibility::new(backend.sqs.clone())
+        .with_error(crate::error::AwsErrorKind::Throttling, "ThrottlingException")
+        .failing_calls(4);
+    backend.sqs = Arc::new(throttling);
+    let throttled = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = filled(&throttled, "", mixed()).await;
+    let report = throttled.delete_messages(&dlq, &delete("none")).await.unwrap();
+    assert_eq!((report.skipped, report.unreleased), (60, 0), "{report:?}");
+    assert_eq!(in_flight(&broker, &dlq), 0);
+
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingVisibility::new(backend.sqs.clone()));
+    let denied = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let report = denied.delete_messages(&dlq, &delete("none")).await.unwrap();
+    assert_eq!((report.skipped, report.unreleased), (60, 60), "{report:?}");
+    assert_eq!(in_flight(&broker, &dlq), 60);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_entry_keeps_the_later_messages_of_its_fifo_group_behind_it() {
+    use crate::backend::testing::{BatchFailure, ThrottledBatches};
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let (dlq, target) = filled(
+        &Client::with_backend(broker.backend(), ClientConfig::default()).unwrap(),
+        ".fifo",
+        ["a1", "a2", "b1", "a3", "b2"].map(|body| grouped(body, "x", &body[..1])),
+    )
+    .await;
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(ThrottledBatches::new(backend.sqs.clone(), BatchFailure::Entry(0), 1));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let options = RedriveOptions { to: Some(target.clone()), ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (2, 3), "{report:?}");
+    assert_eq!(bodies(&broker, &target), ["b1", "b2"]);
+    assert_eq!(bodies(&broker, &dlq), ["a1", "a2", "a3"]);
+    assert_eq!(client.redrive(&dlq, &options).await.unwrap().moved, 3);
+    assert_eq!(bodies(&broker, &target), ["b1", "b2", "a1", "a2", "a3"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_messages_are_sent_in_calls_sqs_accepts() {
+    let (broker, client) = client();
+    let large = "x".repeat(300 * 1024);
+    let (dlq, target) = filled(&client, "", (0..10).map(|_| typed(&large, "x"))).await;
+    let report = client.redrive(&dlq, &RedriveOptions { to: Some(target.clone()), ..options() }).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (10, 0), "{report:?}");
+    assert_eq!(bodies(&broker, &target).len(), 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_hold_is_extended_for_longer() {
+    let (_, client) = client();
+    let (dlq, _) = filled(&client, "", [typed("m", "x")]).await;
+    let message = receive_all(&client, &dlq).await.remove(0);
+    let hold = Hold::new(&client, &dlq, Duration::from_secs(4));
+    assert_eq!(hold.timeout(), Duration::from_secs(4));
+    for index in 0..HELD_PER_SECOND * 10 {
+        hold.take(&ReceivedMessage { message_id: index.to_string(), ..message.clone() });
+    }
+    assert_eq!(hold.timeout(), Duration::from_secs(10));
 }

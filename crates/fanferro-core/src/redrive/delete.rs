@@ -42,7 +42,9 @@ impl DeleteOptions {
 #[derive(Clone, Debug, Default)]
 pub struct DeleteReport {
     /// How many messages the filter took, by message type (empty for messages without one): those
-    /// deleted and those that could not be, or, in a dry run, those that would be deleted.
+    /// deleted and those that could not be, or, in a dry run, those that would be deleted. A dry run of
+    /// a FIFO queue sees the front of each group only ([`Self::unreached`]): a real run deletes what is
+    /// in front, and may then find more.
     pub matched: BTreeMap<String, usize>,
     /// How many messages were deleted.
     pub deleted: usize,
@@ -51,8 +53,11 @@ pub struct DeleteReport {
     /// Messages that could not be deleted: they stay in the queue.
     pub not_deleted: Vec<NotMoved>,
     /// About how many messages could not be received because an earlier message of their FIFO group
-    /// stayed (`None` when SQS did not say). Whether the filter takes them is not known.
+    /// was held (`None` when SQS did not say). Whether the filter takes them is not known.
     pub unreached: Option<usize>,
+    /// How many of the messages that stay may still be hidden, because making them visible failed: they
+    /// come back when their visibility timeout runs out.
+    pub unreleased: usize,
     /// The error that stopped the run before the end of the queue, if one did.
     pub error: Option<crate::error::Error>,
 }
@@ -78,6 +83,7 @@ impl Client {
             report
         })
         .await
+        .map(|(report, unreleased)| DeleteReport { unreleased, ..report })
     }
 }
 

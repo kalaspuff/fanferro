@@ -383,6 +383,50 @@ async def test_closing_the_client_after_a_cancelled_run_leaves_nothing_hidden(
         assert (counts.visible, counts.in_flight) == (5, 0)
 
 
+async def test_closing_the_client_stops_a_run_and_says_so(name: Any) -> None:
+    # Not cancelled yet when the client closes: ``gather`` does not cancel it when another call fails.
+    client = memory_client()
+    dlq = client.queue(name("closed-dlq"))
+    target = client.queue(name("closed-target"))
+    async with client:
+        await dlq.send_batch([OrderCreated(order_id=index) for index in range(20)])
+        await dlq.send_batch([OrderCancelled(order_id=index) for index in range(10)])
+        run = asyncio.create_task(dlq.redrive(target, types=[OrderCreated], max_per_second=2))
+
+        async def moving() -> bool:
+            return (await target.approximate_count()).visible > 0
+
+        await wait_for(moving, timeout=20)
+    with pytest.raises(fanferro.RedriveError) as raised:
+        await run
+    assert isinstance(raised.value.__cause__, fanferro.ShutdownError)
+    left, moved = await dlq.approximate_count(), await target.approximate_count()
+    assert raised.value.result.moved == moved.visible
+    assert (left.visible + moved.visible, left.in_flight) == (30, 0)
+
+
+async def test_messages_that_cannot_be_released_are_reported(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    dlq = client.queue(name("unreleased-dlq"))
+    async with client:
+        await dlq.send(OrderCreated(order_id=1))
+        with broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied"):
+            result = await dlq.delete_messages(types=[OrderCreated], dry_run=True, wait_time=0)
+        assert (result.unreleased, result.ok) == (1, False)
+
+
+async def test_a_dry_run_on_a_fifo_queue_says_that_it_saw_the_front_only(name: Any) -> None:
+    client = memory_client()
+    dlq = client.queue(f"{name('preview-dlq')}.fifo")
+    async with client:
+        for index in range(25):
+            await dlq.send(OrderCreated(order_id=index), group_id="a", deduplication_id=str(index))
+        preview = await dlq.delete_messages(types=[OrderCreated], dry_run=True, wait_time=0)
+        assert (sum(preview.matched.values()), preview.unreached, preview.ok) == (10, 15, False)
+        assert (await dlq.delete_messages(types=[OrderCreated], wait_time=0)).deleted == 25
+
+
 def test_dlq_delete_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: Any) -> None:
     broker = fanferro.MemoryBroker()
 

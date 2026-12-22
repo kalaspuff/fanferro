@@ -152,6 +152,9 @@ class RedriveResult:
     """About how many messages of a FIFO queue were not looked at: SQS hands out no further messages
     of a group while an earlier one stays in the queue. Whether they match is not known. ``None`` when
     SQS did not say how many. Always 0 on a standard queue."""
+    unreleased: int = 0
+    """How many of the messages that stay may still be hidden, because making them visible again failed
+    (``sqs:ChangeMessageVisibility`` denied, say). They come back when their visibility timeout runs out."""
 
     @classmethod
     def from_core(cls, data: Mapping[str, Any]) -> RedriveResult:
@@ -163,15 +166,16 @@ class RedriveResult:
             not_deleted=[RedriveFailure.from_core(entry) for entry in data["not_deleted"]],
             skipped=data["skipped"],
             unreached=data["unreached"],
+            unreleased=data["unreleased"],
         )
 
     @property
     def ok(self) -> bool:
         """Whether every message to move was moved and deleted, and none was out of reach.
 
-        Skipped messages are no failure.
+        Skipped messages are no failure, unless they could not be made visible again.
         """
-        return not self.not_moved and not self.not_deleted and self.unreached == 0
+        return not self.not_moved and not self.not_deleted and self.unreached == 0 and self.unreleased == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +186,9 @@ class DeleteMessagesResult:
     """How many messages were deleted (0 in a dry run)."""
     matched: dict[str, int] = field(default_factory=dict)
     """How many messages matched, by message type (``""`` for messages without one): those deleted and
-    those in :attr:`not_deleted`, or, in a dry run, those that would be deleted."""
+    those in :attr:`not_deleted`, or, in a dry run, those that would be deleted. A dry run on a FIFO
+    queue sees the front of each message group only: deleting it brings up the messages counted in
+    :attr:`unreached`, which a real run deletes too if they match."""
     skipped: int = 0
     """How many messages did not match. They stay in the queue as they were, visible again; only
     their receive count went up."""
@@ -190,7 +196,10 @@ class DeleteMessagesResult:
     """Messages that matched but could not be deleted (visible again), and why."""
     unreached: int | None = 0
     """About how many messages of a FIFO queue were not looked at (see
-    :attr:`RedriveResult.unreached`)."""
+    :attr:`RedriveResult.unreached`). In a dry run, matching messages stay too."""
+    unreleased: int = 0
+    """How many of the messages that stay may still be hidden, because making them visible again failed
+    (``sqs:ChangeMessageVisibility`` denied, say). They come back when their visibility timeout runs out."""
     dry_run: bool = False
     """Whether nothing was deleted because ``dry_run=True`` was given."""
 
@@ -203,10 +212,14 @@ class DeleteMessagesResult:
             skipped=data["skipped"],
             not_deleted=[RedriveFailure.from_core(entry) for entry in data["not_deleted"]],
             unreached=data["unreached"],
+            unreleased=data["unreleased"],
             dry_run=dry_run,
         )
 
     @property
     def ok(self) -> bool:
-        """Whether every message that matched was deleted (dry run aside), and none was out of reach."""
-        return not self.not_deleted and self.unreached == 0
+        """Whether every message that matched was deleted (dry run aside), and none was out of reach.
+
+        Skipped messages are no failure, unless they could not be made visible again.
+        """
+        return not self.not_deleted and self.unreached == 0 and self.unreleased == 0

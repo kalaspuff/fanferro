@@ -54,10 +54,14 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::publish::entry_error;
 use crate::types::arn::Arn;
+use crate::types::attributes::attributes_encoded_len;
 use crate::types::reserved;
 
 /// The most messages one receive, send or delete batch carries.
 const BATCH: usize = 10;
+
+/// The most bytes (bodies and attributes) one send batch carries.
+const MAX_CALL_BYTES: usize = 1024 * 1024;
 
 /// The most messages a run holds hidden: below the 120,000 SQS allows in flight on standard and
 /// FIFO queues, which consumers of the queue share.
@@ -176,6 +180,9 @@ pub struct RedriveReport {
     /// About how many messages could not be received because an earlier message of their FIFO group
     /// stayed (`None` when SQS did not say). Whether the filter takes them is not known.
     pub unreached: Option<usize>,
+    /// How many of the messages that stay may still be hidden, because making them visible failed: they
+    /// come back when their visibility timeout runs out.
+    pub unreleased: usize,
     /// The error that stopped the redrive before the queue was empty (a receive that failed, too
     /// many messages held), if one did.
     pub error: Option<Error>,
@@ -252,7 +259,7 @@ impl Client {
     /// what the redrive did until then (messages moved stay moved). Invalid options are an `Err`.
     ///
     /// Dropping the future stops the redrive after the batch it is moving (see
-    /// [`Client::wait_background`]).
+    /// [`Client::stop_background`]).
     pub async fn redrive(&self, queue_url: &str, options: &RedriveOptions) -> Result<RedriveReport> {
         options.validate()?;
         if options.to.as_deref() == Some(queue_url) {
@@ -272,22 +279,24 @@ impl Client {
             report
         })
         .await
+        .map(|(report, unreleased)| RedriveReport { unreleased, ..report })
     }
 
     /// Runs `work` as a task of its own, with a [`Hold`] that is kept while it runs and released when
-    /// it ends. When the returned future is dropped, the token `work` gets is cancelled.
+    /// it ends. When the returned future is dropped, or by [`Client::stop_background`], the token
+    /// `work` gets is cancelled. Returns what `work` does, and how many messages could not be released.
     async fn detached<T, F>(
         &self,
         queue_url: &str,
         visibility_timeout: Duration,
         work: impl FnOnce(std::sync::Arc<Hold>, CancellationToken) -> F,
-    ) -> Result<T>
+    ) -> Result<(T, usize)>
     where
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
         let hold = std::sync::Arc::new(Hold::new(self, queue_url, visibility_timeout));
-        let cancelled = CancellationToken::new();
+        let cancelled = self.inner.background_stop.lock().child_token();
         let _cancel_when_dropped = cancelled.clone().drop_guard();
         let work = work(hold.clone(), cancelled);
         let task = self.inner.background.spawn(async move {
@@ -298,8 +307,8 @@ impl Client {
                 outcome
             };
             let (outcome, ()) = tokio::join!(work, hold.keep(&done));
-            hold.release().await;
-            outcome
+            let unreleased = hold.release().await;
+            (outcome, unreleased)
         });
         task.await.map_err(|error| {
             if error.is_panic() {
@@ -375,13 +384,12 @@ impl<'a> Scan<'a> {
         self.queue_url.ends_with(".fifo")
     }
 
-    /// Up to `max` messages not seen before, in the order received; none at the end of the queue, or
-    /// when the run was cancelled.
+    /// Up to `max` messages not seen before, in the order received; none at the end of the queue. An
+    /// error once the run was cancelled, also for messages that a receive in progress still brought:
+    /// they are held, so they are released.
     async fn next(&mut self, max: usize) -> Result<Vec<ReceivedMessage>> {
         loop {
-            if self.cancelled.is_cancelled() {
-                return Ok(Vec::new());
-            }
+            self.check_cancelled()?;
             let held = self.hold.len();
             if held >= self.max_held {
                 return Err(Error::validation(format!(
@@ -403,6 +411,7 @@ impl<'a> Scan<'a> {
                 return Ok(batch);
             }
             batch.retain(|message| self.hold.take(message));
+            self.check_cancelled()?;
             if !batch.is_empty() {
                 self.repeats = 0;
                 return Ok(batch);
@@ -417,6 +426,13 @@ impl<'a> Scan<'a> {
                 ));
             }
         }
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancelled.is_cancelled() {
+            return Err(Error::Shutdown("stopped before the end of the queue: the client was closed".into()));
+        }
+        Ok(())
     }
 
     /// About how many messages of a FIFO queue were out of reach behind the held ones: what SQS still
@@ -442,7 +458,7 @@ impl<'a> Scan<'a> {
             };
         for (message, result) in messages.iter().zip(&results) {
             if result.is_ok() {
-                self.hold.deleted(&message.message_id);
+                self.hold.forget(&message.message_id);
             }
         }
         results
@@ -503,10 +519,8 @@ impl<'a> Redrive<'a> {
                     return Ok(());
                 }
             }
+            self.scan.check_cancelled()?;
             self.move_batch(&mut received, wanted).await;
-            if self.scan.cancelled.is_cancelled() {
-                return Ok(());
-            }
         }
     }
 
@@ -532,11 +546,7 @@ impl<'a> Redrive<'a> {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
                 }
                 Ok(url) if self.is_blocked(&url, &message) => {
-                    let error = Error::validation(
-                        "an earlier message of its FIFO message group stays in the queue: moving this one would change \
-                         the group's order",
-                    );
-                    self.not_moved(message, Some(url), error);
+                    self.behind(message, url);
                 }
                 Ok(url) => {
                     sends.entry(url).or_default().push(message);
@@ -639,6 +649,15 @@ impl<'a> Redrive<'a> {
         )))
     }
 
+    /// Reports a message that is not moved because an earlier one of its FIFO message group stays.
+    fn behind(&mut self, message: ReceivedMessage, url: String) {
+        let error = Error::validation(
+            "an earlier message of its FIFO message group stays in the queue: moving this one would change the \
+             group's order",
+        );
+        self.not_moved(message, Some(url), error);
+    }
+
     fn not_moved(&mut self, message: ReceivedMessage, destination: Option<String>, error: Error) {
         self.report.not_moved.push(NotMoved { sqs_message_id: message.message_id, destination, error });
     }
@@ -663,26 +682,37 @@ impl<'a> Redrive<'a> {
     }
 
     /// Sends up to ten messages to `url`, then deletes those that were sent.
+    ///
+    /// In as many calls as it takes: a call carries at most [`MAX_CALL_BYTES`], and one message of each
+    /// group of a FIFO queue, since SQS may fail an entry and store a later one of the same call.
     async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) {
         let fifo = url.ends_with(".fifo");
-        let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
-        let results = match self.client.backend().sqs.send_message_batch(&url, entries).await {
-            Ok(results) => results
-                .into_iter()
-                .map(|result| result.map(|_| ()).map_err(|e| entry_error("sqs", "SendMessageBatch", &e)))
-                .collect(),
-            Err(error) => vec![Err(error); messages.len()],
-        };
         let mut sent = Vec::with_capacity(messages.len());
-        for (message, result) in messages.into_iter().zip(results) {
-            match result {
-                Ok(()) => sent.push(message),
-                Err(error) => {
-                    if fifo {
-                        self.block_group(Some(url.clone()), &message);
-                    }
-                    self.not_moved(message, Some(url.clone()), error);
+        let mut waiting = messages;
+        // Groups with a message that was not sent. Not `blocked_groups`: those hold back the messages
+        // behind the one that stays, and what is here may be in front of it.
+        let mut failed = HashSet::new();
+        while !waiting.is_empty() {
+            let (mut batch, mut later) = (Vec::new(), Vec::new());
+            let mut groups = HashSet::new();
+            let mut size = 0;
+            for message in waiting {
+                if failed.contains(&message.system.message_group_id) {
+                    self.behind(message, url.clone());
+                    continue;
                 }
+                let length = message.body.len() + attributes_encoded_len(&message.attributes);
+                let first_of_group = !fifo || groups.insert(message.system.message_group_id.clone());
+                if first_of_group && (batch.is_empty() || size + length <= MAX_CALL_BYTES) {
+                    size += length;
+                    batch.push(message);
+                } else {
+                    later.push(message);
+                }
+            }
+            waiting = later;
+            if !batch.is_empty() {
+                self.send_batch(&url, batch, &mut sent, &mut failed).await;
             }
         }
         if sent.is_empty() {
@@ -698,6 +728,38 @@ impl<'a> Redrive<'a> {
                     destination: Some(url.clone()),
                     error,
                 });
+            }
+        }
+    }
+
+    /// Sends the messages of one call and adds those that were sent to `sent`, and the FIFO groups of
+    /// the others to `failed`.
+    async fn send_batch(
+        &mut self,
+        url: &str,
+        messages: Vec<ReceivedMessage>,
+        sent: &mut Vec<ReceivedMessage>,
+        failed: &mut HashSet<Option<String>>,
+    ) {
+        let fifo = url.ends_with(".fifo");
+        let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
+        let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
+            Ok(results) => results
+                .into_iter()
+                .map(|result| result.map(|_| ()).map_err(|e| entry_error("sqs", "SendMessageBatch", &e)))
+                .collect(),
+            Err(error) => vec![Err(error); messages.len()],
+        };
+        for (message, result) in messages.into_iter().zip(results) {
+            match result {
+                Ok(()) => sent.push(message),
+                Err(error) => {
+                    if fifo {
+                        self.block_group(Some(url.to_owned()), &message);
+                        failed.insert(message.system.message_group_id.clone());
+                    }
+                    self.not_moved(message, Some(url.to_owned()), error);
+                }
             }
         }
     }
