@@ -408,12 +408,14 @@ async def test_closing_the_client_stops_a_run_and_says_so(name: Any) -> None:
 @pytest.mark.parametrize("resolved", [True, False])
 async def test_closing_the_client_stops_a_run_that_is_starting(name: Any, resolved: bool) -> None:
     broker = fanferro.MemoryBroker()
-    base = name("starting")
-    async with memory_client(broker=broker) as setup:
-        await setup.queue(f"{base}-target").resolve()
-        await setup.queue(base).send_batch([OrderCreated(order_id=index) for index in range(10)])
-        dlq_url, target_url = setup.queue(base).url, setup.queue(f"{base}-target").url
     for steps in range(0, 60, 3):
+        # Queues of its own: a round that is closed late moves a message.
+        base = name("starting")
+        async with memory_client(broker=broker) as setup:
+            setup_dlq, setup_target = setup.queue(base), setup.queue(f"{base}-target")
+            await setup_target.resolve()
+            await setup_dlq.send_batch([OrderCreated(order_id=index) for index in range(10)])
+            dlq_url, target_url = setup_dlq.url, setup_target.url
         client = memory_client(broker=broker)
         dlq, target = client.queue(base), client.queue(f"{base}-target")
         if resolved:
