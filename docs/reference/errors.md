@@ -17,7 +17,7 @@ name: `fanferro.errors.AccessDeniedError`.
 
 Errors pickle with their attributes, so they reach the caller of a worker process
 (`ProcessPoolExecutor`, multiprocessing) or a task queue as themselves: a `ProvisioningError` with
-its `.report`, a `BatchPublishError` or `RedriveError` with its `.result`. A value that does not pickle is left out
+its `.report`, a `BatchPublishError`, `RedriveError` or `DeleteMessagesError` with its `.result`. A value that does not pickle is left out
 (`None` in the unpickled error), and only that value: a failed message whose body is an instance of
 a class defined in a function arrives with `body=None` but with its id, type and attributes, a
 failure's error that does not pickle as `error=None`. Copies (`copy.copy`, `copy.deepcopy`) keep
@@ -43,7 +43,8 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `EncodeError` / `DecodeError` (`CodecError`) | A codec could not encode/decode | no |
 | `RoutingError` | Invalid handler signature or route configuration | no |
 | `BatchPublishError` | Some batch entries failed after retries (`.result`) | if all failures are |
-| `RedriveError` | A redrive stopped when a receive failed (`__cause__`); what it did until then is in `.result` | if its cause is |
+| `RedriveError` | A redrive stopped when a receive failed, or when a filter held 100,000 messages that stay (`__cause__`); what it did until then is in `.result` | if its cause is |
+| `DeleteMessagesError` | `queue.delete_messages()` stopped, for the same reasons; what it deleted until then is in `.result` | if its cause is |
 | `HandlerTimeoutError` | A handler exceeded `handler_timeout` (also a `TimeoutError`) | yes |
 | `HandlerCancelledError` | A handler raised `asyncio.CancelledError` that the consumer did not cause (something it awaited was cancelled); handled as a failure, the `CancelledError` is its `__cause__` | yes |
 | `ConsumerStateError` | Invalid consumer state transition (start twice, no routes) | no |

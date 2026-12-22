@@ -79,6 +79,7 @@ from fanferro.errors import (
     ConfigurationError,
     ConsumerStateError,
     DecodeError,
+    DeleteMessagesError,
     EncodeError,
     EnvelopeError,
     FanferroError,
@@ -138,7 +139,7 @@ from fanferro.provisioning import (
     TopicAttributes,
     TopicInfo,
 )
-from fanferro.redrive import PeekedMessage, RedriveFailure, RedriveResult
+from fanferro.redrive import DeleteMessagesResult, PeekedMessage, RedriveFailure, RedriveResult
 from fanferro.resources import Queue, Subscription, Topic
 from fanferro.routing import BatchHandler, Handler, Route, Router
 from fanferro.stats import (
@@ -188,6 +189,8 @@ __all__ = [
     "DeadLetterPolicy",
     "DeadLetterQueue",
     "DecodeError",
+    "DeleteMessagesError",
+    "DeleteMessagesResult",
     "Discard",
     "Drift",
     "EncodeError",

@@ -12,7 +12,7 @@ use fanferro_core::envelope::{
 use pyo3::prelude::*;
 
 use crate::convert::Repr;
-use crate::errors::{ConfigurationError, to_py_err};
+use crate::errors::{ConfigurationError, ValidationError, to_py_err};
 use crate::types::{PyPayload, PyWireMessage};
 
 fn wrap(envelope: &dyn Envelope, payload: &Bound<'_, PyPayload>) -> PyResult<PyWireMessage> {

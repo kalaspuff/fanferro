@@ -35,21 +35,15 @@ from fanferro._core import (
     Delivery,
     FanferroError,
     LeaseError,
-    MetadataProtobufEnvelope,
     ShutdownError,
-    TomodachiJSONEnvelope,
-    TomodachiProtobufEnvelope,
 )
 from fanferro._utils import Duration, check_choice, optional_seconds, seconds
 from fanferro.actions import Discard, HandlerAction, Reject, Requeue, Retry
 from fanferro.batching import BatchResult
 from fanferro.codecs import is_json_content_type, media_type
 from fanferro.envelopes import (
-    AwsNotifications,
-    CloudEvents,
-    CloudEventsProtobuf,
+    _BUILTIN_ENVELOPES,
     Envelope,
-    Raw,
     default_envelopes,
     unwrap_first,
 )
@@ -95,15 +89,6 @@ _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
-_BUILTIN_ENVELOPES = (
-    CloudEvents,
-    CloudEventsProtobuf,
-    AwsNotifications,
-    Raw,
-    TomodachiJSONEnvelope,
-    TomodachiProtobufEnvelope,
-    MetadataProtobufEnvelope,
-)
 
 
 def _unroutable(message: Message[Any]) -> str:

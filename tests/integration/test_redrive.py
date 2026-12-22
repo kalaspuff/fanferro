@@ -10,9 +10,10 @@ import pytest
 
 import fanferro
 from fanferro import __main__ as cli
-from fanferro.testing import consume_until, memory_client
+from fanferro.envelopes import CloudEvents, Raw
+from fanferro.testing import consume_until, memory_client, wait_for
 from tests.conftest import ClientFactory
-from tests.helpers import OrderCreated
+from tests.helpers import OrderCancelled, OrderCreated
 
 FAST_RETRY = fanferro.Backoff.constant(0)
 # A stopped consumer's aborted long poll would take the redriven messages on MiniStack (SQS keeps
@@ -136,6 +137,301 @@ async def test_messages_without_a_source_are_left_until_redriven_to_a_queue(
             await dlq.redrive(max_per_second=0)
         with pytest.raises(fanferro.ValidationError):
             await dlq.peek(0)
+
+
+def order_id(message: fanferro.PeekedMessage) -> int:
+    return int(message.json()["order_id"])
+
+
+async def dead_lettered_orders(client: fanferro.Client, base: str) -> tuple[fanferro.Queue, fanferro.Queue]:
+    """A queue and its dead-letter queue with orders 1 and 2 created, and orders 3 and 4 cancelled."""
+    queue = queue_with_dlq(client, base)
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    dead: list[fanferro.Event] = []
+    unsubscribe = client.on("message.dead_lettered", dead.append)
+    consumer = client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=1), shutdown=POLITE)
+
+    @consumer.route(OrderCreated)
+    async def created(order: OrderCreated) -> None:
+        raise ValueError("broken")
+
+    @consumer.route(OrderCancelled)
+    async def cancelled(order: OrderCancelled) -> None:
+        raise ValueError("broken")
+
+    await queue.send_batch([OrderCreated(order_id=1), OrderCreated(order_id=2)])
+    await queue.send_batch([OrderCancelled(order_id=3), OrderCancelled(order_id=4)])
+    await consume_until(consumer, lambda: len(dead) == 4)
+    unsubscribe()
+    return queue, dlq
+
+
+def contents(messages: list[fanferro.PeekedMessage]) -> dict[str, Any]:
+    """What may not change about messages that stay in a queue."""
+    return {
+        message.sqs_message_id: (message.body, message.raw_attributes, message.sent_at, message.group_id)
+        for message in messages
+    }
+
+
+async def test_redrive_of_some_types_leaves_the_others_as_they_were(client_factory: ClientFactory, name: Any) -> None:
+    client = client_factory()
+    async with client:
+        queue, dlq = await dead_lettered_orders(client, name("typed"))
+        before = contents([message for message in await dlq.peek(wait_time=0) if order_id(message) > 2])
+
+        result = await dlq.redrive(types=[OrderCreated], wait_time=0)
+        assert result.ok, result
+        assert (result.moved, result.skipped, result.unreached) == (2, 2, 0)
+        assert result.destinations == {queue.url: 2}
+        # Visible at once, not when a visibility timeout runs out.
+        assert contents(await dlq.peek(wait_time=0)) == before
+        assert sorted(order_id(message) for message in await queue.peek(wait_time=0)) == [1, 2]
+
+        assert (await dlq.redrive(types=["test.order_cancelled.v1"], reason="unroutable", wait_time=0)).moved == 0
+        result = await dlq.redrive(types=["test.order_cancelled.v1"], reason="retries exhausted", limit=1, wait_time=0)
+        assert (result.moved, result.skipped) == (1, 0)
+        assert len(await dlq.peek(wait_time=0)) == 1
+
+
+async def test_delete_messages_of_some_types(client_factory: ClientFactory, name: Any) -> None:
+    client = client_factory()
+    async with client:
+        _, dlq = await dead_lettered_orders(client, name("deleted"))
+        all_messages = contents(await dlq.peek(wait_time=0))
+        kept = contents([message for message in await dlq.peek(wait_time=0) if order_id(message) > 2])
+
+        preview = await dlq.delete_messages(types=[OrderCreated], dry_run=True, wait_time=0)
+        assert preview == fanferro.DeleteMessagesResult(
+            deleted=0, matched={"test.order_created.v1": 2}, skipped=2, dry_run=True
+        )
+        assert contents(await dlq.peek(wait_time=0)) == all_messages
+
+        result = await dlq.delete_messages(types=[OrderCreated, "unknown"], wait_time=0)
+        assert result == fanferro.DeleteMessagesResult(deleted=2, matched={"test.order_created.v1": 2}, skipped=2)
+        assert result.ok
+        assert contents(await dlq.peek(wait_time=0)) == kept
+
+        assert (await dlq.delete_messages(reason="retries exhausted", limit=1, wait_time=0)).deleted == 1
+        assert len(await dlq.peek(wait_time=0)) == 1
+
+
+async def test_types_are_read_from_every_builtin_envelope(client_factory: ClientFactory, name: Any) -> None:
+    client = client_factory()
+    dlq = client.queue(name("envelopes-dlq"))
+    async with client:
+        await dlq.send(OrderCreated(order_id=1))
+        await dlq.send(OrderCreated(order_id=2), envelope=CloudEvents())
+        await dlq.send(OrderCreated(order_id=3), envelope=CloudEvents(type_attribute=None))
+        await dlq.send({"order_id": 4}, envelope=Raw())  # no type
+        await dlq.send_batch([OrderCancelled(order_id=5)])
+
+        preview = await dlq.delete_messages(types=["test.order_created.v1"], dry_run=True, wait_time=0)
+        assert (preview.matched, preview.skipped) == ({"test.order_created.v1": 3}, 2)
+        assert (await dlq.delete_messages(types=[OrderCreated], wait_time=0)).deleted == 3
+        assert len(await dlq.peek(wait_time=0)) == 2
+
+
+async def test_a_type_alias_matches_its_class(name: Any) -> None:
+    client = memory_client()
+    client.types.register(OrderCreated, "test.order_created.v2", "test.order_created.v1")
+    dlq = client.queue(name("aliases-dlq"))
+    async with client:
+        await dlq.send({"order_id": 2}, type="test.order_created.v1")
+        await dlq.send(OrderCreated(order_id=1))
+        result = await dlq.delete_messages(types=[OrderCreated])
+        assert result.matched == {"test.order_created.v1": 1, "test.order_created.v2": 1}
+
+
+async def test_filters_on_a_fifo_queue_keep_the_order_and_say_what_was_not_reached(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    client = client_factory()
+    dlq = client.queue(f"{name('ledger-dlq')}.fifo")
+    target = client.queue(f"{name('ledger')}.fifo")
+
+    async def send(message: Any, group: str) -> None:
+        await dlq.send(message, group_id=group, deduplication_id=f"{group}-{message.order_id}")
+
+    async with client:
+        await send(OrderCreated(order_id=1), "a")
+        await send(OrderCancelled(order_id=2), "a")
+        await send(OrderCreated(order_id=3), "a")
+        await send(OrderCreated(order_id=4), "b")
+        await send(OrderCreated(order_id=5), "b")
+
+        result = await dlq.redrive(target, types=[OrderCreated])
+        assert not result.ok
+        assert (result.moved, result.skipped) == (3, 1)
+        # Order 3 is behind order 2, which stays: received or not, it is not moved past it.
+        assert result.unreached is not None
+        assert len(result.not_moved) + result.unreached == 1, result
+        moved = [(message.group_id, order_id(message)) for message in await target.peek()]
+        assert [entry for entry in moved if entry[0] == "a"] == [("a", 1)]
+        assert [entry for entry in moved if entry[0] == "b"] == [("b", 4), ("b", 5)]
+        assert [order_id(message) for message in await dlq.peek()] == [2, 3]
+
+
+async def test_a_filter_is_needed_and_checked(name: Any) -> None:
+    client = memory_client()
+    queue = queue_with_dlq(client, name("checked"))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    async with client:
+        await dlq.send(OrderCreated(order_id=1))
+        with pytest.raises(fanferro.ValidationError, match="needs types or reason"):
+            await dlq.delete_messages()
+        for types in ("test.order_created.v1", OrderCreated, [], [""], [None], 3):
+            with pytest.raises(fanferro.ValidationError, match="types must"):
+                await dlq.delete_messages(types=types)  # type: ignore[arg-type]
+            with pytest.raises(fanferro.ValidationError, match="types must"):
+                await dlq.redrive(types=types)  # type: ignore[arg-type]
+        with pytest.raises(fanferro.ValidationError, match="reason must"):
+            await dlq.delete_messages(reason="")
+        for limit in (0, True, 1.5):
+            with pytest.raises(fanferro.ValidationError, match="limit must"):
+                await dlq.delete_messages(types=[OrderCreated], limit=limit)  # type: ignore[arg-type]
+        # Receiving a message that stays counts towards the maximum of a queue's own redrive policy.
+        await queue.send(OrderCreated(order_id=2))
+        with pytest.raises(fanferro.ValidationError, match="redrive policy"):
+            await queue.delete_messages(types=[OrderCreated])
+        with pytest.raises(fanferro.ValidationError, match="redrive policy"):
+            await queue.redrive(dlq, types=[OrderCreated])
+        assert len(await dlq.peek()) == 1
+        assert len(await queue.peek()) == 1
+
+
+async def test_offloaded_payloads_are_neither_fetched_nor_deleted(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    offload = fanferro.LargePayloads("payloads", threshold=1, create_bucket=True)
+    dlq = client.queue(name("offloaded-dlq"), large_payloads=offload)
+    async with client:
+        await client.provision()
+        await dlq.send(OrderCreated(order_id=1))
+        await dlq.send(OrderCancelled(order_id=2))
+        with broker.fail("s3:GetObject", code="AccessDenied") as fault:
+            result = await dlq.delete_messages(types=[OrderCreated])
+        assert (result.deleted, result.skipped, fault.failures) == (1, 1, 0)
+        assert len(broker.object_keys("payloads")) == 2
+
+
+async def test_a_delete_that_a_failed_receive_stops_releases_what_it_held(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    dlq = client.queue(name("stopped-dlq"))
+    async with client:
+        await dlq.send_batch([OrderCreated(order_id=1), OrderCancelled(order_id=2)])
+        with (
+            broker.fail("sqs:ReceiveMessage", code="AccessDenied", after=1),
+            pytest.raises(fanferro.DeleteMessagesError, match="stopped after deleting 1 message") as raised,
+        ):
+            await dlq.delete_messages(types=[OrderCreated])
+        assert (raised.value.result.deleted, raised.value.result.skipped) == (1, 1)
+        assert isinstance(raised.value.__cause__, fanferro.AwsError)
+        assert not raised.value.retryable
+        assert [order_id(message) for message in await dlq.peek()] == [2]
+
+
+async def test_messages_that_cannot_be_deleted_are_reported(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    dlq = client.queue(name("undeleted-dlq"))
+    async with client:
+        await dlq.send(OrderCreated(order_id=1))
+        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
+            result = await dlq.delete_messages(types=[OrderCreated])
+        assert (result.deleted, result.matched, result.ok) == (0, {"test.order_created.v1": 1}, False)
+        [failure] = result.not_deleted
+        assert failure.destination is None
+        assert isinstance(failure.error, fanferro.AwsError)
+        assert len(await dlq.peek()) == 1
+
+
+@pytest.mark.parametrize("operation", ["redrive", "delete"])
+async def test_closing_the_client_after_a_cancelled_run_leaves_nothing_hidden(
+    client_factory: ClientFactory, name: Any, operation: str
+) -> None:
+    # As with Ctrl-C in ``fanferro dlq``: the process exits after close().
+    client = client_factory()
+    other = client_factory()
+    dlq = client.queue(name("cancelled-dlq"))
+    target = client.queue(name("cancelled-target"))
+    async with other, client:
+        await dlq.send_batch([OrderCancelled(order_id=index) for index in range(5)])
+        await target.resolve()
+
+        async def run() -> None:
+            if operation == "redrive":
+                await dlq.redrive(target, types=[OrderCreated], wait_time=2)
+            else:
+                await dlq.delete_messages(types=[OrderCreated], wait_time=2)
+
+        task = asyncio.create_task(run())
+        watched = other.queue(url=dlq.url, provisioning=fanferro.Provisioning.existing())
+
+        async def in_flight() -> bool:
+            return (await watched.approximate_count()).in_flight == 5
+
+        await wait_for(in_flight, timeout=20)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await client.close()
+        counts = await watched.approximate_count()
+        assert (counts.visible, counts.in_flight) == (5, 0)
+
+
+def test_dlq_delete_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+
+    async def setup() -> str:
+        async with memory_client(broker=broker) as client:
+            _, dlq = await dead_lettered_orders(client, name("cli-delete"))
+            await dlq.send({"order_id": 5}, type="bad\x1b[2J", envelope=CloudEvents(type_attribute=None))
+            return dlq.url
+
+    dlq_url = asyncio.run(setup())
+    monkeypatch.setattr(cli, "_client", lambda args: memory_client(broker=broker))
+    delete = ["dlq", "delete", "--queue-url", dlq_url]
+    both = ["--type", "test.order_created.v1", "--type", "bad\x1b[2J"]
+
+    # Without a filter it refuses, with or without --yes.
+    for flags in ([], ["--yes"], ["--type", "", "--yes"], ["--reason", "", "--yes"]):
+        assert cli.main([*delete, *flags]) == 2
+        assert "ValidationError" in capsys.readouterr().err
+    assert len(broker.queue_messages(dlq_url)) == 5
+
+    # Without --yes it shows what it would delete.
+    assert cli.main([*delete, *both]) == 0
+    out = capsys.readouterr().out
+    assert "would delete 3 message(s)" in out
+    assert "2 of type test.order_created.v1" in out
+    assert "1 of type bad\\x1b[2J" in out
+    assert "skipped 2 message(s)" in out
+    assert "add --yes" in out
+    assert len(broker.queue_messages(dlq_url)) == 5
+
+    assert cli.main([*delete, *both, "--limit", "1", "--yes", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["dry_run"], report["deleted"], report["not_deleted"], report["unreached"]) == (False, 1, [], 0)
+    assert cli.main([*delete, *both, "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert "deleted 2 message(s)" in out
+    assert "add --yes" not in out
+    assert len(broker.queue_messages(dlq_url)) == 2
+
+    redrive = ["dlq", "redrive", "--queue-url", dlq_url]
+    assert cli.main([*redrive, "--type", "test.order_created.v1"]) == 0
+    out = capsys.readouterr().out
+    assert "moved 0 message(s)" in out
+    assert "skipped 2 message(s)" in out
+    with broker.fail("sqs:ReceiveMessage", code="AccessDenied", after=1):
+        assert cli.main([*delete, "--reason", "retries exhausted", "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert "deleted 2 message(s)" in captured.out
+    assert "delete stopped:" in captured.err
 
 
 class _ReceiveFailsAfterOne:

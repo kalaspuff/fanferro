@@ -127,8 +127,8 @@ message's `ApproximateReceiveCount`, which matters only for a dead-letter queue 
 policy of its own. On a FIFO queue, SQS hands out no further messages of a group while
 some are hidden, so a peek shows at most the first 10 messages of each group.
 
-`redrive(to=None, *, limit=None, max_per_second=None, reset_attempts=True)` moves messages until
-the queue has no visible messages left or `limit` were moved:
+`redrive(to=None, *, types=None, reason=None, limit=None, max_per_second=None, reset_attempts=True)`
+moves messages until the queue has no visible messages left or `limit` were moved:
 
 * Each message goes back to its source: for messages SQS's redrive policy moved, the queue SQS
   recorded (`DeadLetterQueueSourceArn`), else the queue fanferro dead-lettered it from (`source` in
@@ -156,7 +156,59 @@ the queue has no visible messages left or `limit` were moved:
   `result` says what the redrive did until then, messages left in both queues included: run it
   again.
 
-Both are built on receive, send and delete, so they work the same on SQS, emulators and the
+### Only some of the messages
+
+A dead-letter queue often holds several kinds of messages, and a fix is ready for one of them.
+`types` and `reason` limit a redrive to the messages they match, and `delete_messages` deletes
+messages that will never succeed:
+
+```python
+result = await dlq.redrive(types=[OrderPlaced, "billing.invoice_paid.v1"], limit=100)
+print(result.moved, result.skipped)
+
+preview = await dlq.delete_messages(types=["inventory.reserved.v1"], dry_run=True)
+print(preview.matched, preview.skipped)  # {"inventory.reserved.v1": 12} 88
+deleted = await dlq.delete_messages(types=["inventory.reserved.v1"], reason="retries exhausted")
+```
+
+* `types` takes message classes (their type name and aliases) and type names, compared exactly. A
+  message's type is the one fanferro recorded when it dead-lettered it, else the one its envelope
+  has: `fanferro.type`, a CloudEvents `type`, `aws.s3.event` and the like, inside an SNS notification
+  too, read with the client's built-in `accept_envelopes`. A custom envelope's messages match by the
+  type recorded when they were dead-lettered. A message without a type, or one no envelope can read,
+  matches no `types`; one without a type that fanferro dead-lettered can be matched by `reason`.
+* `reason` is the reason fanferro recorded (`message.dead_letter_info.reason`), compared exactly;
+  messages SQS's redrive policy moved have none. With both, a message must match both.
+* `delete_messages` refuses to run without either; `purge()` empties a queue. With `dry_run=True` it
+  only counts, receiving the messages as a real run does. The payload of a deleted message that was
+  offloaded stays in S3 (a lifecycle rule expires it), since copies of the message in other queues may
+  point to it. Payloads are not fetched to find the type either.
+* `limit` counts the messages moved or deleted, and `max_per_second` those moved, not the ones
+  looked at.
+
+SQS has no way to look for a message: every message is received, those that match are moved or
+deleted, and the others (`result.skipped`) are kept hidden, so that each is seen once, and made
+visible again when the run ends. They stay the same messages, with their id, body, attributes and
+sent time (retention goes on counting from it). This has consequences:
+
+* **They are hidden while it runs**, from consumers and other runs. They are released however the run
+  ends: done, at its `limit`, by an error, or cancelled, when it finishes the batch in progress and
+  releases the rest in the background (`client.close()` waits for that, up to 30 seconds). If the
+  process is killed, they reappear after `visibility_timeout` (60 seconds; extended while it runs).
+* **Their receive count goes up** by one, as with a peek. A queue with a redrive policy of its own
+  would move them on because of it, so a filter on one is a `ValidationError`.
+* **SQS allows about 120,000 messages in flight** per queue, then returns no more. A run that holds
+  100,000 stops with a `RedriveError` or `DeleteMessagesError` (`result` says what it did) instead of
+  passing for finished: move or delete some of the messages that stay first.
+* **On a FIFO queue, a message that stays hides those behind it.** SQS returns no further messages of
+  a group while one is hidden, and releasing it does not help, as it comes first again. A redrive to a
+  FIFO queue never moves a message past an earlier one of its group that stays: those received with it
+  are in `result.not_moved`, and `result.unreached` says about how many were not seen at all. A redrive
+  to a standard queue, and a delete, take the matching messages that were received (a delete leaves the
+  order of the others as it was) and count the rest in `unreached`. `result.ok` is false unless
+  `unreached` is 0 (`None`: SQS did not say). Move or delete what is in front to get further.
+
+Peek, redrive and delete are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
 `sqs:DeleteMessage` (redrive also `sqs:GetQueueAttributes` on the dead-letter queue and the
 recorded sources, and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
@@ -168,9 +220,15 @@ The same from a shell, for any queue URL (with the usual AWS credentials and reg
 fanferro dlq stats --queue-url https://sqs.eu-north-1.amazonaws.com/123456789012/orders-dlq
 fanferro dlq peek --queue-url ... --limit 20          # --json for every attribute and the full body
 fanferro dlq redrive --queue-url ... --max-per-second 50 [--to-url ...] [--limit N] [--keep-attempts]
+fanferro dlq redrive --queue-url ... --type orders.placed.v1 --type orders.cancelled.v1
+fanferro dlq delete --queue-url ... --type orders.placed.v1         # shows what it would delete
+fanferro dlq delete --queue-url ... --type orders.placed.v1 --yes   # deletes it [--limit N]
 ```
 
-`fanferro dlq redrive` exits with 1 when messages were left behind.
+`--type` can be repeated, and `--reason "retries exhausted"` filters by reason. `fanferro dlq delete`
+needs one of the two, and deletes nothing without `--yes`. Both commands exit with 1 when messages they
+should have moved or deleted were left behind, or were out of reach on a FIFO queue; skipped messages
+are not a failure.
 
 SQS's own "Start DLQ redrive" (`StartMessageMoveTask`) also moves messages back, but it keeps
 `fanferro.dead-letter` and `fanferro.attempt`, and whether it moves messages a consumer sent to the
