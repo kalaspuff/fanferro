@@ -72,8 +72,8 @@ lint = [
     # Type checkers applications use: CI checks tests/typing and examples with each (see
     # docs/guides/type-checkers.md). Pinned, since a new release may report new errors.
     "pyright==1.1.414",
-    "mypy==2.4.1",
-    "ty==1.4.0",
+    "mypy==2.5.0",
+    "ty==1.5.0",
     "types-protobuf>=7.35",
 ]
 dev = [{ include-group = "test" }, { include-group = "lint" }, "maturin>=1.15,<2"]
