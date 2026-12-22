@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use tokio_util::task::TaskTracker;
 
 use crate::backend::Backend;
 use crate::backend::aws::{self, AwsConfig};
@@ -79,6 +80,9 @@ pub(crate) struct ClientInner {
     pub(crate) config: ClientConfig,
     /// SNS signing certificates, by URL.
     pub(crate) sns_certificates: CertificateCache,
+    /// Redrives and filtered deletes in progress: tasks of their own, so that cancelling the caller
+    /// neither splits a send from its delete nor leaves messages hidden (see [`crate::redrive`]).
+    pub(crate) background: TaskTracker,
 }
 
 /// Entry point of the core. Cheap to clone.
@@ -113,6 +117,8 @@ impl Client {
         }
         let transport = Transport::new(backend.clone(), config.offload.clone(), config.fetch.clone())?;
         config.publish_retry.backoff()?;
+        let background = TaskTracker::new();
+        background.close(); // `wait()` returns whenever no task runs; tasks can still be spawned
         Ok(Self {
             inner: Arc::new(ClientInner {
                 backend,
@@ -121,6 +127,7 @@ impl Client {
                 metrics: Arc::new(ClientMetrics::default()),
                 config,
                 sns_certificates: CertificateCache::default(),
+                background,
             }),
         })
     }
@@ -132,6 +139,12 @@ impl Client {
             return Ok(());
         }
         sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await
+    }
+
+    /// Waits until redrives and deletes whose caller went away (was cancelled) finished their
+    /// current step and released the messages they held.
+    pub async fn wait_background(&self) {
+        self.inner.background.wait().await;
     }
 
     /// The backend.
