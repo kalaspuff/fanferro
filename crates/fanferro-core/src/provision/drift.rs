@@ -30,7 +30,8 @@ pub struct Drift {
     pub mutable: bool,
 }
 
-fn canonical_json(value: &Value) -> Value {
+/// A JSON value as compared: numbers written as text become numbers.
+pub(crate) fn canonical_json(value: &Value) -> Value {
     match value {
         Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), canonical_json(v))).collect()),
         Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),

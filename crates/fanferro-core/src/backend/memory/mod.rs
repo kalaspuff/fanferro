@@ -1357,9 +1357,10 @@ impl SqsApi for MemorySqs {
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("GetQueueAttributes"))?;
         queue.messages.promote(now);
         // With a lag, the attributes from before the oldest write made less than `lag` ago.
-        let mut attributes = now
-            .checked_sub(lag)
-            .and_then(|since| queue.attribute_history.iter().find(|(at, _)| *at > since))
+        let since = now.checked_sub(lag);
+        let mut attributes = (!lag.is_zero())
+            .then(|| queue.attribute_history.iter().find(|(at, _)| since.is_none_or(|since| *at > since)))
+            .flatten()
             .map_or_else(|| queue.attributes.clone(), |(_, before)| before.clone());
         let (visible, in_flight, delayed) = queue.messages.counts();
         attributes.insert("ApproximateNumberOfMessages".into(), visible.to_string());

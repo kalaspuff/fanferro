@@ -64,13 +64,15 @@ SQS can answer a read of a queue's attributes with their values from before a re
 documents that a change "can take up to 60 seconds for most of the attributes to propagate". A
 policy read that way and written back with another statement would drop the statement added just
 before. So a client remembers for two minutes the statements it added to each queue's policy, the
-ids of those it removed, and the `policy` of the queue's spec it wrote, and merges them into every
-policy it writes; a subscription granted before subscribing is not read again. Whether to write is
-still decided from the policy as SQS answered: a statement missing from it is written again (a
-repeated write when the read was stale, a repair when another process dropped it), and a
-verify-only run reports what SQS answered. Deleting a queue with `queue.delete()` forgets what was
-written to it. Within one client, any number of subscriptions, deletions, prunings, consumers
-starting and queue updates in a row keep every topic's permission.
+ids of those it removed, and the statements of the queue spec's `policy` it wrote (with those that
+policy replaced), and merges them into every policy it writes, keeping the statements of other
+tools; a subscription granted before subscribing is not read again. Whether to write is still
+decided from the policy as SQS answered (a statement this client removed recently counts as
+missing): a statement missing from it is written again (a repeated write when the read was stale,
+a repair when another process dropped it), and a verify-only run reports what SQS answered.
+Deleting a queue with `queue.delete()` forgets what was written to it. Within one client, any
+number of subscriptions, deletions, prunings, consumers starting and queue updates in a row keep
+every topic's permission.
 
 What remains possible:
 

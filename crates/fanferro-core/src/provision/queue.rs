@@ -176,11 +176,6 @@ impl Client {
             Ok(queue_arn) if desired.contains_key("Policy") => Some(self.inner.queue_policies.turn(queue_arn).await),
             _ => None,
         };
-        if report.status == ProvisionStatus::Created
-            && let (Some(policy), Ok(queue_arn)) = (desired.get("Policy"), &derived_arn)
-        {
-            self.inner.queue_policies.wrote_policy(queue_arn, policy);
-        }
         let attributes = match self.backend().sqs.get_queue_attributes(&url).await {
             Ok(attributes) => attributes,
             Err(err) if err.is_not_found() && spec.url.is_some() && !spec.policy.create => {
@@ -208,14 +203,20 @@ impl Client {
             self.emit_resource(EventKind::ResourceFound, ResourceKind::Queue, &name, |e| e.field("url", &url));
         }
         let mut current = attributes;
+        let queue_arn_read = current.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok());
+        if report.status == ProvisionStatus::Created
+            && let (Some(policy), Some(queue_arn)) = (desired.get("Policy"), &queue_arn_read)
+        {
+            self.inner.queue_policies.wrote_policy(queue_arn, None, policy);
+        }
 
         if spec.policy.verify || spec.policy.update {
             // The permissions subscriptions added to the queue policy are part of the desired state,
             // with those this client added or removed recently, which a stale read may not show
             // (see `recent_writes`). Drift is what SQS answered, not the merge.
             let mut merged = current.clone();
-            if let Some(queue_arn) = current.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()) {
-                self.inner.queue_policies.merge_into(&queue_arn, &mut merged);
+            if let Some(queue_arn) = &queue_arn_read {
+                self.inner.queue_policies.merge_into(queue_arn, &mut merged);
             }
             if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
                 && let Some(merged) = policy_doc::with_managed_statements(wanted, actual)
@@ -231,10 +232,9 @@ impl Client {
                         report.drift.extend(drift);
                         return Ok(report.failed(err));
                     }
-                    if let (Some(policy), Some(queue_arn)) =
-                        (updates.get("Policy"), current.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()))
-                    {
-                        self.inner.queue_policies.wrote_policy(&queue_arn, policy);
+                    if let (Some(policy), Some(queue_arn)) = (updates.get("Policy"), &queue_arn_read) {
+                        let before = merged.get("Policy").map(String::as_str);
+                        self.inner.queue_policies.wrote_policy(queue_arn, before, policy);
                     }
                     report.actions.push(format!(
                         "updated attributes: {}",

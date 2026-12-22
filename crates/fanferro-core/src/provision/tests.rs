@@ -929,6 +929,8 @@ mod stale_reads {
         for subscription in &subscriptions[1..] {
             client.unsubscribe(&subscription.arn).await.unwrap();
         }
+        // The grants have propagated; each removal is read back stale by the next one.
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
         let pruned = client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap();
         assert_eq!(pruned, [audit.arn.clone(), orders.arn.clone()]);
         let policy = settled_policy(&client, &queue).await;
@@ -1019,4 +1021,46 @@ mod stale_reads {
         assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
         assert!(!policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "not this client's to restore: {policy}");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_topic_subscribed_again_right_after_its_removal_is_allowed() {
+        let client = lagging_client();
+        let (events, queue) = topic_and_queue(&client, "events", "listener").await;
+        let (audit, _) = topic_and_queue(&client, "audit", "unused").await;
+        let subscription = client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap().resource.unwrap();
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
+        client.delete_subscription(&subscription.arn, Some(&SubscriptionTargets::default())).await.unwrap();
+        // The read still shows the statement just removed.
+        let report = client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap();
+        assert_eq!(grants(&report), 1, "{:?}", report.actions);
+        // ...and the removal is forgotten: another topic's grant keeps it.
+        client.ensure_subscription(&spec(&audit, &queue, None)).await.unwrap();
+        let policy = settled_policy(&client, &queue).await;
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "{policy}");
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
+    }
+}
+
+#[tokio::test]
+async fn statements_of_other_tools_stay_after_the_queue_spec_wrote_its_policy() {
+    // No stale reads: another tool adds a statement right after the queue was created with the
+    // spec's policy, and a subscription then adds its own.
+    let client = client();
+    let (events, _) = topic_and_queue(&client, "events", "unused").await;
+    let own = r#"{"Version":"2012-10-17","Statement":[{"Sid":"auditor","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sqs:GetQueueAttributes","Resource":"*"}]}"#;
+    let spec = QueueSpec {
+        name: Some("listener".into()),
+        attributes: attrs(&[("Policy", own)]),
+        policy: create(),
+        ..QueueSpec::default()
+    };
+    let queue = client.ensure_queue(&spec).await.unwrap().resource.unwrap();
+    let with_tool = r#"{"Version":"2012-10-17","Statement":[{"Sid":"auditor","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sqs:GetQueueAttributes","Resource":"*"},{"Sid":"tool","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::222222222222:root"},"Action":"sqs:SendMessage","Resource":"*"}]}"#;
+    client.backend().sqs.set_queue_attributes(&queue.url, &attrs(&[("Policy", with_tool)])).await.unwrap();
+    let before = client.queue_attributes(&queue.url).await.unwrap()["Policy"].clone();
+    assert!(before.contains(r#""Sid":"tool""#) && before.contains(r#""Sid":"auditor""#), "{before}");
+    subscribe(&client, &events, &queue, None).await;
+    let policy = client.queue_attributes(&queue.url).await.unwrap()["Policy"].clone();
+    assert!(policy.contains(r#""Sid":"tool""#) && policy.contains(r#""Sid":"auditor""#), "{policy}");
+    assert!(allows(&client, &queue, &events).await);
 }
