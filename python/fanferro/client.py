@@ -316,6 +316,7 @@ class Client:
         self._telemetry = TelemetryRuntime(telemetry, _core.__version__)
         self._core_client: CoreClient | None = None
         self._redrives_started = False
+        self._closes = 0  # a redrive that resolves its queues notices a close() meanwhile
         self._connect_lock: LoopLocal[asyncio.Lock] = LoopLocal(asyncio.Lock)
         self._queue_policy_locks: LoopLocal[dict[str, asyncio.Lock]] = LoopLocal(dict)
         """One lock per queue ARN, held while a subscription rewrites that queue's policy."""
@@ -441,6 +442,7 @@ class Client:
         rest on its own; a process that exits before would leave the messages hidden until their
         visibility timeout runs out.
         """
+        self._closes += 1
         if not self._redrives_started or self._core_client is None:
             return
         self._redrives_started = False

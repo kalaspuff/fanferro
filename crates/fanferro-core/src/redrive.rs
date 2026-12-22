@@ -258,9 +258,24 @@ impl Client {
     /// or a receive fails: the report then holds that error in [`RedriveReport::error`], next to
     /// what the redrive did until then (messages moved stay moved). Invalid options are an `Err`.
     ///
-    /// Dropping the future stops the redrive after the batch it is moving (see
-    /// [`Client::stop_background`]).
-    pub async fn redrive(&self, queue_url: &str, options: &RedriveOptions) -> Result<RedriveReport> {
+    /// Dropping the future stops the redrive after the batch it is moving. So does
+    /// [`Client::stop_background`], from the moment this is called, before the future is polled.
+    pub fn redrive(
+        &self,
+        queue_url: &str,
+        options: &RedriveOptions,
+    ) -> impl Future<Output = Result<RedriveReport>> + Send + use<> {
+        let cancelled = self.inner.background_stop.lock().child_token();
+        let (client, url, options) = (self.clone(), queue_url.to_owned(), options.clone());
+        async move { client.start_redrive(&url, &options, cancelled).await }
+    }
+
+    async fn start_redrive(
+        &self,
+        queue_url: &str,
+        options: &RedriveOptions,
+        cancelled: CancellationToken,
+    ) -> Result<RedriveReport> {
         options.validate()?;
         if options.to.as_deref() == Some(queue_url) {
             return Err(Error::validation("cannot redrive a queue to itself"));
@@ -269,7 +284,7 @@ impl Client {
             self.check_no_redrive_policy(queue_url).await?;
         }
         let (client, url, options) = (self.clone(), queue_url.to_owned(), options.clone());
-        self.detached(queue_url, options.visibility_timeout, move |hold, cancelled| async move {
+        self.detached(queue_url, options.visibility_timeout, cancelled, move |hold, cancelled| async move {
             let scan = Scan::new(&client, &url, &hold, cancelled, options.visibility_timeout, options.wait_time);
             let mut run = Redrive::new(&client, &url, &options, scan);
             let result = run.run().await;
@@ -283,12 +298,13 @@ impl Client {
     }
 
     /// Runs `work` as a task of its own, with a [`Hold`] that is kept while it runs and released when
-    /// it ends. When the returned future is dropped, or by [`Client::stop_background`], the token
-    /// `work` gets is cancelled. Returns what `work` does, and how many messages could not be released.
+    /// it ends. `cancelled`, which `work` gets, is cancelled when the returned future is dropped, too.
+    /// Returns what `work` does, and how many messages could not be released.
     async fn detached<T, F>(
         &self,
         queue_url: &str,
         visibility_timeout: Duration,
+        cancelled: CancellationToken,
         work: impl FnOnce(std::sync::Arc<Hold>, CancellationToken) -> F,
     ) -> Result<(T, usize)>
     where
@@ -296,7 +312,6 @@ impl Client {
         F: Future<Output = T> + Send + 'static,
     {
         let hold = std::sync::Arc::new(Hold::new(self, queue_url, visibility_timeout));
-        let cancelled = self.inner.background_stop.lock().child_token();
         let _cancel_when_dropped = cancelled.clone().drop_guard();
         let work = work(hold.clone(), cancelled);
         let task = self.inner.background.spawn(async move {

@@ -735,6 +735,18 @@ async fn stopping_the_background_stops_runs_that_have_a_caller() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_run_that_is_starting_is_stopped_too() {
+    let (broker, client) = client();
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    let options = RedriveOptions { to: Some(target.clone()), filter: only("x"), ..options() };
+    let (redrive, delete) = (client.redrive(&dlq, &options), client.delete_messages(&dlq, &delete("x")));
+    client.stop_background().await;
+    assert!(matches!(redrive.await.unwrap().error, Some(Error::Shutdown(_))));
+    assert!(matches!(delete.await.unwrap().error, Some(Error::Shutdown(_))));
+    assert_eq!((bodies(&broker, &dlq).len(), in_flight(&broker, &dlq)), (60, 0));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_throttled_release_is_tried_again_and_a_failed_one_reported() {
     use crate::backend::testing::FailingVisibility;
     let broker = MemoryBroker::new("us-east-1", "000000000000");
@@ -755,6 +767,10 @@ async fn a_throttled_release_is_tried_again_and_a_failed_one_reported() {
     let report = denied.delete_messages(&dlq, &delete("none")).await.unwrap();
     assert_eq!((report.skipped, report.unreleased), (60, 60), "{report:?}");
     assert_eq!(in_flight(&broker, &dlq), 60);
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let options = RedriveOptions { to: Some("memory://elsewhere".into()), filter: only("none"), ..options() };
+    let report = denied.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.skipped, report.unreleased), (60, 60), "{report:?}");
 }
 
 #[tokio::test(start_paused = true)]

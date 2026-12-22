@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use super::{BATCH, MessageFilter, NotMoved, Scan, validate_limit, validate_receive};
 use crate::backend::ReceivedMessage;
 use crate::client::Client;
@@ -69,13 +71,28 @@ impl Client {
     /// ends it early is in [`DeleteReport::error`], as for [`Client::redrive`]; dropping the future
     /// stops it the same way too. The payloads of offloaded messages stay in S3, as when a consumer
     /// acks a message: other queues may hold copies that point to them.
-    pub async fn delete_messages(&self, queue_url: &str, options: &DeleteOptions) -> Result<DeleteReport> {
+    pub fn delete_messages(
+        &self,
+        queue_url: &str,
+        options: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteReport>> + Send + use<> {
+        let cancelled = self.inner.background_stop.lock().child_token();
+        let (client, url, options) = (self.clone(), queue_url.to_owned(), options.clone());
+        async move { client.start_delete(&url, &options, cancelled).await }
+    }
+
+    async fn start_delete(
+        &self,
+        queue_url: &str,
+        options: &DeleteOptions,
+        cancelled: CancellationToken,
+    ) -> Result<DeleteReport> {
         options.filter.validate()?;
         validate_limit(options.limit)?;
         validate_receive(options.visibility_timeout, options.wait_time)?;
         self.check_no_redrive_policy(queue_url).await?;
         let (client, url, options) = (self.clone(), queue_url.to_owned(), options.clone());
-        self.detached(queue_url, options.visibility_timeout, move |hold, cancelled| async move {
+        self.detached(queue_url, options.visibility_timeout, cancelled, move |hold, cancelled| async move {
             let mut scan = Scan::new(&client, &url, &hold, cancelled, options.visibility_timeout, options.wait_time);
             let mut report = DeleteReport::default();
             report.error = run(&mut scan, &options, &mut report).await.err();

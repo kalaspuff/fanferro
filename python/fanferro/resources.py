@@ -1064,7 +1064,7 @@ class Queue(_Destination):
                 consumers of the source queue are not flooded.
             reset_attempts: Remove ``fanferro.attempt`` so that the retry budget starts over.
             visibility_timeout: How long received messages stay hidden if the process dies; while
-                the redrive runs, it is extended.
+                the redrive runs, it is extended, for longer (minutes) when it holds many thousands.
             wait_time: Long polling wait of each receive.
 
         Raises:
@@ -1081,9 +1081,12 @@ class Queue(_Destination):
         visibility = seconds(visibility_timeout, "visibility_timeout")
         wait = seconds(wait_time, "wait_time")
         target = self._client.queue(to) if isinstance(to, str) else to
+        closes = self._client._closes
         info = await self.resolve()
         target_url = (await target.resolve()).url if target is not None else None
         core = await self._client._core()
+        if self._client._closes != closes:
+            raise RedriveError("stopped before moving a message: the client was closed", RedriveResult(moved=0))
         self._client._redrives_started = True  # client.close() stops it
         report = await core.redrive(
             info.url,
@@ -1139,7 +1142,7 @@ class Queue(_Destination):
                 FIFO queue it sees the front of each message group only (see
                 :attr:`DeleteMessagesResult.matched <fanferro.DeleteMessagesResult.matched>`).
             visibility_timeout: How long received messages stay hidden if the process dies; while
-                this runs, it is extended.
+                this runs, it is extended, for longer (minutes) when it holds many thousands.
             wait_time: Long polling wait of each receive.
 
         Raises:
@@ -1158,8 +1161,12 @@ class Queue(_Destination):
             raise ValidationError(f"limit must be a positive integer or None, got {limit!r}")
         visibility = seconds(visibility_timeout, "visibility_timeout")
         wait = seconds(wait_time, "wait_time")
+        closes = self._client._closes
         info = await self.resolve()
         core = await self._client._core()
+        if self._client._closes != closes:
+            nothing = DeleteMessagesResult(deleted=0, dry_run=dry_run)
+            raise DeleteMessagesError("stopped before deleting a message: the client was closed", nothing)
         self._client._redrives_started = True  # client.close() stops it
         report = await core.delete_messages(
             info.url, limit=limit, dry_run=dry_run, visibility_timeout=visibility, wait_time=wait, **filters

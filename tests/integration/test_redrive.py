@@ -405,6 +405,34 @@ async def test_closing_the_client_stops_a_run_and_says_so(name: Any) -> None:
     assert (left.visible + moved.visible, left.in_flight) == (30, 0)
 
 
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_closing_the_client_stops_a_run_that_is_starting(name: Any, resolved: bool) -> None:
+    broker = fanferro.MemoryBroker()
+    base = name("starting")
+    async with memory_client(broker=broker) as setup:
+        await setup.queue(f"{base}-target").resolve()
+        await setup.queue(base).send_batch([OrderCreated(order_id=index) for index in range(10)])
+        dlq_url, target_url = setup.queue(base).url, setup.queue(f"{base}-target").url
+    for steps in range(0, 60, 3):
+        client = memory_client(broker=broker)
+        dlq, target = client.queue(base), client.queue(f"{base}-target")
+        if resolved:
+            await dlq.resolve()
+            await target.resolve()
+        run = asyncio.create_task(dlq.redrive(target, types=[OrderCreated], max_per_second=1))
+        for _ in range(steps + 1):
+            await asyncio.sleep(0)
+        await client.close()
+        moved = len(broker.queue_messages(target_url))
+        with pytest.raises(fanferro.RedriveError):
+            await run
+        # Nothing moved after close() returned, and nothing is hidden.
+        assert len(broker.queue_messages(target_url)) == moved
+        left = broker.queue_messages(dlq_url)
+        assert len(left) + moved == 10
+        assert not any(message["in_flight"] for message in left)
+
+
 async def test_messages_that_cannot_be_released_are_reported(name: Any) -> None:
     broker = fanferro.MemoryBroker()
     client = memory_client(broker=broker)

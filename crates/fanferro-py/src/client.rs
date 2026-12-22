@@ -904,8 +904,10 @@ impl PyCoreClient {
             visibility_timeout: seconds(Some(visibility_timeout), "visibility_timeout")?.unwrap_or_default(),
             wait_time: seconds(Some(wait_time), "wait_time")?.unwrap_or_default(),
         };
+        // Called here, not in the task: a client closed from now on stops it.
+        let run = client.redrive(&url, &options);
         future_into_py(py, async move {
-            let result = client.redrive(&url, &options).await;
+            let result = run.await;
             convert(result, |py, report| redrive_report_to_py(py, &report))
         })
     }
@@ -934,8 +936,9 @@ impl PyCoreClient {
             visibility_timeout: seconds(Some(visibility_timeout), "visibility_timeout")?.unwrap_or_default(),
             wait_time: seconds(Some(wait_time), "wait_time")?.unwrap_or_default(),
         };
+        let run = client.delete_messages(&url, &options);
         future_into_py(py, async move {
-            let result = client.delete_messages(&url, &options).await;
+            let result = run.await;
             convert(result, |py, report| delete_report_to_py(py, &report))
         })
     }
