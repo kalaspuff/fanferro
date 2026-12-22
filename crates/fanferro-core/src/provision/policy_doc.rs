@@ -185,10 +185,15 @@ pub fn remove_statement(policy: &mut Value, sid: &str) {
 
 /// The policy `read` from SQS with what this client wrote to it recently (see
 /// `provision::recent_writes`): `written`, the policy the queue's spec set, in place of the
-/// statements that are not fanferro's (fanferro's statements of both are kept), then each of
-/// `added` (statements fanferro added) that it lacks. `None` when that changes nothing, or when
-/// `read` is not a JSON object.
-pub fn with_recent_writes(read: Option<&str>, written: Option<&Value>, added: &[&Value]) -> Option<String> {
+/// statements that are not fanferro's (fanferro's statements of both are kept), without the
+/// statements whose ids are `removed`, then with each of `added` (statements fanferro added) that
+/// it lacks. `None` when that changes nothing, or when `read` is not a JSON object.
+pub fn with_recent_writes(
+    read: Option<&str>,
+    written: Option<&Value>,
+    added: &[&Value],
+    removed: &[&str],
+) -> Option<String> {
     let read = match read.map(str::trim).filter(|text| !text.is_empty()) {
         Some(text) => Some(serde_json::from_str::<Value>(text).ok().filter(Value::is_object)?),
         None => None,
@@ -215,12 +220,15 @@ pub fn with_recent_writes(read: Option<&str>, written: Option<&Value>, added: &[
     let mut statements: Vec<Value> =
         object.get("Statement").map(as_list).unwrap_or_default().into_iter().cloned().collect();
     let before = statements.len();
+    statements.retain(|statement| statement_sid(statement).is_none_or(|sid| !removed.contains(&sid)));
+    let stripped = statements.len() != before;
+    let before = statements.len();
     for statement in added {
         if !statements.iter().any(|existing| statement_sid(existing) == statement_sid(statement)) {
             statements.push((*statement).clone());
         }
     }
-    if statements.len() != before || written.is_some() {
+    if stripped || statements.len() != before || written.is_some() {
         object.insert("Statement".into(), Value::Array(statements));
     }
     let empty = object.get("Statement").map(as_list).is_none_or(|statements| statements.is_empty());
@@ -422,22 +430,22 @@ mod tests {
         let other = topic_statement(QUEUE, OTHER);
         let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
         // A read from before the grant: the statement is added back, to no policy or to one.
-        let merged = parse(&with_recent_writes(None, None, &[&granted]).unwrap());
+        let merged = parse(&with_recent_writes(None, None, &[&granted], &[]).unwrap());
         assert!(allows_topic(&merged, QUEUE, TOPIC));
         let theirs = r#"{"Version":"2012-10-17","Statement":{"Sid":"theirs","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}}"#;
-        let merged = with_recent_writes(Some(theirs), None, &[&granted]).unwrap();
+        let merged = with_recent_writes(Some(theirs), None, &[&granted], &[]).unwrap();
         assert!(allows_topic(&parse(&merged), QUEUE, TOPIC) && merged.contains("theirs"), "{merged}");
         // A read that shows the writes, or nothing written: nothing to merge.
-        assert_eq!(with_recent_writes(Some(&merged), None, &[&granted]), None);
-        assert_eq!(with_recent_writes(Some(theirs), None, &[]), None);
-        assert_eq!(with_recent_writes(None, None, &[]), None);
-        assert_eq!(with_recent_writes(Some("not json"), None, &[&granted]), None);
+        assert_eq!(with_recent_writes(Some(&merged), None, &[&granted], &[]), None);
+        assert_eq!(with_recent_writes(Some(theirs), None, &[], &[]), None);
+        assert_eq!(with_recent_writes(None, None, &[], &[]), None);
+        assert_eq!(with_recent_writes(Some("not json"), None, &[&granted], &[]), None);
 
         // The spec's own policy as written replaces what is not fanferro's, fanferro's statements
         // of the read stay.
         let read = with_topic_permission(Some(theirs), QUEUE, OTHER).unwrap().unwrap();
         let written = parse(&theirs.replace("sqs:ReceiveMessage", "sqs:GetQueueAttributes"));
-        let merged = parse(&with_recent_writes(Some(&read), Some(&written), &[&granted]).unwrap());
+        let merged = parse(&with_recent_writes(Some(&read), Some(&written), &[&granted], &[]).unwrap());
         assert!(allows_topic(&merged, QUEUE, TOPIC) && allows_topic(&merged, QUEUE, OTHER), "{merged}");
         assert!(
             merged.to_string().contains("sqs:GetQueueAttributes") && !merged.to_string().contains("ReceiveMessage")
@@ -445,9 +453,16 @@ mod tests {
         assert_eq!(merged["Statement"].as_array().unwrap().len(), 3);
         // ...and those it was written with, which a read from before it lacks.
         let mut written = parse(&with_topic_permission(Some(&written.to_string()), QUEUE, OTHER).unwrap().unwrap());
-        let merged = parse(&with_recent_writes(Some(theirs), Some(&written), &[]).unwrap());
+        let merged = parse(&with_recent_writes(Some(theirs), Some(&written), &[], &[]).unwrap());
         assert!(allows_topic(&merged, QUEUE, OTHER) && !allows_topic(&merged, QUEUE, TOPIC));
-        assert!(with_recent_writes(Some(&written.to_string()), Some(&written), &[&other]).is_none());
+        assert!(with_recent_writes(Some(&written.to_string()), Some(&written), &[&other], &[]).is_none());
+        // Statements removed recently are left out, from the read and from the spec's policy.
+        let read = with_topic_permission(Some(&written.to_string()), QUEUE, TOPIC).unwrap().unwrap();
+        let sid = statement_id(OTHER);
+        let merged = parse(&with_recent_writes(Some(&read), None, &[], &[&sid]).unwrap());
+        assert!(!allows_topic(&merged, QUEUE, OTHER) && allows_topic(&merged, QUEUE, TOPIC));
+        let merged = parse(&with_recent_writes(Some(theirs), Some(&written), &[], &[&sid]).unwrap());
+        assert!(!allows_topic(&merged, QUEUE, OTHER));
         remove_statement(&mut written, &statement_id(OTHER));
         assert!(!allows_topic(&written, QUEUE, OTHER));
         assert_eq!(written["Statement"].as_array().unwrap().len(), 1);

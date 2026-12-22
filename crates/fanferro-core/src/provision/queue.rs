@@ -182,12 +182,7 @@ impl Client {
             self.inner.queue_policies.wrote_policy(queue_arn, policy);
         }
         let attributes = match self.backend().sqs.get_queue_attributes(&url).await {
-            Ok(mut attributes) => {
-                if let Some(queue_arn) = attributes.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()) {
-                    self.inner.queue_policies.merge_into(&queue_arn, &mut attributes);
-                }
-                attributes
-            }
+            Ok(attributes) => attributes,
             Err(err) if err.is_not_found() && spec.url.is_some() && !spec.policy.create => {
                 report.status = ProvisionStatus::Missing;
                 return Ok(report);
@@ -215,8 +210,14 @@ impl Client {
         let mut current = attributes;
 
         if spec.policy.verify || spec.policy.update {
-            // The permissions subscriptions added to the queue policy are part of the desired state.
-            if let (Some(wanted), Some(actual)) = (desired.get("Policy"), current.get("Policy"))
+            // The permissions subscriptions added to the queue policy are part of the desired state,
+            // with those this client added or removed recently, which a stale read may not show
+            // (see `recent_writes`). Drift is what SQS answered, not the merge.
+            let mut merged = current.clone();
+            if let Some(queue_arn) = current.get("QueueArn").cloned().or_else(|| derived_arn.clone().ok()) {
+                self.inner.queue_policies.merge_into(&queue_arn, &mut merged);
+            }
+            if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
                 && let Some(merged) = policy_doc::with_managed_statements(wanted, actual)
             {
                 desired.insert("Policy".into(), merged);

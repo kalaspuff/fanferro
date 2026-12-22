@@ -7,17 +7,19 @@
 //! the statement just added, and SNS would then drop the messages of that topic without a word.
 //!
 //! So a client remembers what it wrote to each queue's policy for [`PROPAGATION`] and merges it
-//! into every policy it reads to change: the statements it added for topics (unless it removed them
-//! since), and the queue spec's own policy when it set it. Reads cannot tell whether they are
-//! stale, nor are they monotonic (one read may show a write and the next one not), so the merge
-//! lasts for a fixed time rather than until a read shows the write. Each change of a queue's policy
-//! also takes the queue's turn ([`QueuePolicies::turn`]): one at a time per queue and client.
+//! into every policy it writes: the statements it added for topics, the ids of those it removed,
+//! and the queue spec's own policy when it set it. Reads cannot tell whether they are stale, nor
+//! are they monotonic (one read may show a write and the next one not), so the merge lasts for a
+//! fixed time rather than until a read shows the write. Whether to write is decided from the policy
+//! as read, not as merged: a statement missing from the read is written again (a stale read makes
+//! that a repeated write, while one another process dropped is restored), and a verify-only run
+//! reports what SQS answered. Each change of a queue's policy also takes the queue's turn
+//! ([`QueuePolicies::turn`]): one at a time per queue and client. Deleting a queue forgets it.
 //!
-//! What this cannot do: tell a stale read from a change another process made. A statement this
-//! client removed can come back from a stale read (an extra permission for a topic that no longer
-//! delivers to the queue, which `prune_topic_permissions` removes), and two processes that change
-//! the same policy within the propagation time can still drop each other's statements (see the
-//! provisioning guide).
+//! What this cannot do: tell a stale read from a change another process made. Two processes that
+//! change the same policy within the propagation time can still drop each other's statements, and
+//! a statement another process adds within two minutes of this client removing it is removed again
+//! when this client next changes the policy (see the provisioning guide).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,6 +50,8 @@ struct Written {
     policy: Option<(Instant, Value)>,
     /// The statements this client added for topics, and when.
     statements: Vec<(Instant, Value)>,
+    /// The ids of the statements this client removed, and when.
+    removed: Vec<(Instant, String)>,
 }
 
 impl Written {
@@ -57,10 +61,11 @@ impl Written {
             self.policy = None;
         }
         self.statements.retain(|(at, _)| fresh(at));
+        self.removed.retain(|(at, _)| fresh(at));
     }
 
     fn is_empty(&self) -> bool {
-        self.policy.is_none() && self.statements.is_empty()
+        self.policy.is_none() && self.statements.is_empty() && self.removed.is_empty()
     }
 }
 
@@ -72,7 +77,7 @@ impl QueuePolicies {
     }
 
     /// Merges what this client wrote to the policy of `queue_arn` recently into `attributes`, as
-    /// read from SQS.
+    /// read from SQS: the base of a policy to write (not of deciding whether to write).
     pub(crate) fn merge_into(&self, queue_arn: &str, attributes: &mut StringMap) {
         let mut written = self.written.lock();
         let now = Instant::now();
@@ -83,8 +88,9 @@ impl QueuePolicies {
         let Some(queue) = written.get(queue_arn) else { return };
         let statements: Vec<&Value> = queue.statements.iter().map(|(_, statement)| statement).collect();
         let policy = queue.policy.as_ref().map(|(_, policy)| policy);
+        let removed: Vec<&str> = queue.removed.iter().map(|(_, sid)| sid.as_str()).collect();
         if let Some(merged) =
-            policy_doc::with_recent_writes(attributes.get("Policy").map(String::as_str), policy, &statements)
+            policy_doc::with_recent_writes(attributes.get("Policy").map(String::as_str), policy, &statements, &removed)
         {
             attributes.insert("Policy".into(), merged);
         }
@@ -104,16 +110,25 @@ impl QueuePolicies {
         let mut written = self.written.lock();
         let queue = written.entry(queue_arn.to_string()).or_default();
         queue.statements.retain(|(_, existing)| policy_doc::sid_of(existing) != sid.as_deref());
+        queue.removed.retain(|(_, removed)| Some(removed.as_str()) != sid.as_deref());
         queue.statements.push((Instant::now(), statement));
     }
 
     /// Records that the statement `sid` was removed from the policy of `queue_arn`.
     pub(crate) fn revoked(&self, queue_arn: &str, sid: &str) {
         let mut written = self.written.lock();
-        let Some(queue) = written.get_mut(queue_arn) else { return };
+        let queue = written.entry(queue_arn.to_string()).or_default();
         queue.statements.retain(|(_, statement)| policy_doc::sid_of(statement) != Some(sid));
         if let Some((_, policy)) = &mut queue.policy {
             policy_doc::remove_statement(policy, sid);
         }
+        queue.removed.retain(|(_, removed)| removed != sid);
+        queue.removed.push((Instant::now(), sid.to_string()));
+    }
+
+    /// Forgets what was written to the policy of `queue_arn` (the queue was deleted: one created
+    /// again with its name starts without a policy).
+    pub(crate) fn forget(&self, queue_arn: &str) {
+        self.written.lock().remove(queue_arn);
     }
 }

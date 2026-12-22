@@ -158,7 +158,7 @@ impl Client {
                         Err(err) => return Ok(report.failed(err)),
                     }
                 } else {
-                    match self.queue_attributes_to_change(&queue_url, &queue_arn).await {
+                    match self.queue_attributes(&queue_url).await {
                         Ok(queue_attributes) => {
                             let allowed = queue_attributes
                                 .get("Policy")
@@ -219,10 +219,21 @@ impl Client {
         report: &mut Report<SubscriptionInfo>,
     ) -> Result<StringMap> {
         let _turn = self.inner.queue_policies.turn(queue_arn).await;
-        let mut attributes = self.queue_attributes_to_change(queue_url, queue_arn).await?;
-        if let Some(policy) =
-            policy_doc::with_topic_permission(attributes.get("Policy").map(String::as_str), queue_arn, topic_arn)?
+        let mut attributes = self.queue_attributes(queue_url).await?;
+        // Whether to write is decided from the policy as read: when it lacks the statement, the read
+        // is stale or another process dropped it, and writing it again is right either way. What
+        // is written is the read with this client's recent writes merged in.
+        if policy_doc::with_topic_permission(attributes.get("Policy").map(String::as_str), queue_arn, topic_arn)?
+            .is_some()
         {
+            let mut merged = attributes.clone();
+            self.inner.queue_policies.merge_into(queue_arn, &mut merged);
+            let current = merged.get("Policy").map(String::as_str);
+            let policy = match policy_doc::with_topic_permission(current, queue_arn, topic_arn)? {
+                Some(policy) => policy,
+                // This client added the statement recently: write the merged policy again.
+                None => current.unwrap_or_default().to_string(),
+            };
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             self.backend().sqs.set_queue_attributes(queue_url, &update).await?;
             self.inner.queue_policies.granted(queue_arn, policy_doc::topic_statement(queue_arn, topic_arn));
@@ -297,7 +308,8 @@ impl Client {
     /// without `sns:ListSubscriptionsByTopic`) keeps its statement, with a `config.warning`.
     /// Returns the ARNs of the topics whose statements were removed.
     pub async fn prune_topic_permissions(&self, queue_url: &str, queue_arn: &str) -> Result<Vec<String>> {
-        let attributes = self.queue_attributes(queue_url).await?;
+        // With the statements this client added recently, which a stale read may not show yet.
+        let attributes = self.queue_attributes_to_change(queue_url, queue_arn).await?;
         let topics = attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy)).unwrap_or_default();
         let mut revoked = Vec::new();
         for topic_arn in topics {

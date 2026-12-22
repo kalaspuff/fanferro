@@ -324,6 +324,10 @@ impl Client {
     /// Deletes a queue (teardown, tests).
     pub async fn delete_queue(&self, queue_url: &str) -> Result<()> {
         self.inner.backend.sqs.delete_queue(queue_url).await?;
+        // A queue created again with the name starts without a policy.
+        if let Ok((account, name)) = crate::types::arn::parse_queue_url(queue_url) {
+            self.inner.queue_policies.forget(&crate::types::arn::queue_arn(self.region(), &account, &name));
+        }
         self.emit_resource(EventKind::ResourceDeleted, ResourceKind::Queue, queue_url, |e| e);
         Ok(())
     }
@@ -353,7 +357,7 @@ impl Client {
     }
 
     /// Reads all attributes of a queue, with what this client wrote to its policy recently merged
-    /// into its `Policy` (see [`recent_writes`]): the base of a change of the policy.
+    /// into its `Policy` (see [`recent_writes`]): the base of a policy to write.
     pub(crate) async fn queue_attributes_to_change(&self, queue_url: &str, queue_arn: &str) -> Result<StringMap> {
         let mut attributes = self.queue_attributes(queue_url).await?;
         self.inner.queue_policies.merge_into(queue_arn, &mut attributes);
