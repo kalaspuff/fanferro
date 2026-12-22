@@ -424,13 +424,31 @@ async def test_closing_the_client_stops_a_run_that_is_starting(name: Any, resolv
             await asyncio.sleep(0)
         await client.close()
         moved = len(broker.queue_messages(target_url))
-        with pytest.raises(fanferro.RedriveError):
+        with pytest.raises(fanferro.RedriveError) as raised:
             await run
+        assert isinstance(raised.value.__cause__, fanferro.ShutdownError)
         # Nothing moved after close() returned, and nothing is hidden.
         assert len(broker.queue_messages(target_url)) == moved
         left = broker.queue_messages(dlq_url)
         assert len(left) + moved == 10
         assert not any(message["in_flight"] for message in left)
+
+
+async def test_every_close_waits_for_the_release(name: Any) -> None:
+    client = memory_client()
+    dlq = client.queue(name("closed-twice-dlq"))
+    await dlq.send_batch([OrderCancelled(order_id=index) for index in range(5)])
+    run = asyncio.create_task(dlq.delete_messages(types=[OrderCreated], wait_time=2))
+
+    async def in_flight() -> bool:
+        return (await dlq.approximate_count()).in_flight == 5
+
+    await wait_for(in_flight, timeout=20)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(client.close(), 0.1)  # the receive in progress goes on
+    await client.close()
+    assert (await dlq.approximate_count()).visible == 5
+    await asyncio.gather(run, return_exceptions=True)
 
 
 async def test_messages_that_cannot_be_released_are_reported(name: Any) -> None:

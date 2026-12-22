@@ -817,3 +817,50 @@ async fn a_large_hold_is_extended_for_longer() {
     }
     assert_eq!(hold.timeout(), Duration::from_secs(10));
 }
+
+/// A hold of ten messages whose visibility calls are counted, and fail with `error` if there is one.
+async fn counted_hold(
+    error: Option<crate::error::AwsErrorKind>,
+) -> (Arc<crate::backend::testing::FailingVisibility>, Hold) {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let visibility = crate::backend::testing::FailingVisibility::new(backend.sqs.clone());
+    let visibility = Arc::new(match error {
+        Some(kind) => visibility.with_error(kind, "Error"),
+        None => visibility.failing_calls(0),
+    });
+    backend.sqs = visibility.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = filled(&client, "", (0..10).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let hold = Hold::new(&client, &dlq, Duration::from_secs(60));
+    let token = CancellationToken::new();
+    let mut scan = Scan::new(&client, &dlq, &hold, token, Duration::from_secs(60), Duration::ZERO);
+    while !scan.next(BATCH).await.unwrap().is_empty() {}
+    assert_eq!(hold.len(), 10);
+    (visibility, hold)
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_messages_are_extended_at_half_of_their_timeout() {
+    let (visibility, hold) = counted_hold(None).await;
+    let _ = tokio::time::timeout(Duration::from_secs(600), hold.keep(&CancellationToken::new())).await;
+    let calls = visibility.calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((15..=20).contains(&calls), "{calls} calls in ten minutes");
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_throttled_release_is_tried_again() {
+    use crate::error::AwsErrorKind;
+    // A server error may have been applied, and another consumer could have the messages by now; a
+    // refused receipt handle means that they are visible or gone; throttling is given up in the end.
+    for (kind, calls, unreleased) in [
+        (AwsErrorKind::Transient, 1, 10),
+        (AwsErrorKind::Timeout, 1, 10),
+        (AwsErrorKind::ReceiptHandleInvalid, 1, 0),
+        (AwsErrorKind::Throttling, 8, 10),
+    ] {
+        let (visibility, hold) = counted_hold(Some(kind)).await;
+        assert_eq!(hold.release().await, unreleased, "{kind:?}");
+        assert_eq!(visibility.calls.load(std::sync::atomic::Ordering::SeqCst), calls, "{kind:?}");
+    }
+}

@@ -33,6 +33,7 @@ from fanferro.errors import (
     DeleteMessagesError,
     RedriveError,
     ResourceUnavailableError,
+    ShutdownError,
     ValidationError,
 )
 from fanferro.events import EventKind
@@ -1086,7 +1087,8 @@ class Queue(_Destination):
         target_url = (await target.resolve()).url if target is not None else None
         core = await self._client._core()
         if self._client._closes != closes:
-            raise RedriveError("stopped before moving a message: the client was closed", RedriveResult(moved=0))
+            closed = ShutdownError("the client was closed")
+            raise RedriveError(f"stopped before moving a message: {closed}", RedriveResult(moved=0)) from closed
         self._client._redrives_started = True  # client.close() stops it
         report = await core.redrive(
             info.url,
@@ -1166,7 +1168,8 @@ class Queue(_Destination):
         core = await self._client._core()
         if self._client._closes != closes:
             nothing = DeleteMessagesResult(deleted=0, dry_run=dry_run)
-            raise DeleteMessagesError("stopped before deleting a message: the client was closed", nothing)
+            closed = ShutdownError("the client was closed")
+            raise DeleteMessagesError(f"stopped before deleting a message: {closed}", nothing) from closed
         self._client._redrives_started = True  # client.close() stops it
         report = await core.delete_messages(
             info.url, limit=limit, dry_run=dry_run, visibility_timeout=visibility, wait_time=wait, **filters

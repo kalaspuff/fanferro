@@ -445,7 +445,7 @@ class Client:
         self._closes += 1
         if not self._redrives_started or self._core_client is None:
             return
-        self._redrives_started = False
+        # Every close() waits, also one made while another waits or after one was cancelled.
         with contextlib.suppress(TimeoutError, FanferroError):
             await asyncio.wait_for(self._core_client.stop_background(), _REDRIVE_STOP_TIMEOUT)
 
