@@ -64,7 +64,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | Q6 | A queue encrypted with a KMS key reports `SqsManagedSseEnabled=false` | memory reports `true`; MiniStack omits the attribute | **Fixed** (#146): memory reports `false` |
 | Q7 | Creating a queue within 60 seconds of deleting one of the same name fails: `AWS.SimpleQueueService.QueueDeletedRecently` (400) "You must wait 60 seconds after deleting a queue before you can create another with the same name." | memory, MiniStack, LocalStack create it | **Fixed** (#148): memory refuses for 60 seconds; fanferro classifies the error as throttling (retryable) |
 | Q8 | A second `PurgeQueue` within 60 seconds fails: `AWS.SimpleQueueService.PurgeQueueInProgress` (403) "Only one PurgeQueue operation on `<queue name>` is allowed every 60 seconds." | memory, MiniStack, LocalStack purge again | **Fixed** (#148): memory refuses for 60 seconds; fanferro classifies the error as throttling (retryable) |
-| Q9 | A missing queue is `AWS.SimpleQueueService.NonExistentQueue` with status 400 "The specified queue does not exist." | memory reports status 404; MiniStack adds "for this wsdl version" | **Fixed** (#150): memory reports 400 |
+| Q9 | A missing queue is `AWS.SimpleQueueService.NonExistentQueue` with status 400 "The specified queue does not exist." | memory reports status 404; MiniStack 1.5.27 added "for this wsdl version" (1.6.2 does not) | **Fixed** (#150): memory reports 400 |
 | Q10 | A queue URL or owner id of an account that does not exist (`123456789012`): `InvalidAddress` (404) "The address https://sqs.`<region>`.amazonaws.com/ is not valid for this endpoint." | memory, emulators: `NonExistentQueue` | No change: an artefact of the made-up account; queues of real accounts answer `NonExistentQueue` or access denied |
 
 ### SQS messages and receipt handles
@@ -91,7 +91,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S1 | Errors use the code `InvalidParameter`: topic names "Invalid parameter: Topic Name" (also a `.fifo` name without `FifoTopic=true`, or the reverse); an existing topic "Invalid parameter: Attributes Reason: Topic already exists with different attributes"; `ContentBasedDeduplication` on a standard topic "Invalid parameter: Attributes Reason: Unknown attribute ContentBasedDeduplication"; `SignatureVersion` 3: "Invalid parameter: Attributes Reason: SignatureVersion: Invalid value '[3]'. Must be 1 or 2." (`SetTopicAttributes`: "Invalid parameter: SignatureVersion: ..."); changing `FifoTopic`: "Invalid parameter: AttributeName" | memory uses `InvalidParameterValue`, other texts, and accepts the attributes; MiniStack accepts most and turns a topic FIFO | **Fixed** (#152): memory follows AWS |
 | S2 | Topics report `Policy` (the default policy) and `EffectiveDeliveryPolicy`; subscriptions report `SubscriptionPrincipal`, and `FilterPolicyScope=MessageAttributes` once they have a filter policy | memory omits them | **Fixed** (#152, #159): memory reports them, with AWS's default values and the default `Policy` in AWS's text. No change: `SubscriptionPrincipal` is the subscriber's IAM ARN on AWS, while the broker has no caller and reports the account root |
 | S3 | Every topic operation with a topic ARN of another region (`Publish`, `PublishBatch`, `GetTopicAttributes`, `SetTopicAttributes`, `Subscribe`, `ListSubscriptionsByTopic`, `DeleteTopic`; second run) answers `InvalidParameter` (400) "Invalid parameter: TopicArn" | memory, MiniStack: `NotFound`; LocalStack like AWS | **Fixed** (#152, #159): memory follows AWS in every topic operation |
-| S4 | Subscribing a FIFO queue to a standard topic: "Invalid parameter: Invalid parameter: Endpoint Reason: FIFO SQS Queues can not be subscribed to standard SNS topics"; again with other attributes: "Invalid parameter: Attributes Reason: Subscription already exists with different attributes" | memory's code and texts differ; MiniStack accepts both | **Fixed** (#152): memory follows AWS (fanferro refuses the first before the network) |
+| S4 | Subscribing a FIFO queue to a standard topic: "Invalid parameter: Invalid parameter: Endpoint Reason: FIFO SQS Queues can not be subscribed to standard SNS topics"; again with other attributes: "Invalid parameter: Attributes Reason: Subscription already exists with different attributes" | memory's code and texts differ; MiniStack accepts both (1.6.2 refuses the second like AWS) | **Fixed** (#152): memory follows AWS (fanferro refuses the first before the network) |
 | S5 | Filter policies are validated with "Invalid parameter: Attributes Reason: FilterPolicy: `<reason>`": "Unrecognized match type glob", "Filter policy can not have more than 5 keys", "Filter policy is too complex", "Value of > must be numeric", "Empty arrays are not allowed", "exists match pattern must be either true or false.", "failed to parse JSON. ..."; nested in the attribute scope: "Invalid parameter: Attributes Reason: Filter policy scope MessageAttributes does not support nested filter policy" | memory refuses the same policies with other texts; MiniStack accepts them all; LocalStack does not support `wildcard` | **Fixed** (#152): memory uses the AWS reasons, except for a policy that is no JSON: after "failed to parse JSON." it gives its own parser's reason and position, not SNS's ("... at [Source: ...; line: 1, column: N]", which differs between AWS APIs) |
 | S6 | Filter policy matching, 19 policies (attributes and body, every operator) over 8 messages | memory matches AWS exactly; MiniStack and LocalStack let numeric operators match `String` attributes; LocalStack matches no message with an exact number (`{"price": [15]}`) and does not support `wildcard` (third run) | No change |
 | S7 | With `TracingConfig=Active`, SNS passes the X-Ray trace header on with its own `Parent` (same `Root` and `Sampled`); with `PassThrough` unchanged | memory passes it unchanged; MiniStack drops it | **Fixed** (#153): memory replaces `Parent` on active topics |
@@ -141,7 +141,7 @@ None of the first run's questions is still open; the findings they led to are in
 
 ## Emulator differences fanferro's tests must not rely on
 
-MiniStack (1.5.27), used by fanferro's end-to-end tests, differs from AWS in: queue attribute and
+MiniStack, used by fanferro's end-to-end tests, differs (as recorded with 1.5.27) from AWS in: queue attribute and
 name validation (Q1-Q5), `SqsManagedSseEnabled`, `QueueDeletedRecently` and the purge limit, receipt
 handles of earlier receives (M2-M4), visibility limits (M7), `Number` normalisation (M1), FIFO id
 validation (M8), aborted long polls (M10), SNS validation (S1, S4, S5), numeric filters on `String`
@@ -149,6 +149,14 @@ attributes (S6), X-Ray headers through SNS, empty `Binary` values in notificatio
 `SequenceNumber` on SNS FIFO deliveries (S10), SNS signatures (S12), KMS-encrypted subscribers (S8)
 and credentials (C1).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
+
+Both probes run again against MiniStack 1.6.2 (the version in `uv.lock`; 2026-12-22, not recorded)
+find these differences from the recorded MiniStack runs, apart from fanferro's own changes and the
+scenarios added since: the missing-queue (Q9) and unsubscribed-subscription texts and two SNS error
+codes (`InvalidParameter`) are now AWS's, and subscribing again with other attributes is refused
+(S4). 1.6.2 also refuses a `RedrivePolicy` whose dead-letter queue lists other source queues in a
+`byQueue` `RedriveAllowPolicy`; it still accepts one under `denyAll`, and the in-memory broker
+accepts both. Neither probe covers redrive allow policies, and they were not tried on AWS.
 
 LocalStack (2026.x) differs in: queue attribute ranges (Q1), FIFO throughput attributes (Q3), the
 other dead-letter queue type (Q4), `QueueDeletedRecently` and the purge limit, FIFO receipt handles

@@ -6,8 +6,8 @@ these guides show (`tests/typing/` and `examples/`) with:
 
 * [pyright](https://github.com/microsoft/pyright) 1.1.414, strict mode (also basedpyright and
   Pylance, which build on it); `pyright --verifytypes fanferro` scores the public API 100% complete
-* [mypy](https://mypy-lang.org/) 2.4.1, `--strict`
-* [ty](https://github.com/astral-sh/ty) 1.4.0, default rules
+* [mypy](https://mypy-lang.org/) 2.5.0, `--strict`
+* [ty](https://github.com/astral-sh/ty) 1.5.0, default rules
 * [pyrefly](https://pyrefly.org/), the version in `uv.lock`
 
 with Python 3.12 as the target version. Correct application code checks without errors and
