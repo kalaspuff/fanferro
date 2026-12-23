@@ -1,7 +1,7 @@
 //! Verifying the signatures of SNS messages delivered to SQS without raw message delivery.
 //!
-//! SNS signs every notification and subscription confirmation it sends with the private key of a
-//! certificate it serves over HTTPS (`SigningCertURL`). Whoever can send to a queue, or publish to
+//! SNS signs the notifications of standard topics and the subscription confirmations it sends with the
+//! private key of a certificate it serves over HTTPS (`SigningCertURL`). Whoever can send to a queue, or publish to
 //! a topic subscribed with raw delivery, can write a document shaped like a notification of any
 //! topic: its signature is what tells a real one apart. As the AWS SDKs' message validators do,
 //! the certificate is fetched only over HTTPS from the SNS endpoint of the topic's region
@@ -13,6 +13,9 @@
 //! The TLS connection to the SNS endpoint authenticates the certificate, so its chain is not
 //! verified again; the message's age is not checked either, since a genuine notification may wait
 //! in a queue for its whole retention period.
+//!
+//! SNS signs no notification of a FIFO topic (docs/parity S12), so nothing in one proves which topic
+//! it is from: see [`SignedDocument::is_unsigned_fifo_notification`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,9 +68,9 @@ pub struct SignedDocument {
 impl SignedDocument {
     /// The strings SNS may have signed. A notification signs `Message`, `MessageId`, `Subject`
     /// (when present), `Timestamp`, `TopicArn` and `Type`; confirmations sign `Message`,
-    /// `MessageId`, `SubscribeURL`, `Timestamp`, `Token`, `TopicArn` and `Type`. A notification of a
-    /// FIFO topic is checked with and without its `SequenceNumber`, which AWS does not document as
-    /// signed or not.
+    /// `MessageId`, `SubscribeURL`, `Timestamp`, `Token`, `TopicArn` and `Type`. SNS does not sign
+    /// notifications of FIFO topics; should one have a signature, it is checked with and without the
+    /// `SequenceNumber`.
     pub fn canonical_strings(&self) -> Vec<String> {
         let field = |out: &mut String, name: &str, value: Option<&str>| {
             if let Some(value) = value {
@@ -103,6 +106,26 @@ impl SignedDocument {
         }
         strings
     }
+
+    /// Whether this is a notification of a FIFO topic as SNS delivers it: without a signature.
+    ///
+    /// Whoever can send to the queue can write one, so its `TopicArn` is only what the sender says. A
+    /// document with any of the signature's fields is none, nor is one of a standard topic or a
+    /// confirmation: those have to verify.
+    pub fn is_unsigned_fifo_notification(&self) -> bool {
+        let unsigned = self.signature.is_none() && self.signature_version.is_none() && self.signing_cert_url.is_none();
+        unsigned && self.kind == "Notification" && is_fifo_topic(&self.topic_arn)
+    }
+}
+
+/// Whether `topic_arn` is the ARN of an SNS FIFO topic: their names, and no others, end in `.fifo`.
+pub fn is_fifo_topic(topic_arn: &str) -> bool {
+    let word = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    Arn::parse(topic_arn).is_ok_and(|arn| {
+        arn.service == "sns"
+            && [&arn.partition, &arn.region, &arn.account].into_iter().all(|part| word(part))
+            && arn.resource.strip_suffix(".fifo").is_some_and(word)
+    })
 }
 
 /// The public key of a signing certificate, parsed for each `SignatureVersion`.

@@ -166,6 +166,29 @@ async def test_topic_fanout_raw_and_wrapped(client_factory: ClientFactory, name:
                 assert message.topic_arn.endswith(topic.name)
 
 
+async def test_wrapped_notifications_of_fifo_topics(client_factory: ClientFactory, name: Any) -> None:
+    # SNS does not sign them, and consumers refused every one: "SNS message is not signed".
+    client = client_factory()
+    topic = client.topic(name("orders") + ".fifo")
+    queue = client.queue(name("wrapped") + ".fifo")
+    standard = client.queue(name("standard"))
+    for subscriber in (queue, standard):  # a FIFO topic delivers to standard queues too
+        client.subscription(topic, subscriber, raw_message_delivery=False)
+    seen: list[tuple[int, str | None, bool | None]] = []
+
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        seen.append((message.body.order_id, message.topic_arn, message.topic_verified))
+
+    async with client:
+        for n in range(3):
+            await topic.publish(OrderCreated(order_id=n), group_id="g")
+        arn = (await topic.resolve()).arn
+        for subscriber in (queue, standard):
+            seen.clear()
+            await client.consumer(subscriber, handle, wait_time=1).run_until_idle()
+            assert sorted(seen) == [(n, arn, False) for n in range(3)]
+
+
 async def test_filter_policies(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("orders"))

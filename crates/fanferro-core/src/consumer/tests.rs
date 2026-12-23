@@ -2670,6 +2670,27 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
     }
     engine.close(true).await;
 
+    // SNS does not sign the notifications of FIFO topics: unwrapped, but not as proven to be SNS's.
+    // One with a signature must verify, and so must a confirmation.
+    let fifo = forged.replace(":admin", ":admin.fifo");
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send(&fifo).await;
+    fx.send(&signed(&fifo)).await;
+    fx.send(&wrongly_signed.replace(":admin", ":admin.fifo")).await;
+    fx.send(&fifo.replace(r#""Type":"Notification""#, r#""Type":"SubscriptionConfirmation","Token":"t""#)).await;
+    let engine = fx.engine(|config| config.auto_confirm_subscriptions = true);
+    let deliveries = collect(&engine, 4).await;
+    let mut verified: Vec<Option<bool>> =
+        deliveries.iter().map(|delivery| delivery.sns.as_ref().map(|sns| sns.verified)).collect();
+    verified.sort();
+    assert_eq!(verified, [None, None, Some(false), Some(true)]);
+    for delivery in &deliveries {
+        assert_eq!(delivery.sns.is_some(), delivery.decoded.is_ok());
+        delivery.lease.mark_active();
+        delivery.lease.ack().await.unwrap();
+    }
+    engine.close(true).await;
+
     // Off (emulators that do not sign): unwrapped as before.
     let fx = fixture(ClientConfig { verify_sns_signatures: false, ..ClientConfig::default() }).await;
     fx.send(forged).await;

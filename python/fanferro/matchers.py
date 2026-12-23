@@ -369,6 +369,10 @@ def topic() -> Field:
 
     ``== "name"``, ``!= "name"`` and ``.is_in("name", ...)`` match the topic's AWS name too, which
     includes a ``topic_prefix``: compare with ``topic.name`` of the declared topic.
+
+    SNS does not sign the notifications of FIFO topics, so whoever may send to the queue can write
+    one that names any FIFO topic (:attr:`Message.topic_verified <fanferro.Message.topic_verified>`
+    is ``False``).
     """
     return _TopicField(lambda message: message.topic_arn if message.topic_arn is not None else MISSING, "topic()")
 

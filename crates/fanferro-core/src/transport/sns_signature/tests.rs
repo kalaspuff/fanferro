@@ -416,3 +416,42 @@ async fn verification_cost() {
         eprintln!("SignatureVersion {version}: {:.1} µs", start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));
     }
 }
+
+#[test]
+fn only_notifications_of_fifo_topics_may_lack_a_signature() {
+    let arn = "arn:aws:sns:us-east-1:123456789012:orders.fifo";
+    let unsigned = |topic_arn: &str| SignedDocument {
+        kind: "Notification".into(),
+        message: Some("m".into()),
+        message_id: "1".into(),
+        topic_arn: topic_arn.into(),
+        ..SignedDocument::default()
+    };
+    assert!(unsigned(arn).is_unsigned_fifo_notification());
+    assert!(unsigned("arn:aws-cn:sns:cn-north-1:123456789012:a_b-C.fifo").is_unsigned_fifo_notification());
+    for other in [
+        "arn:aws:sns:us-east-1:123456789012:orders",
+        "arn:aws:sns:us-east-1:123456789012:.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders.FIFO",
+        "arn:aws:sns:us-east-1:123456789012:orders.fifo ",
+        "arn:aws:sns:us-east-1:123456789012:orders:x.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders/x.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders.fifo:8a21d249-4329-4871-acc6-7be709c6ea7f",
+        "arn:aws:sns:us-east-1::orders.fifo",
+        "arn:aws:sns:us-east-1:1\n2:orders.fifo",
+        "arn:aws:sqs:us-east-1:123456789012:orders.fifo",
+        "orders.fifo",
+    ] {
+        assert!(!unsigned(other).is_unsigned_fifo_notification(), "{other}");
+    }
+    // What has a part of a signature must verify, and confirmations are signed.
+    for document in [
+        SignedDocument { signature: Some(String::new()), ..unsigned(arn) },
+        SignedDocument { signature_version: Some("1".into()), ..unsigned(arn) },
+        SignedDocument { signing_cert_url: Some("https://x".into()), ..unsigned(arn) },
+        SignedDocument { kind: "SubscriptionConfirmation".into(), ..unsigned(arn) },
+        SignedDocument { kind: "UnsubscribeConfirmation".into(), ..unsigned(arn) },
+    ] {
+        assert!(!document.is_unsigned_fifo_notification(), "{document:?}");
+    }
+}
