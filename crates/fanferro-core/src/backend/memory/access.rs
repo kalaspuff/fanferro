@@ -82,6 +82,12 @@ pub(super) fn root_arn(account: &str) -> String {
     format!("arn:aws:iam::{account}:root")
 }
 
+/// How a refusal calls a client: as a user of its account, whom a policy that names them allows
+/// ([`names_identity`](Condition::names_identity)), unlike the root user.
+pub(super) fn client_arn(account: &str) -> String {
+    format!("arn:aws:iam::{account}:user/any")
+}
+
 /// The ARN of a user or role of an account that no policy names: a pattern of all of them matches it,
 /// while the ARN of the root user or a pattern of some roles does not.
 fn unnamed_identity(account: &str) -> String {
@@ -715,8 +721,11 @@ mod tests {
     fn a_role_named_by_a_condition_is_the_caller_as_in_a_principal() {
         let role = "arn:aws:iam::222222222222:role/publisher";
         let anyone = |effect: &str, condition: Value| json!({"Effect": effect, "Principal": "*", "Action": "sqs:*", "Resource": "*", "Condition": condition});
+        let client = client_arn("222222222222");
         for (operator, arn, allowed) in [
             ("ArnEquals", role, true),
+            // What a refusal calls the client, copied from there.
+            ("ArnEquals", client.as_str(), true),
             ("ArnLike", "arn:aws:iam::222222222222:role/*", true),
             ("StringLike", "arn:aws:iam::222222222222:*", true),
             ("ArnEquals", "arn:aws:sts::222222222222:federated-user/ann", true),
