@@ -6,14 +6,30 @@ codecs, routing and your handlers.
 
 ## Numbers
 
+<!-- numbers: written by scripts/performance_page.py -->
+
+fanferro 0.12.0 from PyPI, 2026-12-23: medians of 10 runs on
+Python 3.14.8, Linux aarch64 (4 CPUs, a VM on Apple silicon), MiniStack 1.6.4.
+
 | Scenario | CPU per message, in-memory broker | CPU per message, MiniStack over HTTP | Messages per second, in-memory broker |
 | --- | ---: | ---: | ---: |
-| `publish`: `await queue.send(...)`, one after another | 31 µs | 140 µs | 30,000 |
-| `publish-concurrent`: 64 sends at a time | 28 µs | 140 µs | 51,000 |
-| `publish-batch-10`: `send_batch()` of 10 messages | 13 µs | 30 µs | 79,000 |
-| `publish-batch-100`: `send_batch()` of 100 messages | 10 µs | 21 µs | 97,000 |
-| `consume`: handler taking `fanferro.Message`, concurrency 100 | 18 µs | 55 µs | 86,000 |
-| `consume-typed`: body decoded into a dataclass | 21 µs | 61 µs | 68,000 |
+| `publish`: `await queue.send(...)`, one after another | 65 µs | 150 µs | 13,000 |
+| `publish-concurrent`: 64 sends at a time | 27 µs | 140 µs | 54,000 |
+| `publish-batch-10`: `send_batch()` of 10 messages | 17 µs | 26 µs | 56,000 |
+| `publish-batch-100`: `send_batch()` of 100 messages | 12 µs | 19 µs | 84,000 |
+| `consume`: handler taking `fanferro.Message`, concurrency 100 | 20 µs | 43 µs | 81,000 |
+| `consume-typed`: body decoded into a dataclass | 22 µs | 48 µs | 65,000 |
+| `consume --sns`: SNS notifications, without raw message delivery | 46 µs | - | 84,000 |
+| `publish --offload`: 1 MB bodies, stored in S3 | 1,200 µs | 930 µs | 800 |
+| `consume --offload`: 1 MB bodies, read from S3 | 530 µs | 1,600 µs | 6,500 |
+
+| Receive loops, 15 ms per call to SQS | Messages per second |
+| --- | ---: |
+| one at a time (`max_pollers=1`) | 390 |
+| default (extra loops while receives come back full) | 1,800 |
+| `pollers=4` (four always running) | 1,900 |
+
+<!-- /numbers -->
 
 [`scripts/benchmark.py`](../scripts/benchmark.py), medians of ten runs: fanferro 0.4.0, Python
 3.14, Linux aarch64 (10 cores, a VM on Apple silicon), a small JSON body, an empty handler. CPU is

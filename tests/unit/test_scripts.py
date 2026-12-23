@@ -134,6 +134,29 @@ def test_benchmark_runs_one_telemetry_configuration() -> None:
     assert [(row["scenario"], row["telemetry"]) for row in rows] == [("publish", "disabled")]
 
 
+def test_performance_page_takes_the_medians_of_a_run() -> None:
+    performance_page = load("performance_page")
+    runs = [{"cpu": cpu, "rate": rate} for cpu, rate in ((61.4, 13431), (9000.0, 1), (59.4, 99999))]
+    numbers = performance_page.render({series.name: runs for series in performance_page.SERIES}, "fanferro 1.2.3")
+    assert numbers.startswith("fanferro 1.2.3\n")
+    assert "one after another | 61 µs | 61 µs | 13,000 |" in numbers
+    assert "without raw message delivery | 61 µs | - | 13,000 |" in numbers  # memory broker only
+    page = performance_page.PAGE.read_text(encoding="utf-8")
+    written = performance_page.replace_numbers(page, numbers)
+    assert numbers in written
+    assert performance_page.replace_numbers(written, numbers) == written
+    before, after = page.split(performance_page.BEGIN)[0], page.split(performance_page.END)[1]
+    assert written.startswith(before)
+    assert written.endswith(after)
+
+
+def test_performance_page_measures_scenarios_the_benchmark_has() -> None:
+    performance_page, benchmark = load("performance_page"), load("benchmark")
+    for series in performance_page.SERIES:
+        arguments = series.arguments.split()
+        assert arguments[arguments.index("--scenarios") + 1] in benchmark.SCENARIOS
+
+
 def test_wheel_smoke_test_passes() -> None:
     result = subprocess.run(
         [sys.executable, "-I", str(SCRIPTS / "smoke_test.py")],

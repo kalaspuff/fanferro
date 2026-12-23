@@ -298,7 +298,8 @@ async def _run(
             endpoint_url=endpoint,
             credentials=fanferro.Credentials("test", "test"),
             account_id="000000000000",
-            verify_sns_signatures=False,  # MiniStack does not sign SNS notifications
+            # MiniStack does not sign SNS notifications (and releases before the option can run the rest).
+            **({"verify_sns_signatures": False} if sns else {}),
             provisioning=fanferro.Provisioning.ensure(),
             logging=quiet,
             telemetry=telemetry,

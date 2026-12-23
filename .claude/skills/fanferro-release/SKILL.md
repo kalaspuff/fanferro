@@ -53,6 +53,24 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
      `scripts/release_notes.py`;
    - publishes to PyPI with trusted publishing when the variable `PUBLISH_TO_PYPI` is `true`.
 
+5. **Performance page**, after PyPI has the release, for each minor release (0.12 → 0.13) and for a
+   patch that changes what a message costs. Every minor one, since it takes one command and "nothing
+   that costs time changed" is a guess that measuring settles:
+
+   ```bash
+   uv run --no-project scripts/performance_page.py 0.13.0 --against 0.12.0 --machine "4 CPUs, a VM on Apple silicon"
+   ```
+
+   It installs both wheels from PyPI, measures them in turns with nothing else running on the machine
+   and writes the tables of `docs/performance.md` (MINUTES). Commit
+   them as `docs: performance of 0.13.0` in a pull request of its own, once the page's text still agrees
+   with them (`docs/guides/consuming.md` repeats the receive loops' numbers). It never holds up a
+   release: the release is out by then. If a scenario became slower by more than the quartiles
+   overlap, find the version with `--only "http publish" --against …`, then explain the cost on the page
+   or open an issue. To look before a release, pass main's wheel to `--against`
+   (`uvx maturin build --locked --profile dist --out /tmp/wheel`). CI compares no timings: its runners
+   are too noisy.
+
 To rebuild or retry a release for an existing tag: Actions → Release → Run workflow → tag `v0.2.0`
 (`gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0`, as `tag-release.yml` does).
 
