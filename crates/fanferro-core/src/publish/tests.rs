@@ -4,6 +4,7 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::testing::{
     BatchFailure, Digest, SlowBatches, SlowUploads, ThrottledBatches, ThrottledPublishBatches, WrongDigests,
+    allow_topics,
 };
 use crate::backend::{ReceiveRequest, StringMap};
 use crate::client::ClientConfig;
@@ -167,6 +168,7 @@ async fn publishes_to_topics_and_fans_out() {
     let backend = client.backend().clone();
     let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
     let url = backend.sqs.create_queue("sub", &StringMap::new(), &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &url).await;
     backend
         .sns
         .subscribe(
@@ -208,6 +210,7 @@ async fn batch_publishes_to_topics_split_by_trace_header_when_configured() {
             backend.sns.create_topic(&format!("t{suffix}"), &topic_attributes, &StringMap::new()).await.unwrap();
         let url =
             backend.sqs.create_queue(&format!("sub{suffix}"), &queue_attributes, &StringMap::new()).await.unwrap();
+        allow_topics(&backend, &url).await;
         let raw = StringMap::from([("RawMessageDelivery".to_string(), "true".to_string())]);
         let queue_arn = format!("arn:aws:sqs:us-east-1:000000000000:sub{suffix}");
         backend.sns.subscribe(&topic, "sqs", &queue_arn, &raw).await.unwrap();

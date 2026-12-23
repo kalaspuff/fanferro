@@ -124,6 +124,32 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S12 | Notifications and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem` | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS. Confirmed on AWS (2026-12-22): the probe's client verifies, and `sns.fanout` and `sns.size_limits` received the wrapped notifications of standard topics with version 1. Version 2 and FIFO topics are not probed |
 | S11 | SNS FIFO ids: `InvalidParameter` "Invalid parameter: The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length" (and the same for `MessageDeduplicationId`); `PublishBatch` refuses the whole call with it (second run) | memory (#151) uses another text and fails only the entries | **Fixed** (#159): memory uses the AWS text and refuses the call (fanferro refuses such ids before sending) |
 
+### Policies and other accounts
+
+No recorded run covers these: a run uses the credentials of one account. The broker follows AWS's
+documentation ([subscribing across accounts](https://docs.aws.amazon.com/sns/latest/dg/sns-send-message-to-sqs-cross-account.html),
+[dead-letter queues of subscriptions](https://docs.aws.amazon.com/sns/latest/dg/sns-dead-letter-queues.html),
+[SNS](https://docs.aws.amazon.com/sns/latest/dg/sns-access-policy-language-api-permissions-reference.html) and
+[SQS](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-overview-of-managing-access.html)
+permissions, [IAM's condition operators](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_condition_operators.html);
+[ADR 0022](../adr/0022-the-memory-broker-enforces-resource-policies.md)). "Not documented" is what the
+broker answers without a source: the stricter answer where there was a choice.
+
+| # | AWS documents | Not documented | Emulators |
+| --- | --- | --- | --- |
+| X1 | SNS needs the queue policy's permission to deliver: its service principal (or `*`), under `aws:SourceArn` or `aws:SourceAccount`. For a topic of the queue's own account too: its guide to subscribing a queue has you add it | `aws:SourceOwner` is absent from deliveries; an account named as principal does not stand for SNS | MiniStack 1.6.4 checks with `AUTH=true` only (and takes `aws:SourceOwner`); by default it delivers whatever the policy says |
+| X2 | A queue's owner may subscribe when the topic's policy allows `sns:Subscribe`; the subscription needs no confirmation and has `AuthenticateOnUnsubscribe` | The text of the refusal: IAM's general text, with `SNS:Subscribe` (SQS: `sqs:sendmessage`, in lower case) | MiniStack checks the topic's policy with `AUTH=true` only; its text lacks the reason |
+| X3 | A message that a policy refuses, or whose queue is gone, is not retried; it goes to the subscription's dead-letter queue, whose policy must allow the topic and which is in the subscription's account and Region, or is lost | The message there is as the subscription would have delivered it (raw or wrapped); the same happens to one the queue refuses (too long, too many attributes, the AWS managed key); the text that refuses another account's dead-letter queue; its `RedriveAllowPolicy` does not matter | MiniStack never dead-letters, and accepts another account's |
+| X4 | Subscribed by anyone else, the queue gets a `SubscriptionConfirmation` (if its policy lets the topic send) and nothing until it is confirmed. The token is valid for two days, then SNS removes the subscription. `ListSubscriptionsByTopic` shows `PendingConfirmation` as its ARN; it cannot be unsubscribed | Subscribing again sends the request with the same token; the queue's owner subscribing confirms it, and its first subscriber stays its owner; the texts for a wrong token and for unsubscribing | MiniStack confirms every SQS subscription at once |
+| X5 | Only its owner and the topic's may remove a subscription made by the queue's owner. One confirmed without `AuthenticateOnUnsubscribe` may be removed by anyone; when that is not its owner, the queue gets an `UnsubscribeConfirmation`, whose token restores it | Only the account that subscribed reads and changes a subscription's attributes (AWS re:Post says to read them from it) | MiniStack lets anyone |
+| X6 | Other accounts use queues and topics as their policies allow, except for what those can never grant (`SetQueueAttributes`, `DeleteQueue`, tags...) | `GetQueueUrl` of a queue that does not allow it answers `AccessDenied` | MiniStack with `AUTH=true` |
+| X7 | A `Policy` must be a valid policy document | Which malformed ones are refused, and with which text: `InvalidAttributeValue` (SQS), `InvalidParameter` "Policy Error: ..." (SNS) | MiniStack accepts any text |
+
+fanferro's own changes that came of it: provisioning subscribes to a topic that allows `sns:Subscribe`
+alone, reports a subscription that is not confirmed as drift instead of as missing, says what the other
+account has to allow, and reads `ArnEquals` and `ArnLike` in queue policies as IAM does (wildcards in
+both, component by component).
+
 ### S3 and payloads
 
 | ID | Real AWS | Differences | Status |
@@ -206,7 +232,7 @@ These scenarios ask real AWS what no recorded run has answered. To run them, som
 
 ```bash
 uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 4 \
-  --only '^(limits|redrive)\.' --only '^sns\.signatures$' --only '^sqs\.message_move_task'
+  --only '^(limits|redrive)\.' --only '^sns\.(signatures|queue_policies|pending_subscription)$' --only '^sqs\.message_move_task'
 ```
 
 | Scenario | Question |
@@ -220,7 +246,9 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 | `redrive.allow_policy` | Which sources does a dead-letter queue's `RedriveAllowPolicy` refuse, when the source is created and when it gets its redrive policy? May `byQueue` name queues that do not exist, or no queue at all? |
 | `redrive.allow_policy_malformed` | Which policies does SQS refuse, with which text? Does it take ARNs of another account or region? |
 | `redrive.allow_policy_tightened` | When a policy becomes `denyAll` while a source uses the queue: does the source keep its redrive policy, do SQS and a move task still move messages, and does `CreateQueue` of the source still succeed? |
-| `redrive.allow_policy_subscription` | Does `denyAll` keep SNS from using the queue as a subscription's dead-letter queue? Memory and MiniStack never dead-letter what SNS cannot deliver, with or without a policy |
+| `redrive.allow_policy_subscription` | Does `denyAll` keep SNS from using the queue as a subscription's dead-letter queue? Memory dead-letters whatever the policy says; MiniStack never dead-letters what SNS cannot deliver |
+| `sns.queue_policies` | Which queue policies let SNS deliver (X1): wildcards in `ArnEquals`, a short `ArnLike` pattern, `aws:SourceOwner`, the topic's account as principal? In which form does the subscription's dead-letter queue get a refused message (X3)? Which texts refuse malformed policies (X7)? |
+| `sns.pending_subscription` | How is the subscription of another account's queue reported, does subscribing again answer with the same ARN, and which texts refuse unsubscribing it and a dead-letter queue of another account (X3, X4)? One account is enough: SNS does not look whether the queue exists |
 
 ## Emulator differences fanferro's tests must not rely on
 
@@ -230,7 +258,8 @@ handles of earlier receives (M2-M4), visibility limits (M7), `Number` normalisat
 validation (M8), aborted long polls (M10), SNS validation (S1, S4, S5), numeric filters on `String`
 attributes (S6), X-Ray headers through SNS, empty `Binary` values in notifications (S9), no
 `SequenceNumber` on SNS FIFO deliveries (S10), SNS signatures (S12), KMS-encrypted subscribers (S8),
-credentials (C1), the range and precision of `Number` values (M11, M12), and SQS's own redrive (M15).
+queue and topic policies unless it runs with `AUTH=true`, confirmations and dead-letter queues of
+subscriptions (X1-X7), credentials (C1), the range and precision of `Number` values (M11, M12), and SQS's own redrive (M15).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
 
 MiniStack 1.6.4 (the version in `uv.lock`; [2026-12-22](2026-12-22/)) differs from the earlier recorded

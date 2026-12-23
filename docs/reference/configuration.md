@@ -21,7 +21,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `endpoint_url` | `None` | Custom endpoint (MiniStack: `http://localhost:4566`) |
 | `profile` | `None` | Named AWS profile |
 | `credentials` | provider chain | `Credentials(access_key_id, secret_access_key, session_token)`; see [Deployment → Credentials and regions](../guides/deployment.md#credentials-and-regions) |
-| `account_id` | STS lookup | Account id used to derive topic ARNs and assumed queue URLs |
+| `account_id` | STS lookup | Account id used to derive topic ARNs and assumed queue URLs. With `broker`, the account the client acts as (default: the broker's) |
 | `queue_prefix` | `""` | Prepended to every queue name, dead-letter queues included (e.g. `"staging-"`); see [Deployment → Several environments in one AWS account](../guides/deployment.md#several-environments-in-one-aws-account) |
 | `topic_prefix` | `""` | Prepended to every topic name |
 | `bucket_prefix` | `""` | Prepended to the bucket of every `LargePayloads`, the client's and those of topics and queues (lowercase letters, digits, `-`, `.`; starting with a letter or digit) |

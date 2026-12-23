@@ -1,7 +1,10 @@
 use std::time::Duration;
 
 use super::*;
+use crate::backend::testing::allow_topics;
 use crate::types::AttributeValue;
+
+mod accounts;
 
 fn broker() -> (MemoryBroker, Backend) {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
@@ -656,6 +659,9 @@ async fn sns_fanout_raw_and_notification_with_filters() {
     let json_url = backend.sqs.create_queue("json", &StringMap::new(), &StringMap::new()).await.unwrap();
     let filtered_url = backend.sqs.create_queue("filtered", &StringMap::new(), &StringMap::new()).await.unwrap();
     let arn_of = |url: &str| format!("arn:aws:sqs:us-east-1:000000000000:{}", url.rsplit('/').next().unwrap());
+    for url in [&raw_url, &json_url, &filtered_url] {
+        allow_topics(&backend, url).await;
+    }
     let raw_sub = backend
         .sns
         .subscribe(
@@ -761,6 +767,7 @@ async fn invalid_filter_policies_are_refused() {
     let (broker, backend) = broker();
     let topic = backend.sns.create_topic("events", &StringMap::new(), &StringMap::new()).await.unwrap();
     let url = backend.sqs.create_queue("events", &StringMap::new(), &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &url).await;
     let queue_arn = "arn:aws:sqs:us-east-1:000000000000:events";
     let attributes = |pairs: &[(&str, &str)]| -> StringMap {
         pairs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect()
@@ -1181,6 +1188,7 @@ async fn sns_keeps_numbers_as_published_and_sqs_normalises_raw_deliveries() {
     let raw_delivery = StringMap::from([("RawMessageDelivery".to_string(), "true".to_string())]);
     for (url, attributes) in [(&raw, &raw_delivery), (&wrapped, &StringMap::new())] {
         let arn = backend.sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, attributes).await.unwrap();
     }
     let mut attributes = MessageAttributes::new();
@@ -1418,6 +1426,7 @@ async fn sns_does_not_deliver_to_queues_encrypted_with_the_aws_managed_key() {
     ] {
         let url = backend.sqs.create_queue(name, &attributes, &StringMap::new()).await.unwrap();
         let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
         urls.push(url);
     }
@@ -1439,6 +1448,7 @@ async fn active_tracing_gives_deliveries_a_parent_of_sns() {
             .unwrap();
         let url = backend.sqs.create_queue(tracing, &StringMap::new(), &StringMap::new()).await.unwrap();
         let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
         let request =
             PublishRequest { message: "m".into(), trace_header: Some(header.into()), ..PublishRequest::default() };
@@ -1690,6 +1700,7 @@ async fn messages_carry_at_most_a_hundred_attributes() {
     let wrapped = backend.sqs.create_queue("wrapped", &StringMap::new(), &StringMap::new()).await.unwrap();
     for (url, delivery) in [(&raw, "true"), (&wrapped, "false")] {
         let arn = backend.sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &attributes(&[("RawMessageDelivery", delivery)])).await.unwrap();
     }
     let with = |count: usize| -> MessageAttributes {
@@ -1792,6 +1803,7 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
     let mut queues = Vec::new();
     for name in ["first", "second"] {
         let url = backend.sqs.create_queue(name, &StringMap::new(), &StringMap::new()).await.unwrap();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn_of(&url), &StringMap::new()).await.unwrap();
         queues.push(url);
     }

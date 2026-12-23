@@ -2364,6 +2364,107 @@ async def redrive_allow_policy_subscription(probe: Probe) -> None:
         probe.fact(f"{key}.dead_lettered", "undeliverable" in collector.labels(dlq))
 
 
+def allow_sns(principal: Any, condition: dict[str, Any] | None = None, **statement: Any) -> dict[str, Any]:
+    """A statement that lets ``principal`` send to every queue the policy is attached to."""
+    statement = {"Effect": "Allow", "Principal": principal, "Action": "sqs:SendMessage", "Resource": "*"} | statement
+    return statement | ({"Condition": condition} if condition else {})
+
+
+@scenario("sns.queue_policies", timeout=480)
+async def sns_queue_policies(probe: Probe) -> None:
+    """Which queue policies let SNS deliver for a topic of the same account, and what a subscription's
+    dead-letter queue gets of the messages a policy refuses."""
+    client = probe.client()
+    topic = client.topic(probe.name("policies-topic"))
+    arn = (await topic.resolve()).arn
+    account = arn.split(":")[4]
+    sns = {"Service": "sns.amazonaws.com"}
+    exact = allow_sns(sns, {"ArnEquals": {"aws:SourceArn": arn}})
+    statements: dict[str, list[dict[str, Any]]] = {
+        "documented": [exact],
+        "none": [],
+        "denied": [exact, allow_sns(sns, Effect="Deny")],
+        "arn_equals_wildcard": [allow_sns(sns, {"ArnEquals": {"aws:SourceArn": arn[:-3] + "*"}})],
+        "arn_like_short": [allow_sns(sns, {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*"}})],
+        "string_like_short": [allow_sns(sns, {"StringLike": {"aws:SourceArn": "arn:aws:sns:*"}})],
+        "source_account": [allow_sns(sns, {"StringEquals": {"aws:SourceAccount": account}})],
+        "source_owner": [allow_sns(sns, {"StringEquals": {"aws:SourceOwner": account}})],
+        "topic_account": [allow_sns({"AWS": account})],
+        "anyone": [allow_sns("*", {"ArnEquals": {"aws:SourceArn": arn}})],
+    }
+    queues: dict[str, fanferro.Queue] = {}
+    dead_letters: dict[str, fanferro.Queue] = {}
+    for key, statement in statements.items():
+        policy = {"Version": "2012-10-17", "Statement": statement} if statement else None
+        queue = client.queue(probe.name(f"policy-{key}"), attributes=QueueAttributes(policy=policy))
+        dlq = None
+        if key in ("none", "denied"):  # one with raw delivery, one without
+            allowed = QueueAttributes(policy={"Version": "2012-10-17", "Statement": [exact]})
+            dlq = client.queue(probe.name(f"policy-{key}-dlq"), attributes=allowed)
+        subscription = client.subscription(
+            topic, queue, raw_message_delivery=key != "denied", dead_letter_queue=dlq, manage_queue_policy=False
+        )
+        if await probe.outcome(f"{key}.subscribe", subscription.resolve()) is not None:
+            queues[key] = queue
+            if dlq is not None:
+                dead_letters[key] = dlq
+    listened = [*queues.values(), *dead_letters.values()]
+    async with Collector(probe, client, listened) as collector:
+        await warm_up(probe, topic, collector, queues["documented"])
+        await topic.publish({"label": "policy"}, attributes={"kind": "x"})
+        await collector.wait(lambda: "policy" in collector.labels(queues["documented"]))
+        for key, queue in queues.items():
+            probe.fact(f"{key}.delivered", "policy" in collector.labels(queue))
+        for key, dlq in dead_letters.items():
+            dead = [message for message in collector[dlq] if label_of(message) == "policy"]
+            probe.fact(f"{key}.dead_lettered", len(dead))
+            for message in dead[:1]:
+                probe.fact(f"{key}.dead_lettered_attributes", sorted(message.raw_attributes))
+                probe.fact(f"{key}.dead_lettered_wrapped", message.topic_arn is not None)
+
+    for key, policy in {
+        "no_json": "allow",
+        "no_statements": json.dumps({"Version": "2012-10-17", "Statement": []}),
+        "no_principal": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*"}]}),
+    }.items():
+        attributes = {"Policy": policy}
+        name = f"badpolicy-{key.replace('_', '')}"
+        await probe.outcome(f"malformed.{key}.queue", client.queue(probe.name(name), attributes=attributes).resolve())
+        await probe.outcome(f"malformed.{key}.topic", client.topic(probe.name(name), attributes=attributes).resolve())
+
+
+@scenario("sns.pending_subscription")
+async def sns_pending_subscription(probe: Probe) -> None:
+    """A topic's owner subscribes the queue of another account (SNS does not look whether it exists):
+    how the subscription is listed and read, subscribing again, and removing it before it is confirmed."""
+    client = probe.client()
+    topic = client.topic(probe.name("pending-topic"))
+    assumed = fanferro.Provisioning.assume()
+    foreign = client.queue(probe.name("pending"), owner_account_id=FOREIGN_ACCOUNT, provisioning=assumed)
+    subscription = client.subscription(topic, foreign, manage_queue_policy=False)
+    for key in ("first", "again"):
+        info = await probe.outcome(f"{key}.subscribe", subscription.resolve(force=True))
+        probe.fact(f"{key}.report", describe_report(subscription.last_report))
+        if info is not None:
+            names = ("PendingConfirmation", "ConfirmationWasAuthenticated", "Owner")
+            probe.fact(f"{key}.attributes", {name: info.attributes.get(name) for name in names})
+    looked_up = probe.client()
+    there = looked_up.subscription(
+        looked_up.topic(topic.name),
+        looked_up.queue(foreign.name, owner_account_id=FOREIGN_ACCOUNT, provisioning=assumed),
+        manage_queue_policy=False,
+        provisioning=fanferro.Provisioning.existing(),
+    )
+    await probe.outcome("lookup.subscribe", there.resolve())
+    probe.fact("lookup.report", describe_report(there.last_report))
+    await probe.outcome("unsubscribe", subscription.delete())
+    # The dead-letter queue of a subscription is of the subscription's account.
+    dlq = client.queue(probe.name("pending-dlq"), owner_account_id=FOREIGN_ACCOUNT, provisioning=assumed)
+    own = client.queue(probe.name("pending-own"))
+    refused = client.subscription(topic, own, dead_letter_queue=dlq, manage_queue_policy=False)
+    await probe.outcome("foreign_dead_letter_queue", refused.resolve())
+
+
 def describe_filtered(result: fanferro.RedriveResult | fanferro.DeleteMessagesResult) -> dict[str, Any]:
     """What a redrive or a delete did, without the addresses."""
     facts: dict[str, Any] = {

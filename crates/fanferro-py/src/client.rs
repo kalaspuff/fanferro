@@ -1,6 +1,7 @@
 //! `CoreClient`: publishing, provisioning, events and metrics; plus the in-memory broker.
 
 use bytes::Bytes;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -467,6 +468,28 @@ impl PyMemoryBroker {
         MemoryBroker::sign_sns_document(document).map_err(to_py_err)
     }
 
+    /// Creates a queue, owned by `owner` (the broker's account by default); its URL.
+    #[pyo3(signature = (name, *, owner=None, attributes=None))]
+    fn create_queue(
+        &self,
+        name: &str,
+        owner: Option<&str>,
+        attributes: Option<BTreeMap<String, String>>,
+    ) -> PyResult<String> {
+        self.inner()?.create_queue(name, owner, &attributes.unwrap_or_default()).map_err(to_py_err)
+    }
+
+    /// Creates a topic, owned by `owner` (the broker's account by default); its ARN.
+    #[pyo3(signature = (name, *, owner=None, attributes=None))]
+    fn create_topic(
+        &self,
+        name: &str,
+        owner: Option<&str>,
+        attributes: Option<BTreeMap<String, String>>,
+    ) -> PyResult<String> {
+        self.inner()?.create_topic(name, owner, &attributes.unwrap_or_default()).map_err(to_py_err)
+    }
+
     /// Creates an S3 bucket, owned by `owner` (the broker's account by default).
     #[pyo3(signature = (bucket, *, owner=None))]
     fn create_bucket(&self, bucket: &str, owner: Option<&str>) -> PyResult<()> {
@@ -640,12 +663,20 @@ impl PyCoreClient {
         })
     }
 
-    /// Creates a client backed by an in-memory broker.
+    /// Creates a client backed by an in-memory broker, acting as `account_id` (the broker's
+    /// account by default).
     #[staticmethod]
-    fn memory(broker: &Bound<'_, PyMemoryBroker>, client_config: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (broker, client_config, account_id=None))]
+    fn memory(
+        broker: &Bound<'_, PyMemoryBroker>,
+        client_config: &Bound<'_, PyAny>,
+        account_id: Option<&str>,
+    ) -> PyResult<Self> {
         let config: ClientConfig =
             depythonize(client_config).map_err(|err| config_error("client configuration", err))?;
-        let client = Client::with_backend(broker.get().inner()?.backend(), config).map_err(to_py_err)?;
+        let broker = broker.get();
+        let backend = broker.inner()?.backend_for(account_id.unwrap_or(&broker.account_id));
+        let client = Client::with_backend(backend, config).map_err(to_py_err)?;
         Ok(Self { client, pid: std::process::id() })
     }
 

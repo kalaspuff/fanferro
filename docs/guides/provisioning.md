@@ -152,6 +152,100 @@ seconds after deleting it, and allows one purge of a queue every 60 seconds: bot
 retryable `ThrottledError` (in a `ProvisioningError` when provisioning creates the queue), on the
 in-memory broker too.
 
+## Topics and queues of two accounts
+
+SNS delivers to a queue of another account when three things are in place: the queue's policy lets
+the topic send, the topic's policy lets the account subscribe (or the topic's owner subscribes),
+and the subscription is confirmed. It needs no confirmation when the queue's owner makes it, so
+prefer that way (AWS documents
+[both](https://docs.aws.amazon.com/sns/latest/dg/sns-send-message-to-sqs-cross-account.html)).
+SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner,
+unless the subscription has a dead-letter queue. In the examples, the topic is in account
+`222222222222` and the queue in `111111111111`.
+
+### The queue's team subscribes
+
+The topic's team lets the other account subscribe, in the topic's policy:
+
+```python
+arn = "arn:aws:sns:eu-north-1:222222222222:orders"
+client.topic(
+    "orders",
+    attributes=fanferro.TopicAttributes(
+        policy={
+            "Version": "2012-10-17",
+            "Statement": {
+                "Effect": "Allow",
+                "Principal": {"AWS": "111111111111"},
+                "Action": ["sns:Subscribe", "sns:GetTopicAttributes", "sns:ListSubscriptionsByTopic"],
+                "Resource": arn,
+            },
+        }
+    ),
+)
+```
+
+The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning adds the
+statement to the queue's policy and subscribes, and nothing has to be confirmed:
+
+```python
+orders = client.topic(arn="arn:aws:sns:eu-north-1:222222222222:orders")
+client.subscription(orders, client.queue("orders-worker"))
+```
+
+`sns:Subscribe` is enough when the topic is declared with `Provisioning.assume()`: provisioning then
+subscribes without looking first (SNS answers with the subscription when it exists), and reports it
+as `found`, since it cannot tell whether it was there. A policy that only verifies
+(`Provisioning.existing()`) needs `sns:ListSubscriptionsByTopic`, and looking up the topic needs
+`sns:GetTopicAttributes`. A subscription's dead-letter queue belongs to the account that subscribed.
+
+### The topic's team subscribes
+
+The queue's team lets the topic send, since only its own account can change a queue's policy. It
+declares the subscription it expects with `Provisioning.assume()`, so that its consumer confirms it:
+
+```python
+arn = "arn:aws:sns:eu-north-1:222222222222:orders"
+worker = client.queue(
+    "orders-worker",
+    attributes=fanferro.QueueAttributes(
+        policy={
+            "Version": "2012-10-17",
+            "Statement": {
+                "Effect": "Allow",
+                "Principal": {"Service": "sns.amazonaws.com"},
+                "Action": "sqs:SendMessage",
+                "Resource": "arn:aws:sqs:eu-north-1:111111111111:orders-worker",
+                "Condition": {"ArnEquals": {"aws:SourceArn": arn}},
+            },
+        }
+    ),
+)
+assumed = fanferro.Provisioning.assume()
+client.subscription(client.topic(arn=arn, provisioning=assumed), worker, provisioning=assumed)
+client.consumer(worker, router, auto_confirm_subscriptions=True)
+```
+
+The topic's team subscribes the queue without managing its policy:
+
+```python
+worker = client.queue(
+    "orders-worker", owner_account_id="111111111111", provisioning=fanferro.Provisioning.assume()
+)
+client.subscription(client.topic("orders"), worker, manage_queue_policy=False)
+```
+
+SNS then sends a confirmation request to the queue, and delivers nothing before the queue's consumer
+has confirmed it. Until then, the subscription is reported with the drift `PendingConfirmation`
+(`resource.drift`; `on_drift="raise"` makes startup fail), and each start that may create resources
+asks for the confirmation again: a request is valid for two days, after which SNS removes the
+subscription, and one sent before the queue's policy allowed the topic never arrived. SNS neither
+lists the ARN of such a subscription nor deletes it, so `subscription.delete()` refuses. Only the
+account that made a subscription can read its attributes: declare one that the other team made with
+`Provisioning.assume()`.
+
+[Test both sides](testing.md#topics-and-queues-of-other-accounts) on one in-memory broker.
+
 ## Attributes
 
 `QueueAttributes`: `visibility_timeout`, `message_retention`, `delay`, `receive_wait_time`,

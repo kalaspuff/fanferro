@@ -8,7 +8,7 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::testing::{
     DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OversizedReceives, SlowBatches,
-    SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility,
+    SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -2183,6 +2183,7 @@ async fn unwraps_sns_notifications_and_resolves_claim_checks() {
     let backend = fx.client.backend().clone();
     backend.objects.create_bucket("payloads").await.unwrap();
     let topic = backend.sns.create_topic("events", &StringMap::new(), &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &fx.url).await;
     backend.sns.subscribe(&topic, "sqs", "arn:aws:sqs:us-east-1:000000000000:work", &StringMap::new()).await.unwrap();
     let mut attributes = MessageAttributes::new();
     attributes.insert("kind".into(), AttributeValue::string("big"));
@@ -2682,7 +2683,10 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
 async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
     let fx = fixture(ClientConfig::default()).await;
     fx.client.events().set_enabled(&[EventKind::ConfigWarning, EventKind::SubscriptionConfirmed]);
-    let sns = &fx.client.backend().sns;
+    // Another account subscribes the queue to its topics, so SNS asks the queue's owner.
+    allow_topics(fx.client.backend(), &fx.url).await;
+    let partner = fx.broker.backend_for("222222222222");
+    let sns = &partner.sns;
     let queue_arn = "arn:aws:sqs:us-east-1:000000000000:work";
     let mut topics = Vec::new();
     for name in ["orders", "other"] {
@@ -2690,12 +2694,7 @@ async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
         sns.subscribe(&topic, "sqs", queue_arn, &StringMap::new()).await.unwrap();
         topics.push(topic);
     }
-    for topic in &topics {
-        fx.send(&signed(&format!(
-            r#"{{"Type":"SubscriptionConfirmation","MessageId":"{topic}","Token":"t","TopicArn":"{topic}","Message":"confirm","SubscribeURL":"https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription","Timestamp":"2026-12-15T00:00:00.000Z"}}"#
-        )))
-        .await;
-    }
+    assert_eq!(fx.stored().len(), 2, "a confirmation request of each topic");
     let orders = topics[0].clone();
     let engine = fx.engine(|config| {
         config.auto_confirm_subscriptions = true;
@@ -2710,6 +2709,11 @@ async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
     let warning = events.iter().find(|e| e.kind == EventKind::ConfigWarning).unwrap();
     assert!(warning.message.contains("does not subscribe the queue to"), "{}", warning.message);
     assert_eq!(warning.fields.get("topic_arn"), Some(&crate::events::FieldValue::Str(topics[1].clone())));
+    let mut pending = Vec::new();
+    for topic in &topics {
+        pending.push(sns.get_topic_attributes(topic).await.unwrap()["SubscriptionsPending"].clone());
+    }
+    assert_eq!(pending, ["0", "1"]);
     engine.close(true).await;
 }
 
