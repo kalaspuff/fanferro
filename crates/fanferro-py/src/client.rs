@@ -520,6 +520,18 @@ impl PyMemoryBroker {
         Ok(())
     }
 
+    /// Makes `GetQueueAttributes` answer with the attributes a queue had `seconds` ago, as SQS may
+    /// for up to a minute after `SetQueueAttributes` (0 turns it off).
+    fn lag_queue_attributes(&self, seconds: f64) -> PyResult<()> {
+        let lag = Duration::try_from_secs_f64(seconds).map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "seconds must be a finite number of 0 or more, got {seconds}"
+            ))
+        })?;
+        self.inner()?.lag_queue_attributes(lag);
+        Ok(())
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let repr = Repr::new(py, "MemoryBroker").value(self.region.as_str())?.value(self.account_id.as_str())?;
         let repr = match self.inner() {
