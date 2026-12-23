@@ -166,17 +166,21 @@ impl AttributeValue {
                 if self.base_type() == BaseType::Number && !is_valid_number(text) {
                     return Err(Error::validation(format!("attribute {name:?} is not a valid number: {text:?}")));
                 }
-                if self.base_type() == BaseType::Number
-                    && let Some(digits) = significant_digits(text).filter(|digits| *digits > MAX_NUMBER_DIGITS)
-                {
-                    return Err(Error::validation(format!(
-                        "attribute {name:?} has {digits} significant digits; SQS and SNS accept numbers of at most {MAX_NUMBER_DIGITS} (send it as a String attribute)"
-                    )));
-                }
-                if self.base_type() == BaseType::Number && !number_within_range(text) {
-                    return Err(Error::validation(format!(
-                        "attribute {name:?} is out of the range of numbers SQS accepts: zero, or an absolute value from 10^-128 to 10^+126 (send it as a String attribute)"
-                    )));
+                if self.base_type() == BaseType::Number {
+                    match sendable_number(text) {
+                        Ok(_) => {}
+                        Err(NumberRefusal::Precision) => {
+                            return Err(Error::validation(format!(
+                                "attribute {name:?} has {} significant digits; SQS and SNS accept numbers of at most {MAX_NUMBER_DIGITS} (send it as a String attribute)",
+                                significant_digits(text).unwrap_or_default()
+                            )));
+                        }
+                        Err(NumberRefusal::Range) => {
+                            return Err(Error::validation(format!(
+                                "attribute {name:?} is out of the range of numbers SQS and SNS accept: zero, or an absolute value from 10^-128 to below 10^126 with at most {MAX_NUMBER_SCALE} decimal places (send it as a String attribute)"
+                            )));
+                        }
+                    }
                 }
             }
             AttributeData::Binary(bytes) => {
@@ -210,67 +214,161 @@ pub fn parse_base_type(data_type: &str) -> Result<BaseType> {
     }
 }
 
-/// The most significant digits SQS accepts in a `Number` value (docs/parity M11).
+/// The most digits SQS and SNS accept in a `Number` value, trailing zeros included (docs/parity M11).
 pub const MAX_NUMBER_DIGITS: usize = 38;
+
+/// The most decimal places SQS and SNS accept in a `Number` value: 10^-128 is the smallest absolute
+/// value other than zero (docs/parity M12).
+pub const MAX_NUMBER_SCALE: i64 = 128;
+
+/// `Number` values must be below 10^126 in absolute value (docs/parity M12).
+pub const MAX_NUMBER_MAGNITUDE: i64 = 126;
+
+/// Why SQS and SNS refuse a `Number` value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NumberRefusal {
+    /// More than [`MAX_NUMBER_DIGITS`] digits, counted from the first that is not zero to the last
+    /// one written.
+    Precision,
+    /// 10^126 or more in absolute value, or more than [`MAX_NUMBER_SCALE`] decimal places.
+    Range,
+}
+
+/// A decimal number as SQS and SNS read it, which is how Java's `BigDecimal` does: an integer of
+/// `digits`, zeros at its end included, times 10^-`scale`.
+struct Decimal<'a> {
+    negative: bool,
+    /// The digits before and after the decimal point, as written.
+    whole: &'a str,
+    fraction: &'a str,
+    has_exponent: bool,
+    scale: i64,
+}
+
+impl<'a> Decimal<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (mantissa, exponent_text) = match unsigned.split_once(['e', 'E']) {
+            Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+            None => (unsigned, None),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let is_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        if (whole.is_empty() && fraction.is_empty()) || !is_digits(whole) || !is_digits(fraction) {
+            return None;
+        }
+        let exponent = match exponent_text {
+            None => 0,
+            Some(exponent) => {
+                let digits = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+                if digits.is_empty() || !is_digits(digits) {
+                    return None;
+                }
+                // Exponents beyond any range saturate: 10^18 is as far out as 10^999.
+                let value = digits.parse::<i64>().unwrap_or(i64::MAX).min(i64::MAX / 4);
+                if exponent.starts_with('-') { -value } else { value }
+            }
+        };
+        Some(Self {
+            negative: text.starts_with('-'),
+            whole,
+            fraction,
+            has_exponent: exponent_text.is_some(),
+            scale: fraction.len() as i64 - exponent,
+        })
+    }
+
+    /// The digits without the zeros in front; empty for zero.
+    fn digits(&self) -> String {
+        format!("{}{}", self.whole, self.fraction).trim_start_matches('0').to_owned()
+    }
+}
+
+/// Whether `digits` times 10^-`scale` is a number SQS and SNS take.
+fn refusal(digits: usize, scale: i64) -> Option<NumberRefusal> {
+    let precision = digits.max(1); // of zero, too
+    if precision > MAX_NUMBER_DIGITS {
+        Some(NumberRefusal::Precision)
+    } else if scale > MAX_NUMBER_SCALE || precision as i64 - scale > MAX_NUMBER_MAGNITUDE {
+        Some(NumberRefusal::Range)
+    } else {
+        None
+    }
+}
+
+/// Why SQS and SNS refuse the `Number` value `text` as it is written; `None` when they take it, or
+/// when it is no decimal number.
+///
+/// The rule fits every value probed on AWS (docs/parity M11, M12). It is on the text rather than on
+/// the value: 10^40 passes as `1E+40` and not with 40 zeros, `0` passes and `0E-200` does not.
+/// [`sendable_number`] finds a form that passes.
+pub fn number_refusal(text: &str) -> Option<NumberRefusal> {
+    let number = Decimal::parse(text)?;
+    refusal(number.digits().len(), number.scale)
+}
+
+/// The `Number` value `text` in a form SQS and SNS take: as it is where they take it so, or else an
+/// equal value without the zeros at its end, with an exponent when it takes more than 38 digits
+/// without one (10^40 as `1E+40`, `0E-200` as `0`). The refusal when there is none.
+///
+/// Borrowed when `text` stays as it is, as does text that is no decimal number.
+pub fn sendable_number(text: &str) -> std::result::Result<Cow<'_, str>, NumberRefusal> {
+    let Some(number) = Decimal::parse(text) else { return Ok(Cow::Borrowed(text)) };
+    let digits = number.digits();
+    let zero = digits.is_empty();
+    // What no probe has shown is not relied on: a zero with an exponent, and more than 38 digits
+    // written out because of zeros in front.
+    if number.whole.len() + number.fraction.len() <= MAX_NUMBER_DIGITS
+        && !(zero && number.has_exponent)
+        && refusal(digits.len(), number.scale).is_none()
+    {
+        return Ok(Cow::Borrowed(text));
+    }
+    if zero {
+        return Ok(Cow::Owned("0".to_owned()));
+    }
+    let significant = digits.trim_end_matches('0');
+    let scale = number.scale - (digits.len() - significant.len()) as i64;
+    if let Some(refusal) = refusal(significant.len(), scale) {
+        return Err(refusal);
+    }
+    let sign = if number.negative { "-" } else { "" };
+    let length = significant.len() as i64;
+    // Plain notation where it takes no more than 38 digits. The cast is of 0..=38.
+    let plain = |count: i64| "0".repeat(count as usize);
+    Ok(Cow::Owned(if (-(MAX_NUMBER_DIGITS as i64 - length)..=0).contains(&scale) {
+        format!("{sign}{significant}{}", plain(-scale))
+    } else if (1..length).contains(&scale) {
+        let (whole, fraction) = significant.split_at((length - scale) as usize);
+        format!("{sign}{whole}.{fraction}")
+    } else if (length..MAX_NUMBER_DIGITS as i64).contains(&scale) {
+        format!("{sign}0.{}{significant}", plain(scale - length))
+    } else {
+        format!("{sign}{significant}E{:+}", -scale)
+    }))
+}
 
 /// How many significant digits a decimal number has (leading and trailing zeros do not count);
 /// `None` when `text` is no decimal number.
 pub fn significant_digits(text: &str) -> Option<usize> {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let mantissa = unsigned.split(['e', 'E']).next()?;
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    Some(digits.trim_start_matches('0').trim_end_matches('0').len().max(1))
+    Decimal::parse(text).map(|number| number.digits().trim_end_matches('0').len().max(1))
 }
 
-/// The decimal exponent of the smallest absolute `Number` value SQS accepts, other than zero:
-/// 10^-128 (SQS developer guide, "message metadata"; docs/parity M12).
-pub const MIN_NUMBER_EXPONENT: i64 = -128;
-
-/// The decimal exponent of the largest absolute `Number` value SQS accepts: 10^+126.
-pub const MAX_NUMBER_EXPONENT: i64 = 126;
-
-/// Whether a decimal number is zero or its absolute value lies from 10^-128 to 10^+126
-/// (inclusive), the range SQS documents for `Number` values. Computed on the digits, without
-/// rounding; text that is no decimal number counts as within (other checks refuse it).
-pub fn number_within_range(text: &str) -> bool {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let (mantissa, exponent_text) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let exponent_digits = exponent_text.strip_prefix(['-', '+']).unwrap_or(exponent_text);
-    if !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
-        || whole.len() + fraction.len() == 0
-        || exponent_digits.is_empty()
-        || !exponent_digits.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return true;
+/// Rewrites the `Number` values that SQS and SNS would refuse as they are written to equal ones
+/// they take (see [`sendable_number`]); those without one stay, for [`validate_attributes`] to
+/// refuse.
+///
+/// For every message sent, received ones that are sent on included: SQS writes numbers out in full,
+/// so what it returns for `1E+40` it would not take back.
+pub fn make_numbers_sendable(attributes: &mut MessageAttributes) {
+    for value in attributes.values_mut() {
+        if value.base_type() == BaseType::Number
+            && let AttributeData::Text(text) = &value.data
+            && let Ok(Cow::Owned(sendable)) = sendable_number(text)
+        {
+            value.data = AttributeData::Text(sendable);
+        }
     }
-    let digits = || whole.bytes().chain(fraction.bytes());
-    let Some(first) = digits().position(|byte| byte != b'0') else {
-        return true; // zero, whatever its exponent
-    };
-    // Exponents beyond any range saturate: one of 10^18 is as far out as one of 10^999.
-    let exponent = exponent_digits
-        .bytes()
-        .try_fold(0i64, |value, byte| value.checked_mul(10)?.checked_add(i64::from(byte - b'0')))
-        .unwrap_or(i64::MAX / 4)
-        .min(i64::MAX / 4);
-    let exponent = if exponent_text.starts_with('-') { -exponent } else { exponent };
-    // The value lies in [10^magnitude, 10^(magnitude + 1)), magnitude being the position of its
-    // first significant digit.
-    let magnitude = exponent + whole.len() as i64 - 1 - first as i64;
-    if magnitude < MIN_NUMBER_EXPONENT {
-        return false;
-    }
-    if magnitude < MAX_NUMBER_EXPONENT {
-        return true;
-    }
-    // 10^126 itself, but nothing above it: no digit after the first may be non-zero.
-    magnitude == MAX_NUMBER_EXPONENT
-        && digits().nth(first) == Some(b'1')
-        && digits().skip(first + 1).all(|byte| byte == b'0')
 }
 
 fn is_valid_number(text: &str) -> bool {
@@ -454,55 +552,98 @@ mod tests {
     }
 
     #[test]
-    fn numbers_lie_within_the_range_sqs_documents() {
-        // #361: zero, or an absolute value from 10^-128 to 10^+126 (SQS developer guide).
+    fn numbers_are_refused_as_aws_refused_them() {
+        // Every value probed on AWS, on SQS and most on SNS, on 2026-10-31 and 2026-12-22
+        // (docs/parity M1, M11, M12).
         for text in [
-            "0",
-            "-0",
+            "007",
+            "-0.50",
+            "1.0E2",
+            "+5",
             "0.000",
-            "0E+999",
-            "1E+126",
-            "-1E+126",
+            "100",
+            ".5",
+            "-0",
+            "1e-3",
+            "12345678901234567890123456789012345678",
             "1E-128",
             "-1E-128",
-            "10.000E+125",
-            "0.01E-126",
-            "9.9999999999999999999999999999999999999E+125",
             "1e+16",
-            "123.45",
         ] {
-            assert!(number_within_range(text), "{text}");
+            assert_eq!(number_refusal(text), None, "{text}");
+            assert_eq!(sendable_number(text), Ok(Cow::Borrowed(text)), "sent as written");
         }
-        for text in [
-            "1E+127",
-            "-1E+127",
-            "1.0000000000000000000000000000000000001E+126",
-            "1E-129",
-            "0.99E-128",
-            "1e+300",
-            "1e-300",
-            "1e+999999999999999999999",
-            "1e-999999999999999999999",
+        for text in ["1E+126", "-1E+126", "1E+127", "-1E+127", "1E-129", "0E-200", "1e+300", "1e-300"] {
+            assert_eq!(number_refusal(text), Some(NumberRefusal::Range), "{text}");
+        }
+        let precision = Some(NumberRefusal::Precision);
+        assert_eq!(number_refusal("123456789012345678901234567890123456789"), precision);
+        for zeros in [126, 127] {
+            assert_eq!(number_refusal(&format!("1{}", "0".repeat(zeros))), precision, "trailing zeros count");
+        }
+        // No decimal numbers: other checks refuse them.
+        for text in ["ten", "", "-", ".", "1e", "1e+", "1.2.3", "1e5e5", "Infinity"] {
+            assert_eq!(number_refusal(text), None, "{text}");
+            assert_eq!(sendable_number(text), Ok(Cow::Borrowed(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn numbers_get_an_equal_form_that_aws_takes() {
+        let ones = "1".repeat(38);
+        for (text, sent) in [
+            // Python's str(10**40), and what SQS returns for 1E+40.
+            (format!("1{}", "0".repeat(40)), "1E+40"),
+            (format!("-1230{}", "0".repeat(40)), "-123E+41"),
+            (format!("1{}", "0".repeat(125)), "1E+125"),
+            (format!("{ones}0"), &format!("{ones}E+1")),
+            ("0E-200".into(), "0"),
+            ("-0E+999999999999999999999".into(), "0"),
+            (format!("0.{}", "0".repeat(200)), "0"),
+            (format!("1.5{}", "0".repeat(40)), "1.5"),
+            (format!("0.0015{}", "0".repeat(40)), "0.0015"),
+            (format!("{}7", "0".repeat(40)), "7"),
+            (format!("20.{}", "0".repeat(40)), "20"),
+            (format!("0.{}1", "0".repeat(38)), "1E-39"),
+            (format!("-0.{}1", "0".repeat(127)), "-1E-128"),
+            ("0.10E-127".into(), "1E-128"),
         ] {
-            assert!(!number_within_range(text), "{text}");
-        }
-        // Without an exponent: 10^126 is the largest, 10^-128 the smallest.
-        assert!(number_within_range(&format!("1{}", "0".repeat(126))));
-        assert!(!number_within_range(&format!("1{}", "0".repeat(127))));
-        assert!(number_within_range(&format!("-0.{}1", "0".repeat(127))));
-        assert!(!number_within_range(&format!("-0.{}1", "0".repeat(128))));
-        let mut attributes = MessageAttributes::new();
-        for text in ["1E+126", "1E-128", "0"] {
-            attributes.insert("n".into(), AttributeValue::number(text));
+            assert_eq!(sendable_number(&text).as_deref(), Ok(sent), "{text}");
+            assert_eq!(number_refusal(sent), None, "{sent}");
+            let mut attributes = MessageAttributes::from([("n".to_owned(), AttributeValue::number(text.clone()))]);
             validate_attributes(&attributes).unwrap();
+            make_numbers_sendable(&mut attributes);
+            assert_eq!(attributes["n"], AttributeValue::number(sent));
         }
-        for text in ["1E+127", "1e+300", "1E-129", "1e-300"] {
-            attributes.insert("n".into(), AttributeValue::number(text));
+        // The data type stays, and so do other attributes.
+        let long = format!("1{}", "0".repeat(40));
+        let custom = AttributeValue::with_type("Number.int", AttributeData::Text(long.clone())).unwrap();
+        let mut attributes =
+            MessageAttributes::from([("n".to_owned(), custom), ("s".to_owned(), AttributeValue::string(long.clone()))]);
+        make_numbers_sendable(&mut attributes);
+        assert_eq!(attributes["n"].data_type(), "Number.int");
+        assert_eq!(attributes["n"].as_text(), Some("1E+40"));
+        assert_eq!(attributes["s"].as_text(), Some(long.as_str()));
+    }
+
+    #[test]
+    fn numbers_without_a_form_that_aws_takes_are_refused() {
+        // 1.5E-128 has 129 decimal places: AWS documents its value as within range, but its
+        // checks read like ones on the decimal places, so fanferro takes the safe side.
+        let beyond = format!("1{}", "0".repeat(126));
+        for text in ["1E+126", "-10E+125", "1E+127", "1e+300", "1E-129", "1.5E-128", "1e-300", &beyond] {
+            assert_eq!(sendable_number(text), Err(NumberRefusal::Range), "{text}");
+            let mut attributes = MessageAttributes::from([("n".to_owned(), AttributeValue::number(text))]);
+            make_numbers_sendable(&mut attributes);
+            assert_eq!(attributes["n"], AttributeValue::number(text), "left for the check to refuse");
             let error = validate_attributes(&attributes).unwrap_err().to_string();
             assert!(error.contains("attribute \"n\" is out of the range"), "{error}");
-            assert!(error.contains("10^-128 to 10^+126"), "{error}");
+            assert!(error.contains("from 10^-128 to below 10^126 with at most 128 decimal places"), "{error}");
             assert!(error.contains("send it as a String attribute"), "{error}");
             assert!(!error.contains(text), "the value is not quoted: {error}");
+        }
+        for text in ["9.9E+125", "1E+125", "1.5E-127"] {
+            assert_eq!(sendable_number(text), Ok(Cow::Borrowed(text)));
         }
     }
 }

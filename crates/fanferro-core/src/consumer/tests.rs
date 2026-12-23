@@ -1487,6 +1487,33 @@ async fn dead_letter_and_requeue() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn long_numbers_are_dead_lettered_and_requeued_in_a_form_sqs_takes() {
+    // docs/parity M11, M12: SQS returns 1E+40 with its 40 zeros, which it refuses from a sender.
+    let fx = fixture(ClientConfig::default()).await;
+    let sqs = &fx.client.backend().sqs;
+    let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let long = AttributeValue::number(format!("1{}", "0".repeat(40)));
+    for body in ["dead", "again"] {
+        let attributes = MessageAttributes::from([("n".to_string(), AttributeValue::number("1E+40"))]);
+        sqs.send_message(&fx.url, SendRequest { body: body.into(), attributes, ..SendRequest::default() })
+            .await
+            .unwrap();
+    }
+    let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+    for delivery in collect(&engine, 2).await {
+        assert_eq!(delivery.message().attributes["n"], long);
+        if body(&delivery) == "dead" {
+            delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        } else {
+            delivery.lease.requeue(None, 1).await.unwrap();
+        }
+    }
+    assert_eq!(fx.broker.queue_messages(&dlq).unwrap()[0].attributes["n"], long);
+    assert_eq!(fx.stored()[0].attributes["n"], long);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn dead_letter_without_queue_fails_cleanly() {
     let fx = fixture(ClientConfig::default()).await;
     fx.send("x").await;

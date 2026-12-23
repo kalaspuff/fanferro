@@ -26,7 +26,7 @@ a topic or `sns_subject=` on a queue. Options given together with an `OutgoingMe
 | Option | Meaning |
 | --- | --- |
 | `type` | Message type name (routing, filter policies) |
-| `attributes` | User message attributes: `str` → String, numbers → Number (at most 38 significant digits, and zero or an absolute value from 10^-128 to 10^+126; send others as `str`; SQS returns them without leading and trailing zeros: `1.50` as `1.5`), `bytes` → Binary |
+| `attributes` | User message attributes: `str` → String, numbers → Number ([limits](#number-attributes) apply), `bytes` → Binary |
 | `headers` | Envelope headers (CloudEvents extensions, lowercase alphanumeric names; message attributes with the raw envelope) |
 | `id` | Message id; stable across retries; FIFO deduplication id by default (then 1-128 ASCII letters, digits and punctuation) |
 | `time`, `source`, `subject`, `data_schema` | CloudEvents attributes (not carried by the raw envelope) |
@@ -55,6 +55,18 @@ offloaded payload). Names starting with `fanferro.` are reserved. Header integer
 SQS and SNS refuse it. Violations raise `ValidationError` before any network call.
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves
 room.
+
+### Number attributes
+
+SQS and SNS take numbers of at most 38 significant digits and 128 decimal places: zero, or an
+absolute value from 10^-128 to below 10^126. Others raise `ValidationError` before any network
+call; send them as `str`.
+
+AWS checks how a number is written, not only its value: it counts trailing zeros as digits and
+refuses `0E-200`. fanferro sends such numbers in an equal form that AWS takes, so `10**40` goes out
+as `1E+40`. SQS returns numbers written out in full, without leading and trailing zeros: `1.50` as
+`1.5`, `1E+40` with its 40 zeros. A notification (raw delivery off) carries the number as it was
+sent, so its value may read as a `Decimal` where raw delivery gives an `int`.
 
 ## Batches
 

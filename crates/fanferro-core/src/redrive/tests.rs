@@ -109,6 +109,21 @@ async fn redrive_moves_messages_to_their_recorded_source_without_fanferro_metada
 }
 
 #[tokio::test(start_paused = true)]
+async fn redrive_moves_long_numbers_in_a_form_sqs_takes() {
+    // docs/parity M11, M12: SQS returns 1E+40 with its 40 zeros, which it refuses from a sender.
+    let (_, client) = client();
+    let (dlq, _) = queue(&client, "dlq").await;
+    let (orders, _) = queue(&client, "orders").await;
+    let mut message = dead_lettered("a", None, None);
+    message.attributes.insert("n".into(), AttributeValue::number("1E+40"));
+    client.backend().sqs.send_message(&dlq, message).await.unwrap();
+    let report = client.redrive(&dlq, &RedriveOptions { to: Some(orders.clone()), ..options() }).await.unwrap();
+    assert_eq!(report.moved, 1, "{report:?}");
+    let moved = receive_all(&client, &orders).await;
+    assert_eq!(moved[0].attributes["n"], AttributeValue::number(format!("1{}", "0".repeat(40))));
+}
+
+#[tokio::test(start_paused = true)]
 async fn redrive_can_keep_the_attempt_count() {
     let (_, client) = client();
     let (dlq, dlq_arn) = queue(&client, "dlq").await;

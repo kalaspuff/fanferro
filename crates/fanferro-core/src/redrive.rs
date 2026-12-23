@@ -54,7 +54,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::publish::entry_error;
 use crate::types::arn::Arn;
-use crate::types::attributes::attributes_encoded_len;
+use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
 use crate::types::reserved;
 
 /// The most messages one receive, send or delete batch carries.
@@ -683,6 +683,7 @@ impl<'a> Redrive<'a> {
         if self.options.reset_attempts {
             attributes.remove(reserved::ATTEMPT);
         }
+        make_numbers_sendable(&mut attributes);
         SendRequest {
             body: message.body.clone(),
             attributes,
