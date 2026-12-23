@@ -21,7 +21,8 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
 
 ## Non-negotiables
 
-1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`.
+1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`. With event loops in
+   several threads, one per loop; from another thread, `asyncio.run_coroutine_threadsafe(..., loop)`.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,
@@ -62,7 +63,7 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
    retries and delays too), `testing.drain(queue)`, `testing.consume_until(consumer, condition)`,
    `testing.wait_for(condition)`, `testing.record_published(client)` (what was published) and
    `testing.peek(queue)` (in-memory queue contents, nothing received), and the broker's S3 with
-   `MemoryBroker.create_bucket(name, owner=...)` (another account's bucket too), `put_object`, `get_object`, `object_keys`; AWS failing partway with `with broker.fail("sns:Publish", code="Throttling", times=2):` (an IAM action and an AWS error code, `after=`, `resource=`; the real exception classes and `retryable`, so never patch fanferro or construct `AwsError`/`RedriveError`); handler unit tests with
+   `MemoryBroker.create_bucket(name, owner=...)` (another account's bucket too; `create_topic` and `create_queue` take `owner=` as well, and `memory_client(broker=broker, account_id=...)` acts as another account, with topic and queue policies enforced as on AWS), `MemoryBroker(in_flight_limit=5)` a queue at SQS's limit of messages in flight (about 120,000), `put_object`, `get_object`, `object_keys`; AWS failing partway with `with broker.fail("sns:Publish", code="Throttling", times=2):` (an IAM action and an AWS error code, `after=`, `resource=`; the real exception classes and `retryable`, so never patch fanferro or construct `AwsError`/`RedriveError`); handler unit tests with
    `fanferro.testing.build_message(obj, attempt=..., topic=...)`, routers and outcomes with
    `await fanferro.testing.dispatch(router, obj)` (`dispatch_batch(router, [...])` for batch routes); end-to-end against MiniStack (`endpoint_url=http://localhost:4566`, or `AWS_ENDPOINT_URL`, which the SDK reads, with `verify_sns_signatures=False` either way: MiniStack does not sign SNS notifications, which consumers verify by default; the memory broker signs them, and `fanferro.MemoryBroker.sign_sns_document(json)` signs one a test crafts).
    Lambda functions: build the handler in a function of the client, and test it with `memory_client()` and

@@ -25,12 +25,12 @@ single-process workers.
 
 from __future__ import annotations
 
-import threading
 import time
 from collections import OrderedDict
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
+from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.consumer import Duplicate, _Postpone, _report_error
 from fanferro.errors import ConfigurationError
@@ -116,7 +116,7 @@ class InMemoryIdempotencyStore:
         self._sweep_interval = sweep_interval
         self._max_entries = max_entries
         self._next_sweep = clock() + sweep_interval
-        self._lock = threading.Lock()  # claims are atomic across threads too; never held across an await
+        self._lock = ForkSafeLock()  # claims are atomic across threads too; never held across an await
 
     def _forget_expired(self, now: float, *, force: bool = False) -> None:
         if now < self._next_sweep and not force:

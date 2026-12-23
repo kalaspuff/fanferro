@@ -5,17 +5,17 @@ use fanferro_core::types::{AttributeData, AttributeValue, HeaderValue, Headers, 
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyMemoryView, PyString};
 use time::OffsetDateTime;
 
 use crate::errors::ValidationError;
+use crate::once::Once;
 use crate::types::PyAttributeValue;
 
-static DATETIME: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static UTC: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static EPOCH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static DECIMAL: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+static DATETIME: Once<Py<PyAny>> = Once::new();
+static UTC: Once<Py<PyAny>> = Once::new();
+static EPOCH: Once<Py<PyAny>> = Once::new();
+static DECIMAL: Once<Py<PyAny>> = Once::new();
 
 fn datetime_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     Ok(DATETIME.get_or_try_init(py, || py.import("datetime")?.getattr("datetime").map(Bound::unbind))?.bind(py))
@@ -149,7 +149,8 @@ pub fn attribute_from_py(value: &Bound<'_, PyAny>) -> PyResult<AttributeValue> {
     )))
 }
 
-/// Converts a mapping of attributes.
+/// Converts a mapping of attributes. (A copy of a dict is converted, here and for headers: PyO3's
+/// iterator panics if another thread changes the dict meanwhile.)
 pub fn attributes_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<MessageAttributes> {
     let mut attributes = MessageAttributes::new();
     let Some(value) = value else { return Ok(attributes) };
@@ -157,7 +158,7 @@ pub fn attributes_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<MessageA
         return Ok(attributes);
     }
     if let Ok(dict) = value.cast_exact::<PyDict>() {
-        for (name, attribute) in dict.iter() {
+        for (name, attribute) in dict.copy()?.iter() {
             attributes.insert(name.extract()?, attribute_from_py(&attribute)?);
         }
         return Ok(attributes);
@@ -195,7 +196,7 @@ pub fn headers_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<Headers> {
         return Ok(headers);
     }
     if let Ok(dict) = value.cast_exact::<PyDict>() {
-        for (name, header) in dict.iter() {
+        for (name, header) in dict.copy()?.iter() {
             let name: String = name.extract()?;
             let header = header_from_py(&name, &header)?;
             headers.insert(name, header);

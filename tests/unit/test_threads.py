@@ -343,3 +343,25 @@ def test_a_meter_provider_collects_while_clients_of_threads_come_and_go() -> Non
         assert acked() == THREADS * turns * sent
     finally:
         provider.shutdown()
+
+
+def test_dicts_may_change_while_messages_are_built_from_them() -> None:
+    # Regression: PyO3's dict iterator panics if the dict changes meanwhile, with an exception that
+    # `except Exception` does not catch. Without the GIL another thread can do that at any moment.
+    values: dict[str, str] = {f"k{n}": "v" for n in range(20)}
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            values["more"] = "v"
+            values.pop("more")
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        for _ in range(ROUNDS * 3000):
+            assert len(fanferro.Payload(b"", headers=values).headers) in (20, 21)
+            assert len(fanferro.WireMessage("", values).attributes) in (20, 21)
+    finally:
+        stop.set()
+        thread.join()

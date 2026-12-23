@@ -14,8 +14,7 @@
 //! * No lock is held while Python runs or an object is released (either may run any code, switch
 //!   threads or stop them all), and no thread holding a lock waits to attach to the interpreter.
 //!   So a thread may wait for a lock while attached: whoever holds it gets on without Python.
-//! * Values created on first use are in a `PyOnceLock`, which detaches while another thread
-//!   creates them.
+//! * Values created on first use are in a `once::Once`, which locks nothing while it creates them.
 //! * Futures of asyncio are only touched on the thread of their event loop (see `runtime.rs`).
 
 mod client;
@@ -23,6 +22,7 @@ mod consumer;
 mod convert;
 mod envelopes;
 mod errors;
+mod once;
 mod runtime;
 mod types;
 
@@ -93,6 +93,7 @@ fn _shutdown(py: Python<'_>) {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     errors::register(m)?;
+    runtime::prepare(m.py())?;
     m.add_class::<types::PyAttributeValue>()?;
     m.add_class::<types::PyPayload>()?;
     m.add_class::<types::PyWireMessage>()?;

@@ -100,6 +100,7 @@ async def test_memory_broker_repr_counts_resources() -> None:
         "MemoryBroker('us-east-1', '000000000000', <0 queues, 0 topics, 0 subscriptions, 0 buckets>, "
         "orphaned_polls=True)"
     )
+    assert repr(fanferro.MemoryBroker(in_flight_limit=5)).endswith(", in_flight_limit=5)")
 
 
 def test_codec_registry_repr_lists_codecs_in_lookup_order() -> None:
