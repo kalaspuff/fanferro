@@ -121,10 +121,19 @@ fn cache(does: Does) -> (Cache, Fake) {
 
 /// The access key a call signs with, and how long it waited for it.
 async fn call(cache: &Cache) -> (Result<String, LoadFailure>, Duration) {
+    attempt(cache, false).await
+}
+
+/// The next attempt of a call that AWS refused.
+async fn call_again(cache: &Cache) -> (Result<String, LoadFailure>, Duration) {
+    attempt(cache, true).await
+}
+
+async fn attempt(cache: &Cache, refused: bool) -> (Result<String, LoadFailure>, Duration) {
     let started = Instant::now();
-    let identity = match cache.at_hand() {
+    let identity = match cache.at_hand(refused) {
         Some(identity) => Ok(identity),
-        None => cache.awaited().await,
+        None => cache.awaited(refused).await,
     };
     let key = identity.map(|identity| identity.data::<Credentials>().unwrap().access_key_id().to_owned());
     // What the call does next: a background load gets to run.
@@ -315,8 +324,9 @@ async fn refused_credentials_are_loaded_again_once() {
     source.loads();
     // Every call in flight hears of it; all wait for one load.
     assert_eq!([cache.refused(&first, false), cache.refused(&first, true)], [Verdict::Renews; 2]);
-    let (one, other) = tokio::join!(call(&cache), call(&cache));
+    let (one, other, new) = tokio::join!(call_again(&cache), call_again(&cache), call(&cache));
     assert_eq!((one, other), ((ok(2), SECOND), (ok(2), SECOND)));
+    assert_eq!(new, (ok(1), Duration::ZERO), "AWS may accept those of others");
     assert_eq!(source.loads(), 1);
     // A late refusal of the old ones: others are there already.
     assert_eq!(cache.refused(&first, false), Verdict::Renews);
@@ -329,7 +339,7 @@ async fn refused_credentials_are_loaded_again_once() {
     assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 0));
     sleep(REFUSED_REST).await;
     assert_eq!(cache.refused(&second, false), Verdict::Renews, "later they may be");
-    assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 1));
+    assert_eq!((call_again(&cache).await.0, source.loads()), (ok(2), 1));
 }
 
 /// Calls once a second for `time`, whose credentials AWS refuses: the loads that this takes.
@@ -339,7 +349,7 @@ async fn refused_for(cache: &Cache, source: &Fake, time: Duration) -> usize {
     while Instant::now() < end {
         assert!(call(cache).await.0.is_ok());
         if cache.refused(&in_hand(cache), false) == Verdict::Renews {
-            assert!(call(cache).await.0.is_ok());
+            assert!(call_again(cache).await.0.is_ok());
         }
         sleep(SECOND).await;
     }
@@ -360,7 +370,7 @@ async fn a_refusal_of_all_credentials_does_not_hammer_the_source() {
         use_for(&cache, 5 * MINUTE).await;
         source.loads();
         assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-        assert!(call(&cache).await.0.is_ok());
+        assert!(call_again(&cache).await.0.is_ok());
         assert_eq!(source.loads(), 1);
         sleep(REFUSED_REST).await;
         assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews, "and the rest is short again");
@@ -373,12 +383,12 @@ async fn refused_keys_without_an_expiry_are_not_worth_a_retry_until_the_source_h
     assert_eq!(call(&cache).await.0, ok(1));
     source.does(Does::UnlimitedAgain);
     assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    assert_eq!(call(&cache).await.0, ok(1));
+    assert_eq!(call_again(&cache).await.0, ok(1));
     assert_eq!([true, false].map(|expired| cache.refused(&in_hand(&cache), expired)), [Verdict::Lasts; 2]);
     source.does(Does::Unlimited);
     sleep(REFUSED_REST).await;
     assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    assert_eq!(call(&cache).await.0, ok(2));
+    assert_eq!(call_again(&cache).await.0, ok(2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -389,14 +399,38 @@ async fn refused_credentials_stay_in_use_while_the_source_is_down() {
     for _ in 0..5 {
         // The source is away, so nobody knows that it has no others.
         assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
+        let (key, waited) = call_again(&cache).await;
+        assert!(key.is_err() && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
         // AWS decides again: the refusal may have been a mistake of the moment.
-        let (key, waited) = call(&cache).await;
-        assert!(key == ok(1) && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
+        assert_eq!(call(&cache).await, (ok(1), Duration::ZERO));
     }
     source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
     assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    let (key, waited) = call(&cache).await;
+    let (key, waited) = call_again(&cache).await;
     assert!(key == ok(2) && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn refusals_of_some_calls_do_not_hold_up_the_others() {
+    // A queue in a region that the account has not enabled, while the source hangs.
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Hangs);
+    let refused = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            for _ in 0..4 {
+                assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
+                let (key, waited) = call_again(&cache).await;
+                assert!(key.is_err() && waited <= LOAD_TIMEOUT + MAX_REST_WITHOUT, "{key:?} {waited:?}");
+            }
+        }
+    });
+    while !refused.is_finished() {
+        assert_eq!(call(&cache).await, (ok(1), Duration::ZERO));
+        sleep(SECOND).await;
+    }
+    refused.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -448,6 +482,8 @@ async fn credentials_that_expired_before_they_came_are_used_for_a_while() {
     assert!(keys.iter().all(Result::is_ok) && longest.is_zero(), "{keys:?} {longest:?}");
     assert!((5..=7).contains(&source.loads()));
     assert_eq!(told(&cache), [FAILS], "worth a word, as AWS may refuse them");
+    // By a clock that is ahead, all of them have expired: the latest are used, not the first.
+    assert!(keys.len() >= 5 && keys.first() != keys.last(), "{keys:?}");
 }
 
 #[tokio::test(start_paused = true)]

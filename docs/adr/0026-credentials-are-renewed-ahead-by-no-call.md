@@ -16,7 +16,7 @@ credentials that expire after 25 seconds, a source that fails from second 2 to 4
 | --- | --- | --- | --- |
 | Longest call with valid credentials, source hangs | 22 s | 15 s | no wait |
 | Error once they have expired | `network`, retryable | `ExpiredToken`, not retryable | names the source, retryable |
-| First success after the source is back | 0.5 s | none in the 22 s measured | 1.7 s (5 s when it hung) |
+| First success after the source is back | 0.5 s | none in the 22 s measured | 0.1 s (5 s when it hung) |
 
 What the new cache leaves:
 
@@ -48,7 +48,8 @@ the policy come from dynamoxy (its ADR 0063), so that both libraries behave alik
   and a refusal by STS are not. What cannot be told (a `credential_process` that failed, a token file that cannot be read) is
   retryable once the client has loaded credentials before.
 * **Messages are fanferro's own.** They name the service, its host and the status, never what a source printed or answered.
-* **Refused credentials are loaded again.** The call is sent once more. When AWS refuses what came too, the next load for a refusal rests 10 seconds, doubling up to 60,
+* **Refused credentials are loaded again.** The call is sent once more with what came; when that load fails, the call fails with its error, which names the source. Only calls that were refused wait for the load: AWS may refuse
+  those of one region or queue only, and a source that hangs must not hold up the others. When AWS refuses what came too, the next load for a refusal rests 10 seconds, doubling up to 60,
   until 2 minutes passed without one, whatever keys come back: STS hands out new ones each time, and AWS may refuse them all (in a region that the account has not
   enabled), which must not turn every call into a request to STS. Meanwhile the error is not retryable, unless they are temporary ones that expired: those are replaced sooner or later. While the source is away nobody knows, so the error
   is retryable. So consumers with `max_receive_failures`, relays and redrives go on through an outage. `RequestExpired` says that the clock was wrong or the process frozen: the next request is signed anew, so it is retryable.

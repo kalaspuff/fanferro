@@ -144,7 +144,8 @@ struct Held {
     /// They stay in use after their expiry while the source does not answer: the instance metadata
     /// service extends credentials that it cannot renew ("static stability" of the AWS SDKs).
     outlast: bool,
-    /// AWS refused them, and they were not loaded again yet.
+    /// AWS refused them, and the load for that runs: calls that were refused wait for it. Others go
+    /// on, since AWS may accept theirs (it may have refused those of one region only).
     refused: bool,
 }
 
@@ -204,9 +205,10 @@ enum Need {
 }
 
 impl State {
-    fn need(&self, now: SystemTime) -> Need {
+    /// `refused`: for the next attempt of a call that AWS refused.
+    fn need(&self, now: SystemTime, refused: bool) -> Need {
         let Some(held) = &self.held else { return Need::Credentials };
-        if held.refused || (held.expired(now) && !(held.outlast && self.failures > 0)) {
+        if (refused && held.refused) || (held.expired(now) && !(held.outlast && self.failures > 0)) {
             Need::Credentials
         } else if held.refresh.is_some_and(|refresh| now >= refresh) && self.rest(now, false).is_zero() {
             Need::Refresh
@@ -233,7 +235,7 @@ impl State {
     fn hold(&mut self, credentials: Credentials, now: SystemTime) -> Result<(), LoadFailure> {
         let left = credentials.expiry().map(|expiry| expiry.duration_since(now).unwrap_or_default());
         if left.is_some_and(|left| left.is_zero())
-            && self.held.as_ref().is_some_and(|held| !held.refused && !held.expired(now))
+            && self.held.as_ref().is_some_and(|held| !held.refused && !held.stale && !held.expired(now))
         {
             return Err(LoadFailure::passing("the source handed out credentials that have expired already"));
         }
@@ -402,8 +404,8 @@ impl Cache {
         }))
     }
 
-    /// AWS refused `credentials`, perhaps because they `expired`: the next call waits until they were
-    /// loaded again. Not when others are in hand by now, nor while that rests, since the last load for
+    /// AWS refused `credentials`, perhaps because they `expired`: they are loaded again, which the next
+    /// attempt of the call waits for. Not when others are in hand by now, nor while that rests, since the last load for
     /// a refusal did not help.
     fn refused(&self, credentials: &Credentials, expired: bool) -> Verdict {
         let mut state = self.0.state.lock();
@@ -424,6 +426,8 @@ impl Cache {
         held.refused = true;
         *reloads += 1;
         *reloaded = Some(Instant::now());
+        drop(state);
+        self.join(true);
         Verdict::Renews
     }
 
@@ -476,11 +480,12 @@ impl Cache {
         (load, false)
     }
 
-    /// The credentials in hand, when a call can go on with them at once.
-    fn at_hand(&self) -> Option<Identity> {
+    /// The credentials in hand, when a call can go on with them at once. `refused`: the next attempt
+    /// of one that AWS refused.
+    fn at_hand(&self, refused: bool) -> Option<Identity> {
         let now = (self.0.now)();
         let state = self.0.state.lock();
-        let need = state.need(now);
+        let need = state.need(now, refused);
         if matches!(need, Need::Credentials) {
             return None;
         }
@@ -494,11 +499,11 @@ impl Cache {
     }
 
     /// Credentials for a call that has to wait for them.
-    async fn awaited(&self) -> Result<Identity, LoadFailure> {
+    async fn awaited(&self, refused: bool) -> Result<Identity, LoadFailure> {
         let end = Instant::now() + LOAD_TIMEOUT;
         let mut earlier = None;
         loop {
-            if let Some(identity) = self.at_hand() {
+            if let Some(identity) = self.at_hand(refused) {
                 return Ok(identity);
             }
             let (load, joined) = self.join(true);
@@ -511,13 +516,17 @@ impl Cache {
                 None => outcome.await,
                 // The second one gets what is left of the time of one: a source that hangs takes no more.
                 Some(failure) => match tokio::time::timeout_at(end, outcome).await {
-                    Ok(Err(failure)) => return self.at_hand().ok_or(failure),
+                    Ok(Err(failure)) => return self.at_hand(refused).ok_or(failure),
                     Ok(Ok(())) => Ok(()),
                     Err(_) => return Err(failure),
                 },
             };
             let Err(failure) = outcome else { continue };
-            if let Some(identity) = self.at_hand() {
+            // Those in hand are the ones that AWS refused.
+            if refused {
+                return Err(failure);
+            }
+            if let Some(identity) = self.at_hand(refused) {
                 return Ok(identity);
             }
             // A load that ran before this call came may have failed for what is over by now (the
@@ -537,11 +546,12 @@ impl ResolveCachedIdentity for Cache {
         &'a self,
         _: SharedIdentityResolver,
         _: &'a RuntimeComponents,
-        _: &'a ConfigBag,
+        cfg: &'a ConfigBag,
     ) -> IdentityFuture<'a> {
-        match self.at_hand() {
+        let refused = cfg.load::<Refusal>().is_some_and(|refusal| refusal.verdict.get() == Some(&Verdict::Renews));
+        match self.at_hand(refused) {
             Some(identity) => IdentityFuture::ready(Ok(identity)),
-            None => IdentityFuture::new(async move { Ok(self.awaited().await?) }),
+            None => IdentityFuture::new(async move { Ok(self.awaited(refused).await?) }),
         }
     }
 
@@ -556,7 +566,7 @@ impl ResolveCachedIdentity for Cache {
 /// What a refusal by AWS means for the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
-    /// The next attempt gets others, or waits until they were loaded again.
+    /// The next attempt gets others, or waits for the load of them.
     Renews,
     /// Not yet, but later ones may succeed with nothing changed.
     Passes,

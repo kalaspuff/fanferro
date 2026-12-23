@@ -449,7 +449,7 @@ async def test_expired_credentials_are_no_reason_to_give_up_while_the_source_is_
         await send(client)
         services.revoked.update(services.keys)
         aws.mode = "gone"
-        with pytest.raises(fanferro.AwsError, match="ExpiredToken") as caught:
+        with pytest.raises(fanferro.AwsError, match="container credentials endpoint .* could not be reached") as caught:
             await send(client)
         assert caught.value.retryable
         aws.mode = "ok"
