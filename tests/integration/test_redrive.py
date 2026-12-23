@@ -233,6 +233,46 @@ async def test_types_are_read_from_every_builtin_envelope(client_factory: Client
         assert len(await dlq.peek(wait_time=0)) == 2
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("strategy", ["visibility", "requeue", "sqs"])
+async def test_a_redrive_ends_while_its_messages_fail_again(
+    client_factory: ClientFactory, name: Any, strategy: str, filtered: bool
+) -> None:
+    # They came back to the dead-letter queue as new messages, and were moved over and over (#448).
+    client = client_factory()
+    receives = 1 if strategy == "sqs" else 50
+    queue = client.queue(name("failing"), dead_letter=fanferro.DeadLetterQueue(name("dlq"), max_receive_count=receives))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    retry = fanferro.RetryPolicy(
+        max_attempts=99 if strategy == "sqs" else 2,
+        backoff=FAST_RETRY,
+        strategy="requeue" if strategy == "requeue" else "visibility",
+    )
+    consumer = client.consumer(queue, wait_time=1, retry=retry, shutdown=POLITE)
+    handled: list[int] = []
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        handled.append(message.body.order_id)
+        raise ValueError("still broken")
+
+    async with client:
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(3)])
+        await consumer.start()
+
+        async def dead_lettered() -> bool:
+            return (await dlq.approximate_count()).visible == 3
+
+        await wait_for(dead_lettered, timeout=20)
+        result = await asyncio.wait_for(dlq.redrive(types=[OrderCreated] if filtered else None, wait_time=2), 30)
+        await wait_for(dead_lettered, timeout=20)
+        await consumer.stop()
+        assert result.moved == 3
+        assert all("failed again" in str(failure.error) for failure in result.not_moved)
+        assert len(handled) == (6 if strategy == "sqs" else 12)
+
+
 async def test_a_type_alias_matches_its_class(name: Any) -> None:
     client = memory_client()
     client.types.register(OrderCreated, "test.order_created.v2", "test.order_created.v1")

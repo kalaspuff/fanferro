@@ -16,6 +16,10 @@
 //! source, a source that does not exist, a failed send) stay in the dead-letter queue and are
 //! listed in the report.
 //!
+//! A message that fails again while the redrive runs comes back to the dead-letter queue as a new
+//! message. The redrive knows those it moved ([`Moved`]) and leaves them there: moving them over and
+//! over would never end.
+//!
 //! A redrive can be limited to some messages with a [`MessageFilter`], and
 //! [`Client::delete_messages`] deletes those a filter takes. Both hold every message they receive
 //! hidden until they end ([`hold`]) and then release what is left, so each message is looked at
@@ -44,6 +48,7 @@ mod hold;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use time::OffsetDateTime;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -170,7 +175,8 @@ pub struct RedriveReport {
     pub moved: usize,
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
-    /// The messages that stay in the dead-letter queue.
+    /// The messages that stay in the dead-letter queue, those that came back after this run had moved
+    /// them included.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -506,6 +512,59 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// The messages a redrive moved, to know those that come back. Hashes, as a run may move millions.
+struct Moved {
+    /// The ids SQS gave the messages sent.
+    sent: HashSet<u64>,
+    /// The application's message ids, by destination: a consumer that retries with requeued copies
+    /// dead-letters one with an SQS id of its own.
+    message_ids: HashSet<u64>,
+    started: OffsetDateTime,
+}
+
+impl Moved {
+    fn new() -> Self {
+        Self { sent: HashSet::new(), message_ids: HashSet::new(), started: OffsetDateTime::now_utc() }
+    }
+
+    fn add(&mut self, url: &str, message: &ReceivedMessage, sent: &str) {
+        self.sent.insert(hash(sent));
+        if let Some(id) = application_id(message) {
+            self.message_ids.insert(hash((url, id)));
+        }
+    }
+
+    /// Whether `message`, which is to go to `url`, is one that was moved there before and failed again.
+    fn has(&self, url: &str, message: &ReceivedMessage) -> bool {
+        // SQS's redrive policy keeps the id of a message; fanferro records it.
+        let dead_lettered = recorded(message, "sqs_message_id");
+        self.sent.contains(&hash(message.message_id.as_str()))
+            || dead_lettered.is_some_and(|id| self.sent.contains(&hash(id.as_str())))
+            // Two messages of the queue may have one application id: only one sent since is a copy.
+            || message.system.sent_timestamp.is_some_and(|sent| sent >= self.started)
+                && application_id(message).is_some_and(|id| self.message_ids.contains(&hash((url, id))))
+    }
+}
+
+fn hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::BuildHasher as _;
+    static STATE: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(std::hash::RandomState::new);
+    STATE.hash_one(value)
+}
+
+/// The id the application knows a message by, which copies of it keep.
+fn application_id(message: &ReceivedMessage) -> Option<String> {
+    recorded(message, "message_id")
+        .or_else(|| Some(message.attributes.get(reserved::MESSAGE_ID)?.as_text()?.to_owned()))
+}
+
+/// A text of the `fanferro.dead-letter` attribute.
+fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
+    let text = message.attributes.get(reserved::DEAD_LETTER)?.as_text()?;
+    let info: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(info.get(name)?.as_str()?.to_owned())
+}
+
 struct Redrive<'a> {
     client: &'a Client,
     queue_url: &'a str,
@@ -521,6 +580,7 @@ struct Redrive<'a> {
     blocked_groups: HashSet<(Option<String>, String)>,
     /// When the next message may be sent (`max_per_second`).
     next_send: Instant,
+    moved: Moved,
 }
 
 impl<'a> Redrive<'a> {
@@ -535,6 +595,7 @@ impl<'a> Redrive<'a> {
             arn: None,
             blocked_groups: HashSet::new(),
             next_send: Instant::now(),
+            moved: Moved::new(),
         }
     }
 
@@ -585,6 +646,15 @@ impl<'a> Redrive<'a> {
             match self.destination(&message).await {
                 Ok(url) if url == self.queue_url => {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
+                }
+                Ok(url) if self.moved.has(&url, &message) => {
+                    if self.scan.fifo() {
+                        self.block_group(Some(url.clone()), &message);
+                    }
+                    let error = Error::validation(
+                        "this redrive moved the message before, and it failed again: fix its cause, then redrive it",
+                    );
+                    self.not_moved(message, Some(url), error);
                 }
                 Ok(url) if self.is_blocked(&url, &message) => {
                     self.behind(message, url);
@@ -788,13 +858,18 @@ impl<'a> Redrive<'a> {
         let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
-                .map(|result| result.map(|_| ()).map_err(|e| entry_error("sqs", "SendMessageBatch", &e)))
+                .map(|result| {
+                    result.map(|output| output.message_id).map_err(|e| entry_error("sqs", "SendMessageBatch", &e))
+                })
                 .collect(),
             Err(error) => vec![Err(error); messages.len()],
         };
         for (message, result) in messages.into_iter().zip(results) {
             match result {
-                Ok(()) => sent.push(message),
+                Ok(id) => {
+                    self.moved.add(url, &message, &id);
+                    sent.push(message);
+                }
                 Err(error) => {
                     if fifo {
                         self.block_group(Some(url.to_owned()), &message);
