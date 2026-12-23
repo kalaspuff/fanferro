@@ -318,8 +318,8 @@ class _Round:
         """Records whose publish has no result yet: AWS did not answer for them, if the round is over."""
         self._sent_at: dict[str, float] = {}
         """When each record was sent."""
-        self._last_answered: dict[str, float] = {}
-        """When the last record that each destination accepted was sent."""
+        self._accepting: set[str] = set()
+        """Destinations that accepted a record this round."""
         self._postponed = 0
         """Records left out because they had no answer lately, and others of their destination wait."""
         self._unrecorded: list[tuple[OutboxRecord, BaseException]] = []
@@ -507,12 +507,11 @@ class _Round:
     def _slow(self, record: OutboxRecord) -> bool:
         """Whether ``record``, not its destination, is why there was no answer in time.
 
-        It then had half of the round to be answered, and one sent with it or later was.
+        It then had half of the round to be answered, and others of its destination were. (Not only those sent
+        after it: a record that had no answer before goes last.)
         """
-        sent = self._sent_at[record.id]
-        answered = self._last_answered.get(self.relay._destination(record))
-        waited = time.monotonic() - sent
-        return answered is not None and answered >= sent and waited >= (self.relay.round_timeout or 0.0) / 2
+        waited = time.monotonic() - self._sent_at[record.id]
+        return self.relay._destination(record) in self._accepting and waited >= (self.relay.round_timeout or 0.0) / 2
 
     def _answered(self, record: OutboxRecord) -> OutboxRecord:
         """Notes that publishing ``record`` had a result, or failed."""
@@ -521,8 +520,7 @@ class _Round:
 
     def _published(self, record: OutboxRecord, result: PublishResult) -> None:
         self._answered(record)
-        destination, sent = self.relay._destination(record), self._sent_at[record.id]
-        self._last_answered[destination] = max(sent, self._last_answered.get(destination, sent))
+        self._accepting.add(self.relay._destination(record))
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
         self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)

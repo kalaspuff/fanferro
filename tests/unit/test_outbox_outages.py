@@ -650,3 +650,44 @@ async def test_a_destination_that_accepts_most_records_gets_its_room_back(
             await relay.run_once()
             rounds += 1
             assert rounds < 40
+
+
+@pytest.mark.parametrize("fifo", [False, True])
+async def test_a_slow_record_that_is_sent_last_is_left_out_too(
+    fifo: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-slow-last" + ".fifo" * fifo)
+
+    async def add(n: int, group: str) -> None:
+        outbox.add(await queue.prepare({"n": n}, group_id=group) if fifo else await queue.prepare({"n": n}))
+
+    async with memory_client:
+        publish, publish_batch = memory_client.publish_prepared, memory_client.publish_prepared_batch
+        hung = 0
+
+        async def hang(messages: Sequence[fanferro.PreparedMessage]) -> None:
+            nonlocal hung
+            if any(json.loads(message.wire.body)["n"] == -1 for message in messages):
+                hung += 1
+                await asyncio.sleep(3600)
+
+        async def one(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+            await hang([message])
+            return await publish(message)
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            await hang(messages)
+            return await publish_batch(messages)
+
+        monkeypatch.setattr(memory_client, "publish_prepared", one)
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.4)
+        for n in range(49):
+            await add(n, f"g{n % 10}")
+        await add(-1, "slow")
+        for _ in range(12):
+            await relay.run_once()
+            for n in range(49):
+                await add(n, f"g{n % 10}")
+        assert hung <= 4
