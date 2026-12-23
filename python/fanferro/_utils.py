@@ -133,6 +133,8 @@ def unwrap_alias(hint: Any) -> Any:
 
     Only the outermost type: aliases inside a union or a generic type stay.
     """
+    if isinstance(hint, type):  # a class: what nearly every message is decoded into
+        return hint
     while True:
         if isinstance(hint, typing.TypeAliasType):
             value = hint.__value__
