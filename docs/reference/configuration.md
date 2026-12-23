@@ -88,7 +88,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `raw_message_delivery` | `True` | Deliver the original message and attributes |
 | `filter_policy` | `None` | SNS filter policy |
 | `filter_policy_scope` | `"MessageAttributes"` | Or `"MessageBody"` |
-| `dead_letter_queue` | `None` | Queue (or name) receiving undeliverable messages, such as those for a queue that was deleted. Don't count on it for messages the queue's policy refuses ([why](../guides/provisioning.md#topics-and-queues-of-two-accounts)) |
+| `dead_letter_queue` | `None` | Queue (or name) receiving undeliverable messages, such as those for a queue that was deleted. Whether it gets messages that the queue's policy refuses is not confirmed on AWS ([more](../guides/provisioning.md#topics-and-queues-of-two-accounts)) |
 | `manage_queue_policy` | `True` | Allow the topic to send to the queue (and its DLQ) |
 | `provisioning` | client default | Provisioning policy |
 

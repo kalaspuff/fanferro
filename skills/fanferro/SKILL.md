@@ -20,7 +20,7 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
 `await dlq.delete_messages(types=[...], dry_run=True)`). A message that fails again during a redrive stays in
 the dead-letter queue, in `result.not_moved` (`result.ok` is false). Prefer these to SQS's own "Start DLQ redrive" in the
 console (`StartMessageMoveTask`): without a destination it fails for messages fanferro dead-lettered, and with one
-it moves them without a fresh retry budget.
+it moves them but leaves requeued ones the attempts they have used.
 
 ## Non-negotiables
 

@@ -267,14 +267,15 @@ visible again; skipped messages are not a failure.
 > **Prefer `Queue.redrive()` or `fanferro dlq redrive` to "Start DLQ redrive" in the SQS console**
 > (`StartMessageMoveTask`). Without a destination, SQS's own redrive fails with
 > `CouldNotDetermineMessageSource` for messages that fanferro dead-lettered, and moves none of them. With
-> the queue as its destination ("Redrive to a custom destination") it moves them, but leaves
-> `fanferro.attempt` on them: a message that was requeued keeps the attempts it has used, and may go
-> straight back to the dead-letter queue.
+> the queue as its destination ("Redrive to custom destination") it moves them, but leaves
+> `fanferro.attempt` on them: a message that was requeued (`RetryPolicy(strategy="requeue")`) keeps the
+> attempts it has used, and one that had used them all goes back to the dead-letter queue after one more
+> failure.
 
 SQS records a source only for messages that its own redrive policy moved to the dead-letter queue, after
 `max_receive_count` receives. fanferro sends a message there as soon as its retries are used up or its
 handler rejects it, so most messages in a fanferro dead-letter queue are of the other kind.
-`Queue.redrive()` moves both kinds to their source, and removes `fanferro.dead-letter` and
+`Queue.redrive()` moves both kinds to their source (or to `to=`, which some need, see above), and removes `fanferro.dead-letter` and
 `fanferro.attempt`, which SQS keeps. What SQS did in a run on AWS is in the
 [parity notes](../parity/README.md) (M15).
 
