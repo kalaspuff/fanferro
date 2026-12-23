@@ -54,7 +54,8 @@ Everything else on AWS answered as in the third run, apart from two changes in f
 refused before the network, and with credentials AWS does not know, provisioning a payload bucket now fails
 at `sts:GetCallerIdentity` rather than at S3 (C1).
 What the memory broker still answers differently is listed under Q10 (topics of the made-up account
-fail in their own way too), S5 (the parser's position), M10 and R2. Its files have no `sqs.message_move_task` or `sqs.number_range`, which ran on MiniStack and AWS only.
+fail in their own way too), S5 (the parser's position), M10 and R2. Its file has no facts for
+`sqs.message_move_task` and `sqs.number_range`, which ran on MiniStack and AWS only.
 
 It does not answer two questions: whether signatures of wrapped notifications of FIFO topics verify
 (`sns.fifo` subscribes with raw delivery), and whether S3 events that arrive through EventBridge carry
