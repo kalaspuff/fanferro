@@ -234,6 +234,8 @@ async def test_handlers_and_messages_are_typed() -> None:
         assert_type(health, fanferro.ClientHealth)
         assert_type(health.healthy(), bool)
         assert_type(health.problems(), tuple[str, ...])
+        assert_type(health.not_ready(), tuple[str, ...])
+        assert_type(health.connected, bool)
         assert_type(health.consumers, Mapping[str, fanferro.ConsumerHealth])
         assert_type(consumer.health().receive_gap, float)
         assert_type(client.metrics().consumers[consumer.name].engine.messages_acked, int)
@@ -466,3 +468,16 @@ async def test_outbox_stores_are_typed(tmp_path: Path) -> None:
     assert_type(await check_outbox_store(lambda: memory, memory.add, lease=0.5), None)
     error = OutboxContractError("claims end", "nothing came back")
     assert_type(error.rule, OutboxRule)
+
+
+async def test_health_probes_are_typed(tmp_path: Path) -> None:
+    client = memory_client()
+    queue = client.queue("typed-probes")
+    consumer = client.consumer(queue)
+    probes = fanferro.health.serve(client, consumer, port=0, max_receive_gap=datetime.timedelta(minutes=2))
+    async with probes as server, client:
+        assert_type(server, fanferro.health.HealthServer)
+        assert_type(server.port, int)
+    async with fanferro.health.touch_file(client, path=tmp_path / "live", interval=1) as file:
+        assert_type(file, fanferro.health.HealthFile)
+        assert_type(file.path, Path)

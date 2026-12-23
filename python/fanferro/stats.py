@@ -345,11 +345,14 @@ class ReceiveFailure(_HealthSnapshot):
 class ConsumerHealth(_HealthSnapshot):
     """Liveness and readiness of a consumer, for health checks and dashboards.
 
-    :meth:`healthy` is the liveness verdict (restart the process when it stays ``False``),
-    :meth:`ready` the readiness verdict (send no work while it is ``False``), and :meth:`problems`
-    says what is wrong. A paused consumer is healthy but not ready; a stopping one is healthy (it
-    is shutting down as asked) but not ready; one that was never started or has stopped is
-    neither.
+    :meth:`healthy` is the liveness verdict: ``False`` when only a restart may help, because the
+    consumer is stuck (its event loop is blocked, its receives get no answer), receives fail with
+    an error that retrying cannot fix, or it stopped by itself (its start failed, or
+    ``max_receive_failures`` receives did).
+    :meth:`problems` says why. :meth:`ready` is the readiness verdict: ``True`` while the consumer
+    does its work. :meth:`not_ready` says why it does not: it has not started yet, its first
+    receives failed, it is paused or stopping, or it backs off because AWS throttles it or the
+    network fails, which a restart would only make worse, so such a consumer stays healthy.
 
     Attributes:
         name: The consumer's name.
@@ -379,6 +382,8 @@ class ConsumerHealth(_HealthSnapshot):
             at least twice a second while the event loop is responsive.
         active: Messages being processed by handlers right now.
         in_flight: Messages received and not yet settled (buffered, processing or settling).
+        failed: Whether the consumer stopped by itself: its start failed, or ``max_receive_failures``
+            receives did.
     """
 
     name: str
@@ -396,6 +401,7 @@ class ConsumerHealth(_HealthSnapshot):
     dispatch_gap: float | None
     active: int
     in_flight: int
+    failed: bool = False
 
     def problems(
         self,
@@ -403,46 +409,94 @@ class ConsumerHealth(_HealthSnapshot):
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
     ) -> tuple[str, ...]:
-        """What makes the consumer unhealthy; empty when it is healthy.
+        """Why the consumer is not :meth:`healthy`; empty when it is.
 
         Args:
             max_receive_gap: Longest :attr:`receive_gap` of a healthy running consumer (seconds or a
-                ``timedelta``; :data:`DEFAULT_MAX_RECEIVE_GAP`).
+                ``timedelta``; :data:`DEFAULT_MAX_RECEIVE_GAP`), well above its ``wait_time``: a long
+                poll on an empty queue counts only when it ends. A consumer whose receives keep being
+                answered with a retryable error (throttling, a network failure) is healthy beyond it.
             max_dispatch_gap: Longest :attr:`dispatch_gap` of a healthy running consumer (seconds or
                 a ``timedelta``; :data:`DEFAULT_MAX_DISPATCH_GAP`).
         """
+        return tuple(text for text, fatal in self._findings(max_receive_gap, max_dispatch_gap) if fatal)
+
+    def not_ready(
+        self,
+        *,
+        max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
+        max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+    ) -> tuple[str, ...]:
+        """Why the consumer is not :meth:`ready`, its :meth:`problems` included; empty when it is.
+
+        See :meth:`problems` for the arguments.
+        """
+        return tuple(text for text, _ in self._findings(max_receive_gap, max_dispatch_gap))
+
+    def _findings(self, max_receive_gap: Duration, max_dispatch_gap: Duration) -> list[tuple[str, bool]]:
+        """What keeps the consumer from being ready, and whether it makes it unhealthy too."""
         receive_limit = seconds(max_receive_gap, "max_receive_gap")
         dispatch_limit = seconds(max_dispatch_gap, "max_dispatch_gap")
-        if self.state in ("created", "stopped"):
-            text = f"consumer {self.name} is {self.state}"
-            if self.state == "stopped" and self.last_error is not None and self.consecutive_receive_failures:
-                text += f" after {self.consecutive_receive_failures} failed receives ({self._last_error_text()})"
-            return (text,)
+        if self.failed and self.state == "stopped" and not self.consecutive_receive_failures:
+            return [(f"consumer {self.name} failed to start", True)]
+        if self.failed:
+            return [
+                (
+                    f"consumer {self.name} is {self.state} after {self.consecutive_receive_failures} failed receives"
+                    f" ({self._last_error_text()})",
+                    self.state == "stopped",  # while it stops, its handlers may still drain
+                )
+            ]
         if self.state != "running":
-            return ()
-        problems: list[str] = []
-        if not self.paused and self.receive_gap > receive_limit:
+            state = "has not started" if self.state == "created" else f"is {self.state}"
+            return [(f"consumer {self.name} {state}", False)]
+        findings: list[tuple[str, bool]] = []
+        if self.paused:
+            findings.append((f"consumer {self.name} is paused", False))
+        elif self.receive_gap > receive_limit:
             text = f"consumer {self.name} has received nothing from queue {self.queue} for {self.receive_gap:.0f} s"
             if self.consecutive_receive_failures:
                 text += f": {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
-            problems.append(text)
+            findings.append((text, not self._backing_off(receive_limit)))
+        elif self.last_receive_at is None and self.consecutive_receive_failures:
+            # Not only after the gap: a rollout with a wrong queue or permission must not pass.
+            text = (
+                f"consumer {self.name} has not received from queue {self.queue} yet:"
+                f" {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
+            )
+            findings.append((text, False))
         since = self.sns_certificate_failing_since
         if self.sns_certificate_failures and since is not None:
             failing = (datetime.datetime.now(datetime.UTC) - since).total_seconds()
             if failing > receive_limit:
-                problems.append(
+                error = self.last_sns_certificate_error
+                text = (
                     f"consumer {self.name} has not fetched the certificate of SNS signatures for {failing:.0f} s"
                     f" ({self.sns_certificate_failures} messages released"
-                    f"{self._failure_text(self.last_sns_certificate_error, ', ')}): it needs outbound HTTPS to the"
+                    f"{self._failure_text(error, ', ')}): it needs outbound HTTPS to the"
                     " SNS endpoint (a NAT gateway or an SNS interface VPC endpoint), or verify_sns_signatures=False"
                     " when only your topics may send to the queue"
                 )
+                findings.append((text, error is None or not error.retryable))
         if self.dispatch_gap is not None and self.dispatch_gap > dispatch_limit:
-            problems.append(
+            text = (
                 f"consumer {self.name} has not dispatched messages for {self.dispatch_gap:.0f} s;"
                 " is the event loop blocked?"
             )
-        return tuple(problems)
+            findings.append((text, True))
+        return findings
+
+    def _backing_off(self, receive_limit: float) -> bool:
+        """Whether receives still fail with an error that may pass, rather than hang.
+
+        The latest failure must be recent: a consumer waits up to 30 s between failed receives, so
+        a limit below the default does not shorten that.
+        """
+        error = self.last_error
+        if not self.consecutive_receive_failures or error is None or not error.retryable:
+            return False
+        age = (datetime.datetime.now(datetime.UTC) - error.at).total_seconds()
+        return age <= max(receive_limit, DEFAULT_MAX_RECEIVE_GAP)
 
     def healthy(
         self,
@@ -450,7 +504,7 @@ class ConsumerHealth(_HealthSnapshot):
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
     ) -> bool:
-        """Liveness: the consumer is starting, running or stopping, and receives and dispatches.
+        """Liveness: no restart is needed. Also ``True`` before the start and after a stop.
 
         See :meth:`problems` for the arguments.
         """
@@ -462,12 +516,8 @@ class ConsumerHealth(_HealthSnapshot):
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
     ) -> bool:
-        """Readiness: the consumer is running, not paused and healthy (see :meth:`problems`)."""
-        return (
-            self.state == "running"
-            and not self.paused
-            and self.healthy(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
-        )
+        """Readiness: the consumer is running, not paused, and receives (see :meth:`not_ready`)."""
+        return not self.not_ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
 
     def _last_error_text(self) -> str:
         return self._failure_text(self.last_error, "") or "no error recorded"
@@ -482,16 +532,21 @@ class ConsumerHealth(_HealthSnapshot):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ClientHealth(_HealthSnapshot):
-    """Liveness and readiness of every consumer of a client (see :class:`ConsumerHealth`).
+    """Liveness and readiness of a client and all its consumers (see :class:`ConsumerHealth`).
 
-    A client without consumers is healthy and ready.
+    A client with consumers is ready when they all are; one without (it only publishes, or its
+    consumers are not created yet) when it is :attr:`connected`.
 
     Attributes:
         consumers: Health of each consumer, by consumer name; consumers that share a name (by default
             the queue's) after the first are ``name#2``, ``name#3``... in the order they were created.
+        connected: Whether the client is connected and not provisioning: once ``async with client``
+            has provisioned (or ``client.connect()``, or a first operation, has connected) and until
+            the client closes.
     """
 
     consumers: Mapping[str, ConsumerHealth]
+    connected: bool
 
     def problems(
         self,
@@ -499,11 +554,26 @@ class ClientHealth(_HealthSnapshot):
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
     ) -> tuple[str, ...]:
-        """What makes any consumer unhealthy (see :meth:`ConsumerHealth.problems`)."""
+        """Why the client is not :meth:`healthy` (see :meth:`ConsumerHealth.problems`)."""
         return tuple(
             problem
             for health in self.consumers.values()
             for problem in health.problems(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
+        )
+
+    def not_ready(
+        self,
+        *,
+        max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
+        max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+    ) -> tuple[str, ...]:
+        """Why the client is not :meth:`ready` (see :meth:`ConsumerHealth.not_ready`)."""
+        if not self.consumers:
+            return () if self.connected else ("the client is not connected: enter it with `async with client`",)
+        return tuple(
+            reason
+            for health in self.consumers.values()
+            for reason in health.not_ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
         )
 
     def healthy(
@@ -521,8 +591,5 @@ class ClientHealth(_HealthSnapshot):
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
     ) -> bool:
-        """Readiness: every consumer is ready (see :meth:`ConsumerHealth.ready`)."""
-        return all(
-            health.ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
-            for health in self.consumers.values()
-        )
+        """Readiness: every consumer is ready, or without consumers, the client is connected."""
+        return not self.not_ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)

@@ -22,9 +22,10 @@ async def test_a_running_consumer_is_healthy_and_ready(client_factory: ClientFac
 
     before = consumer.health()
     assert before.state == "created"
-    assert not before.healthy()
+    assert before.healthy(), "a restart would not help a process that is starting"
     assert not before.ready()
-    assert before.problems() == (f"consumer {consumer.name} is created",)
+    assert before.not_ready() == (f"consumer {consumer.name} has not started",)
+    assert not client.health().connected
     assert (before.last_receive_at, before.last_dispatch_at, before.dispatch_gap) == (None, None, None)
 
     async with client:
@@ -42,6 +43,7 @@ async def test_a_running_consumer_is_healthy_and_ready(client_factory: ClientFac
         assert health.ready()
         assert client.health().healthy()
         assert client.health().ready()
+        assert client.health().connected
 
         # Paused: alive, but takes no work.
         consumer.pause()
@@ -55,8 +57,10 @@ async def test_a_running_consumer_is_healthy_and_ready(client_factory: ClientFac
 
     stopped = consumer.health()
     assert stopped.state == "stopped"
-    assert not stopped.healthy()
-    assert client.health().problems() == (f"consumer {consumer.name} is stopped",)
+    assert stopped.healthy(), "it was asked to stop"
+    assert client.health().problems() == ()
+    assert client.health().not_ready() == (f"consumer {consumer.name} is stopped",)
+    assert not client.health().connected
 
 
 async def test_a_deleted_queue_shows_in_health(client_factory: ClientFactory, name: Any) -> None:
@@ -253,6 +257,6 @@ async def test_consumers_sharing_a_name_all_count_in_client_health() -> None:
         health = client.health()
         assert list(health.consumers) == ["shared", "shared#2", "shared#3"]
         assert health.consumers["shared#2"].state == "created"
-        assert not health.healthy(), "a consumer that is not running must not hide behind one that is"
+        assert not health.ready(), "a consumer that is not running must not hide behind one that is"
         await first.stop()
         await third.stop()

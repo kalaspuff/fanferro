@@ -211,6 +211,26 @@ real exception with every attribute set.
 own through the contract of `fanferro.outbox.OutboxStore` on its real database, and names the rule
 it breaks.
 
+### Health probes
+
+How [health probes](deployment.md#health-checks) answer can be tested with faults too. Shorten
+both the long poll and the gap, and keep the gap above the poll:
+
+```python
+broker = fanferro.MemoryBroker()
+client = fanferro.testing.memory_client(broker=broker)
+consumer = client.consumer("orders", router, wait_time=1)
+
+async with fanferro.health.serve(client, port=0, max_receive_gap=3) as probes, client:
+    await consumer.start()
+    with broker.fail("sqs:ReceiveMessage", code="Throttling"):  # or AWS.SimpleQueueService.NonExistentQueue
+        await fanferro.testing.wait_for(lambda: consumer.health().receive_gap > 3)
+        print(f"curl http://127.0.0.1:{probes.port}/livez")  # 200 while throttled, 503 for a deleted queue
+        assert not client.health().ready()
+```
+
+A blocked event loop needs the application in a process of its own: a test's loop would block too.
+
 ### Messages as other producers send them
 
 `queue.send()` and `topic.publish()` add fanferro's attributes (`fanferro.id`, `fanferro.type` for
