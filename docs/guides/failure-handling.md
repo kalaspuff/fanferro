@@ -264,17 +264,19 @@ needs one of the two, and deletes nothing without `--yes`. Both commands exit wi
 should have moved or deleted were left behind, were out of reach on a FIFO queue, or could not be made
 visible again; skipped messages are not a failure.
 
-> **Do not use "Start DLQ redrive" in the SQS console** (`StartMessageMoveTask`) for messages that
-> fanferro dead-lettered. On AWS (2026-12-22) the task back to the source ended as `COMPLETED` with 0
-> messages moved, and the messages stayed in the dead-letter queue; after a second task that named the
-> queue as its destination, nothing arrived there either. Use `fanferro dlq redrive` or
-> `Queue.redrive()`.
+> **Prefer `Queue.redrive()` or `fanferro dlq redrive` to "Start DLQ redrive" in the SQS console**
+> (`StartMessageMoveTask`). Without a destination, SQS's own redrive fails with
+> `CouldNotDetermineMessageSource` for messages that fanferro dead-lettered, and moves none of them. With
+> the queue as its destination ("Redrive to a custom destination") it moves them, but leaves
+> `fanferro.attempt` on them: a message that was requeued keeps the attempts it has used, and may go
+> straight back to the dead-letter queue.
 
-SQS's redrive is made for messages that SQS moved to the dead-letter queue itself, after
+SQS records a source only for messages that its own redrive policy moved to the dead-letter queue, after
 `max_receive_count` receives. fanferro sends a message there as soon as its retries are used up or its
 handler rejects it, so most messages in a fanferro dead-letter queue are of the other kind.
-`Queue.redrive()` moves both kinds, and removes `fanferro.dead-letter` and `fanferro.attempt`, which SQS
-would keep.
+`Queue.redrive()` moves both kinds to their source, and removes `fanferro.dead-letter` and
+`fanferro.attempt`, which SQS keeps. What SQS did in a run on AWS is in the
+[parity notes](../parity/README.md) (M15).
 
 ## Robustness built in
 
