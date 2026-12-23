@@ -314,7 +314,10 @@ class QueueAttributes:
         deduplication_scope: FIFO: ``"queue"`` or ``"messageGroup"``.
         fifo_throughput_limit: FIFO: ``"perQueue"`` or ``"perMessageGroupId"`` (high throughput).
         policy: Access policy document.
-        redrive_allow_policy: Which source queues may use this queue as a dead-letter queue.
+        redrive_allow_policy: Which source queues may use this queue as a dead-letter queue:
+            ``{"redrivePermission": "allowAll"}`` (the default), ``"denyAll"``, or ``"byQueue"``
+            with up to 10 ``"sourceQueueArns"``. SQS refuses a ``RedrivePolicy`` naming this
+            queue from any other queue.
         extra: Raw attributes for anything not modelled here (passed through verbatim).
     """
 
