@@ -832,8 +832,7 @@ def test_a_sqlite_relay_releases_what_waits_when_the_program_ends_while_it_marks
             _adder(database)(await open_.prepare({"n": 3}, group_id="h"))
             with broker.fail("sqs:SendMessage", code="AccessDenied", resource="refusing.fifo"):
                 relay = asyncio.create_task(fanferro.outbox.OutboxRelay(client, outbox).run())
-                while not marking.is_set():
-                    await asyncio.sleep(0.01)
+                await fanferro.testing.wait_for(marking.is_set, timeout=10, interval=0.01)
                 await asyncio.sleep(0.05)
         assert not relay.done()
 
