@@ -2986,14 +2986,29 @@ fn starting_after_the_runtime_shut_down_does_not_deadlock() {
         let fx = fixture(ClientConfig::default()).await;
         ConsumerEngine::new(&fx.client, ConsumerConfig::new(fx.url.clone())).unwrap()
     });
+    // `shutdown_background` returns before the runtime's worker closes its list of tasks, and a loop
+    // spawned in between is accepted: it would neither be dropped inside `spawn` nor uncounted at once.
+    // This task is dropped once the list is closed.
+    let (open, closed) = std::sync::mpsc::channel::<()>();
+    runtime.spawn(async move {
+        let _open = open;
+        std::future::pending::<()>().await;
+    });
     runtime.shutdown_background();
+    let gone = closed.recv_timeout(Duration::from_secs(10));
+    assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the runtime does not shut down");
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         engine.start().unwrap();
         engine.inner.add_poller();
-        done.send(engine.stats().metrics["pollers"]).unwrap();
+        done.send(engine).unwrap();
     });
-    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(0), "starting the engine hangs");
+    let Ok(engine) = finished.recv_timeout(Duration::from_secs(10)) else { panic!("starting the engine hangs") };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.stats().metrics["pollers"] != 0 {
+        assert!(std::time::Instant::now() < deadline, "a receive loop is still counted, though its runtime is gone");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A queue with `messages` messages on a broker that allows `limit` in flight, `held` of them held
