@@ -53,7 +53,6 @@ if TYPE_CHECKING:
 
 __all__ = ["Client"]
 
-_FORK_HOOK_REGISTERED = False
 
 _NAME_LIMITS = {"queue": ("SQS", 80), "topic": ("SNS", 256)}
 """Service and maximum length (``.fifo`` suffix included) of queue and topic names."""
@@ -77,15 +76,12 @@ type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
 """What provisioning is done with: resources by their ``id()``, buckets by name."""
 
 
-def _register_fork_hook() -> None:
-    global _FORK_HOOK_REGISTERED
-    if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
-        os.register_at_fork(
-            before=_core._before_fork,
-            after_in_parent=_core._after_fork_in_parent,
-            after_in_child=_core._reset_after_fork,
-        )
-        _FORK_HOOK_REGISTERED = True
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_core._before_fork,
+        after_in_parent=_core._after_fork_in_parent,
+        after_in_child=_core._reset_after_fork,
+    )
 
 
 def _checked_prefix(argument: str, kind: Literal["queue", "topic"], prefix: str) -> str:
@@ -308,7 +304,6 @@ class Client:
         self.bucket_prefix: str = _checked_bucket_prefix(bucket_prefix)
         if large_payloads is not None:
             large_payloads.bucket_name(self.bucket_prefix)  # fail fast on a name S3 rejects
-        _register_fork_hook()
         self.region = region
         self.endpoint_url = endpoint_url
         self.profile = profile

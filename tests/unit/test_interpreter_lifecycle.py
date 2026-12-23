@@ -506,15 +506,13 @@ def test_nothing_is_signed_while_a_process_forks() -> None:
     # Regression: aws-lc, which signs the SNS documents of the memory broker, locks its random
     # generator at every draw, and never lets go in a child forked meanwhile.
     result = run_python("""
-        import json, os, threading
+        import json, os, threading, time
 
         hooks = []
         register = os.register_at_fork
         os.register_at_fork = lambda **kwargs: (hooks.append(kwargs), register(**kwargs))
         from fanferro import MemoryBroker, _core
-        from fanferro.testing import memory_client
 
-        memory_client()
         (hook,) = [hook for hook in hooks if hook.get("before") is _core._before_fork]
         signed = threading.Event()
 
@@ -522,18 +520,24 @@ def test_nothing_is_signed_while_a_process_forks() -> None:
             MemoryBroker.sign_sns_document(json.dumps({"Type": "Notification", "Message": "x"}))
             signed.set()
 
+        def go_on():  # signing would wait 2 seconds each time if a fork were still counted
+            signed.wait()
+            start = time.monotonic()
+            for _ in range(5):
+                sign()
+            return time.monotonic() - start < 6
+
         hook["before"]()
         threading.Thread(target=sign).start()
         print(signed.wait(0.5))
         hook["after_in_parent"]()
-        print(signed.wait(30))
+        print(go_on())
 
         hook["before"]()
         pid = os.fork()  # the child is not held up by the fork its parent had begun
         if pid == 0:
-            signed.clear()
-            threading.Thread(target=sign).start()
-            os._exit(0 if signed.wait(30) else 1)
+            sign()
+            os._exit(0 if go_on() else 1)
         print(os.waitpid(pid, 0)[1])
         hook["after_in_parent"]()
     """)

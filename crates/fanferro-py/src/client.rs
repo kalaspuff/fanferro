@@ -490,8 +490,10 @@ impl PyMemoryBroker {
     /// signs those it delivers, so that consumers verifying SNS signatures accept it.
     #[staticmethod]
     fn sign_sns_document(py: Python<'_>, document: &str) -> PyResult<String> {
-        // Detached: the first one makes a key, and one that waits for a fork must not keep it waiting.
-        py.detach(|| MemoryBroker::sign_sns_document(document)).map_err(to_py_err)
+        // Taken while attached, so that no thread forks meanwhile. Detached to sign: the first one makes
+        // a key, and one that waits for a fork must not keep it waiting.
+        let sign = MemoryBroker::sns_document_signer();
+        py.detach(|| sign(document)).map_err(to_py_err)
     }
 
     /// Creates a queue, owned by `owner` (the broker's account by default); its URL.
