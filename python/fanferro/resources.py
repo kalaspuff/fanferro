@@ -1025,8 +1025,10 @@ class Queue(_Destination):
     ) -> RedriveResult:
         """Moves the messages of this (dead-letter) queue back to their source queue, or to ``to``.
 
-        SQS's own redrive (``StartMessageMoveTask``, "Start DLQ redrive" in the console) reports
-        success and leaves messages that fanferro dead-lettered where they are: use this instead.
+        Use this rather than SQS's own redrive (``StartMessageMoveTask``, "Start DLQ redrive" in the
+        console). For messages that fanferro dead-lettered, that one fails without a destination,
+        and with one it keeps ``fanferro.attempt``, so that a message that was requeued does not
+        get its full ``max_attempts`` again.
 
         Each message's source is, for messages SQS's redrive policy moved, the queue SQS recorded
         (``DeadLetterQueueSourceArn``), else the queue fanferro dead-lettered it from

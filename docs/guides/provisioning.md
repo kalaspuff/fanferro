@@ -166,8 +166,10 @@ the topic send, the topic's policy lets the account subscribe (or the topic's ow
 and the subscription is confirmed. It needs no confirmation when the queue's owner makes it, so
 prefer that way (AWS documents
 [both](https://docs.aws.amazon.com/sns/latest/dg/sns-send-message-to-sqs-cross-account.html)).
-SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner,
-unless the subscription has a dead-letter queue. In the examples, the topic is in account
+SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner.
+AWS documents that the subscription's dead-letter queue gets them, but in a run on AWS none had arrived
+after about 3 seconds. Set one, but don't rely on it for this: check that the queue's policy allows the
+topic. In the examples, the topic is in account
 `222222222222` and the queue in `111111111111`.
 
 ### The queue's team subscribes
