@@ -511,6 +511,23 @@ async def test_a_redrive_whose_queues_all_refuse_messages_raises(name: Any, acce
         assert (await dlq.approximate_count()).visible == 48 - result.moved
 
 
+async def test_a_redrive_does_not_raise_when_another_queue_failed_for_a_moment(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    async with client:
+        queues = await _dead_lettered(client, name, ["a"] * 2 + ["b"] * 3)
+        dlq = queues["a"].dead_letter_queue
+        assert dlq is not None
+        with (
+            broker.fail("sqs:SendMessage", code="AccessDenied", resource=queues["a"].name),
+            broker.fail("sqs:SendMessage", code="Throttling", resource=queues["b"].name, times=1),
+        ):
+            result = await dlq.redrive()
+            assert (result.moved, len(result.not_moved)) == (0, 5)
+            result = await dlq.redrive()
+        assert (result.moved, len(result.not_moved)) == (3, 2)
+
+
 @pytest.mark.parametrize("operation", ["redrive", "delete"])
 async def test_closing_the_client_after_a_cancelled_run_leaves_nothing_hidden(
     client_factory: ClientFactory, name: Any, operation: str

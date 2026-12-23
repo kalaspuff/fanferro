@@ -810,10 +810,15 @@ impl<'a> Redrive<'a> {
         Ok(())
     }
 
-    /// Why a queue refuses every message, if all queues that messages were to be moved to do.
+    /// Why a queue refuses every message, if all queues that messages were to be moved to do. Not when
+    /// some failed for a while only: another run may move those.
     fn all_refused(&self) -> Option<Error> {
         let accepting = self.report.destinations.keys().any(|url| !self.refusing.contains_key(url));
-        self.refusing.values().next().filter(|_| !accepting).cloned()
+        let others_failed = self.report.not_moved.iter().any(|failure| {
+            failure.error.is_retryable()
+                || failure.destination.as_ref().is_some_and(|url| !self.refusing.contains_key(url))
+        });
+        self.refusing.values().next().filter(|_| !accepting && !others_failed).cloned()
     }
 
     /// Whether this run moved the message before.
