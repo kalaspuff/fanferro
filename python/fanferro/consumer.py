@@ -922,7 +922,7 @@ class Consumer:
         retry policy spaces their retries out; records whose handler did not start are released.
         """
         engine = self._engine
-        self._deadline = None if timeout is None or timeout <= 0 else asyncio.get_running_loop().time() + timeout
+        self._deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         deliveries = await engine.accept_records(records)
         self._last_activity = time.monotonic()
         self._client._telemetry.record_consumed(self.queue.name, len(deliveries))
@@ -932,7 +932,7 @@ class Consumer:
         tasks = set(self._tasks)
         if tasks:
             # The handlers' own deadline comes first; what is left then did not start, or ignores it.
-            limit = timeout + _DEADLINE_GRACE if self._deadline is not None and timeout else timeout
+            limit = None if timeout is None else timeout + _DEADLINE_GRACE
             _done, pending = await asyncio.wait(tasks, timeout=limit)
             if pending:
                 self._emit(
@@ -1844,10 +1844,13 @@ class Consumer:
         try:
             if (self.handler_timeout is not None or self._deadline is not None) and not batch:
                 limit, exceeded = self._handler_limit()
+                clock = asyncio.timeout(limit)
                 try:
-                    async with asyncio.timeout(limit):
+                    async with clock:
                         await call(message)
                 except TimeoutError as error:
+                    if not clock.expired():
+                        raise  # the handler's own, e.g. of a call it made
                     raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
             else:
                 await call(message)
@@ -1976,10 +1979,13 @@ class Consumer:
                 try:
                     if self.handler_timeout is not None or self._deadline is not None:
                         limit, exceeded = self._handler_limit()
+                        clock = asyncio.timeout(limit)
                         try:
-                            async with asyncio.timeout(limit):
+                            async with clock:
                                 result = await route.invoke_batch(messages)
                         except TimeoutError as error:
+                            if not clock.expired():
+                                raise
                             raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
                     else:
                         result = await route.invoke_batch(messages)

@@ -502,6 +502,54 @@ async def test_a_shorter_handler_timeout_still_ends_a_handler_first() -> None:
     await client.close()
 
 
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+async def test_a_handlers_own_timeout_error_is_not_the_deadlines(batched: bool) -> None:
+    # Any TimeoutError was reported as the invocation's time running out, with 20 s of it left.
+    client = memory_client()
+    router = fanferro.Router()
+
+    async def handle(message: fanferro.Message[dict[str, str]]) -> None:
+        raise TimeoutError("the payment provider did not answer")
+
+    async def handle_batch(messages: list[fanferro.Message[dict[str, str]]]) -> None:
+        raise TimeoutError("the payment provider did not answer")
+
+    if batched:
+        router.route(batch=fanferro.Batch(max_size=1))(handle_batch)
+    else:
+        router.default(handle)
+    failures: list[fanferro.Event] = []
+    client.on("message.failed", failures.append)
+    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=client.queue("orders"), handler_timeout=10)
+    await handler.handle({"Records": [record("{}", message_id="1")]}, _Context(remaining=20))
+    assert type(failures[0].exception) is TimeoutError
+    assert str(failures[0].exception) == "the payment provider did not answer"
+    await client.close()
+
+
+async def test_no_handler_starts_without_invocation_time_left() -> None:
+    client = memory_client()
+    queue = client.queue("orders")
+    started: list[Any] = []
+
+    async def handle(body: dict[str, str]) -> None:
+        started.append(body)
+        await asyncio.sleep(30)
+
+    released: list[fanferro.Event] = []
+    client.on("message.released", released.append)
+    handler = fanferro.aws_lambda.sqs_handler(client, handle)
+    async with client:
+        await queue.send({"n": "1"})
+        event = await fanferro.testing.receive_sqs_event(queue)
+        # Less than the margin of 1 s is left.
+        response = await handler.handle(event, _Context(remaining=0.5))
+        assert len(response["batchItemFailures"]) == 1
+        assert not started
+        assert len(released) == 1
+        assert (await queue.approximate_count()).visible == 1
+
+
 def test_handler_defaults_match_the_documentation() -> None:
     async def handle(body: Any) -> None:
         pass
