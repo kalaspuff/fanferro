@@ -403,6 +403,13 @@ async def timing(message: fanferro.Message[Any], call_next: fanferro.HandlerNext
     await call_next(message)
 
 
+async def runs_consumers_and_relays(client: fanferro.Client, consumer: fanferro.Consumer, store: OutboxStore) -> None:
+    relay = OutboxRelay(client, store, max_store_failures=5)
+    assert_type(await client.run(consumer, relay), None)
+    await client.run(relay, install_signal_handlers=False)
+    await client.run()
+
+
 async def test_application_protocols_and_middleware_are_accepted() -> None:
     client = memory_client(
         codecs=CodecRegistry([CsvCodec(), *default_codecs()]),
@@ -432,6 +439,7 @@ async def test_application_protocols_and_middleware_are_accepted() -> None:
         assert_type(health.not_ready(), tuple[str, ...])
         assert_type(health.refusing, Mapping[str, fanferro.RelayFailure])
         assert_type(health.oldest_pending_at, datetime.datetime | None)
+        assert_type(health.failed, bool)
         assert_type(client.health().relays, Mapping[str, fanferro.RelayHealth])
     unsubscribe()
     assert consumer.name == "typed-protocols"

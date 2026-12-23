@@ -1040,6 +1040,9 @@ class OutboxRelay:
     as an error by the ``fanferro.outbox`` logger. :meth:`health` tells which destinations refuse, and
     when the oldest record that waits was prepared.
 
+    :meth:`Client.run() <fanferro.Client.run>` runs a relay beside the consumers, or alone, and ends its last
+    round before the client closes.
+
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
     double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took; one
@@ -1064,6 +1067,11 @@ class OutboxRelay:
             published: a relay that still publishes when its claims run out sends the same records as another.
         max_attempts: Attempts refused for what the record is before it is given up (default 10;
             ``None``: retry it forever).
+        max_store_failures: End :meth:`run` with the error of the store once calls of it failed in this
+            many rounds in a row, so that the process ends and is restarted, as ``max_receive_failures`` does
+            for a consumer (default ``None``: go on trying, since a database comes back). With the pauses
+            of a failing store, 10 rounds take about a minute. When marking published records failed, rounds
+            that find nothing to mark do not end the row, for two minutes.
         name: Tells the relay from others in :meth:`health`, ``client.health().relays`` and probes.
     """
 
@@ -1076,10 +1084,13 @@ class OutboxRelay:
         poll_interval: Duration = 1.0,
         round_timeout: Duration | None = 30.0,
         max_attempts: int | None = 10,
+        max_store_failures: int | None = None,
         name: str = "outbox",
     ) -> None:
         if max_attempts is not None and max_attempts < 1:
             raise ConfigurationError("max_attempts must be at least 1 (or None)")
+        if max_store_failures is not None and max_store_failures < 1:
+            raise ConfigurationError(f"max_store_failures must be at least 1 (or None), got {max_store_failures}")
         self.client = client
         self.store = store
         self.batch_size = batch_size
@@ -1088,8 +1099,16 @@ class OutboxRelay:
         if self.round_timeout == 0:
             raise ConfigurationError("round_timeout must be more than 0 seconds (or None)")
         self.max_attempts = max_attempts
+        self.max_store_failures = max_store_failures
         self.name = name
+        self._task: asyncio.Task[Any] | None = None
+        """What runs :meth:`run`."""
+        self._ended: asyncio.Future[None] | None = None
+        self._gave_up = False
+        """Whether :meth:`run` ended with an error."""
         self._stopped = asyncio.Event()
+        self._one_more = False
+        """Whether to run a last round once :meth:`stop` was called."""
         self._state: RelayState = "created"
         self._waiting_since: float | None = None
         """Since when the relay has waited for an answer (monotonic; ``None`` while it pauses)."""
@@ -1155,6 +1174,7 @@ class OutboxRelay:
             name=self.name,
             store=type(self.store).__name__,
             state=self._state,
+            failed=self._gave_up,
             last_round_at=self._last_round_at,
             round_gap=round(max(0.0, now - waiting_since), 6) if waiting_since is not None else 0.0,
             round_timeout=self.round_timeout,
@@ -1208,8 +1228,11 @@ class OutboxRelay:
         cancelled, and returns.
 
         Raises:
+            RuntimeError: :meth:`run` or ``client.run()`` runs the relay.
             TimeoutError: The store did not answer the claim within ``round_timeout``.
         """
+        if self._state in ("running", "stopping") and asyncio.current_task() is not self._task:
+            raise RuntimeError(f"outbox relay {self.name!r} is running: its store gets one call at a time")
         if self._state == "created" and not self._driven:
             self._driven = True
             self._register()
@@ -1217,6 +1240,15 @@ class OutboxRelay:
         self._store_error = None
         try:
             count = await self._run_round()
+        except asyncio.CancelledError as error:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            # Nobody cancelled the relay: it goes on, as after other errors.
+            failure = RuntimeError("the outbox store raised CancelledError, although the relay was not cancelled")
+            self._store_failed(failure)
+            self._store_failures += 1
+            raise failure from error
         except Exception as error:
             if self._store_error is None:
                 self._store_failed(error)
@@ -1429,29 +1461,61 @@ class OutboxRelay:
     async def run(self) -> None:
         """Publishes continuously until :meth:`stop` is called.
 
+        ``await client.run()`` does the same, with signals and the other relays and consumers.
+
         Raises:
             RuntimeError: The relay is running already.
+            Exception: The error of the store, after ``max_store_failures``.
         """
+        self._begin()
+        await self._run()
+
+    def _start(self) -> asyncio.Task[None]:
+        """:meth:`run` in a task: running, and so stopped by :meth:`stop`, from now on."""
+        self._begin()
+        task = asyncio.get_running_loop().create_task(self._run(), name=f"fanferro-outbox-{self.name}")
+        ended = self._ended
+        task.add_done_callback(lambda _: self._end(ended))  # a task cancelled before it began runs no code
+        return task
+
+    def _check_idle(self) -> None:
         if self._state in ("running", "stopping"):
-            raise RuntimeError(f"outbox relay {self.name!r} is already {self._state}")
+            raise RuntimeError(
+                f"outbox relay {self.name!r} is already {self._state}: client.run() runs the relays of its client,"
+                " so don't run them in a task of your own as well"
+            )
+
+    def _begin(self) -> None:
+        self._check_idle()
         self._state = "running"
+        self._gave_up = False
+        self._store_failures = 0
         self._driven = False
         self._register()
-        self._stopped.clear()
+        self._stopped = asyncio.Event()  # of this event loop
+        self._one_more = False
+        self._ended = asyncio.get_running_loop().create_future()
+
+    async def _run(self) -> None:
+        self._task = asyncio.current_task()
         for trouble in self._troubles.values():  # no round has looked since the relay stopped
             trouble.missing = trouble.seen
         pause = self.poll_interval
         cancelled = False
         try:
             self._check_lease()
-            while not self._stopped.is_set():
+            while not self._stopped.is_set() or self._one_more:
+                if self._stopped.is_set():
+                    self._one_more = False
                 try:
                     count = await self.run_once()
-                except Exception:
+                except Exception as error:
                     _LOGGER.exception("outbox relay round failed")
-                    count, failing = 0, True
+                    count, failing, self._one_more = 0, True, False
+                    self._give_up(error)
                 else:
                     failing, pause = False, self.poll_interval
+                    self._give_up(self._store_error)
                 if count == 0 or self._unmarked:  # marked again soon: the claims run out
                     rest = pause if self._unmarked else max(pause, self._idle())
                     with contextlib.suppress(TimeoutError):
@@ -1461,6 +1525,9 @@ class OutboxRelay:
         except asyncio.CancelledError:
             cancelled = True
             raise
+        except BaseException:
+            self._gave_up = True
+            raise
         finally:
             # No next round does: else they are published again after the lease. (Cancelled twice, the
             # last round may still be settling: the store gets one call at a time.)
@@ -1468,8 +1535,29 @@ class OutboxRelay:
                 if all(task.done() for task in self._settling):
                     await self._mark_again(cancelled=cancelled)
             finally:
-                self._state = "stopped"
-                self._register()  # one that took its place may run already
+                self._end(self._ended)
+
+    def _end(self, ended: asyncio.Future[None] | None) -> None:
+        if ended is None or ended.done():  # by an earlier run
+            return
+        ended.set_result(None)
+        self._state = "stopped"
+        self._task = None
+        self._register()  # one that took its place may run already
+
+    def _give_up(self, error: BaseException | None) -> None:
+        """Raises the store's error once it failed in ``max_store_failures`` rounds in a row."""
+        if error is None or self.max_store_failures is None or self._store_failures < self.max_store_failures:
+            return
+        _LOGGER.error("outbox relay %s stops: its store failed in %d rounds in a row", self.name, self._store_failures)
+        raise error
+
+    async def _wait_ended(self) -> None:
+        """Waits until :meth:`run` has ended, unless it is what calls this or belongs to another event loop."""
+        ended = self._ended
+        if ended is None or asyncio.current_task() is self._task or ended.get_loop() is not asyncio.get_running_loop():
+            return
+        await asyncio.wait([ended])
 
     def _check_lease(self) -> None:
         """Warns when claims run out before a round ends, if the store has a ``lease`` as fanferro's have."""
@@ -1484,6 +1572,12 @@ class OutboxRelay:
             f" ({lease:g} s): another relay may publish the records that this one still publishes; pass a longer"
             " lease or a shorter round_timeout",
         )
+
+    def _stop_after_consumers(self) -> None:
+        """:meth:`stop` after one more round, for what their last handlers added."""
+        if self._state == "running":
+            self._one_more = True
+        self.stop()
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""

@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import fanferro
-from fanferro.outbox import InMemoryOutbox, OutboxRecord
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import check_outbox_store
 
 
@@ -114,6 +114,11 @@ async def misused_outbox_checks(store: InMemoryOutbox) -> None:
     await check_outbox_store(store, store.add, lease=1)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
     await check_outbox_store(lambda: store, store.add)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[missing-argument]  # pyrefly: ignore[missing-argument]
     await check_outbox_store(HalfAnOutbox, store.add, lease=1)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+
+
+async def misused_runs(client: fanferro.Client, queue: fanferro.Queue) -> None:
+    await client.run(queue)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    OutboxRelay(client, InMemoryOutbox(), max_store_failures="5")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
 
 
 def misused_health_probes(client: fanferro.Client, queue: fanferro.Queue) -> None:

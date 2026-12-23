@@ -61,7 +61,7 @@ async def relay_orders(path: Path) -> list[str]:
         for order_id in ("a-1", "a-2", "a-3"):
             await place_order(db, outbox, topic, order_id)
         relay = OutboxRelay(client, outbox)
-        published = await relay.run_once()  # in production: asyncio.create_task(relay.run())
+        published = await relay.run_once()  # in production: await client.run(), which runs relays too
         print(f"relayed {published} messages")
         await consumer.run_until_idle(timeout=30)
 

@@ -391,8 +391,14 @@ async with db.transaction():
     )
 
 relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implements OutboxStore
-asyncio.create_task(relay.run())  # next to the consumers; a relay-only process: `async with client: await relay.run()`
+async with fanferro.health.serve(client, port=8080), client:
+    await client.run()  # runs the relay beside the consumers, or alone; SIGTERM ends both in order
 ```
+
+Don't run the relay in a task of your own or restart it: `client.run()` does, retries through outages of AWS
+and the database, and marks the last round before the client closes. A web application that runs the
+relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`
+and calls `client.stop()` before it awaits that task.
 
 Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
 (`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
@@ -420,9 +426,7 @@ Transactions that add events to the same FIFO group must run one at a time (lock
 are about first): the one that commits first is sent first, whatever its row number.
 
 In tests, run a
-round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
-`run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
-from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish:
+round with `await relay.run_once()` (it returns how many records it published); a failing publish:
 `with broker.fail("sns:Publish", code="Throttling", times=2):` around the rounds (see Testing).
 
 `prepare()` encodes the message and needs no network call once the client has provisioned the

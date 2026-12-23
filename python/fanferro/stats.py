@@ -587,8 +587,8 @@ class RelayHealth(_HealthSnapshot):
     """Liveness and readiness of an outbox relay, for health checks and dashboards.
 
     The same split as :class:`ConsumerHealth`. :meth:`healthy` is the liveness verdict: ``False`` when only
-    a restart may help, because a round is stuck: its store or AWS gives no answer, not even an error, and
-    the relay cannot give up the call by itself.
+    a restart may help: a round is stuck (its store or AWS gives no answer, not even an error, and the relay
+    cannot give up the call by itself), or the relay stopped by itself (``max_store_failures``).
     :meth:`ready` is the readiness verdict: ``True`` while the relay does its work. It is ``False`` before the
     relay runs and once it stops, while its store fails, while a destination refuses every message, and
     when one has accepted none for long. A restart would not help these, so such a
@@ -598,6 +598,7 @@ class RelayHealth(_HealthSnapshot):
         name: The relay's name.
         store: The class of its store.
         state: The relay's state.
+        failed: Whether the relay stopped by itself: its store failed ``max_store_failures`` times.
         last_round_at: When a round last ended without an error of the store, an empty one included (UTC;
             ``None`` before the first).
         round_gap: Seconds the relay has waited for an answer of its store or AWS; 0 while it pauses.
@@ -627,6 +628,7 @@ class RelayHealth(_HealthSnapshot):
     name: str
     store: str
     state: RelayState
+    failed: bool = False
     last_round_at: datetime.datetime | None
     round_gap: float
     round_timeout: float | None
@@ -672,6 +674,9 @@ class RelayHealth(_HealthSnapshot):
     def _findings(self, max_relay_gap: Duration) -> list[tuple[str, bool]]:
         """What keeps the relay from being ready, and whether it makes it unhealthy too."""
         limit = seconds(max_relay_gap, "max_relay_gap")
+        if self.failed:
+            error = f" (last: {self.last_store_error._text()})" if self.last_store_error is not None else ""
+            return [(f"outbox relay {self.name} stopped by itself: its store kept failing{error}", True)]
         if self.state != "running":
             state = "has not started" if self.state == "created" else f"is {self.state}"
             return [(f"outbox relay {self.name} {state}", False)]
