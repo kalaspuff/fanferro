@@ -436,6 +436,41 @@ async fn a_refused_call_hears_of_a_load_that_failed_before_it_is_sent_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_attempt_that_times_out_leaves_the_load_to_the_next_one() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, 3 * SECOND));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.loads();
+    let renewal = Mutex::new(cache.refused(&in_hand(&cache), false).1);
+    for _ in 0..2 {
+        assert!(tokio::time::timeout(SECOND, cache.renewed(&renewal)).await.is_err());
+    }
+    assert_eq!((ended(cache.renewed(&renewal)).await, source.loads()), ((ok(2), SECOND), 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_refused_together_all_find_the_load() {
+    for _ in 0..200 {
+        let (cache, source) = cache(Does::Unlimited);
+        assert_eq!(call(&cache).await.0, ok(1));
+        let credentials = in_hand(&cache);
+        source.does(Does::Hangs);
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let calls: Vec<_> = (0..4)
+            .map(|_| {
+                let (cache, credentials, start) = (cache.clone(), credentials.clone(), Arc::clone(&start));
+                tokio::spawn(async move {
+                    start.wait();
+                    cache.refused(&credentials, false).1.is_some()
+                })
+            })
+            .collect();
+        for found in calls {
+            assert!(found.await.unwrap());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn refusals_of_some_calls_do_not_hold_up_the_others() {
     // A queue in a region that the account has not enabled, while the source hangs.
     let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));

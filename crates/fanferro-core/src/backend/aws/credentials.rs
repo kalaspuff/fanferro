@@ -181,7 +181,7 @@ impl Load {
 }
 
 /// What the next attempt of a call waits for that AWS refused.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Renewal {
     rejected: Credentials,
     /// The load that the refusal started, or found. It may have ended before the attempt begins. `None`
@@ -449,8 +449,8 @@ impl Cache {
         held.refused = true;
         *reloads += 1;
         *reloaded = Some(Instant::now());
-        drop(state);
-        (Verdict::Renews, renewal(self.join(true).0))
+        // With the lock, or another refusal would find that the credentials are loaded, and no load.
+        (Verdict::Renews, renewal(self.join_with(state, true).0))
     }
 
     /// Starts a load (`load`, which the state has already) after `rest`.
@@ -474,8 +474,11 @@ impl Cache {
     /// The load to wait for: the one that runs, or a new one. The second value says that it ran
     /// already.
     fn join(&self, waited: bool) -> (Arc<Load>, bool) {
+        self.join_with(self.0.state.lock(), waited)
+    }
+
+    fn join_with(&self, mut state: MutexGuard<'_, State>, waited: bool) -> (Arc<Load>, bool) {
         let now = (self.0.now)();
-        let mut state = self.0.state.lock();
         // A load ends within `LOAD_TIMEOUT` unless the process was frozen with it (AWS Lambda between
         // two invocations): its connection is dead, so it is given up.
         let lost =
@@ -531,8 +534,9 @@ impl Cache {
     /// Credentials for the next attempt of a call that AWS refused: others than those, if there are any.
     /// It fails when they could not be loaded, as AWS would refuse it again.
     async fn renewed(&self, renewal: &Mutex<Option<Renewal>>) -> Result<Identity, LoadFailure> {
-        let taken = renewal.lock().take();
-        if let Some(Renewal { rejected, load }) = taken {
+        // It stays until a load succeeded: the attempt may time out while it waits.
+        let current = renewal.lock().clone();
+        if let Some(Renewal { rejected, load }) = current {
             let still =
                 || self.0.state.lock().held.as_ref().is_some_and(|it| key_of(&it.credentials) == key_of(&rejected));
             let load = load.or_else(|| still().then(|| self.join(true).0));
@@ -543,6 +547,7 @@ impl Cache {
                 *renewal.lock() = Some(Renewal { rejected, load: None });
                 return Err(failure);
             }
+            *renewal.lock() = None;
         }
         self.awaited().await
     }
