@@ -1092,6 +1092,7 @@ async fn a_rate_next_to_zero_waits() {
     client.stop_background().await;
     let left = broker.queue_messages(&dlq).unwrap();
     assert_eq!((left.len(), left[0].in_flight), (1, false));
+}
 
 /// A client whose first deletes fail as listed.
 fn client_with_failing_deletes(broker: &MemoryBroker, failures: Vec<DeleteFailure>) -> Client {
