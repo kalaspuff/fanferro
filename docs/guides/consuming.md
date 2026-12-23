@@ -198,8 +198,9 @@ A receive returns at most ten messages, so one receive at a time caps a consumer
 per round trip. While receives come back full and a full batch of handler slots is free, the
 consumer starts more receive loops (up to `max_pollers`), each ending at its first receive that
 is not full; an idle queue costs `pollers` long polls per `wait_time`, as before. With 15 ms per
-call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,860 of a
-possible 2,000 messages per second, where a single receive loop reached 450. With the default
+call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,820 of a
+possible 2,000 messages per second, where a single receive loop reaches 390
+([Performance](../performance.md)). With the default
 `prefetch`, each extra loop leases one more batch ahead while it runs; an explicit `prefetch` is a
 strict bound, and the extra loops only use its free slots
 ([ADR 0012](../adr/0012-receives-follow-the-backlog.md)).

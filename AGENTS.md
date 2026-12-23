@@ -30,6 +30,7 @@ skills/fanferro/SKILL.md       Skill for agents of applications using fanferro (
 scripts/                       check_consistency.py, check_snippets.py (the docs' Python code under each type
                                checker), generate_reference.py, release.py, release_notes.py,
                                smoke_test.py (run against every built wheel), benchmark.py,
+                               performance_page.py (measures releases and writes docs/performance.md's tables),
                                mutate_python.py (mutation testing), probe_backends.py and probe_aws_cli.sh
                                (real AWS vs MiniStack, LocalStack and memory)
 .github/workflows/             ci.yml, audit.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml,
@@ -59,6 +60,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Release wheels for all Linux targets | `make wheels` (maturin + zig, `--profile dist`, like release.yml; `make wheels-fast` uses `build-wheels`) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Throughput per message (wall and CPU time) | `uv run python scripts/benchmark.py` (`--endpoint` for MiniStack) |
+| Measure a release for docs/performance.md, or compare builds | `uv run --no-project scripts/performance_page.py 0.12.0` (`--against VERSION-OR-WHEEL`, `--only NAME`) |
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |
 | Run MiniStack manually | `uv run ministack` (port 4566) |

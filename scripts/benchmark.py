@@ -290,6 +290,8 @@ async def _run(
     bucket = f"benchmark-payloads-{uuid.uuid4().hex[:8]}"
     large_payloads = fanferro.LargePayloads(bucket, always=True, create_bucket=True) if offload else None
     body: Any = BODY if body_size is None else sized_body(body_size)
+    # MiniStack does not sign SNS notifications. Only then: releases before the option can run the rest.
+    signatures: dict[str, Any] = {"verify_sns_signatures": False} if sns else {}
     if endpoint is None:
         client = testing.memory_client(logging=quiet, telemetry=telemetry, large_payloads=large_payloads)
     else:
@@ -298,7 +300,7 @@ async def _run(
             endpoint_url=endpoint,
             credentials=fanferro.Credentials("test", "test"),
             account_id="000000000000",
-            verify_sns_signatures=False,  # MiniStack does not sign SNS notifications
+            **signatures,
             provisioning=fanferro.Provisioning.ensure(),
             logging=quiet,
             telemetry=telemetry,
