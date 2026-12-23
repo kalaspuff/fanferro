@@ -149,7 +149,8 @@ pub fn attribute_from_py(value: &Bound<'_, PyAny>) -> PyResult<AttributeValue> {
     )))
 }
 
-/// Converts a mapping of attributes.
+/// Converts a mapping of attributes. (A copy of a dict is converted, here and for headers: PyO3's
+/// iterator panics if another thread changes the dict meanwhile.)
 pub fn attributes_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<MessageAttributes> {
     let mut attributes = MessageAttributes::new();
     let Some(value) = value else { return Ok(attributes) };
@@ -157,7 +158,7 @@ pub fn attributes_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<MessageA
         return Ok(attributes);
     }
     if let Ok(dict) = value.cast_exact::<PyDict>() {
-        for (name, attribute) in dict.iter() {
+        for (name, attribute) in dict.copy()?.iter() {
             attributes.insert(name.extract()?, attribute_from_py(&attribute)?);
         }
         return Ok(attributes);
@@ -195,7 +196,7 @@ pub fn headers_from_py(value: Option<&Bound<'_, PyAny>>) -> PyResult<Headers> {
         return Ok(headers);
     }
     if let Ok(dict) = value.cast_exact::<PyDict>() {
-        for (name, header) in dict.iter() {
+        for (name, header) in dict.copy()?.iter() {
             let name: String = name.extract()?;
             let header = header_from_py(&name, &header)?;
             headers.insert(name, header);
@@ -238,6 +239,19 @@ pub fn headers_to_py<'py>(py: Python<'py>, headers: &Headers) -> PyResult<Bound<
         }
     }
     Ok(dict)
+}
+
+/// A `dict[str, str]` argument. Take this rather than a `BTreeMap`, which reads the caller's dict
+/// with PyO3's iterator: that panics if another thread changes the dict meanwhile, so a copy is read.
+#[derive(Debug, Default)]
+pub struct StringMap(pub std::collections::BTreeMap<String, String>);
+
+impl<'py> FromPyObject<'_, 'py> for StringMap {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        value.cast::<PyDict>()?.copy()?.extract().map(Self)
+    }
 }
 
 /// Converts a string map into a `dict[str, str]`.

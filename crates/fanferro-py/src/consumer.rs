@@ -1,6 +1,5 @@
 //! `ConsumerEngine` and `Delivery` bindings.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +12,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::client::pointer_to_py;
-use crate::convert::{Repr, attributes_to_py, message_time_to_py, seconds, time_to_py};
+use crate::convert::{Repr, StringMap, attributes_to_py, message_time_to_py, seconds, time_to_py};
 use crate::errors::{EnvelopeError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
 use crate::runtime::{Convert, future_into_py, handle, pending_future};
 use crate::types::{PyAttributeValue, PyPayload, wire_to_py};
@@ -496,9 +495,9 @@ impl PyDelivery {
         &self,
         py: Python<'py>,
         reason: String,
-        details: Option<BTreeMap<String, String>>,
+        details: Option<StringMap>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let details = details.unwrap_or_default();
+        let StringMap(details) = details.unwrap_or_default();
         self.settle(py, move |delivery| async move { delivery.lease.dead_letter(&reason, &details).await })
     }
 
