@@ -98,11 +98,16 @@ def background(work: Callable[[], object]) -> Iterator[None]:
         raise errors[0]
 
 
-def test_the_gil_stays_off_on_free_threaded_builds() -> None:
-    # An extension module that does not declare that it works without the GIL turns it back on.
-    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
-        pytest.skip("not a free-threaded build")
-    code = "import sys, fanferro, fanferro.testing; print(sys._is_gil_enabled())"
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build")
+@pytest.mark.parametrize(
+    "module",
+    ["fanferro.testing", "pydantic", "msgspec", "google.protobuf.message", "opentelemetry.sdk.metrics", "uvloop"],
+)
+def test_the_gil_stays_off_on_free_threaded_builds(module: str) -> None:
+    # An extension module that does not declare that it works without the GIL turns it back on for
+    # the whole process: fanferro's, or one of a library it integrates with.
+    pytest.importorskip(module)
+    code = f"import sys, fanferro, {module}; print(sys._is_gil_enabled())"
     env = {name: value for name, value in os.environ.items() if name != "PYTHON_GIL"}
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", env=env, check=False)
     assert (result.returncode, result.stdout.strip()) == (0, "False"), result.stderr

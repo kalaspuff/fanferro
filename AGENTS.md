@@ -79,7 +79,7 @@ on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
    fail fast before the network, no I/O on import, graceful shutdown, cheap events, fork safety,
    clean interpreter exit).
 3. **Every behaviour change ships with tests, docs and a changelog-worthy commit message.**
-   CI enforces formatting, lint, types (pyrefly; pyright, mypy and ty over `tests/typing` and `examples`), clippy `-D warnings`, tests on Python 3.12-3.15,
+   CI enforces formatting, lint, types (pyrefly; pyright, mypy and ty over `tests/typing` and `examples`), clippy `-D warnings`, tests on Python 3.12-3.15 and 3.14t,
    and `scripts/check_consistency.py`.
 4. **Both backends.** A new SQS/SNS/S3 operation must be implemented in `backend/aws` *and*
    `backend/memory` and tested against both (integration tests are parametrized).
@@ -182,7 +182,9 @@ protocol issue), fix, keep the test.
   client of its own; what clients share) and the exit and fork tests of
   `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with
   `FANFERRO_THREAD_ROUNDS=50 uv run pytest tests/unit/test_threads.py
-  tests/unit/test_interpreter_lifecycle.py -n 4`.
+  tests/unit/test_interpreter_lifecycle.py -n 4`. Run them without the GIL too, where threads really
+  overlap: `UV_PROJECT_ENVIRONMENT=/tmp/v3.14t uv sync --python 3.14t`, then
+  `/tmp/v3.14t/bin/python -m pytest` (its extension lies next to the ordinary one).
 * Mutation testing finds behaviour no test pins (not in CI: too slow). Rust: `cargo install
   cargo-mutants --locked`, then one file at a time from a worktree of its own (`git worktree add
   /tmp/mutants HEAD --detach`: `--in-place` edits its sources) with a target dir of its own:

@@ -53,10 +53,10 @@ def test_importing_fanferro_leaves_out_what_only_some_paths_need() -> None:
     assert (result.returncode, result.stdout.strip()) == (0, "[]"), result.stderr
 
 
-def test_free_threaded_builds_get_a_clear_import_error() -> None:
-    # A free-threaded CPython (3.14t) cannot load the abi3 extension and failed with "SystemError:
-    # init function of _core returned uninitialized object". Simulated: the extension does not load
-    # and the build reports Py_GIL_DISABLED.
+def test_free_threaded_builds_without_an_extension_get_a_clear_import_error() -> None:
+    # A free-threaded CPython cannot load the abi3 extension (3.14t failed with "SystemError: init
+    # function of _core returned uninitialized object"), nor one built for another version of it.
+    # Simulated: the extension does not load and the build reports Py_GIL_DISABLED.
     result = run_python("""
         import sys
         import sysconfig
@@ -70,7 +70,7 @@ def test_free_threaded_builds_get_a_clear_import_error() -> None:
             print(error)
     """)
     assert result.returncode == 0, result.stderr
-    assert "does not support free-threaded CPython builds" in result.stdout, result.stdout + result.stderr
+    assert "was not built for this interpreter (free-threaded python3." in result.stdout, result.stdout + result.stderr
 
 
 def test_exiting_right_after_awaiting_does_not_crash() -> None:
