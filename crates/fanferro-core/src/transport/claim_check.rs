@@ -504,7 +504,11 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             FetchPreference::S3 if has_s3 => {
                 let (Some(bucket), Some(key)) = (&pointer.bucket, &pointer.key) else { continue };
                 match check_bucket_allowed(bucket, settings, "read") {
-                    Ok(()) => get_object(backend, settings, bucket, key).await,
+                    // `verify` checks the pointer's SHA-256; without one, S3's checksum is all there is.
+                    Ok(()) => {
+                        let checked = settings.verify_checksum && pointer.sha256.is_some();
+                        get_object(backend, settings, bucket, key, !checked).await
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -533,11 +537,17 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
 }
 
 /// `GetObject` of a payload in a bucket the settings allow, checking its owner.
-async fn get_object(backend: &Backend, settings: &FetchSettings, bucket: &str, key: &str) -> Result<Bytes> {
+async fn get_object(
+    backend: &Backend,
+    settings: &FetchSettings,
+    bucket: &str,
+    key: &str,
+    verify_checksum: bool,
+) -> Result<Bytes> {
     let owner = expected_owner(backend, settings.owner_of(bucket)).await?;
     backend
         .objects
-        .get_object(bucket, key, settings.max_bytes, Some(&owner))
+        .get_object(bucket, key, settings.max_bytes, Some(&owner), verify_checksum)
         .await
         .map_err(|err| explain_owner_denied(err, bucket, &owner, "PayloadFetch.bucket_owners"))
 }

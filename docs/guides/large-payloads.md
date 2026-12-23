@@ -81,7 +81,9 @@ their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers
   only, too.
 * `bucket_owners`: the accounts that own buckets of other accounts in `allowed_buckets`, by bucket
   name (see [Bucket owners](#bucket-owners)).
-* `verify_checksum`: the size and SHA-256 recorded in the pointer are checked (on by default).
+* `verify_checksum`: the size and SHA-256 recorded in the pointer are checked (on by default). The
+  checksum S3 stores with the object is checked instead when this is off or the pointer records no
+  SHA-256, so a payload is hashed once.
 
 A pointer whose payload is fetched by URL must record its SHA-256, which fanferro writes in every
 pointer: a crafted one without it fails to decode, so that whatever a host answers cannot become a

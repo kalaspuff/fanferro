@@ -78,8 +78,15 @@ impl ObjectStoreApi for SlowUploads {
     ) -> Result<()> {
         self.puts.around(self.delay, self.inner.put_object(bucket, key, data, options, owner)).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
-        self.inner.get_object(bucket, key, max_bytes, owner).await
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        owner: Option<&str>,
+        verify: bool,
+    ) -> Result<Bytes> {
+        self.inner.get_object(bucket, key, max_bytes, owner, verify).await
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
         self.inner.delete_object(bucket, key, owner).await
@@ -122,8 +129,15 @@ impl ObjectStoreApi for SlowDownloads {
     ) -> Result<()> {
         self.inner.put_object(bucket, key, data, options, owner).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
-        self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes, owner)).await
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        owner: Option<&str>,
+        verify: bool,
+    ) -> Result<Bytes> {
+        self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes, owner, verify)).await
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
         self.inner.delete_object(bucket, key, owner).await

@@ -447,7 +447,7 @@ async fn uploads_are_signed_and_checked_with_the_sha256_of_the_claim_check() {
         .put_object(&bucket, "k", data.clone(), &PutOptions { sha256, ..PutOptions::default() }, None)
         .await
         .unwrap();
-    assert_eq!(objects.get_object(&bucket, "k", 1 << 20, None).await.unwrap(), data);
+    assert_eq!(objects.get_object(&bucket, "k", 1 << 20, None, true).await.unwrap(), data);
     let wrong = Some(hex::encode(sha2::Sha256::digest(b"other")));
     let error = objects
         .put_object(&bucket, "k2", data, &PutOptions { sha256: wrong, ..PutOptions::default() }, None)

@@ -2916,6 +2916,7 @@ impl ObjectStoreApi for MemoryObjects {
         key: &str,
         max_bytes: usize,
         expected_owner: Option<&str>,
+        _verify_checksum: bool,
     ) -> Result<Bytes> {
         self.inner.faults.check("s3", "GetObject", Some(bucket))?;
         let mut state = self.inner.state.lock();
@@ -2985,7 +2986,7 @@ impl HttpFetch for MemoryHttp {
         let (bucket, key) = path.split_once('/').ok_or_else(|| Error::Http("malformed memory URL".into()))?;
         let key = decode_key(key).ok_or_else(|| Error::Http("malformed memory URL".into()))?;
         MemoryObjects { inner: self.0.clone(), account: self.0.account.as_str().into() }
-            .get_object(bucket, &key, max_bytes, None)
+            .get_object(bucket, &key, max_bytes, None, true)
             .await
             .map_err(|err| {
                 if err.is_not_found() {
