@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use proptest::prelude::*;
 
 use super::*;
@@ -108,6 +110,26 @@ fn the_type_the_consumer_recorded_comes_first() {
     assert_eq!(type_of(&message(r#"{"kind":"order"}"#, &[recorded])), "legacy.order");
     let filter = MessageFilter { envelopes: EnvelopeSet::new(vec![]), ..MessageFilter::of_types(["x"]) };
     assert_eq!(filter.matches(&message("{}", &[(reserved::MESSAGE_TYPE, "x")])).as_deref(), Some("x"));
+}
+
+#[test]
+fn a_message_a_custom_envelope_may_claim_has_no_type_but_the_recorded_one() {
+    let cloudevents = || EnvelopeSet::new(vec![Arc::new(CloudEventsJson::default())]);
+    let before_raw = MessageFilter {
+        envelopes: cloudevents(),
+        custom_envelopes: true,
+        ..MessageFilter::of_types(["orders.created"])
+    };
+    // Claimed before the custom envelope is asked.
+    let sent_as_cloudevent = sent(CloudEventsJson::default().wrap(&payload()).unwrap());
+    assert_eq!(before_raw.matches(&sent_as_cloudevent).as_deref(), Some("orders.created"));
+    // The custom one may read another type than the attribute says.
+    let raw = (reserved::MESSAGE_TYPE, "orders.created");
+    assert_eq!(before_raw.matches(&message("{}", &[raw])), None);
+    let recorded = (reserved::DEAD_LETTER, r#"{"reason":"boom","message_type":"orders.created"}"#);
+    assert_eq!(before_raw.matches(&message("{}", &[recorded])).as_deref(), Some("orders.created"));
+    let other = (reserved::DEAD_LETTER, r#"{"reason":"boom","message_type":"orders.created.v2"}"#);
+    assert_eq!(before_raw.matches(&message("{}", &[raw, other])), None);
 }
 
 #[test]
