@@ -48,6 +48,7 @@ mod hold;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -76,6 +77,12 @@ pub const MAX_HELD: usize = 100_000;
 
 /// The longest pause `max_per_second` makes between messages: a year.
 const MAX_PAUSE_SECONDS: f64 = 365.0 * 86_400.0;
+
+/// How long a run waits at its end for the queue's counts to show the messages it holds.
+const COUNTS_PATIENCE: Duration = Duration::from_secs(10);
+
+/// How often it reads them meanwhile.
+const COUNTS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Times a delete that failed with an error that may pass is tried.
 const DELETE_ATTEMPTS: u32 = 5;
@@ -193,7 +200,9 @@ pub struct RedriveReport {
     pub skipped: usize,
     /// About how many messages could not be received because an earlier message of their FIFO group
     /// stayed, or because the queue had as many messages in flight as SQS allows (`None` when SQS
-    /// did not say). Whether the filter takes them is not known.
+    /// did not say). Whether the filter takes them is not known. An estimate from the queue's
+    /// approximate counts, which can lag: messages the run has just moved, deleted or received may be in
+    /// it. `None` too when the counts are out of date and would say that there are none.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
@@ -400,6 +409,15 @@ struct Scan<'a> {
     /// About how many messages were out of reach when a receive returned nothing (see
     /// [`RedriveReport::unreached`]).
     unreached: Option<usize>,
+    /// The run's deletes, those of moved messages included, once it made one.
+    removals: Mutex<Option<Removals>>,
+}
+
+/// When a run deletes messages.
+struct Removals {
+    last: Instant,
+    /// The longest time between two of them.
+    longest_pause: Duration,
 }
 
 impl<'a> Scan<'a> {
@@ -421,6 +439,7 @@ impl<'a> Scan<'a> {
             max_held: MAX_HELD,
             repeats: 0,
             unreached: Some(0),
+            removals: Mutex::new(None),
         }
     }
 
@@ -495,10 +514,53 @@ impl<'a> Scan<'a> {
         {
             return Err(error);
         }
-        if self.fifo() && (self.hold.len() > 0 || counts.is_some_and(|counts| counts.near_limit())) {
-            self.unreached = counts.map(|counts| counts.visible);
+        if !self.fifo() {
+            return Ok(());
+        }
+        let held = self.hold.len();
+        if held > 0 {
+            self.unreached = None;
+            if let Some(counts) = counts {
+                let counts = self.settled(counts, held).await;
+                if counts.at_limit() {
+                    self.unreached = Some(counts.visible);
+                    return Err(counts.error());
+                }
+                self.unreached = out_of_reach(&counts, held);
+            }
+        } else if let Some(counts) = counts.filter(QueueCounts::near_limit) {
+            self.unreached = Some(counts.visible);
         }
         Ok(())
+    }
+
+    /// The queue's counts once they show the `held` messages in flight, or the last ones read after
+    /// [`COUNTS_PATIENCE`], or when the run is cancelled.
+    ///
+    /// SQS's counts lag (docs/parity M17). With fewer in flight than the run holds they are from before
+    /// it received those; with more, they may be from before it moved others, unless consumers hold
+    /// messages too, for which the wait is in vain. As moved messages leave the count one after another,
+    /// it passes the right number too: a run that removed some takes it only once the counts have held
+    /// still for longer than it ever paused between them.
+    async fn settled(&self, mut counts: QueueCounts, held: usize) -> QueueCounts {
+        let pause = self.removals.lock().as_ref().map(|removals| removals.longest_pause);
+        let settle = async {
+            let mut steady_since = Instant::now();
+            while counts.in_flight != held || pause.is_some_and(|pause| steady_since.elapsed() <= pause) {
+                tokio::time::sleep(COUNTS_INTERVAL).await;
+                if let Ok(Some(newer)) = self.client.queue_counts(self.queue_url).await {
+                    if newer != counts {
+                        steady_since = Instant::now();
+                    }
+                    counts = newer;
+                }
+            }
+        };
+        tokio::select! {
+            () = self.cancelled.cancelled() => {}
+            _ = tokio::time::timeout(COUNTS_PATIENCE, settle) => {}
+        }
+        counts
     }
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
@@ -528,6 +590,13 @@ impl<'a> Scan<'a> {
             }
             tokio::time::sleep(backoff.delay(attempt)).await;
         }
+        if results.iter().any(Result::is_ok) {
+            let now = Instant::now();
+            let mut removals = self.removals.lock();
+            let removals = removals.get_or_insert(Removals { last: now, longest_pause: Duration::ZERO });
+            removals.longest_pause = removals.longest_pause.max(now - removals.last);
+            removals.last = now;
+        }
         for (message, result) in messages.iter().zip(&results) {
             if result.is_ok() {
                 self.hold.forget(&message.message_id);
@@ -535,6 +604,16 @@ impl<'a> Scan<'a> {
         }
         results
     }
+}
+
+/// About how many messages of a FIFO queue are behind the `held` ones, by its `counts`. Held messages the
+/// counts do not show in flight are among the visible ones. `None` when that leaves nothing: such
+/// counts are out of date, and no proof that the run saw the whole queue. Messages the run moved or
+/// deleted may still be counted, which is the safe side.
+fn out_of_reach(counts: &QueueCounts, held: usize) -> Option<usize> {
+    let uncounted = held.saturating_sub(counts.in_flight);
+    let behind = counts.visible.saturating_sub(uncounted);
+    (uncounted == 0 || behind > 0).then_some(behind)
 }
 
 /// Why SQS refuses a call whatever the messages are, if that is why each of them failed: a permission, a

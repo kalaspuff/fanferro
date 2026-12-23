@@ -55,8 +55,9 @@ pub struct DeleteReport {
     /// Messages that could not be deleted: they stay in the queue.
     pub not_deleted: Vec<NotMoved>,
     /// About how many messages could not be received because an earlier message of their FIFO group
-    /// was held, or because the queue had as many messages in flight as SQS allows (`None` when SQS
-    /// did not say). Whether the filter takes them is not known.
+    /// was held, or because the queue had as many messages in flight as SQS allows (`None` when that
+    /// is not known). Whether the filter takes them is not known. An estimate, as
+    /// [`RedriveReport::unreached`](super::RedriveReport::unreached) says.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.

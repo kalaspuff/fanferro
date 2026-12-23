@@ -34,6 +34,11 @@ whatever happens to the run.
   apart: it ends without an error, and `unreached` counts what is still visible. A queue well above the limit has a raised quota, and is not taken for one at it. When the counts cannot be read, a long poll's empty answer counts as
   the end of the queue, as before, and `OverLimit` as an error. A visible count alone does not stop a run on a standard queue:
   it lags behind the messages just moved, and new messages arrive.
+* On a FIFO queue `unreached` is an estimate from counts that lag: a run on AWS that had moved 2 of 12 messages and
+  held 8 was told that 12 were visible (docs/parity M17). At its end a run waits for up to 10 seconds until SQS counts
+  exactly the messages it holds as in flight, then takes off those still missing there. It does not take off those it
+  moved or deleted, which SQS may have counted out or not, and says `None` rather than 0 when nothing is left of counts
+  known to be out of date: too high a number has whoever runs it look again, too low a one hides messages.
 * FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message
   behind one that stays is not moved to a FIFO queue, and the result counts what was out of reach
   (`unreached`). A call to a FIFO queue carries one message of each group, since SQS can fail an entry and

@@ -234,8 +234,13 @@ sent time (retention goes on counting from it). This has consequences:
   are in `result.not_moved`, and `result.unreached` says about how many were not seen at all. A redrive
   to a standard queue, and a delete, take the matching messages that were received (a delete leaves the
   order of the others as it was) and count the rest in `unreached`. `result.ok` is false unless
-  `unreached` is 0 (`None`: SQS did not say). Move or delete what is in front to get further. The count is SQS's
-  `ApproximateNumberOfMessages`, which can lag behind a run that has just moved many messages.
+  `unreached` is 0 (`None`: not known). Move or delete what is in front to get further. `unreached` is an
+  estimate by SQS's `ApproximateNumberOfMessages`, which lags for up to about a minute. A run that holds
+  messages therefore waits at its end, for up to 10 seconds, until SQS counts exactly those as in flight
+  (at least a second when it moved or deleted some, and in vain when consumers hold others). After that, messages it has just moved, deleted or
+  received may still be counted, `unreached` is `None` when the counts are out of date and would say that
+  nothing is left, and counts from before an earlier run ended can be too low: run again after a minute
+  to be sure.
 
 Peek, redrive and delete are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
