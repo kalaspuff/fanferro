@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::backend::StringMap;
-use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::{MemoryBroker, MemoryOptions};
 use crate::backend::testing::{ChaosRates, ChaosSqs};
 use crate::client::ClientConfig;
 use crate::types::MessageAttributes;
@@ -40,7 +40,11 @@ fn env_number(name: &str) -> Option<u64> {
 }
 
 async fn run(seed: u64, messages: usize, fifo: bool) {
-    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    // Some seeds have a queue that allows little more in flight than a batch: messages whose receive
+    // or release failed, hidden for a while, then bring it to the limit, which ends a run early.
+    let in_flight_limit = if seed % 4 >= 2 { 12 } else { crate::backend::IN_FLIGHT_LIMIT };
+    let options = MemoryOptions { in_flight_limit, ..MemoryOptions::default() };
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", options);
     let mut backend = broker.backend();
     let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, seed));
     backend.sqs = chaos.clone();
@@ -74,6 +78,7 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
     let mut not_deleted = 0;
     let mut runs = 0;
     let mut errors = 0;
+    let mut at_limit = 0;
     loop {
         if broker.queue_messages(&dlq).unwrap().is_empty() {
             break;
@@ -92,8 +97,9 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
         let lost_before = chaos.counts.lost_answers.load(Ordering::Relaxed);
         // A run that a failed receive stops still reports what it did.
         let report = client.redrive(&dlq, &options).await.unwrap();
-        if report.error.is_some() {
+        if let Some(error) = &report.error {
             errors += 1;
+            at_limit += usize::from(error.to_string().contains("messages in flight"));
         }
         // What reached the target during this run: every message counted as moved (but
         // those a FIFO queue deduplicated), and more only where the answer of a send that
@@ -157,7 +163,7 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
         }
     }
     println!(
-        "redrive soak seed {seed} (fifo: {fifo}): {messages} messages in {runs} runs ({errors} failed), \
+        "redrive soak seed {seed} (fifo: {fifo}): {messages} messages in {runs} runs ({errors} failed, {at_limit} at the limit in flight), \
          {moved} moved, {extra} extra copies, {not_deleted} not deleted, {lost_answers} answers lost"
     );
 }

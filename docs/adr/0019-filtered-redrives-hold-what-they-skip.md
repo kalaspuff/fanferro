@@ -26,6 +26,14 @@ whatever happens to the run.
   a run that still has a caller raises.
 * A run stops with an error at 100,000 held messages. Beyond SQS's limit a long poll returns nothing, which
   looks like the end of the queue.
+* Consumers and other runs hold messages too, so a run, with a filter or without, reads the queue's
+  counts once a receive returns nothing. It stops with a retryable error, and counts what is still visible as
+  `unreached`, when messages are visible and as many as SQS allows are in flight (#427): nine tenths of
+  the limit on a standard queue, where it is approximate, all of it on a FIFO queue, whose visible messages may
+  also be behind others of their group. A run on a FIFO queue within a tenth of the limit cannot tell the two
+  apart: it ends without an error, and `unreached` counts what is still visible. A queue well above the limit has a raised quota, and is not taken for one at it. When the counts cannot be read, a long poll's empty answer counts as
+  the end of the queue, as before, and `OverLimit` as an error. A visible count alone does not stop a run on a standard queue:
+  it lags behind the messages just moved, and new messages arrive.
 * FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message
   behind one that stays is not moved to a FIFO queue, and the result counts what was out of reach
   (`unreached`). A call to a FIFO queue carries one message of each group, since SQS can fail an entry and
@@ -34,7 +42,8 @@ whatever happens to the run.
 * Filters are refused on queues with a redrive policy: the receive could push a skipped message out.
 * The type is read in the core: from `fanferro.dead-letter`, then the built-in envelopes, then the
   `fanferro.type` attribute. Custom envelopes are Python code that the core does not call; their type is in
-  the dead-letter metadata. A message whose type cannot be read never matches, so that nothing is deleted
+  the dead-letter metadata. Without it, a message that none of the envelopes before the first custom one claims has
+  no type, even when a later built-in envelope or the attribute has one: the custom envelope may read another. A message whose type cannot be read never matches, so that nothing is deleted
   by guess.
 * `Queue.delete_messages()` needs a filter; the command line needs `--yes` as well.
 

@@ -294,8 +294,15 @@ class Destination:
 @final
 class MemoryBroker:
     def __init__(
-        self, region: str = "us-east-1", account_id: str = "000000000000", *, orphaned_polls: bool = False
+        self,
+        region: str = "us-east-1",
+        account_id: str = "000000000000",
+        *,
+        orphaned_polls: bool = False,
+        in_flight_limit: int = 120_000,
     ) -> None: ...
+    @property
+    def in_flight_limit(self) -> int: ...
     @property
     def orphaned_polls(self) -> bool: ...
     @property

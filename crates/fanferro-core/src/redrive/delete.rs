@@ -55,7 +55,8 @@ pub struct DeleteReport {
     /// Messages that could not be deleted: they stay in the queue.
     pub not_deleted: Vec<NotMoved>,
     /// About how many messages could not be received because an earlier message of their FIFO group
-    /// was held (`None` when SQS did not say). Whether the filter takes them is not known.
+    /// was held, or because the queue had as many messages in flight as SQS allows (`None` when SQS
+    /// did not say). Whether the filter takes them is not known.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
@@ -96,7 +97,7 @@ impl Client {
             let mut scan = Scan::new(&client, &url, &hold, cancelled, options.visibility_timeout, options.wait_time);
             let mut report = DeleteReport::default();
             report.error = run(&mut scan, &options, &mut report).await.err();
-            report.unreached = scan.unreached().await;
+            report.unreached = scan.unreached;
             report
         })
         .await

@@ -252,6 +252,8 @@ def wire(consumer: fanferro.Consumer, stock: Stock) -> None:
 (`Callable[[list[T]], Awaitable[BatchResult | None]]`). Annotate factories, registries and helpers
 that take handlers with them.
 
+Annotations are read at run time: import the types a handler takes outside `if TYPE_CHECKING:`.
+
 Supported body types: pydantic models (and `list[Model]`, discriminated unions), dataclasses,
 `msgspec.Struct`, protobuf messages, `dict`/`list` (JSON), `str`, `bytes`; anything else via a
 custom `Codec`.
@@ -555,6 +557,10 @@ async def test_flow() -> None:
   and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
   object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
+* A queue at SQS's limit of messages in flight (about 120,000): `MemoryBroker(in_flight_limit=5)` lowers
+  it. The queue then hands out nothing until messages are settled: consumers emit
+  `receive.in_flight_limit` (`receive.failed` with `OverLimit` when they poll a standard queue with
+  `wait_time=0`), and a redrive, `delete_messages()` or peek raises a retryable error.
 * AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
   memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
   of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
