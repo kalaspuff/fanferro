@@ -100,7 +100,7 @@ Nothing changes at runtime, except the renamed aliases.
 ### Features
 
 - **health:** `fanferro.health.serve()` answers liveness and readiness probes over HTTP, and `fanferro.health.touch_file()` keeps a file fresh for the command health checks of ECS (#435)
-- **outbox:** `fanferro.outbox.SqliteOutbox`, a complete store for SQLite, and `fanferro.testing.check_outbox_store()`, which runs a store of your own through the whole contract on its real database and names the rule it breaks; give it a lease of about 5 seconds (#436, #437)
+- **outbox:** `fanferro.outbox.SqliteOutbox`, a complete store for SQLite, and `fanferro.testing.check_outbox_store()`, which runs a store of your own through the whole contract on its real database and names the rule it breaks; give it a lease of about 5 seconds (#436, #437, #441)
 - **redrive:** Redrive or delete dead letters by message type or reason: `Queue.redrive(types=, reason=)`, `Queue.delete_messages()`, `fanferro dlq redrive --type` and `fanferro dlq delete`. `client.close()` now stops a running redrive, and one to a FIFO queue sends one message of each group per call (#424)
 - Messages carry up to 100 attributes, as SQS and SNS now allow, instead of 10 (#430)
 - **testing:** `MemoryBroker.fail()` makes calls of the memory broker fail with AWS's error codes (#405), and `create_bucket()`, `put_object()`, `get_object()` and `object_keys()` reach its S3 (#377)
