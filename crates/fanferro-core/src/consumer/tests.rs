@@ -17,7 +17,9 @@ use crate::events::EventKind;
 use crate::events::FieldValue;
 use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
+use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
+use crate::types::attributes::attributes_encoded_len;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage};
 
 struct Fixture {
@@ -2854,6 +2856,41 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_near_the_size_limit_are_dead_lettered() {
+    // The metadata took the copy over the limit: SQS refused it each time, and the message came back
+    // forever. The limit is SQS's, or a lower one of the dead-letter queue.
+    for limit in [SQS_MAX_MESSAGE_SIZE, 262_144] {
+        let fx = fixture(ClientConfig::default()).await;
+        let sqs = &fx.client.backend().sqs;
+        let attributes = StringMap::from([("MaximumMessageSize".to_string(), limit.to_string())]);
+        let dlq = sqs.create_queue("work-dlq", &attributes, &StringMap::new()).await.unwrap();
+        let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+        for (room, metadata) in [(0, false), (150, false), (2000, true)] {
+            let request = SendRequest { body: "x".repeat(limit - room), ..SendRequest::default() };
+            sqs.send_message(&fx.url, request).await.unwrap();
+            let delivery = collect(&engine, 1).await.remove(0);
+            delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+            let dead = fx.broker.queue_messages(&dlq).unwrap();
+            let last = &dead.last().unwrap().attributes;
+            assert_eq!(last.contains_key("fanferro.dead-letter"), metadata, "{room} bytes left of {limit}");
+        }
+        // One dead-lettered before (it was in another dead-letter queue): what that recorded is out of date.
+        let before = AttributeValue::string(r#"{"reason":"an earlier one"}"#);
+        let attributes = MessageAttributes::from([("fanferro.dead-letter".to_string(), before)]);
+        let room = limit - attributes_encoded_len(&attributes);
+        let request = SendRequest { body: "x".repeat(room), attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.url, request).await.unwrap();
+        let delivery = collect(&engine, 1).await.remove(0);
+        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        assert_eq!(dead.len(), 4);
+        assert!(dead.last().unwrap().attributes.is_empty(), "of {limit}");
+        assert!(fx.stored().is_empty());
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lease_is_settled_only_once() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -2885,6 +2922,26 @@ async fn a_lease_is_settled_only_once() {
     }
     assert_eq!(fx.broker.queue_messages(&dlq).unwrap().len(), 1);
     engine.close(true).await;
+}
+
+#[test]
+fn starting_after_the_runtime_shut_down_does_not_deadlock() {
+    // A process that exits shuts the runtime down while other threads still use it. Tokio drops a
+    // task spawned from then on inside `spawn`: a receive loop dropped there took the lock that its
+    // engine held to spawn it, and the thread (attached to the Python interpreter) hung for good.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let engine = runtime.block_on(async {
+        let fx = fixture(ClientConfig::default()).await;
+        ConsumerEngine::new(&fx.client, ConsumerConfig::new(fx.url.clone())).unwrap()
+    });
+    runtime.shutdown_background();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        engine.start().unwrap();
+        engine.inner.add_poller();
+        done.send(engine.stats().metrics["pollers"]).unwrap();
+    });
+    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(0), "starting the engine hangs");
 }
 
 /// A queue with `messages` messages on a broker that allows `limit` in flight, `held` of them held

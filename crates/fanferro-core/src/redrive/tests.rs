@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use super::hold::HELD_PER_SECOND;
 use super::*;
-use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::testing::{DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers};
+use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
 
@@ -1037,4 +1038,95 @@ async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     assert!(report.error.is_none(), "{report:?}");
     // The last receive had room for both messages of five groups.
     assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
+}
+
+/// Runs a filtered redrive that holds one message for about 70 s, longer than the visibility timeout,
+/// and returns how many messages it says may still be hidden, and how many are.
+async fn unreleased_and_hidden(wrap: impl FnOnce(Arc<dyn SqsApi>) -> Arc<dyn SqsApi>) -> (usize, usize) {
+    let (broker, plain) = client();
+    let mut backend = broker.backend();
+    backend.sqs = wrap(backend.sqs.clone());
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
+        let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
+        let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
+        plain.backend().sqs.send_message(&dlq, request).await.unwrap();
+    }
+    let options = RedriveOptions {
+        to: Some(to),
+        filter: Some(MessageFilter::of_types(["move"])),
+        limit: Some(7),
+        max_per_second: Some(1.0 / 11.0),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+    (report.unreleased, hidden)
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
+    // SQS applied the extensions, but their answers were lost: the run took the messages for visible.
+    for lost in [1, 4, 6, 100] {
+        let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
+        assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
+    }
+    // Refused ones applied nothing: the message is visible, and not counted.
+    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_next_to_zero_waits() {
+    // It panicked, and left the messages hidden.
+    let (broker, client) = client();
+    let (dlq, _) = queue(&client, "dlq").await;
+    let (to, _) = queue(&client, "to").await;
+    for body in ["a", "b"] {
+        client.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+    }
+    let options = RedriveOptions { to: Some(to), max_per_second: Some(1e-300), ..options() };
+    let run = tokio::time::timeout(Duration::from_secs(3600), client.redrive(&dlq, &options)).await;
+    assert!(run.is_err(), "still waiting: {run:?}");
+    client.stop_background().await;
+    let left = broker.queue_messages(&dlq).unwrap();
+    assert_eq!((left.len(), left[0].in_flight), (1, false));
+}
+
+/// A client whose first deletes fail as listed.
+fn client_with_failing_deletes(broker: &MemoryBroker, failures: Vec<DeleteFailure>) -> Client {
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingDeletes::new(backend.sqs.clone(), failures));
+    Client::with_backend(backend, ClientConfig::default()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_for_a_moment_leaves_no_copy_behind() {
+    // An entry that failed with an InternalError (which the SDK does not retry) left the message in both
+    // queues, and the next redrive moved it a second time.
+    let (broker, plain) = client();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    let left = |url: &str| broker.queue_messages(url).unwrap().len();
+    let redrive = RedriveOptions { to: Some(to.clone()), ..options() };
+    for failure in [DeleteFailure::Internal, DeleteFailure::Throttled, DeleteFailure::Unavailable] {
+        for body in ["a", "b"] {
+            plain.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+        }
+        let client = client_with_failing_deletes(&broker, vec![failure; 2]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (2, 0, 0), "{failure:?}: {report:?}");
+    }
+    assert_eq!(left(&to), 6);
+
+    // Errors that stay are reported: at once when a retry cannot help, else after a few attempts.
+    for (failure, times) in [(DeleteFailure::Denied, 1), (DeleteFailure::Internal, 100)] {
+        plain.backend().sqs.send_message(&dlq, dead_lettered("c", None, None)).await.unwrap();
+        let client = client_with_failing_deletes(&broker, vec![failure; times]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (1, 1, 1), "{failure:?}: {report:?}");
+        plain.purge_queue(&dlq).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await; // SQS takes a purge a minute
+    }
 }

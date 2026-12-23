@@ -1838,7 +1838,7 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
     // A notification prepared before a subscription without raw delivery existed is signed in the lock.
     let late = {
         let mut state = broker.inner.state.lock();
-        publish_locked(&broker.inner, &mut state, &topic, request("four"), Notification::new()).unwrap()
+        publish_locked(&broker.inner, &mut state, &topic, request("four"), Notification::new(&broker.inner)).unwrap()
     };
     let documents = |url: &str| -> Vec<serde_json::Value> {
         broker.queue_messages(url).unwrap().iter().map(|m| serde_json::from_str(&m.body).unwrap()).collect()

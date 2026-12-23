@@ -85,6 +85,8 @@ _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
+_DEADLINE_GRACE = 0.25
+"""Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
 
@@ -123,7 +125,7 @@ class _Postpone(HandlerAction):
 
 
 class _Release(HandlerAction):
-    """Hands a message of a batch that was never handed to its handler back (the consumer stops)."""
+    """Hands back a message that never reached its handler (the consumer stops, an invocation ends)."""
 
 
 def _report_error(message: Message[Any], text: str, error: BaseException) -> None:
@@ -692,6 +694,7 @@ class Consumer:
         self._batchers: dict[int, _Batcher] = {}  # of the batch routes, by Route.order (created on use)
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
+        self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
 
     # -- routing shortcuts -----------------------------------------------------------------
@@ -916,9 +919,11 @@ class Consumer:
 
         Returns the receipt handles of the records that left the queue (acked, discarded,
         dead-lettered, requeued): whoever received them deletes them. Handlers still running after
-        ``timeout`` seconds are cancelled; their records stay in the queue.
+        ``timeout`` seconds fail with a :class:`~fanferro.errors.HandlerTimeoutError`, so that the
+        retry policy spaces their retries out; records whose handler did not start are released.
         """
         engine = self._engine
+        self._deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         deliveries = await engine.accept_records(records)
         self._last_activity = time.monotonic()
         self._client._telemetry.record_consumed(self.queue.name, len(deliveries))
@@ -927,7 +932,9 @@ class Consumer:
         del deliveries
         tasks = set(self._tasks)
         if tasks:
-            _done, pending = await asyncio.wait(tasks, timeout=timeout)
+            # The handlers' own deadline comes first; what is left then did not start, or ignores it.
+            limit = None if timeout is None else timeout + _DEADLINE_GRACE
+            _done, pending = await asyncio.wait(tasks, timeout=limit)
             if pending:
                 self._emit(
                     EventKind.CONSUMER_ERROR,
@@ -1743,8 +1750,9 @@ class Consumer:
                 # like a cancellation, the message stays unfinished.
                 raise
             except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
-                error = exc
-                telemetry.mark_error(span, exc)
+                if not isinstance(exc, _Release):  # handed back before its handler started: no error
+                    error = exc
+                    telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
             finally:
                 telemetry.record_process(self.queue.name, monotonic() - started, error)
@@ -1780,6 +1788,22 @@ class Consumer:
         finally:
             slot.release()
             self._dispatches -= 1
+
+    def _handler_limit(self) -> tuple[float, str]:
+        """How long a handler that starts now may run, and what its error says when it runs longer.
+
+        Raises:
+            _Release: If the invocation (:meth:`_process_records`) has no time left for it.
+        """
+        limit = self.handler_timeout
+        if self._deadline is not None:
+            left = self._deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                raise _Release("the invocation's time ran out before the handler started")
+            if limit is None or left < limit:
+                return left, "was still running when the invocation's time ran out"
+        assert limit is not None
+        return limit, f"exceeded {limit} seconds"
 
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
@@ -1824,14 +1848,16 @@ class Consumer:
         else:
             call = final
         try:
-            if self.handler_timeout is not None and not batch:
+            if (self.handler_timeout is not None or self._deadline is not None) and not batch:
+                limit, exceeded = self._handler_limit()
+                clock = asyncio.timeout(limit)
                 try:
-                    async with asyncio.timeout(self.handler_timeout):
+                    async with clock:
                         await call(message)
                 except TimeoutError as error:
-                    raise HandlerTimeoutError(
-                        f"handler {route.name} exceeded {self.handler_timeout} seconds"
-                    ) from error
+                    if not clock.expired():
+                        raise  # the handler's own, e.g. of a call it made
+                    raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
             else:
                 await call(message)
         except asyncio.CancelledError as error:
@@ -1957,14 +1983,16 @@ class Consumer:
             outcomes: list[_Failure | None]
             try:
                 try:
-                    if self.handler_timeout is not None:
+                    if self.handler_timeout is not None or self._deadline is not None:
+                        limit, exceeded = self._handler_limit()
+                        clock = asyncio.timeout(limit)
                         try:
-                            async with asyncio.timeout(self.handler_timeout):
+                            async with clock:
                                 result = await route.invoke_batch(messages)
                         except TimeoutError as error:
-                            raise HandlerTimeoutError(
-                                f"handler {route.name} exceeded {self.handler_timeout} seconds"
-                            ) from error
+                            if not clock.expired():
+                                raise
+                            raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
                     else:
                         result = await route.invoke_batch(messages)
                     outcomes = _batch_outcomes(route, messages, result)

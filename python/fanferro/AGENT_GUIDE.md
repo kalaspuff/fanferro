@@ -6,7 +6,8 @@ compact reference for writing applications with it. Print it with `fanferro guid
 
 ## Rules of thumb
 
-1. **One `fanferro.Client` per process**, created after any `fork()`, used as `async with client:`.
+1. **One `fanferro.Client` per process** (per event loop, if threads run several: rule 8), created
+   after any `fork()`, used as `async with client:`.
 2. **Declare resources once** (`client.topic`, `client.queue`, `client.subscription`) next to the
    client, with an explicit `Provisioning` policy. Use `Provisioning.ensure()` only where the
    application owns the infrastructure (dev, tests, self-contained services); otherwise
@@ -27,6 +28,9 @@ compact reference for writing applications with it. Print it with `fanferro guid
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
    no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
+   A client, its queues and its messages belong to one event loop: with several loops in threads,
+   give each its own client, and reach one from another thread with
+   `asyncio.run_coroutine_threadsafe(...)`.
 9. **Attributes are for routing and filtering, not for data**: at most 100 per message, of which
    fanferro uses 1-2 by default for JSON bodies and up to 4 for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
@@ -609,8 +613,9 @@ backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin` (1 s before Lambda's deadline by default: handlers still running then are
-cancelled and their records listed), and the consumer's `concurrency`, `retry`, `dead_letter`, `handler_timeout`,
-`ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
+cancelled and retried with backoff like other failures; a lower `handler_timeout` leaves the
+batch's other records their time), and the consumer's `concurrency`, `retry`, `dead_letter`,
+`handler_timeout`, `ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,
 besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with
