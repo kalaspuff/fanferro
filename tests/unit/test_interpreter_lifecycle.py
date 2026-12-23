@@ -366,14 +366,21 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
 def test_a_forked_child_finds_no_lock_of_fanferro_held() -> None:
     # Regression: a client created in one thread while another forked left the lock of the shared
     # OpenTelemetry instruments held in the child, whose first client then waited for it forever.
+    # The in-memory stores, which threads may share, have locks too.
     result = run_python("""
         import asyncio, os, threading, warnings
         from fanferro import _fork
+        from fanferro.idempotency import InMemoryIdempotencyStore
+        from fanferro.outbox import InMemoryOutbox
         from fanferro.testing import memory_client
 
         warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
 
+        store, outbox = InMemoryIdempotencyStore(), InMemoryOutbox()
+
         async def use():
+            await store.claim("key", lock_ttl=60)
+            await outbox.claim_batch(10)
             async with memory_client() as client:
                 await client.queue("q").send({"n": 1}, type="t")
 
@@ -396,7 +403,7 @@ def test_a_forked_child_finds_no_lock_of_fanferro_held() -> None:
             asyncio.run(use())
             os._exit(0)
         done.set()
-        print(len(locks) >= 2, os.waitpid(pid, 0)[1])
+        print(len(locks) >= 4, os.waitpid(pid, 0)[1])
     """)
     assert (result.returncode, result.stdout.strip()) == (0, "True 0"), result.stdout + result.stderr
 
