@@ -2479,7 +2479,7 @@ impl SnsApi for MemorySns {
             }
             let existing = existing.clone();
             if !existing.confirmed {
-                delivery::send_notice(&mut state, &self.inner.region, &existing, Notice::SubscriptionConfirmation);
+                delivery::send_notice(&mut state, &self.inner, &existing, Notice::SubscriptionConfirmation);
             }
             return Ok(existing.arn.clone());
         }
@@ -2509,7 +2509,7 @@ impl SnsApi for MemorySns {
         });
         state.subscriptions.insert(subscription_arn.clone(), subscription.clone());
         if !confirmed {
-            delivery::send_notice(&mut state, &self.inner.region, &subscription, Notice::SubscriptionConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &subscription, Notice::SubscriptionConfirmation);
         }
         Ok(subscription_arn)
     }
@@ -2625,7 +2625,7 @@ impl SnsApi for MemorySns {
         if let Some(removed) = state.subscriptions.remove(subscription_arn).filter(|_| !owner) {
             let confirmation = notify.then(Confirmation::request);
             let removed = Subscription { confirmation, ..Arc::unwrap_or_clone(removed) };
-            delivery::send_notice(&mut state, &self.inner.region, &removed, Notice::UnsubscribeConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &removed, Notice::UnsubscribeConfirmation);
             state.unsubscribed.push((Instant::now(), removed));
         }
         Ok(())
