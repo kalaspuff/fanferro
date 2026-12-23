@@ -518,7 +518,8 @@ class _Round:
         while len(relay._alone) > _MAX_FAILING_RECORDS:
             del relay._alone[next(iter(relay._alone))]
         failed = {relay._destination(record) for record, error in self.failed if _may_pass(error)}
-        failed.update(relay._destination(record) for record in self._tried if record.id in slow)
+        if self.timed_out:  # however little time was left: the pause goes by how long it was tried
+            failed.update(relay._destination(record) for record in self._tried if record.id in self._sending)
         took: dict[str, float] = {}
         for record in self._tried:
             destination = relay._destination(record)

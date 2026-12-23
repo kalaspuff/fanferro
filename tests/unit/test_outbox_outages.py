@@ -526,6 +526,34 @@ async def test_a_group_that_publishes_slowly_is_not_postponed(
         assert not outbox.pending
 
 
+async def test_a_slow_claim_hides_no_destination_that_gives_no_answer(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Little of the round is left for publishing: the records of the others behind them were never looked at.
+    outbox = InMemoryOutbox()
+    dead, works = memory_client.queue("outbox-dead"), memory_client.queue("outbox-works")
+    async with memory_client:
+        publish, claim = memory_client.publish_prepared_batch, outbox.claim_batch
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if messages[0].destination_name == "outbox-dead":
+                await asyncio.Event().wait()
+            return await publish(messages)
+
+        async def slow_claim(limit: int) -> list[OutboxRecord]:
+            await asyncio.sleep(0.12)
+            return await claim(limit)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        monkeypatch.setattr(outbox, "claim_batch", slow_claim)
+        for n in range(10):
+            outbox.add(await dead.prepare({"n": n}))
+        last = outbox.add(await works.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox, batch_size=5, round_timeout=0.2, poll_interval=0.01)
+        async with _running(relay):
+            await wait_for(lambda: last in outbox.published, timeout=5)
+
+
 async def test_marking_that_takes_long_does_not_make_the_pause_longer(
     memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
