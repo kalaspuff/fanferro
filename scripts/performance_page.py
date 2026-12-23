@@ -151,9 +151,9 @@ def measure(python: Path, series: Series, endpoint: str) -> dict[str, float]:
     return {"cpu": row["cpu_us_per_message"], "rate": row["messages_per_second"]}
 
 
-def two_digits(value: float) -> str:
-    """At most two significant digits: more would claim a precision that the runs don't have."""
-    return f"{float(f'{value:.2g}'):,.0f}"
+def rounded(value: float, digits: int = 2) -> str:
+    """To significant digits: more than two would claim a precision that most runs don't have."""
+    return f"{float(f'{value:.{digits}g}'):,.0f}"
 
 
 def render(samples: Samples, setup: str) -> str:
@@ -163,10 +163,10 @@ def render(samples: Samples, setup: str) -> str:
         return statistics.median(run[value] for run in samples[series])
 
     def row(label: str, name: str) -> str:
-        cells = [f"{two_digits(median(f'memory {name}', 'cpu'))} µs"]
+        cells = [f"{rounded(median(f'memory {name}', 'cpu'))} µs"]
         over_http = f"http {name}"
-        cells.append(f"{two_digits(median(over_http, 'cpu'))} µs" if over_http in samples else "-")
-        cells.append(two_digits(median(f"memory {name}", "rate")))
+        cells.append(f"{rounded(median(over_http, 'cpu'))} µs" if over_http in samples else "-")
+        cells.append(rounded(median(f"memory {name}", "rate")))
         return f"| {label} | {' | '.join(cells)} |"
 
     lines = [
@@ -181,7 +181,7 @@ def render(samples: Samples, setup: str) -> str:
         "",
         "| Receive loops, 15 ms per call to SQS | Messages per second |",
         "| --- | ---: |",
-        *(f"| {label} | {two_digits(median(f'latency {name}', 'rate'))} |" for name, label in RECEIVES.items()),
+        *(f"| {label} | {rounded(median(f'latency {name}', 'rate'), 3)} |" for name, label in RECEIVES.items()),
     ]
     return "\n".join(lines)
 

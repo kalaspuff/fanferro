@@ -62,7 +62,7 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
    ```
 
    It installs both wheels from PyPI, measures them in turns with nothing else running on the machine
-   and writes the tables of `docs/performance.md` (MINUTES). Commit
+   and writes the tables of `docs/performance.md` (about nine minutes; four without `--against`). Commit
    them as `docs: performance of 0.13.0` in a pull request of its own, once the page's text still agrees
    with them (`docs/guides/consuming.md` repeats the receive loops' numbers). It never holds up a
    release: the release is out by then. If a scenario became slower by more than the quartiles
