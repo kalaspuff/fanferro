@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import io
 import json
 import sys
 from importlib import resources
@@ -303,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
     _add_dlq_commands(commands)
     args = parser.parse_args(argv)
     if args.command == "guide":
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            # Into a pipe or a file Windows writes its ANSI code page, which has no arrows or check marks.
+            sys.stdout.reconfigure(encoding="utf-8")
         sys.stdout.write(guides[args.topic].read_text(encoding="utf-8") if args.topic else _guide())
     elif args.command == "version":
         print(__version__)
