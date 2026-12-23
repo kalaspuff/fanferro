@@ -8,7 +8,7 @@ messaging metrics. Without OpenTelemetry installed, telemetry is a no-op.
 Trace context can travel through three carriers (configure them with :class:`Propagation`):
 
 * ``MESSAGE_ATTRIBUTES``: W3C ``traceparent``/``tracestate`` message attributes. The convention
-  used by OpenTelemetry instrumentations of the AWS SDKs; costs 1-2 of the 10 attribute slots.
+  used by OpenTelemetry instrumentations of the AWS SDKs; costs 1-2 of a message's 100 attributes.
 * ``ENVELOPE``: CloudEvents distributed-tracing extension inside the envelope (no attribute slots;
   only for CloudEvents envelopes).
 * ``AWS_TRACE_HEADER``: AWS X-Ray format in the ``AWSTraceHeader`` system attribute (SQS) or the
