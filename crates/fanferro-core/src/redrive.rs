@@ -282,7 +282,7 @@ impl Client {
     /// Moves the messages of a dead-letter queue to their source queue or to `options.to`.
     ///
     /// Runs until the queue has no visible messages left, `options.limit` messages were moved,
-    /// or a receive fails, or SQS refuses every delete or send (a missing permission): the report then
+    /// a receive fails, or SQS refuses every delete, or every send (a missing permission): the report then
     /// holds that error in [`RedriveReport::error`], next to what the redrive did until then (messages
     /// moved stay moved). Invalid options are an `Err`.
     ///
@@ -684,6 +684,8 @@ struct Redrive<'a> {
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
+    /// Queues that refuse every message, by URL, and why: they are not asked again.
+    refusing: BTreeMap<String, Error>,
     /// When the next message may be sent (`max_per_second`).
     next_send: Instant,
     moved: Moved,
@@ -700,6 +702,7 @@ impl<'a> Redrive<'a> {
             urls: HashMap::new(),
             arn: None,
             blocked_groups: HashSet::new(),
+            refusing: BTreeMap::new(),
             next_send: Instant::now(),
             moved: Moved::default(),
         }
@@ -726,7 +729,7 @@ impl<'a> Redrive<'a> {
                 self.moved.received(&messages);
                 received.extend(messages);
                 if received.is_empty() {
-                    return Ok(());
+                    return self.all_refused().map_or(Ok(()), Err);
                 }
             }
             self.scan.check_cancelled()?;
@@ -735,8 +738,9 @@ impl<'a> Redrive<'a> {
     }
 
     /// Takes messages from the front of `received` until `wanted` of them can be moved, and moves
-    /// those. The messages that stay are held already. An error when SQS refuses to delete any message,
-    /// or to take any, unless the run moves messages to other queues than the one that refuses.
+    /// those. The messages that stay are held already. An error when SQS refuses to delete any message, or
+    /// when the only queue they go to (`options.to`) refuses all. One of several sources that does stops
+    /// nothing: its messages may be in front of those of the others each time.
     async fn move_batch(&mut self, received: &mut VecDeque<ReceivedMessage>, wanted: usize) -> Result<()> {
         // Per destination, the messages to send, in the order they were received.
         let mut sends: BTreeMap<String, Vec<ReceivedMessage>> = BTreeMap::new();
@@ -769,6 +773,10 @@ impl<'a> Redrive<'a> {
                 Ok(url) if url == self.queue_url => {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
                 }
+                Ok(url) if self.refusing.contains_key(&url) => {
+                    let error = self.refusing[&url].clone();
+                    self.not_moved(message, Some(url), error);
+                }
                 Ok(url) if self.is_blocked(&url, &message) => {
                     self.behind(message, url);
                 }
@@ -791,17 +799,21 @@ impl<'a> Redrive<'a> {
         if self.scan.cancelled.is_cancelled() {
             return Ok(());
         }
-        let mut refusals = BTreeMap::new();
         for (url, messages) in sends {
             if let Some(error) = self.send(url.clone(), messages).await? {
-                refusals.insert(url, error);
+                if self.options.to.is_some() {
+                    return Err(error);
+                }
+                self.refusing.insert(url, error);
             }
         }
-        let others_accept = self.report.destinations.keys().any(|url| !refusals.contains_key(url));
-        match refusals.into_values().next() {
-            Some(error) if !others_accept => Err(error),
-            _ => Ok(()),
-        }
+        Ok(())
+    }
+
+    /// Why a queue refuses every message, if all queues that messages were to be moved to do.
+    fn all_refused(&self) -> Option<Error> {
+        let accepting = self.report.destinations.keys().any(|url| !self.refusing.contains_key(url));
+        self.refusing.values().next().filter(|_| !accepting).cloned()
     }
 
     /// Whether this run moved the message before.
@@ -933,8 +945,8 @@ impl<'a> Redrive<'a> {
     /// In as many calls as it takes: a call carries at most [`SQS_MAX_BATCH_SIZE`], and one message of each
     /// group of a FIFO queue, since SQS may fail an entry and store a later one of the same call.
     ///
-    /// Returns why the queue refuses every message, if it does. An error when the dead-letter queue
-    /// refuses every delete: going on would copy it whole.
+    /// Returns why the queue refuses every message, if the last call says it does. An error when the
+    /// dead-letter queue refuses every delete: going on would copy it whole.
     async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) -> Result<Option<Error>> {
         let fifo = url.ends_with(".fifo");
         let mut sent = Vec::with_capacity(messages.len());
@@ -963,7 +975,7 @@ impl<'a> Redrive<'a> {
             }
             waiting = later;
             if !batch.is_empty() {
-                refusal = self.send_batch(&url, batch, &mut sent, &mut failed).await.or(refusal);
+                refusal = self.send_batch(&url, batch, &mut sent, &mut failed).await;
             }
         }
         if sent.is_empty() {

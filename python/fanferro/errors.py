@@ -163,8 +163,9 @@ class BatchPublishError(FanferroError):
 class RedriveError(FanferroError):
     """A redrive stopped before the queue was empty: a receive failed (the cause, ``__cause__``).
 
-    Or SQS refused every send or delete, for a missing permission, KMS key or queue (the cause). At
-    most ten messages are in both queues then. A redrive with a filter also stops when it holds
+    Or SQS refused every send or delete, for a missing permission, KMS key or queue (the cause): fix
+    that first. When it refused the deletes, the messages sent just before, at most ten, are in both
+    queues, and each further run would copy as many. A redrive with a filter also stops when it holds
     100,000 messages that stay: SQS hands out no more than about 120,000 at a time. One that gets no
     more messages because consumers hold them, so that the queue is at that limit, stops with a
     retryable :class:`ThrottledError` as the cause. So does one whose client is closed (with a
