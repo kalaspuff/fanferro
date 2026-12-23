@@ -1475,8 +1475,9 @@ class OutboxRelay:
                     if not await self._tells(record, error, "mark_abandoned", abandon):
                         return False
                 except asyncio.CancelledError:
-                    # The store may have done it, and then no round sees the record again: rather told twice than never.
-                    self._abandoned(record, error, count)
+                    # The store may have done it, and then no round sees the record again: told, but once only.
+                    if count == self.max_attempts:
+                        self._abandoned(record, error, count)
                     raise
                 failures.pop(record.id, None)
                 self._abandoned(record, error, count)
