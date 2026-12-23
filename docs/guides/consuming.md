@@ -280,10 +280,12 @@ the dead-letter queue without their handler ever running.
 
 Messages from SNS arrive raw (default for subscriptions declared with fanferro) or wrapped in
 SNS notification JSON; fanferro unwraps both, so handlers see the original body and attributes.
-`message.topic_arn` is set for wrapped deliveries. Cross-account subscriptions send a
-confirmation message to the queue: with `auto_confirm_subscriptions=True` a consumer confirms it
-when the client subscribes the queue to that topic (`client.subscription(topic, queue)`, a topic
-declared by ARN for one of another account). A confirmation of any other topic is dropped with a
+`message.topic_arn` is set for wrapped deliveries. A subscription made by
+another account than the queue's sends a confirmation message to the queue: with `auto_confirm_subscriptions=True` a consumer confirms it
+when the client declares the subscription of the queue to that topic (`client.subscription(topic,
+queue)`, a topic declared by ARN for one of another account; with `Provisioning.assume()` when the
+other account subscribes). What each account has to set up is in
+[Provisioning](provisioning.md#topics-and-queues-of-two-accounts). A confirmation of any other topic is dropped with a
 `config.warning` event: the owner of a topic can subscribe any queue to it, and SNS delivers the
 request when the queue policy lets the topic send.
 

@@ -1,7 +1,7 @@
 //! Topic provisioning.
 
 use super::drift::{compare, compare_tags};
-use super::{ProvisionStatus, Report, TopicSpec};
+use super::{ProvisionStatus, Report, TopicSpec, explain_denied};
 use crate::backend::StringMap;
 use crate::client::Client;
 use crate::error::{Error, ResourceKind, Result};
@@ -76,7 +76,14 @@ impl Client {
                 Some(attributes)
             }
             Err(err) if err.is_not_found() => None,
-            Err(err) => return Ok(report.failed(err)),
+            Err(err) => {
+                return Ok(report.failed(explain_denied(err, || {
+                    format!(
+                        "cannot look up {topic_arn}: allow sns:GetTopicAttributes (the owner of another account's \
+                         topic does so in the topic's policy), or declare the topic with Provisioning.assume()"
+                    )
+                })));
+            }
         };
 
         let topic_arn = if current.is_none() {

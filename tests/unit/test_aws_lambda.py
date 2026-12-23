@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 import fanferro
-from fanferro.testing import memory_client
+from fanferro.testing import memory_client, peek
 
 ARN = "arn:aws:sqs:us-east-1:000000000000:orders"
 
@@ -198,10 +198,22 @@ async def test_sns_documents_that_sns_did_not_sign_are_not_unwrapped() -> None:
 async def test_only_subscriptions_the_client_made_are_confirmed() -> None:
     # The owner of another topic can subscribe the queue to it: auto_confirm_subscriptions confirms
     # only the topics the client subscribes the queue to.
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": {
+            "Effect": "Allow",
+            "Principal": {"Service": "sns.amazonaws.com"},
+            "Action": "sqs:SendMessage",
+            "Resource": "*",
+        },
+    }
     client = memory_client()
-    queue = client.queue("orders")
-    client.subscription(client.topic("orders-events"), queue)
-    client.topic("others")
+    queue = client.queue("orders", attributes=fanferro.QueueAttributes(policy=policy))
+    partner = memory_client(broker=client.broker, account_id="222222222222")
+    topics = [f"arn:aws:sns:us-east-1:222222222222:{name}" for name in ("orders-events", "others")]
+    # The partner subscribes the queue to both topics; the client declares one of the subscriptions.
+    assumed = fanferro.Provisioning.assume()
+    client.subscription(client.topic(arn=topics[0], provisioning=assumed), queue, provisioning=assumed)
     events: list[fanferro.Event] = []
     client.on("sns.subscription_confirmed", events.append)
     client.on("config.warning", events.append)
@@ -209,28 +221,28 @@ async def test_only_subscriptions_the_client_made_are_confirmed() -> None:
     async def handle(message: fanferro.Message[Any]) -> None:
         raise AssertionError("confirmations never reach handlers")
 
-    async with client:
-        await client.topic("others").resolve()
-
-        def confirmation(topic: str) -> dict[str, Any]:
-            arn = f"arn:aws:sns:us-east-1:000000000000:{topic}"
-            document = {
-                "Type": "SubscriptionConfirmation",
-                "MessageId": f"confirm-{topic}",
-                "Token": "token",
-                "TopicArn": arn,
-                "Message": f"You have chosen to subscribe to the topic {arn}.",
-                "SubscribeURL": "https://sns.us-east-1.amazonaws.com/?Action=ConfirmSubscription",
-                "Timestamp": "2026-12-15T00:00:00.000Z",
-            }
-            return record(fanferro.MemoryBroker.sign_sns_document(json.dumps(document)), message_id=topic)
-
+    async with client, partner:
+        info = await queue.resolve()
+        core = await partner._core()
+        for arn in topics:
+            await partner.topic(arn.rpartition(":")[2]).resolve()
+            await core.ensure_subscription(
+                {
+                    "topic_arn": arn,
+                    "queue_arn": info.arn,
+                    "queue_url": info.url,
+                    "manage_queue_policy": False,
+                    "policy": fanferro.Provisioning.ensure().to_core(),
+                }
+            )
+        requests = [message.body for message in await peek(queue)]
         handler = fanferro.aws_lambda.sqs_handler(client, handle, auto_confirm_subscriptions=True)
-        await handler.handle({"Records": [confirmation("orders-events"), confirmation("others")]})
+        records = [record(body, message_id=f"m{index}") for index, body in enumerate(requests)]
+        await handler.handle({"Records": records})
     confirmed = [event.fields["topic_arn"] for event in events if event.kind == "sns.subscription_confirmed"]
-    assert confirmed == ["arn:aws:sns:us-east-1:000000000000:orders-events"]
+    assert confirmed == topics[:1]
     refused = [event for event in events if "does not subscribe the queue" in event.message]
-    assert [event.fields["topic_arn"] for event in refused] == ["arn:aws:sns:us-east-1:000000000000:others"]
+    assert [event.fields["topic_arn"] for event in refused] == topics[1:]
 
 
 async def test_retries_set_the_visibility_and_list_the_record_even_when_that_fails() -> None:

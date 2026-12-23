@@ -113,7 +113,8 @@ earlier receives, redrive to DLQs (the receive count carries over, and a `Redriv
 refuse fails when it is set), FIFO groups and deduplication, delays, queue attributes SQS would
 refuse, the 60 seconds before a deleted queue's name can be used again and between two purges,
 SNS fan-out with filter policies (none to queues encrypted with `alias/aws/sqs`, which SNS cannot
-use), raw and wrapped delivery, X-Ray headers of active topics, presigned URLs. Filter policies support what SNS supports (exact values,
+use, and none a queue's policy does not allow), dead-letter queues of subscriptions, raw and wrapped
+delivery, X-Ray headers of active topics, presigned URLs. Filter policies support what SNS supports (exact values,
 `prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `cidr`, `anything-but`, `numeric`, `exists`,
 `$or`, nested keys of `MessageBody` policies), with its limits, and a policy SNS would refuse fails
 when it is set. Share one `MemoryBroker` between clients with `memory_client(broker=broker)`.
@@ -142,6 +143,56 @@ broker.create_bucket("uploads")
 broker.put_object("uploads", "incoming/photo.jpg", b"...")
 assert broker.object_keys("uploads", prefix="incoming/") == ["incoming/photo.jpg"]
 ```
+
+### Topics and queues of other accounts
+
+SNS delivers to a queue only when the queue's policy lets the topic send, also within one account.
+Subscriptions declared with fanferro add that statement, so most tests need nothing; one declared
+with `manage_queue_policy=False` receives nothing on the broker until something else allows the topic,
+as on AWS. Who does (Terraform, another team) is worth a test with the policy they write.
+
+A client acts as the account of its `account_id` (default: the broker's), so two clients of one
+broker are two accounts, each with its own topics and queues, and use each other's as the policies
+allow: `AccessDeniedError` when a topic's or queue's policy does not, a confirmation request
+when someone else than the queue's owner subscribes it. `broker.create_topic(name, owner=...,
+attributes=...)` and `broker.create_queue(name, owner=..., attributes=...)` create what another
+account has without a client of theirs, and return its ARN and URL:
+
+```python run
+import json
+
+import fanferro
+from fanferro.testing import drain, memory_client
+
+ARN = "arn:aws:sns:us-east-1:222222222222:orders"
+
+async def test_a_partners_orders_reach_our_queue() -> None:
+    broker = fanferro.MemoryBroker(account_id="111111111111")
+    allowed = {"Effect": "Allow", "Principal": {"AWS": "111111111111"}, "Action": "sns:Subscribe", "Resource": ARN}
+    policy = json.dumps({"Version": "2012-10-17", "Statement": allowed})
+    broker.create_topic("orders", owner="222222222222", attributes={"Policy": policy})
+
+    client = memory_client(broker=broker)
+    orders = client.topic(arn=ARN, provisioning=fanferro.Provisioning.assume())
+    worker = client.queue("orders-worker")
+    client.subscription(orders, worker)
+    partner = memory_client(broker=broker, account_id="222222222222")
+    async with client, partner:
+        await partner.topic("orders").publish({"order_id": 1})
+        assert [message.json() for message in await drain(worker)] == [{"order_id": 1}]
+```
+
+What each team has to set up is in
+[Provisioning → Topics and queues of two accounts](provisioning.md#topics-and-queues-of-two-accounts).
+The broker evaluates policies as IAM documents it (`Allow` and `Deny`, principals, wildcards, the
+string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over SQS's and SNS's quotas
+(a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
+their users and roles, so an account may do anything with its own queues and topics, and a client is
+the role that a statement about its account means (whom it allows, in `Principal` or
+`aws:PrincipalArn`, or whom a `Deny` leaves out); IAM policies and the policies of KMS keys are not
+modelled; policy variables (`${aws:PrincipalAccount}`) are compared as written; and a condition on
+something it does not know (`aws:PrincipalOrgID`, `aws:SourceIp`, `aws:PrincipalType`) is evaluated as
+on a request without it.
 
 ### When AWS fails partway
 

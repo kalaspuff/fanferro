@@ -218,6 +218,8 @@ pub struct PublishOutput {
 pub struct SubscriptionInfo {
     /// Subscription ARN (or `PendingConfirmation`).
     pub subscription_arn: String,
+    /// The account that subscribed the endpoint (empty when SNS does not say).
+    pub owner: String,
     /// Protocol, e.g. `sqs`.
     pub protocol: String,
     /// Endpoint, e.g. a queue ARN.

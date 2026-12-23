@@ -1355,9 +1355,14 @@ class Subscription(_Resource):
 
         Raises:
             ConfigurationError: The subscription is assumed (``Provisioning.assume()``), so its ARN
-                is unknown.
+                is unknown, or it waits for its confirmation (SNS removes it after two days).
         """
         info = await self.resolve()
+        if not info.arn and info.attributes.get("PendingConfirmation") == "true":
+            raise ConfigurationError(
+                f"{self!r} waits for the confirmation of the queue's owner, and SNS does not delete such a "
+                "subscription: it removes it two days after it was made"
+            )
         if not info.arn:
             raise ConfigurationError(
                 f"{self!r} is assumed (Provisioning.assume()), so its ARN is unknown: delete it through a "
