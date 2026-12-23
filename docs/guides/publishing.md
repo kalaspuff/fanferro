@@ -74,7 +74,9 @@ sent, so its value may read as a `Decimal` where raw delivery gives an `int`.
 result = await queue.send_batch([ResizeImage(id=i) for i in range(100)], attributes={"source": "import"})
 ```
 
-Batches are split into calls of up to 10 entries (and by size). Up to eight calls are in flight at
+Batches are split into calls of up to 10 entries, and of at most 1 MiB in all to a queue
+(whatever its `MaximumMessageSize`, which limits each message) or the topic's maximum message size
+to a topic. Up to eight calls are in flight at
 once, and up to sixteen payload uploads (see large payloads); a slow call or upload does not hold
 back the others, which start as soon as a slot is free. On FIFO destinations the message groups are spread over up to eight lanes (one per ten
 entries, a group always in the same lane), and each lane sends its calls one after another, with

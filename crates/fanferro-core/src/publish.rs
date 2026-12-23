@@ -17,7 +17,9 @@ use crate::client::Client;
 use crate::error::{AwsError, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
-use crate::transport::{OutgoingBody, PayloadPointer, SNS_DEFAULT_MAX_MESSAGE_SIZE, SQS_MAX_MESSAGE_SIZE, Transport};
+use crate::transport::{
+    OutgoingBody, PayloadPointer, SNS_DEFAULT_MAX_MESSAGE_SIZE, SQS_MAX_BATCH_SIZE, SQS_MAX_MESSAGE_SIZE, Transport,
+};
 use crate::types::WireMessage;
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 
@@ -96,6 +98,17 @@ impl Destination {
         match self {
             Self::Queue { max_message_size, .. } => max_message_size.unwrap_or(SQS_MAX_MESSAGE_SIZE),
             Self::Topic { max_message_size, .. } => max_message_size.unwrap_or(SNS_DEFAULT_MAX_MESSAGE_SIZE),
+        }
+    }
+
+    /// Maximum size of the messages of one batch call together.
+    ///
+    /// SQS takes 1 MiB whatever the queue's `MaximumMessageSize`, which limits each message; SNS
+    /// checks the total against the topic's (docs/parity M14).
+    pub fn max_batch_size(&self) -> usize {
+        match self {
+            Self::Queue { .. } => SQS_MAX_BATCH_SIZE,
+            Self::Topic { .. } => self.max_message_size(),
         }
     }
 
@@ -553,9 +566,9 @@ impl Client {
     /// `split_batches_by_trace_header` is set (the first calls and those of retries alike).
     fn chunk(&self, destination: &Destination, entries: Vec<(usize, Prepared)>) -> Vec<Vec<(usize, Prepared)>> {
         if self.inner.config.split_batches_by_trace_header && destination.service() == "sns" {
-            chunk_by_trace_header(entries, destination.is_fifo(), destination.max_message_size())
+            chunk_by_trace_header(entries, destination.is_fifo(), destination.max_batch_size())
         } else {
-            chunk_by_size(entries, destination.max_message_size())
+            chunk_by_size(entries, destination.max_batch_size())
         }
     }
 

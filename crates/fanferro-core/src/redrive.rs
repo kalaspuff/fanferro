@@ -53,15 +53,13 @@ use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityCha
 use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::publish::entry_error;
+use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
 use crate::types::reserved;
 
 /// The most messages one receive, send or delete batch carries.
 const BATCH: usize = 10;
-
-/// The most bytes (bodies and attributes) one send batch carries.
-const MAX_CALL_BYTES: usize = 1024 * 1024;
 
 /// The most messages a run holds hidden: below the 120,000 SQS allows in flight on standard and
 /// FIFO queues, which consumers of the queue share.
@@ -699,7 +697,7 @@ impl<'a> Redrive<'a> {
 
     /// Sends up to ten messages to `url`, then deletes those that were sent.
     ///
-    /// In as many calls as it takes: a call carries at most [`MAX_CALL_BYTES`], and one message of each
+    /// In as many calls as it takes: a call carries at most [`SQS_MAX_BATCH_SIZE`], and one message of each
     /// group of a FIFO queue, since SQS may fail an entry and store a later one of the same call.
     async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) {
         let fifo = url.ends_with(".fifo");
@@ -719,7 +717,7 @@ impl<'a> Redrive<'a> {
                 }
                 let length = message.body.len() + attributes_encoded_len(&message.attributes);
                 let first_of_group = !fifo || groups.insert(message.system.message_group_id.clone());
-                if first_of_group && (batch.is_empty() || size + length <= MAX_CALL_BYTES) {
+                if first_of_group && (batch.is_empty() || size + length <= SQS_MAX_BATCH_SIZE) {
                     size += length;
                     batch.push(message);
                 } else {
