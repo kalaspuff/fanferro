@@ -455,7 +455,7 @@ async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None
             if self.calls > 1:
                 self.calls -= 1
                 raise sqlite3.OperationalError("database is locked")
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0.02)  # with 5 ms, the relays did not meet here in 1 of 190 runs
             self.calls -= 1
             await super().mark_published(ids)
 
