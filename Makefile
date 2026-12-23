@@ -57,13 +57,21 @@ audit:  ## Known vulnerabilities in the locked Rust and Python dependencies (nee
 reference:  ## Regenerate generated reference docs
 	uv run python scripts/generate_reference.py
 
+# Free-threaded CPython needs a wheel for each of its versions; the abi3 wheel serves the others.
+FREE_THREADED ?= 3.14t 3.15t
 WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl, built like release.yml (needs zig)
+	uv python install $(FREE_THREADED)
 	@for target in $(WHEEL_TARGETS); do \
 		case $$target in *-musl) compat=musllinux_1_2 ;; *) compat=manylinux2014 ;; esac; \
+		build="maturin build --locked --profile dist --zig --target $$target --compatibility $$compat --out target/wheels"; \
 		echo "==> $$target ($$compat)"; \
-		maturin build --locked --profile dist --zig --target $$target --compatibility $$compat --out target/wheels || exit 1; \
+		$$build || exit 1; \
+		for python in $(FREE_THREADED); do \
+			echo "==> $$target ($$compat, $$python)"; \
+			$$build --interpreter "$$(uv python find $$python)" || exit 1; \
+		done; \
 	done
 
 wheels-fast:  ## Quicker Linux wheels with the release profile (build-wheels)

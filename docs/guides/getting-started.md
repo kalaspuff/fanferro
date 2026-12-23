@@ -7,16 +7,17 @@ uv add fanferro                     # or: pip install fanferro
 uv add "fanferro[pydantic,otel]"    # optional integrations: pydantic, protobuf, msgspec, otel, all
 ```
 
-fanferro supports Python 3.12-3.15. Wheels (one abi3 wheel per platform) are published for Linux
+fanferro supports Python 3.12-3.15. Wheels are published for Linux
 x86_64 and aarch64 (manylinux2014 / glibc 2.17+, and musllinux 1.2 / Alpine), macOS 11+ (Apple
 silicon and Intel) and Windows x64 (and Windows on Arm, best effort); other platforms build from the
 source distribution with a Rust toolchain. It has no required dependencies; the Rust core ships
 inside the wheel.
 
-Free-threaded CPython works from 3.14 on (`python3.14t`), and the GIL stays off. There are no wheels
-for it yet: installers build the source distribution, which needs a Rust toolchain. Several event
-loops in threads then run in parallel, each with a client of its own (see
-[Threads](deployment.md#threads)).
+Free-threaded CPython works from 3.14 on, and the GIL stays off: several event loops in threads then
+run in parallel, each with a client of its own (see [Threads](deployment.md#threads)). Ordinary
+builds of CPython share one abi3 wheel per platform. Free-threaded ones have a wheel for each version
+(`python3.14t`, `python3.15t`): a newer version builds the source distribution until a release of
+fanferro has a wheel for it.
 
 ## Hello, fan-out
 

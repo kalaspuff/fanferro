@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import platform
 import sys
+import sysconfig
 
 import fanferro
 from fanferro.testing import memory_client
@@ -48,7 +49,10 @@ async def main() -> None:
         decoded = envelope.unwrap(envelope.wrap(payload))
         assert decoded is not None, envelope.name
         assert (decoded.data, decoded.message_type, decoded.id) == (b"\x01\x02", "t", "1"), decoded
-    python = sys.version.split()[0]
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    if free_threaded and sys.version_info >= (3, 13):
+        assert not sys._is_gil_enabled(), "importing fanferro turned the GIL on"
+    python = sys.version.split()[0] + ("t" if free_threaded else "")
     print(f"fanferro {fanferro.__version__} OK on {platform.system()} {platform.machine()} Python {python}")
 
 

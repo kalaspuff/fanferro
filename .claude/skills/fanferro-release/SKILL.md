@@ -41,9 +41,13 @@ While 0.x, breaking changes bump the minor version (`scripts/release.py major` d
      failed, stops before the GitHub release;
    - builds wheels with `--profile dist`: Linux x86_64/aarch64 × manylinux2014/musllinux_1_2
      (maturin + zig), macOS arm64/x86_64 (11.0+), Windows x64, Windows arm64 (best effort: may
-     fail without blocking the release), and the sdist (also built and smoke-tested from source);
-   - smoke-tests every wheel natively with `scripts/smoke_test.py` on Python 3.12 and 3.15
-     (musl wheels in Alpine containers, Python 3.12 and 3.14);
+     fail without blocking the release), and the sdist (also built and smoke-tested from source).
+     Each platform has one abi3 wheel and one for every free-threaded version in `FREE_THREADED`
+     (`release.yml` and the `Makefile`: add a new `3.Xt` to both, with its `X` in
+     `docs/guides/getting-started.md`, and drop one CPython no longer supports);
+   - smoke-tests every wheel natively with `scripts/smoke_test.py` on Python 3.12, 3.15 and the
+     free-threaded versions (musl wheels in Alpine containers, Python 3.12, 3.14 and those), which
+     install fanferro by name from the built wheels, so the installer has to pick the right one;
    - creates the GitHub release, a full release (0.x ones too; an older tag released again does not
      become the latest one), with build provenance attestations and notes from
      `scripts/release_notes.py`;
@@ -73,7 +77,7 @@ To rebuild or retry a release for an existing tag: Actions → Release → Run w
 ```bash
 uv run --no-project scripts/release.py 0.2.0     # bump versions, refresh Cargo.lock, write CHANGELOG.md
 python3 scripts/release_notes.py 0.2.0           # preview the release notes
-make wheels                                      # Linux wheels into target/wheels (build-wheels)
+make wheels                                      # Linux wheels into target/wheels, free-threaded ones too
 uv run python -I scripts/smoke_test.py           # what the release runs against each wheel
 ```
 

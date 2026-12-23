@@ -24,7 +24,9 @@ consume 72,000 messages per second instead of 34,000: with the GIL, threads add 
   called from any thread, is in the deployment guide. Making a client usable from every thread would put
   locks on each message's path for something `asyncio.run_coroutine_threadsafe` does.
 * Each free-threaded version gets version-specific builds (`cp314t`, `cp315t`) from the same source tree,
-  where PyO3 leaves the stable ABI out by itself. The abi3 wheels stay as they are.
+  where PyO3 leaves the stable ABI out by itself. The abi3 wheels stay as they are. A release grows by
+  one wheel of about 7.4 MB per platform and version (from 9 files and 58 MB to 25 files and about
+  175 MB), and each build job by a minute or two per version, since the dependencies are compiled once.
 * CI runs the whole suite on 3.14t on one platform. Stress tests run event loops in threads, exit and
   fork meanwhile (`tests/unit/test_threads.py`, `tests/unit/test_interpreter_lifecycle.py`).
 
