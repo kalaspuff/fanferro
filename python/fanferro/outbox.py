@@ -282,11 +282,16 @@ class _Round:
         """The oldest record that can tell whether the destination accepts messages again.
 
         Not one that was refused for what it is, which would be refused either way, nor a later one of
-        its FIFO group, which must not go first; the oldest record if there is no other.
+        its FIFO group, which must not go first. If there is no other, they take turns: what was wrong
+        with one of them may have passed.
         """
         unfit = self.relay._failures
         groups = {r.message.fifo_group for r in records if r.id in unfit} - {None}
-        return next((r for r in records if r.id not in unfit and r.message.fifo_group not in groups), records[0])
+        for record in records:
+            if record.id not in unfit and record.message.fifo_group not in groups:
+                return record
+        failed = {identifier: position for position, identifier in enumerate(unfit)}  # the last to fail is last
+        return min(records, key=lambda record: failed.get(record.id, len(failed)))
 
     async def run(self) -> None:
         records = self._attempted()
@@ -350,7 +355,8 @@ class _Round:
         self.failed.append((record, error))
         if getattr(error, "kind", None) in _REFUSED_BY_DESTINATION:
             # Only records with a large payload need its bucket: the others of the destination go out.
-            upload = getattr(error, "service", None) == "s3"
+            # (An upload asks STS for the account that owns the bucket; nothing else here does.)
+            upload = getattr(error, "service", None) in ("s3", "sts")
             self.relay._note_upload(record, refused=upload)
             name = record.message.destination_name + (" (large payloads)" if upload else "")
             self._refused.setdefault(self.relay._destination(record), (name, error))
@@ -864,31 +870,35 @@ class OutboxRelay:
             self._waiting = 0
             return 0
         round_ = _Round(self, records)
+        cancelled = False
         try:
             await round_.run()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            # Shielded: a cancelled round (relay.run() cancelled at shutdown) still marks what it
-            # published and releases the rest, and a second cancellation lets that finish.
-            settle = asyncio.ensure_future(round_.settle())
-            self._settling.add(settle)
-            settle.add_done_callback(self._settling.discard)
-            await asyncio.shield(settle)
+            # A cancelled round (relay.run() cancelled at shutdown) still marks what it published and
+            # releases the rest.
+            await self._finish(round_.settle(), cancelled=cancelled)
         return len(round_.published)
+
+    async def _finish(self, work: Coroutine[Any, Any, None], *, cancelled: bool = False) -> None:
+        """Waits for ``work``, also when it is cancelled meanwhile; the second cancellation leaves it to finish."""
+        task = asyncio.ensure_future(work)
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not cancelled:
+                await asyncio.shield(task)
+            raise
 
     async def _mark_again(self) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
         ids, self._unmarked = self._unmarked, []
-        if not ids:
-            return
-        # Shielded like settle(): a relay cancelled meanwhile waits for it, unless it is cancelled again.
-        marking = asyncio.ensure_future(self._mark(ids))
-        self._settling.add(marking)
-        marking.add_done_callback(self._settling.discard)
-        try:
-            await asyncio.shield(marking)
-        except asyncio.CancelledError:
-            await asyncio.shield(marking)
-            raise
+        if ids:
+            await self._finish(self._mark(ids))
 
     async def _mark(self, ids: list[str]) -> None:
         try:
@@ -979,7 +989,10 @@ class OutboxRelay:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
         finally:
-            await self._mark_again()  # no next round does: else they are published again after the lease
+            # No next round does: else they are published again after the lease. (Cancelled twice, the
+            # last round may still be settling: the store gets one call at a time.)
+            if all(task.done() for task in self._settling):
+                await self._mark_again()
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""

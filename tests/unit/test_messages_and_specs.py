@@ -254,6 +254,9 @@ def test_prepared_message_roundtrip() -> None:
         {"attributes": {"a": {"data_type": "String", "text": None}}},
         {"attributes": []},
         {"group_id": 7},
+        {"message_id": "\ud800"},
+        {"deduplication_id": "\ud800"},
+        {"trace_header": "\ud800"},
         {"delay": "1"},
         {"delay": True},
         {"delay": -1},
@@ -272,6 +275,19 @@ def test_a_damaged_prepared_message_is_a_value_error(changes: dict[str, Any]) ->
     assert fanferro.PreparedMessage.from_dict(good).delay == 1.5
     with pytest.raises(ValueError, match="prepared message"):
         fanferro.PreparedMessage.from_dict({**good, **changes})
+
+
+@pytest.mark.parametrize("field", ["id", "group_id", "deduplication_id", "sns_subject", "trace_header", "type"])
+async def test_prepare_refuses_fields_that_are_not_text(field: str, memory_client: fanferro.Client) -> None:
+    # An outbox stored them, and the relay could never send them.
+    queue = memory_client.queue("text.fifo")
+    options: dict[str, Any] = {"group_id": "g", field: 7}
+    async with memory_client:
+        for send in (queue.prepare, queue.publish):
+            with pytest.raises(TypeError, match=f"the message's {field} must be a string, not int"):
+                await send({"n": 1}, **options)
+        with pytest.raises(TypeError, match="the message's id must be a string, not NoneType"):
+            await queue.prepare({"n": 1}, id=None, group_id="g")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("text", ["", "{", "null", "[]", "1", "{}", b"\xff", "[" * 200_000, None])
