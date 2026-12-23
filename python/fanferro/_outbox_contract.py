@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import itertools
 import math
 import random
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fanferro._utils import Duration, maybe_await, seconds
 from fanferro.errors import ConfigurationError, ThrottledError
-from fanferro.messages import BatchFailure, BatchPublishResult, PublishResult
+from fanferro.messages import _READABLE_VERSIONS, BatchFailure, BatchPublishResult, PreparedMessage, PublishResult
 from fanferro.outbox import OutboxRelay
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from fanferro.client import Client
-    from fanferro.messages import PreparedMessage
     from fanferro.outbox import OutboxRecord, OutboxStore
 
 __all__ = ["OutboxContractError", "OutboxRule", "check_outbox_store"]
@@ -29,6 +30,7 @@ type OutboxRule = Literal[
     "exclusive claims",
     "one relay per FIFO group",
     "a busy group holds up no other",
+    "an unreadable record stops no other",
     "claims end",
     "published for good",
     "marking twice is harmless",
@@ -46,7 +48,10 @@ _RULES: dict[OutboxRule, str] = {
         "claim_batch(limit) returns the oldest pending records, in the order they were added, at most limit"
         " (sort by a sequence, as a number)"
     ),
-    "exclusive claims": "a claimed record is claimed by no one else until it is marked or released, or its claim ends",
+    "exclusive claims": (
+        "a claimed record is claimed by no one, the relay that holds it included, until it is marked or released, or"
+        " its claim ends"
+    ),
     "one relay per FIFO group": (
         "while a record of a FIFO group (PreparedMessage.fifo_group) is claimed, no one else claims a record of that"
         " group: a second relay would send its later records before the earlier ones"
@@ -54,6 +59,11 @@ _RULES: dict[OutboxRule, str] = {
     "a busy group holds up no other": (
         "claim_batch(limit) skips groups that another relay holds and still returns up to limit other records:"
         " skip them in the query, before its LIMIT"
+    ),
+    "an unreadable record stops no other": (
+        "claim_batch() leaves out a record that PreparedMessage.from_json() cannot read (a newer version of fanferro"
+        " stored it) and those behind it in its FIFO group, and returns the others: keep its claim until the lease"
+        " ends, so that it takes no room in the LIMIT, and then try it again"
     ),
     "claims end": (
         "the claims of a relay that died end by themselves (a lease), so that another relay takes its records over"
@@ -101,6 +111,26 @@ def _unpickled(rule: OutboxRule, text: str) -> OutboxContractError:
     return error
 
 
+_VERSIONS = itertools.count(1_000_000)
+"""Versions of prepared messages that nothing reads, until the check says so."""
+
+
+class _NewerMessage(PreparedMessage):
+    """A message as a newer version of fanferro would store it."""
+
+    __slots__ = ("version",)
+    version: int
+
+    @classmethod
+    def of(cls, message: PreparedMessage, version: int) -> _NewerMessage:
+        newer = cls(**{f.name: getattr(message, f.name) for f in dataclasses.fields(message)})
+        object.__setattr__(newer, "version", version)
+        return newer
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**PreparedMessage.to_dict(self), "version": self.version}
+
+
 @dataclass(eq=False)
 class _Entry:
     """A record the check added, and what it knows about it."""
@@ -121,6 +151,8 @@ class _Entry:
     """``mark_published`` or ``mark_abandoned`` was called for it and has not returned."""
     last: str = "was added"
     last_rule: OutboxRule = "oldest first"
+    unreadable: bool = False
+    """Its message is of a version that cannot be read now."""
 
     @property
     def group(self) -> str | None:
@@ -166,7 +198,7 @@ class _Check:
                     f"claim_batch() returned record {record.id!r}, which this check did not add: run it on an outbox"
                     " that is empty and that nothing else uses"
                 )
-            if record.message.to_dict() != entry.message.to_dict():
+            if PreparedMessage.to_dict(record.message) != entry.message.to_dict():  # whatever its version
                 self.fail("messages come back unchanged", f"{entry.name} was claimed with another message than stored")
             if entry in claimed:
                 self.fail("exclusive claims", f"one claim_batch() returned {entry.name} twice")
@@ -199,6 +231,12 @@ class _Check:
                     " that died",
                 )
             skipped = next((e for e in waiting[: waiting.index(mine[-1])] if e not in mine), None)
+            if skipped is not None and skipped.unreadable:
+                self.fail(
+                    "an unreadable record stops no other",
+                    f"{relay.name} claimed {_names(mine)}, but not {skipped.name} before it in the group, whose message"
+                    " cannot be read",
+                )
             if skipped is not None and skipped.last_rule in _ENDED:
                 self.fail(
                     skipped.last_rule,
@@ -269,7 +307,9 @@ class _Relay:
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         started = _now()
-        records = list(await self._call("claim_batch()", self.store.claim_batch(limit)))
+        unreadable = any(entry.unreadable for entry in self.check.entries.values())
+        rule: OutboxRule = "an unreadable record stops no other" if unreadable else "calls succeed"
+        records = list(await self._call("claim_batch()", self.store.claim_batch(limit), rule))
         if self._store_release is not None and any(r.message.message_id not in self.check.entries for r in records):
             await self._store_release(records)  # someone's real records: the check fails, hands off
         self.check.claimed(self, records, limit, started)
@@ -425,25 +465,29 @@ async def check_outbox_store(
     check = _Check(duration)
     counts: dict[str, int] = {}
 
-    async def added(group: str | None = None, body: object = None) -> _Entry:
-        """Adds a record: of a FIFO group, or of a standard queue."""
+    async def added(group: str | None = None, body: object = None, version: int | None = None) -> _Entry:
+        """Adds a record: of a FIFO group, or of a standard queue (stored with another ``version``)."""
         number = counts[group or ""] = counts.get(group or "", 0) + 1
         content = {"n": number} if body is None else body
         if group is None:
             message = await standard.prepare(content, attributes={"n": number}, delay=number)
         else:
             message = await fifo.prepare(content, group_id=group)
-        entry = _Entry(f"{group}-{number}" if group else f"standard-{number}", message)
+        entry = _Entry(f"{group}-{number}" if group else f"standard-{number}", message, unreadable=version is not None)
         check.entries[message.message_id] = entry
-        await maybe_await(add(message))
+        await maybe_await(add(message if version is None else _NewerMessage.of(message, version)))
         return entry
 
     def relay(name: str) -> _Relay:
         return _Relay(check, store(), name)
 
-    async with client:
-        await _one_by_one(check, relay, added)
-        await _all_at_once(check, relay, added, relays)
+    version = next(_VERSIONS)
+    try:
+        async with client:
+            await _one_by_one(check, relay, added, version)
+            await _all_at_once(check, relay, added, relays)
+    finally:
+        _READABLE_VERSIONS.discard(version)
 
 
 async def _expect(relay: _Relay, limit: int, expected: list[_Entry], rule: OutboxRule) -> list[OutboxRecord]:
@@ -465,8 +509,10 @@ async def _expect(relay: _Relay, limit: int, expected: list[_Entry], rule: Outbo
     return records
 
 
-async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Callable[..., Awaitable[_Entry]]) -> None:
-    """The rules one after another, with two relays that take turns."""
+async def _one_by_one(
+    check: _Check, relay: Callable[[str], _Relay], added: Callable[..., Awaitable[_Entry]], version: int
+) -> None:
+    """The rules one after another, with two relays that take turns (``version``: of messages it cannot read)."""
     first, second = relay("relay 1"), relay("relay 2")
     error = ThrottledError("Rate exceeded (simulated by check_outbox_store)")
 
@@ -484,6 +530,7 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     s3 = await added(body="it's; -- $1 ? %s")
     mine = await _expect(first, 2, [s1, s2], "oldest first")
     others = await _expect(second, 10, [s3], "exclusive claims")
+    await _expect(first, 10, [], "exclusive claims")  # nor its own, which it could not mark
     await published(first, mine)
     await published(second, others)
     await _expect(second, 10, [], "published for good")
@@ -515,12 +562,35 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     mine = await _expect(first, 10, [a3], "given up for good")
     await published(first, mine)
 
+    # Records that cannot be read, as many as a claim takes: the others go out, but none behind them in a group.
+    unreadable = [await added(version=version) for _ in range(3)]
+    d1, d2 = await added("d"), await added("d", version=version)
+    d3, s7 = await added("d"), await added()
+    unreadable.append(d2)
+    held: list[OutboxRecord] = []
+    for _ in range(6):
+        held += await first.claim_batch(3)
+        if d1.held_by is first and s7.held_by is first:
+            break
+    else:
+        missing = [entry for entry in (d1, s7) if entry.held_by is None]
+        check.fail(
+            "an unreadable record stops no other",
+            f"claim_batch(3) did not return {_names(missing)} in 6 calls, while {_names(unreadable)} cannot be read",
+        )
+    await published(first, held)
+    if d2.done is not None and d3.done is None:  # a store that keeps the messages themselves reads nothing
+        await published(first, await _expect(first, 10, [d3], "oldest first"))
+
     # A relay that dies after it published the first of its records: the rest is taken over.
     c1, c2, s6 = await added("c"), await added("c"), await added()
     started = _now()
     mine = await _expect(first, 10, [c1, c2, s6], "oldest first")
     await published(first, mine[:1])
     first.dead = True
+    _READABLE_VERSIONS.add(version)  # the relay that is left is of the newer version
+    for entry in unreadable:
+        entry.unreadable = False
     c3 = await added("c")  # belongs to the group the dead relay holds
     while check.unfinished:
         await published(second, await second.claim_batch(10))
@@ -532,6 +602,11 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
                 f"relay 1 died with {_names([e for e in (c2, s6) if e in missing] or missing)} claimed, and"
                 f" {waited:.1f} s later no other relay could claim {_names(missing)}, though the lease is"
                 f" {check.lease:g} s",
+            )
+        if check.unfinished and waited > check.lease * 1.5 + 2:
+            check.fail(
+                "an unreadable record stops no other",
+                f"{_names(check.unfinished)} cannot be claimed {waited:.1f} s after a relay that can read them started",
             )
         await asyncio.sleep(min(check.lease / 20, 0.25))
     await _expect(second, 10, [], "published for good")

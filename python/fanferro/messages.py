@@ -858,6 +858,10 @@ def _decode_attribute(data: Mapping[str, str]) -> AttributeValue:
     return AttributeValue(data["data_type"], data["text"])
 
 
+_READABLE_VERSIONS = {1}
+"""Versions of :meth:`PreparedMessage.to_dict` that this version of fanferro reads."""
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedMessage:
     """A fully encoded message ready to be sent later, e.g. from a transactional outbox.
@@ -905,7 +909,7 @@ class PreparedMessage:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreparedMessage:
         """Reverses :meth:`to_dict`."""
-        if data.get("version") != 1:
+        if data.get("version") not in _READABLE_VERSIONS:
             raise ValueError(f"unsupported prepared message version {data.get('version')!r}")
         body_data = data["body"]
         body: bytes | str = body_data["text"] if "text" in body_data else base64.b64decode(body_data["base64"])

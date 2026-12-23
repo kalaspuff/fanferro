@@ -53,10 +53,22 @@ class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
                           SELECT FROM outbox AS held
                           WHERE held.fifo_group = pending.fifo_group AND held.claimed_until > statement_timestamp()))
                     ORDER BY seq LIMIT $1)
-                RETURNING seq, id, message, attempts
+                RETURNING seq, id, message, attempts, fifo_group
                 """, limit, self.lease)
-        rows.sort(key=lambda row: row["seq"])   # RETURNING keeps no order
-        return [OutboxRecord(r["id"], PreparedMessage.from_json(r["message"]), r["attempts"]) for r in rows]
+        records: list[OutboxRecord] = []
+        waiting: set[str] = set()   # FIFO groups behind a row that cannot be read
+        for row in sorted(rows, key=lambda row: row["seq"]):   # RETURNING keeps no order
+            if row["fifo_group"] in waiting:
+                continue
+            try:
+                message = PreparedMessage.from_json(row["message"])
+            except Exception:   # the others go out; its claim, and those behind it, run out and it is tried again
+                logger.exception("outbox row %s cannot be read", row["id"])
+                if row["fifo_group"] is not None:
+                    waiting.add(row["fifo_group"])
+            else:
+                records.append(OutboxRecord(row["id"], message, row["attempts"]))
+        return records
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         await self.pool.execute(
@@ -81,6 +93,12 @@ the relay publishes anything, and it lets a second relay take the later rows of 
 the first still sends the earlier ones. The lease in `claimed_until` outlasts the call and runs
 out by itself when a relay dies; the advisory lock takes claims one at a time, each a few
 milliseconds. Delete published rows from time to time (`published_at < now() - interval '7 days'`).
+
+A row whose message `PreparedMessage.from_json` cannot read must not stop the others. During a
+deployment, it may be one that a newer version of fanferro stored and the relay of that version can
+read, so it stays pending. Its claim is kept until the lease ends, so that a batch full of such rows
+does not hide those behind it, and the rows behind it in its FIFO group wait. `SqliteOutbox` does the
+same. Alert on that log: a row that is damaged is never published.
 
 `seq` is handed out by the `INSERT`, not by the commit. When two transactions add events of one FIFO
 group at the same time, the relay may see and send the later number first. Let them run one at a
@@ -142,9 +160,10 @@ the outbox store breaks the rule "one relay per FIFO group": relay 2 claimed a-2
 | --- | --- |
 | messages come back unchanged | a message rebuilt from columns rather than `PreparedMessage.from_json(...)` |
 | oldest first | ordering by a timestamp, by a number as text, by nothing (`UPDATE ... RETURNING`), or moving a failed row to the end |
-| exclusive claims | `FOR UPDATE SKIP LOCKED` in a transaction that ends with `claim_batch`, or no lock around the claim |
+| exclusive claims | `FOR UPDATE SKIP LOCKED` in a transaction that ends with `claim_batch`, no lock around the claim, or a relay that gets its own claims again |
 | one relay per FIFO group | no `fifo_group` condition, or one that two claims at once both pass |
 | a busy group holds up no other | a `LIMIT` applied before that condition |
+| an unreadable record stops no other | `PreparedMessage.from_json(...)` that raises out of `claim_batch`, or such a row skipped without a claim |
 | claims end | a claim without an expiry: the rows of a relay that died are never published |
 | published for good | a mark that only ends the claim |
 | marking twice is harmless | an error, or a rollback, for an id that is marked already |
@@ -169,7 +188,9 @@ cancelled at shutdown, and releases the claims of the rows it did not attempt wi
 `release(records)`. Without that method the relay calls `mark_failed` for them, which counts an
 attempt, and leaves the claims of rows that wait for a destination that refuses every message
 (below) to run out with their lease. An error of the store while recording one row's failure is
-logged and does not end the round. A row may be marked published more than once.
+logged and does not end the round. When marking published rows fails, the relay pauses for
+`poll_interval` and marks them once more; if that fails too, they are published again when their
+lease ends, not before. A row may be marked published more than once.
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers
