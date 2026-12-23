@@ -90,7 +90,9 @@ the dead-letter queue, in `result.not_moved` (`result.ok` is false). Never SQS's
     receives keep failing with an error that is not retryable (deleted queue, denied access).
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
     private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
-    released and retried (`sns.certificate_unavailable`, `consumer.health()`).
+    released and retried (`sns.certificate_unavailable`, `consumer.health()`). SNS does not sign the
+    notifications of FIFO topics: `message.topic_verified` is `False`, and any sender to the queue can
+    have written `message.topic_arn`.
 
 ## Skeleton
 

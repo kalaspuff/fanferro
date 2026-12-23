@@ -32,6 +32,7 @@ uv run python scripts/probe_backends.py compare docs/parity/2026-12-22/probe-aws
 | [2026-10-31-second](2026-10-31-second/) | AWS `eu-north-1` (with the cases of the open questions), memory | fanferro with #146-#154, AWS CLI v2 |
 | [2026-11-01](2026-11-01/) | AWS `eu-north-1` (and four reruns of `sns.filter_policies`), LocalStack, MiniStack, memory (no AWS CLI run) | fanferro 0.7.0 with #163-#240, MiniStack 1.5.27, LocalStack pro 2026.10.4 |
 | [2026-12-22](2026-12-22/) | AWS `eu-north-1`, MiniStack, memory (these two on 2026-12-23) | AWS: fanferro's main at a5f7971 (0.10.1 up to #417), AWS CLI 2.37.6. MiniStack 1.6.4 and memory: fanferro with #428-#432 too |
+| [2026-12-23](2026-12-23/) | AWS `eu-north-1`, memory (the scenarios of the open questions only) | AWS: fanferro 0.11.0. Memory: fanferro with the fix for S12 |
 
 The second run used fanferro with the fixes of #146-#154. Where those changed fanferro itself (the 60
 second limits as throttling, FIFO ids refused before sending, payload buckets with unknown
@@ -58,8 +59,11 @@ fail in their own way too), S5 (the parser's position), M10 and R2. Its file has
 `sqs.message_move_task` and `sqs.number_range`, which ran on MiniStack and AWS only.
 
 It does not answer two questions: whether signatures of wrapped notifications of FIFO topics verify
-(`sns.fifo` subscribes with raw delivery), and whether S3 events that arrive through EventBridge carry
+(`sns.fifo` subscribes with raw delivery; the fifth run answered it), and whether S3 events that arrive through EventBridge carry
 object keys that are not URL-encoded, as fanferro assumes (no probe covers EventBridge).
+
+The fifth run (2026-12-23) asked AWS the open questions below. It showed that SNS does not sign the
+notifications of FIFO topics (S12). Its other answers are not worked into the tables yet.
 
 Each directory holds `probe-<target>.json` (scenarios through fanferro) and
 `probe-cli-<target>.txt` (raw AWS CLI calls). Names, account ids, ids, receipt handles and times are
@@ -122,7 +126,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S8 | SNS does not deliver to a queue encrypted with the AWS managed key `alias/aws/sqs` (its key policy cannot allow SNS); nothing reports it | memory, emulators deliver | **Fixed** (#153): memory drops such deliveries; provisioning emits a `config.warning` for such subscriptions |
 | S9 | Notifications (raw delivery off) keep `Number` values as published (`3.0`) and carry `Binary` values in base64; the document is pretty-printed | memory like AWS; MiniStack sends `Binary` values empty | No change (fanferro reads both layouts) |
 | S10 | FIFO: a duplicate publish returns the first message id; deliveries to FIFO queues carry a `SequenceNumber` | MiniStack: no `SequenceNumber`; LocalStack: a new id, and duplicates reach standard queues | No change |
-| S12 | Notifications and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem` | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS. Confirmed on AWS (2026-12-22): the probe's client verifies, and `sns.fanout` and `sns.size_limits` received the wrapped notifications of standard topics with version 1. Version 2 and FIFO topics are not probed |
+| S12 | Notifications of standard topics and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem`. Notifications of FIFO topics are not (2026-12-23), whatever the topic's `SignatureVersion`: they have no `Signature`, `SignatureVersion` or `SigningCertURL`, on which AWS's documentation says nothing. Whether confirmations for FIFO topics are signed is not known | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only; it signed those of FIFO topics too | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS. Confirmed on AWS (2026-12-22): the probe's client verifies, and `sns.fanout` and `sns.size_limits` received the wrapped notifications of standard topics with version 1; so did `sns.signatures` with version 2 (2026-12-23). In 0.11.0 consumers refused every wrapped notification of a FIFO topic, "SNS message is not signed". **Fixed**: one without any part of a signature is unwrapped when its `TopicArn` is that of a FIFO topic, with `message.topic_verified` `False`, and memory does not sign them. Unsigned confirmations are still refused |
 | S11 | SNS FIFO ids: `InvalidParameter` "Invalid parameter: The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length" (and the same for `MessageDeduplicationId`); `PublishBatch` refuses the whole call with it (second run) | memory (#151) uses another text and fails only the entries | **Fixed** (#159): memory uses the AWS text and refuses the call (fanferro refuses such ids before sending) |
 
 ### Policies and other accounts
@@ -234,7 +238,7 @@ These scenarios ask real AWS what no recorded run has answered. To run them, som
 
 ```bash
 uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 4 \
-  --only '^(limits|redrive)\.' --only '^sns\.(signatures|queue_policies|pending_subscription)$' --only '^sqs\.message_move_task'
+  --only '^(limits|redrive)\.' --only '^sns\.(queue_policies|pending_subscription)$' --only '^sqs\.message_move_task'
 ```
 
 | Scenario | Question |
@@ -242,7 +246,6 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 | `limits.numbers` | Does the rule for `Number` values hold for numbers of 39 and more digits that end in zeros, for `1E+40`, `9.9E+125`, `1.5E-128` and `0.<38 zeros>1`, and for zeros with an exponent, on SQS and SNS? Does an invalid number fail its entry or the whole batch? |
 | `limits.attributes` | Is 100 the limit of attributes on SQS and SNS (M13), what is the error for 101, and does SNS discard 101 for a raw subscription? |
 | `limits.batches` | Is a queue batch limited to 1 MiB in all and a topic batch to the topic's `MaximumMessageSize` (M14), with which code and text, also for topics with 1 KiB and 1 MiB? What becomes of a 1 MiB message for a wrapped subscription? |
-| `sns.signatures` | Do the signatures of wrapped notifications verify for FIFO topics, and with `SignatureVersion` 2 (S12)? |
 | `sqs.message_move_task`, `sqs.message_move_task_native` | Does SQS's own redrive move messages that fanferro sent to the dead-letter queue when the task names a destination (M15)? The second is the control: messages that SQS moved there itself |
 | `redrive.filtered` | Do `Queue.redrive()` and `Queue.delete_messages()` by type and reason (#424) leave what they skip visible at once, and in order on FIFO queues? Memory and MiniStack answer alike |
 | `redrive.allow_policy` | Which sources does a dead-letter queue's `RedriveAllowPolicy` refuse, when the source is created and when it gets its redrive policy? May `byQueue` name queues that do not exist, or no queue at all? |
@@ -251,6 +254,7 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 | `redrive.allow_policy_subscription` | Does `denyAll` keep SNS from using the queue as a subscription's dead-letter queue? Memory dead-letters whatever the policy says; MiniStack never dead-letters what SNS cannot deliver |
 | `sns.queue_policies` | Which queue policies let SNS deliver (X1): wildcards in `ArnEquals`, a short `ArnLike` pattern, `aws:SourceOwner`, the topic's account as principal? In which form does the subscription's dead-letter queue get a refused message (X3)? Which texts refuse malformed policies, and are the quotas enforced: 11 statements with a condition each, 21 statements (X7)? |
 | `sns.pending_subscription` | How is the subscription of another account's queue reported, does subscribing again answer with the same ARN, and which texts refuse unsubscribing it and a dead-letter queue of another account (X3, X4)? One account is enough: SNS does not look whether the queue exists |
+| none yet | Does SNS sign the confirmation it sends to a queue of another account for a FIFO topic (S12)? It takes two accounts. fanferro refuses one that is not signed, so `auto_confirm_subscriptions` would not confirm it |
 
 ## Emulator differences fanferro's tests must not rely on
 

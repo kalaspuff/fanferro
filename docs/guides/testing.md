@@ -17,7 +17,8 @@ recorded: `message.outcome` and `settler.calls` (pass `settler=RecordingSettler(
 
 The message looks received, with the transport metadata a handler may depend on: `attempt=`,
 `receive_count=`, `group_id=`, `deduplication_id=`, `sequence_number=`, `topic=` (a name or an
-ARN, so that `m.topic() == "orders"` matches) and `sent_at=`. `attempt=4` alone means the fourth
+ARN, so that `m.topic() == "orders"` matches; `message.topic_verified` is `False` for a FIFO topic, as on
+AWS) and `sent_at=`. `attempt=4` alone means the fourth
 receive (`receive_count == 4`, as visibility retries give); with `receive_count=` the earlier
 attempts were requeued copies.
 

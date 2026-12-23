@@ -532,6 +532,8 @@ class Consumer:
             settled until its visibility timeout runs out, then SQS delivers it again).
         settle_linger: Seconds a batch of acks waits to fill up (0-1).
         sns_unwrap: Unwrap SNS notification JSON from subscriptions without raw message delivery.
+            Turn it off for queues that only get raw deliveries: SNS does not sign the notifications
+            of FIFO topics, so whoever may send to the queue can write one.
         auto_confirm_subscriptions: Confirm SNS subscription confirmations that arrive on the
             queue (signed by SNS) for the topics the client subscribes the queue to
             (``client.subscription(topic, queue)``); confirmations of other topics are dropped with

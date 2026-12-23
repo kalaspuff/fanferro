@@ -241,7 +241,9 @@ class Client:
             raw message delivery) and subscription confirmations before consumers unwrap them, with
             the certificate SNS serves on the endpoint of the topic's region: whoever can send to a
             queue can write a document shaped like a notification of any topic. A message whose
-            signature does not verify fails to decode. On by default; turn it off for emulators that
+            signature does not verify fails to decode. SNS does not sign the notifications of FIFO
+            topics: they are unwrapped, with :attr:`Message.topic_verified
+            <fanferro.Message.topic_verified>` ``False``. On by default; turn it off for emulators that
             do not sign (MiniStack, LocalStack). The in-memory broker signs as SNS does.
         split_batches_by_trace_header: Send the entries of a batch publish to a topic in separate
             ``PublishBatch`` calls per X-Ray trace header, so that each message keeps its

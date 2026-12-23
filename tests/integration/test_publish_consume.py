@@ -189,6 +189,32 @@ async def test_wrapped_notifications_of_fifo_topics(client_factory: ClientFactor
             assert sorted(seen) == [(n, arn, False) for n in range(3)]
 
 
+@pytest.mark.parametrize(("suffix", "verified"), [("", True), (".fifo", False)])
+async def test_copies_of_wrapped_notifications_say_whether_their_topic_is_verified(suffix: str, verified: bool) -> None:
+    # Requeued, dead-lettered and redriven: the notification is sent on as it was received.
+    client = fanferro.testing.memory_client()
+    topic = client.topic("copied" + suffix)
+    queue = client.queue("copies" + suffix, dead_letter=fanferro.DeadLetterQueue("copies-dlq" + suffix))
+    assert queue.dead_letter_queue is not None
+    client.subscription(topic, queue, raw_message_delivery=False)
+    seen: list[tuple[int, bool | None]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        assert message.topic_arn == arn
+        seen.append((message.attempt, message.topic_verified))
+        if len(seen) < 3:
+            raise ValueError("broken")
+
+    retry = fanferro.RetryPolicy(max_attempts=2, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    async with client:
+        arn = (await topic.resolve()).arn
+        await topic.publish({"n": 1}, group_id="g" if suffix else None)
+        await client.consumer(queue, handle, wait_time=1, retry=retry).run_until_idle(pending=True)
+        assert (await queue.dead_letter_queue.redrive()).moved == 1
+        await client.consumer(queue, handle, wait_time=1, retry=retry).run_until_idle(pending=True)
+    assert seen == [(1, verified), (2, verified), (1, verified)]
+
+
 async def test_filter_policies(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("orders"))
