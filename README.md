@@ -183,8 +183,8 @@ Flows run on an in-memory broker (`fanferro.testing.memory_client()`) or an emul
 * **Observable.** Typed events, structured logs, hooks and OpenTelemetry.
 * **The hard parts included.** Large payloads via S3, outbox, idempotency, FIFO ordering.
 * **Fast.** A Rust core, full batches and little Python work per message.
-* **No required dependencies.** Fully typed, Python 3.12-3.15, wheels for Linux, macOS,
-  Windows.
+* **No required dependencies.** Fully typed, Python 3.12-3.15 (free-threaded from 3.14),
+  wheels for Linux, macOS, Windows.
 
 ## Performance
 
