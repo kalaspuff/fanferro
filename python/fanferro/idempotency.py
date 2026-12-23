@@ -25,6 +25,7 @@ single-process workers.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -74,7 +75,7 @@ class IdempotencyStore(Protocol):
 
 
 class InMemoryIdempotencyStore:
-    """Process-local store (tests, single-process workers).
+    """Process-local store (tests, single-process workers), for consumers of any thread's event loop.
 
     Claims and completed keys are kept in the order they expire in, so forgetting expired keys
     (at most once per ``sweep_interval`` seconds) only touches the expired ones, however many live
@@ -115,6 +116,7 @@ class InMemoryIdempotencyStore:
         self._sweep_interval = sweep_interval
         self._max_entries = max_entries
         self._next_sweep = clock() + sweep_interval
+        self._lock = threading.Lock()  # claims are atomic across threads too; never held across an await
 
     def _forget_expired(self, now: float, *, force: bool = False) -> None:
         if now < self._next_sweep and not force:
@@ -128,47 +130,54 @@ class InMemoryIdempotencyStore:
                 del entries[key]
 
     def _bound(self, now: float) -> None:
-        if self._max_entries is None or len(self) <= self._max_entries:
+        if self._max_entries is None or self._size() <= self._max_entries:
             return
         # Expired keys go first, however recently the last sweep ran: a live key must not be
         # forgotten (and its next duplicate processed again) while expired ones hold its place.
         self._forget_expired(now, force=True)
-        while len(self) > self._max_entries:
+        while self._size() > self._max_entries:
             (self._completed or self._in_progress).popitem(last=False)
 
     async def claim(self, key: str, *, lock_ttl: float) -> Claim:
         """Claims ``key`` unless it is completed or claimed by someone else."""
-        now = self._clock()
-        self._forget_expired(now)
-        until = self._completed.get(key)
-        if until is not None:
-            if until > now:
-                return Claim.COMPLETED
-            del self._completed[key]
-        until = self._in_progress.get(key)
-        if until is not None:
-            if until > now:
-                return Claim.IN_PROGRESS
-            del self._in_progress[key]  # taken over: appended again with its new deadline
-        self._in_progress[key] = now + lock_ttl
-        self._bound(now)
-        return Claim.ACQUIRED
+        with self._lock:
+            now = self._clock()
+            self._forget_expired(now)
+            until = self._completed.get(key)
+            if until is not None:
+                if until > now:
+                    return Claim.COMPLETED
+                del self._completed[key]
+            until = self._in_progress.get(key)
+            if until is not None:
+                if until > now:
+                    return Claim.IN_PROGRESS
+                del self._in_progress[key]  # taken over: appended again with its new deadline
+            self._in_progress[key] = now + lock_ttl
+            self._bound(now)
+            return Claim.ACQUIRED
 
     async def complete(self, key: str, *, ttl: float) -> None:
         """Marks ``key`` as processed for ``ttl`` seconds."""
-        self._in_progress.pop(key, None)
-        self._completed.pop(key, None)
-        now = self._clock()
-        self._completed[key] = now + ttl
-        self._bound(now)
+        with self._lock:
+            self._in_progress.pop(key, None)
+            self._completed.pop(key, None)
+            now = self._clock()
+            self._completed[key] = now + ttl
+            self._bound(now)
 
     async def release(self, key: str) -> None:
         """Drops the claim on ``key``."""
-        self._in_progress.pop(key, None)
-        self._completed.pop(key, None)
+        with self._lock:
+            self._in_progress.pop(key, None)
+            self._completed.pop(key, None)
+
+    def _size(self) -> int:
+        return len(self._in_progress) + len(self._completed)
 
     def __len__(self) -> int:
-        return len(self._in_progress) + len(self._completed)
+        with self._lock:
+            return self._size()
 
 
 _PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"})

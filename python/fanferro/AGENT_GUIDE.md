@@ -27,6 +27,9 @@ compact reference for writing applications with it. Print it with `fanferro guid
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
    no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
+   A client, its queues and its messages belong to one event loop: with several loops in threads,
+   give each its own client, and reach one from another thread with
+   `asyncio.run_coroutine_threadsafe(...)`.
 9. **Attributes are for routing and filtering, not for data**: at most 100 per message, of which
    fanferro uses 1-2 by default for JSON bodies and up to 4 for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
