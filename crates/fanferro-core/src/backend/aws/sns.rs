@@ -353,7 +353,7 @@ mod tests {
 
     use super::*;
     use crate::backend::Backend;
-    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect};
+    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect_for_test};
 
     /// A `PublishBatch` request as the server saw it: its trace header and its messages.
     type Call = (Option<String>, Vec<String>);
@@ -433,7 +433,7 @@ mod tests {
             retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
             ..AwsConfig::default()
         };
-        connect(&config).await.unwrap()
+        connect_for_test(&config).await.unwrap()
     }
 
     fn entry(message: &str, trace_header: Option<&str>) -> PublishRequest {

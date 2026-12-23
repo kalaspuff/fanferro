@@ -6,6 +6,8 @@
 //! adds its own retries on top only where the SDK cannot (partial batch failures, the
 //! receive loop, settlement).
 
+mod credential_source;
+mod credentials;
 pub(crate) mod errors;
 mod s3;
 mod sns;
@@ -27,6 +29,8 @@ use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::sync::OnceCell;
 
+use credential_source::{Chain, ProviderHttp};
+use credentials::{Cache, Refusals};
 pub(crate) use errors::classify;
 use errors::map_sdk_error;
 pub use s3::AwsObjectStore;
@@ -35,6 +39,7 @@ pub use sqs::AwsSqs;
 
 use super::{Backend, BackendKind, HttpFetch, IN_FLIGHT_LIMIT, IdentityApi};
 use crate::error::{Error, Result};
+use crate::events::EventBus;
 use crate::util::duration_from_secs;
 
 /// Static credentials (useful for emulators and tests).
@@ -203,9 +208,11 @@ pub struct AwsConfig {
     pub s3_force_path_style: Option<bool>,
 }
 
-/// Builds a [`Backend`] from an [`AwsConfig`].
-pub async fn connect(config: &AwsConfig) -> Result<Backend> {
-    let mut loader = aws_config::defaults(BehaviorVersion::latest());
+/// Builds a [`Backend`] from an [`AwsConfig`]. `events` hears of credentials that cannot be loaded.
+pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backend> {
+    let provider_http = ProviderHttp::new();
+    // Its HTTP client asks the instance metadata service for the region; the services get the SDK's own.
+    let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(provider_http.clone());
     if let Some(region) = &config.region {
         loader = loader.region(Region::new(region.clone()));
     }
@@ -223,11 +230,15 @@ pub async fn connect(config: &AwsConfig) -> Result<Backend> {
             None,
             "fanferro-static",
         ));
+    } else {
+        // Never used: the credentials come from the cache below. The SDK signs nothing without a
+        // provider, and would build its chain here.
+        loader = loader.credentials_provider(Credentials::new("", "", None, None, "chain"));
     }
     let app_name = config.app_name.clone().unwrap_or_else(|| "fanferro".to_string());
-    loader = loader.app_name(
-        AppName::new(app_name.clone()).map_err(|err| Error::config(format!("invalid app_name {app_name:?}: {err}")))?,
-    );
+    let app_name =
+        AppName::new(app_name.clone()).map_err(|err| Error::config(format!("invalid app_name {app_name:?}: {err}")))?;
+    loader = loader.app_name(app_name.clone());
     loader = loader.retry_config(retry_config(&config.retry)?);
     loader = loader.timeout_config(timeout_config(&config.timeouts)?);
     let sdk_config = loader.load().await;
@@ -236,12 +247,38 @@ pub async fn connect(config: &AwsConfig) -> Result<Backend> {
         .map(ToString::to_string)
         .ok_or_else(|| Error::config("no AWS region configured; pass region=... or set AWS_REGION"))?;
 
-    let sqs_client = aws_sdk_sqs::Client::new(&sdk_config);
-    let sns_client = aws_sdk_sns::Client::new(&sdk_config);
+    // One for all clients.
+    let credentials = config.credentials.is_none().then(|| {
+        let chain = Chain {
+            region: sdk_config.region().cloned(),
+            profile: config.profile.clone(),
+            app_name,
+            http: provider_http,
+        };
+        Cache::new(chain, Arc::clone(events))
+    });
+    let mut sdk_config = sdk_config.into_builder();
+    sdk_config.set_http_client(None);
+    if let Some(credentials) = &credentials {
+        sdk_config = sdk_config.identity_cache(credentials.clone());
+    }
+    let sdk_config = sdk_config.build();
+    let refusals = Refusals(credentials);
+
+    // A macro, since the services' configurations are types of their own.
+    macro_rules! service_config {
+        ($service:ident) => {
+            $service::config::Builder::from(&sdk_config)
+                .interceptor(refusals.clone())
+                .retry_classifier(refusals.clone())
+        };
+    }
+    let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs).build());
+    let sns_client = aws_sdk_sns::Client::from_conf(service_config!(aws_sdk_sns).build());
     let force_path_style = config.s3_force_path_style.unwrap_or(config.endpoint_url.is_some());
-    let s3_config = aws_sdk_s3::config::Builder::from(&sdk_config).force_path_style(force_path_style).build();
+    let s3_config = service_config!(aws_sdk_s3).force_path_style(force_path_style).build();
     let s3_client = aws_sdk_s3::Client::from_conf(s3_config);
-    let sts_client = aws_sdk_sts::Client::new(&sdk_config);
+    let sts_client = aws_sdk_sts::Client::from_conf(service_config!(aws_sdk_sts).build());
 
     let identity = AwsIdentity { client: sts_client, account_id: OnceCell::new() };
     if let Some(account_id) = &config.account_id {
@@ -259,6 +296,12 @@ pub async fn connect(config: &AwsConfig) -> Result<Backend> {
         http: Arc::new(ReqwestFetch::default()),
         identity: Arc::new(identity),
     })
+}
+
+/// [`connect`] for tests that don't look at events.
+#[cfg(test)]
+async fn connect_for_test(config: &AwsConfig) -> Result<Backend> {
+    connect(config, &Arc::new(EventBus::new(16))).await
 }
 
 fn retry_config(settings: &RetrySettings) -> Result<RetryConfig> {
@@ -508,7 +551,7 @@ mod tests {
             timeouts: TimeoutSettings { read: Some(0.5), ..TimeoutSettings::default() },
             ..AwsConfig::default()
         };
-        let backend = connect(&config).await.unwrap();
+        let backend = connect_for_test(&config).await.unwrap();
         let queue_url = format!("http://{address}/000000000000/q");
         let delete = backend.sqs.delete_message_batch(&queue_url, vec!["h".into()]);
         let error = tokio::time::timeout(Duration::from_secs(10), delete)
@@ -545,7 +588,7 @@ mod tests {
             retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
             ..AwsConfig::default()
         };
-        let backend = connect(&config).await.unwrap();
+        let backend = connect_for_test(&config).await.unwrap();
         let error = backend.objects.get_object("payloads", "key", 1 << 20, None, true).await.unwrap_err();
         assert!(error.is_retryable(), "{error:?}");
         server.await.unwrap();
@@ -579,7 +622,7 @@ mod tests {
                 retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
                 ..AwsConfig::default()
             };
-            let backend = connect(&config).await.unwrap();
+            let backend = connect_for_test(&config).await.unwrap();
             let fetched = backend.objects.get_object("payloads", "key", 1 << 20, None, verify_checksum).await;
             assert_eq!(fetched.is_err(), verify_checksum, "{fetched:?}");
             assert_eq!(server.await.unwrap().contains("x-amz-checksum-mode: enabled"), verify_checksum);
@@ -641,7 +684,7 @@ mod tests {
                 retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
                 ..AwsConfig::default()
             };
-            let backend = connect(&config).await.unwrap();
+            let backend = connect_for_test(&config).await.unwrap();
             let exists = backend.objects.bucket_exists("payloads", owner).await;
             server.abort();
             exists
