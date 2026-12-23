@@ -202,14 +202,45 @@ def _union_converter(target: Any, args: tuple[Any, ...]) -> _Converter:
         if value is None and nullable:
             return None
         errors = []
-        for member in members:
+        best: Any = None
+        fewest: int | None = None  # keys of the value that the best member so far leaves out
+        for position, member in enumerate(members):
             try:
-                return member(value, path)
+                converted = member(value, path)
             except DecodeError as error:
                 errors.append(str(error))
+                continue
+            if not isinstance(value, dict | list) or (fewest is None and position == len(members) - 1):
+                return converted
+            # Dataclasses and models ignore unknown fields, so a `Dog` is a valid `Cat` too: the member
+            # that keeps the most of the value is meant, the first of them if several do.
+            left_out = _left_out(value, converted)
+            if left_out == 0:
+                return converted
+            if fewest is None or left_out < fewest:
+                best, fewest = converted, left_out
+        if fewest is not None:
+            return best
         raise DecodeError(f"{_render(path)}: value matches no member of {target}: {'; '.join(errors)}")
 
     return convert_union
+
+
+def _left_out(value: Any, converted: Any) -> int:
+    """How many keys of the JSON data ``value`` are not in what it was converted into."""
+    left_out = _missing_keys(value, to_jsonable(converted))
+    dump = getattr(converted, "model_dump", None)
+    if left_out and callable(dump):  # a pydantic model, read by its aliases but written by its names
+        left_out = min(left_out, _missing_keys(value, dump(mode="json", by_alias=True)))
+    return left_out
+
+
+def _missing_keys(value: Any, written: Any) -> int:
+    if isinstance(value, dict) and isinstance(written, dict):
+        return sum(_missing_keys(item, written[key]) if key in written else 1 for key, item in value.items())
+    if isinstance(value, list) and isinstance(written, list):
+        return sum(map(_missing_keys, value, written))
+    return 0
 
 
 def _literal_converter(args: tuple[Any, ...]) -> _Converter:

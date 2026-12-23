@@ -150,6 +150,53 @@ def test_models_in_a_dataclass_are_read_as_they_are_written(registry: CodecRegis
     assert "secret" not in str(raised.value)
 
 
+class Kitten(pydantic.BaseModel):
+    name: str
+
+
+class Puppy(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(alias_generator=to_camel)
+
+    name: str
+    pet_breed: str = ""
+
+
+@dataclasses.dataclass
+class Bird:
+    name: str
+    wings: int = 2
+
+
+@dataclasses.dataclass
+class Fish:
+    name: str
+
+
+@dataclasses.dataclass
+class Owner:
+    pet: Kitten | Puppy | Fish | Bird
+    pets: list[Kitten] | list[Puppy]
+    labels: Kitten | dict[str, str]
+
+
+@pytest.mark.parametrize(
+    "pet", [Kitten(name="a"), Puppy(name="a", petBreed="b"), Bird("a")], ids=["cat", "dog", "bird"]
+)
+def test_a_union_takes_the_member_that_keeps_the_most_of_the_message(
+    registry: CodecRegistry, pet: Kitten | Puppy | Bird
+) -> None:
+    # The first member that fits was taken: a Puppy is a valid Kitten, whose unknown fields are ignored.
+    owner = Owner(pet=pet, pets=[Puppy(name="a", petBreed="b")], labels={"name": "a", "color": "red"})
+    encoded = registry.encode(owner)
+    assert registry.decode(encoded.data, Owner, encoded.content_type) == owner
+
+
+def test_a_union_reads_aliases_and_fields_no_member_knows(registry: CodecRegistry) -> None:
+    data = b'{"pet": {"name": "a", "petBreed": "b", "new": 1}, "pets": [], "labels": {"name": "a"}}'
+    owner = registry.decode(data, Owner, None)
+    assert owner == Owner(pet=Puppy(name="a", petBreed="b"), pets=[], labels=Kitten(name="a"))
+
+
 class Account(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(alias_generator=to_camel)
 
