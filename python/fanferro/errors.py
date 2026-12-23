@@ -163,7 +163,8 @@ class BatchPublishError(FanferroError):
 class RedriveError(FanferroError):
     """A redrive stopped before the queue was empty: a receive failed (the cause, ``__cause__``).
 
-    A redrive with a filter also stops when it holds 100,000 messages that stay: SQS hands out no
+    Or SQS refused every send or delete, for a missing permission, KMS key or queue (the cause). At
+    most ten messages are in both queues then. A redrive with a filter also stops when it holds 100,000 messages that stay: SQS hands out no
     more than about 120,000 at a time. One that gets no more messages because consumers hold them,
     so that the queue is at that limit, stops with a retryable :class:`ThrottledError` as the cause.
     So does one whose client is closed (with a :class:`ShutdownError`).
@@ -182,8 +183,8 @@ class RedriveError(FanferroError):
 class DeleteMessagesError(FanferroError):
     """:meth:`Queue.delete_messages <fanferro.Queue.delete_messages>` stopped before the end of the queue.
 
-    As for :class:`RedriveError`: a receive failed (the cause, ``__cause__``), or too many messages
-    that stay were held. The messages deleted until then are gone; :attr:`result` says how many.
+    As for :class:`RedriveError`: a receive failed or SQS refused every delete (the cause,
+    ``__cause__``), or too many messages that stay were held. The messages deleted until then are gone; :attr:`result` says how many.
     """
 
     def __init__(self, message: str, result: DeleteMessagesResult, *, retryable: bool = False) -> None:

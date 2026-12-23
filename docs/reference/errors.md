@@ -43,7 +43,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `EncodeError` / `DecodeError` (`CodecError`) | A codec could not encode/decode | no |
 | `RoutingError` | Invalid handler signature or route configuration | no |
 | `BatchPublishError` | Some batch entries failed after retries (`.result`) | if all failures are |
-| `RedriveError` | A redrive stopped when a receive failed, when a filter held 100,000 messages that stay, when the queue has as many messages in flight as SQS allows or when the client was closed (`__cause__`); what it did until then is in `.result` | if its cause is |
+| `RedriveError` | A redrive stopped when a receive failed, when SQS refused every send or delete (a missing permission, key or queue), when a filter held 100,000 messages that stay, when the queue has as many messages in flight as SQS allows or when the client was closed (`__cause__`); what it did until then is in `.result` | if its cause is |
 | `DeleteMessagesError` | `queue.delete_messages()` stopped, for the same reasons; what it deleted until then is in `.result` | if its cause is |
 | `HandlerTimeoutError` | A handler exceeded `handler_timeout` (also a `TimeoutError`) | yes |
 | `HandlerCancelledError` | A handler raised `asyncio.CancelledError` that the consumer did not cause (something it awaited was cancelled); handled as a failure, the `CancelledError` is its `__cause__` | yes |

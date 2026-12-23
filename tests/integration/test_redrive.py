@@ -413,13 +413,65 @@ async def test_messages_that_cannot_be_deleted_are_reported(name: Any) -> None:
     dlq = client.queue(name("undeleted-dlq"))
     async with client:
         await dlq.send(OrderCreated(order_id=1))
-        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
+        with broker.fail("sqs:DeleteMessage", code="InvalidParameterValue"):
             result = await dlq.delete_messages(types=[OrderCreated])
         assert (result.deleted, result.matched, result.ok) == (0, {"test.order_created.v1": 1}, False)
         [failure] = result.not_deleted
         assert failure.destination is None
         assert isinstance(failure.error, fanferro.AwsError)
         assert len(await dlq.peek()) == 1
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "KmsAccessDenied", "AWS.SimpleQueueService.NonExistentQueue"])
+async def test_a_run_stops_when_every_delete_or_send_is_refused(name: Any, code: str) -> None:
+    # Without sqs:DeleteMessage, a redrive copied the whole dead-letter queue, and again each time (#457).
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = queue_with_dlq(client, name("refused"))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    async with client:
+        await dlq.send_batch([OrderCreated(order_id=n) for n in range(35)])
+        with broker.fail("sqs:SendMessage", code=code), pytest.raises(fanferro.RedriveError) as raised:
+            await dlq.redrive(queue)
+        assert isinstance(raised.value.__cause__, fanferro.AwsError)
+        assert (raised.value.retryable, raised.value.result.moved) == (False, 0)
+        assert len(raised.value.result.not_moved) == 10
+
+        with broker.fail("sqs:DeleteMessage", code=code):
+            with pytest.raises(fanferro.DeleteMessagesError, match="after deleting 0 message") as undeleted:
+                await dlq.delete_messages(types=[OrderCreated])
+            assert len(undeleted.value.result.not_deleted) == 10
+            with pytest.raises(fanferro.RedriveError, match="after moving 10 message") as raised:
+                await dlq.redrive(queue)
+        assert (raised.value.result.moved, len(raised.value.result.not_deleted)) == (10, 10)
+        # At most a batch is in both queues, and nothing stays hidden.
+        assert (await queue.approximate_count()).visible == 10
+        assert (await dlq.approximate_count()).visible == 35
+
+
+@pytest.mark.parametrize("first", ["refusing", "accepting"])
+async def test_a_queue_that_refuses_messages_does_not_keep_those_of_others(name: Any, first: str) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    shared = fanferro.DeadLetterQueue(name("shared-dlq"), max_receive_count=50)
+    queues = {kind: client.queue(name(kind), dead_letter=shared) for kind in ("refusing", "accepting")}
+    dlq = queues["refusing"].dead_letter_queue
+    assert dlq is not None
+
+    async def broken(message: fanferro.Message[Any]) -> None:
+        raise ValueError("broken")
+
+    async with client:
+        for queue in (queues[first], *queues.values()):  # the first one's message comes twice, and first
+            await queue.send(OrderCreated(order_id=1))
+            retry = fanferro.RetryPolicy(max_attempts=1)
+            await client.consumer(queue, broken, wait_time=1, retry=retry).run_until_idle(pending=True)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource=queues["refusing"].name):
+            result = await dlq.redrive()
+        assert list(result.destinations) == [queues["accepting"].url]
+        assert result.moved + len(result.not_moved) == 3
+        assert all(isinstance(failure.error, fanferro.AwsError) for failure in result.not_moved)
 
 
 @pytest.mark.parametrize("operation", ["redrive", "delete"])

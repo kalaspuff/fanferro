@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::{BATCH, MessageFilter, NotMoved, Scan, validate_limit, validate_receive};
+use super::{BATCH, MessageFilter, NotMoved, Scan, refused, validate_limit, validate_receive};
 use crate::backend::ReceivedMessage;
 use crate::client::Client;
 use crate::error::Result;
@@ -127,6 +127,7 @@ async fn run(scan: &mut Scan<'_>, options: &DeleteOptions, report: &mut DeleteRe
         left -= matched.len();
         if !options.dry_run && !matched.is_empty() {
             let results = scan.delete(&matched).await;
+            let refusal = refused(&results);
             for (message, result) in matched.into_iter().zip(results) {
                 match result {
                     Ok(()) => report.deleted += 1,
@@ -136,6 +137,9 @@ async fn run(scan: &mut Scan<'_>, options: &DeleteOptions, report: &mut DeleteRe
                         error,
                     }),
                 }
+            }
+            if let Some(error) = refusal {
+                return Err(error);
             }
         }
         if left == 0 {

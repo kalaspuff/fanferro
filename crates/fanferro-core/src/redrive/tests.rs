@@ -522,12 +522,17 @@ async fn messages_that_cannot_be_deleted_are_reported_and_stay() {
     use crate::backend::testing::{DeleteFailure, FailingDeletes};
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
-    backend.sqs = Arc::new(FailingDeletes::new(backend.sqs.clone(), [DeleteFailure::Denied]));
+    backend.sqs =
+        Arc::new(FailingDeletes::new(backend.sqs.clone(), [DeleteFailure::InvalidReceipt, DeleteFailure::Denied]));
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
-    let (dlq, _) = filled(&client, "", (0..15).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let (dlq, _) = filled(&client, "", (0..25).map(|i| typed(&format!("m{i}"), "x"))).await;
     let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
-    assert_eq!((report.deleted, report.not_deleted.len(), report.matched["x"]), (5, 10, 15), "{report:?}");
-    assert_eq!((bodies(&broker, &dlq).len(), in_flight(&broker, &dlq)), (10, 0), "visible again");
+    // The first failure is about those messages, the second would be that of every message.
+    assert_eq!((report.deleted, report.not_deleted.len(), report.matched["x"]), (0, 20, 20), "{report:?}");
+    assert!(report.error.as_ref().is_some_and(|error| !error.is_retryable()), "{report:?}");
+    assert_eq!((bodies(&broker, &dlq).len(), in_flight(&broker, &dlq)), (25, 0), "visible again");
+    let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+    assert_eq!((report.deleted, report.error.is_none()), (25, true), "{report:?}");
 }
 
 #[tokio::test(start_paused = true)]

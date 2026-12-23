@@ -244,7 +244,7 @@ async def _dlq(args: argparse.Namespace) -> int:
                 reset_attempts=not args.keep_attempts,
             )
         except RedriveError as error:
-            # What it did until a receive failed: messages it left in both queues among them.
+            # What it did until a receive failed, or a permission was missing: messages it left in both queues among them.
             stopped, result = error, error.result
         if args.json:
             print(
