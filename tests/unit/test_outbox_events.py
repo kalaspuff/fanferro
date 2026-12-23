@@ -316,3 +316,22 @@ async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None
         with pytest.raises(sqlite3.OperationalError):
             await relay.run_once()
     assert [event.fields["method"] for event in seen] == ["mark_published", "claim_batch"]
+
+
+async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            await asyncio.sleep(60)
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    queue = client.queue("events-hanging")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, max_attempts=2, round_timeout=0.1)
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            for _ in range(4):
+                await relay.run_once()
+    assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]
