@@ -5,17 +5,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import random
 import re
 import signal
 from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, overload
 
 from fanferro import _core
 from fanferro._core import CoreClient, MemoryBroker
-from fanferro._utils import LoopLocal, maybe_await
+from fanferro._utils import Duration, LoopLocal, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
 from fanferro.envelopes import Envelope, Raw, as_tuple
-from fanferro.errors import ConfigurationError, FanferroError, ProvisioningError, ResourceUnavailableError
+from fanferro.errors import (
+    ConfigurationError,
+    FanferroError,
+    ProvisioningError,
+    ResourceUnavailableError,
+    ThrottledError,
+)
 from fanferro.events import Event, EventDispatcher, EventHook, EventKind, KindSelector, LoggingConfig
 from fanferro.message_types import MessageTypes
 from fanferro.messages import BatchFailure, BatchPublishResult, PreparedMessage, PublishResult
@@ -54,6 +61,8 @@ _VALID_PREFIX = re.compile(r"[A-Za-z0-9_-]*")
 _VALID_BUCKET_PREFIX = re.compile(r"(?:[a-z0-9][a-z0-9.-]*)?")
 _EVENTS_WAIT = 1.0
 """Seconds the event pump waits for events per call (stopping wakes it at once)."""
+_STARTUP_BACKOFF = (2.0, 30.0)
+"""Seconds before provisioning starts over while AWS throttles it: the first pause, then doubled up to the second."""
 _PROVISION_CONCURRENCY = 8
 """Resources client.provision() resolves at once: enough to overlap the calls, few enough not to be throttled."""
 _PUBLISH_CONCURRENCY = 8
@@ -241,6 +250,11 @@ class Client:
         app_name: Application name added to the AWS user agent.
         auto_provision: Provision every declared resource when entering ``async with client``
             (fail fast on missing or misconfigured infrastructure).
+        startup_patience: How long ``async with client`` goes on trying to provision while AWS
+            throttles it, in seconds or a ``timedelta`` (default 5 minutes; 0 gives up after the
+            first five attempts, about 8 seconds, as other errors do at once or after these). A
+            process that ended instead would be restarted, together with every other one, and ask
+            AWS all over again. Meanwhile the client is live but not ready (:mod:`fanferro.health`).
     """
 
     def __init__(
@@ -276,6 +290,7 @@ class Client:
         event_buffer: int = 10_000,
         app_name: str | None = None,
         auto_provision: bool = True,
+        startup_patience: Duration = 300.0,
     ) -> None:
         self.queue_prefix: str = _checked_prefix("queue_prefix", "queue", queue_prefix)
         self.topic_prefix: str = _checked_prefix("topic_prefix", "topic", topic_prefix)
@@ -303,6 +318,7 @@ class Client:
         self.aws_retry: AwsRetry = aws_retry or AwsRetry()
         self.timeouts: Timeouts = timeouts or Timeouts()
         self.publish_retry_attempts = publish_retry_attempts
+        self.startup_patience: float = seconds(startup_patience, "startup_patience")
         self.verify_md5 = verify_md5
         self.verify_sns_signatures = verify_sns_signatures
         self.split_batches_by_trace_header = split_batches_by_trace_header
@@ -396,13 +412,39 @@ class Client:
             self._closed = False
             if self.auto_provision:
                 try:
-                    await self.provision()
+                    await self._provision_patiently()
                 except BaseException:
                     await self.__aexit__()  # closes the client unless another block is open
                     raise
         finally:
             self._entering -= 1
         return self
+
+    async def _provision_patiently(self) -> None:
+        """Provisions what is declared, and again for up to ``startup_patience`` while AWS throttles it."""
+        started = monotonic()
+        delay, maximum = _STARTUP_BACKOFF
+        while True:
+            try:
+                await self.provision()
+            except ProvisioningError as error:
+                pause = delay * random.uniform(0.5, 1)  # so that processes don't ask in step
+                if not isinstance(error.report.error, ThrottledError) or (
+                    monotonic() - started + pause > self.startup_patience
+                ):
+                    raise
+                self.events.emit(
+                    EventKind.RESOURCE_RETRIED,
+                    f"AWS throttles provisioning; trying again in {pause:.0f} s",
+                    exception=error.report.error,
+                    resource=error.report.kind,
+                    name=error.report.name,
+                    delay=pause,
+                )
+            else:
+                return
+            await asyncio.sleep(pause)
+            delay = min(delay * 2, maximum)
 
     async def __aexit__(self, *exc_info: object) -> None:
         if self._entered > 1:
