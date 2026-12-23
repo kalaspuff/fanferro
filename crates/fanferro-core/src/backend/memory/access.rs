@@ -61,7 +61,7 @@ impl Request<'_> {
             Caller::Account(account) => match key {
                 // SNS's own key for the account of the caller, which its default policy uses.
                 "aws:principalaccount" | "aws:sourceowner" => Some(account.into()),
-                "aws:principalarn" => Some(root_arn(account).into()),
+                "aws:principalarn" => Some(unnamed_identity(account).into()),
                 "aws:principalisawsservice" => Some("false".into()),
                 _ => None,
             },
@@ -80,6 +80,12 @@ impl Request<'_> {
 /// The ARN by which policies and errors name an account as a whole.
 pub(super) fn root_arn(account: &str) -> String {
     format!("arn:aws:iam::{account}:root")
+}
+
+/// The ARN of a user or role of an account that no policy names: a pattern of all of them matches it,
+/// while the ARN of the root user or a pattern of some roles does not.
+fn unnamed_identity(account: &str) -> String {
+    format!("arn:aws:iam::{account}:-")
 }
 
 /// What a policy says about a request.
@@ -448,10 +454,22 @@ impl Condition {
                     _ => None,
                 };
                 self.values.iter().any(|expected| {
-                    self.matches(expected, &value) || identity.is_some_and(|account| names_identity(expected, account))
+                    self.matches(expected, &value)
+                        || identity.is_some_and(|account| self.names_identity(expected, account))
                 }) != self.negated
             }
         }
+    }
+
+    /// Whether `expected` is the ARN (or a pattern of ARNs) of users or roles of `account`, as
+    /// `aws:PrincipalArn` holds them: the root ARN is the root user's there, not the account's, and a
+    /// role is itself, not a session of it.
+    fn names_identity(&self, expected: &str, account: &str) -> bool {
+        let wildcards = matches!(self.comparison, Comparison::Like | Comparison::Arn);
+        (wildcards || !expected.contains(['*', '?']))
+            && principal_of(expected).is_some_and(|(owner, identity)| {
+                wildcard_match(owner, account) && identity != "root" && !identity.starts_with("assumed-role/")
+            })
     }
 
     fn matches(&self, expected: &str, value: &str) -> bool {
@@ -473,11 +491,6 @@ impl Condition {
             Comparison::Null | Comparison::Other => false,
         }
     }
-}
-
-/// Whether `pattern` is the ARN (or a pattern of ARNs) of users or roles of `account`.
-fn names_identity(pattern: &str, account: &str) -> bool {
-    principal_of(pattern).is_some_and(|(owner, identity)| wildcard_match(owner, account) && identity != "root")
 }
 
 /// A date as IAM reads it: ISO 8601 (to the day, minute, second or less), or seconds since the epoch.
@@ -705,10 +718,20 @@ mod tests {
         for (operator, arn, allowed) in [
             ("ArnEquals", role, true),
             ("ArnLike", "arn:aws:iam::222222222222:role/*", true),
-            ("StringLike", "arn:aws:iam::222222222222:root", true),
+            ("StringLike", "arn:aws:iam::222222222222:*", true),
+            ("ArnEquals", "arn:aws:sts::222222222222:federated-user/ann", true),
             ("ArnEquals", "arn:aws:iam::333333333333:role/publisher", false),
             // All but one role: the client is another.
             ("ArnNotEquals", role, true),
+            // Here, unlike in a Principal, the root ARN means the root user alone, and no user or role.
+            ("ArnEquals", "arn:aws:iam::222222222222:root", false),
+            ("StringLike", "arn:aws:iam::222222222222:root", false),
+            ("ArnNotEquals", "arn:aws:iam::222222222222:root", true),
+            // The key holds the ARN of the role, not that of a session of it.
+            ("ArnLike", "arn:aws:sts::222222222222:assumed-role/publisher/*", false),
+            // StringEquals takes no wildcards.
+            ("StringEquals", role, true),
+            ("StringEquals", "arn:aws:iam::222222222222:role/*", false),
         ] {
             let decision = if allowed { Decision::Allowed } else { Decision::NotAllowed };
             let statement = anyone("Allow", json!({operator: {"aws:PrincipalArn": arn}}));
@@ -721,6 +744,10 @@ mod tests {
             ("ArnNotEquals", role, false),
             ("ArnNotEquals", "arn:aws:iam::333333333333:role/publisher", true),
             ("ArnEquals", role, false),
+            ("ArnLike", "arn:aws:iam::222222222222:*", true),
+            // Users and roles are not the root user: spared by the one, denied by the other.
+            ("ArnEquals", "arn:aws:iam::222222222222:root", false),
+            ("ArnNotEquals", "arn:aws:iam::222222222222:root", true),
         ] {
             let statement = anyone("Deny", json!({operator: {"aws:PrincipalArn": arn}}));
             let decision = if denied { Decision::Denied } else { Decision::Allowed };
