@@ -228,6 +228,8 @@ async def _relay_under_faults(
 
     await asyncio.gather(*(drive(relay, 6) for relay in workers))
     publisher.chaos = outbox.chaos = False
+    await asyncio.gather(*(settle for relay in workers for settle in list(relay._settling)))
+    outbox._claimed.clear()  # the lease of what was sent and could not be marked runs out
     for _ in range(100):
         if not outbox.pending:
             break

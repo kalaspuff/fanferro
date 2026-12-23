@@ -872,7 +872,16 @@ def _encode_attribute(value: AttributeValue) -> dict[str, str]:
 def _decode_attribute(data: Mapping[str, str]) -> AttributeValue:
     if "binary" in data:
         return AttributeValue(data["data_type"], base64.b64decode(data["binary"]))
+    if not isinstance(data["text"], str):
+        raise TypeError("an attribute's text is not text")
     return AttributeValue(data["data_type"], data["text"])
+
+
+_DESTINATION_FIELDS = ("kind", "fifo", "content_based_deduplication", "max_message_size")
+"""What the ``destination`` of a prepared message holds, besides the queue's ``url`` or the topic's ``arn``."""
+
+_READABLE_VERSIONS = {1}
+"""Versions of :meth:`PreparedMessage.to_dict` that this version of fanferro reads."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -921,23 +930,55 @@ class PreparedMessage:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreparedMessage:
-        """Reverses :meth:`to_dict`."""
-        if data.get("version") != 1:
-            raise ValueError(f"unsupported prepared message version {data.get('version')!r}")
+        """Reverses :meth:`to_dict`.
+
+        Raises:
+            ValueError: ``data`` is no prepared message, or one of a version this version of fanferro does
+                not read.
+        """
+        try:
+            version = data.get("version")
+            if version in _READABLE_VERSIONS:
+                return cls._read(data)
+        except Exception as error:  # a field that is missing or of another type
+            raise ValueError(f"not a prepared message ({type(error).__name__}: {error})") from error
+        raise ValueError(f"unsupported prepared message version {version!r}")
+
+    @classmethod
+    def _read(cls, data: Mapping[str, Any]) -> PreparedMessage:
+        # Checked here, where only this message fails: the core refuses the whole batch it is sent with.
+        def text(name: str) -> str | None:
+            value = data.get(name)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"{name} is not text")
+            return value
+
+        destination, destination_name, message_id = data["destination"], text("destination_name"), text("message_id")
+        address = {"queue": "url", "topic": "arn"}[destination["kind"]]
+        if not isinstance(destination[address], str):
+            raise TypeError(f"the {address} of its destination is not text")
+        if unknown := destination.keys() - {address, *_DESTINATION_FIELDS}:
+            raise TypeError(f"its destination has unknown fields: {', '.join(sorted(unknown))}")
+        if destination_name is None or message_id is None:
+            raise TypeError("destination_name and message_id are required")
+        delay = data.get("delay")
+        # One over the 900 seconds of SQS is read: only its own message is refused, and an outbox gives it up.
+        if delay is not None and (isinstance(delay, bool) or not 0 <= delay < 2**63):
+            raise ValueError("delay is not a non-negative, finite number of seconds")
         body_data = data["body"]
         body: bytes | str = body_data["text"] if "text" in body_data else base64.b64decode(body_data["base64"])
         attributes = {name: _decode_attribute(value) for name, value in data.get("attributes", {}).items()}
         return cls(
-            destination=dict(data["destination"]),
-            destination_name=data["destination_name"],
+            destination=dict(destination),
+            destination_name=destination_name,
             wire=WireMessage(body, attributes),
-            message_id=data["message_id"],
-            message_type=data.get("message_type"),
-            group_id=data.get("group_id"),
-            deduplication_id=data.get("deduplication_id"),
-            delay=data.get("delay"),
-            sns_subject=data.get("sns_subject"),
-            trace_header=data.get("trace_header"),
+            message_id=message_id,
+            message_type=text("message_type"),
+            group_id=text("group_id"),
+            deduplication_id=text("deduplication_id"),
+            delay=delay,
+            sns_subject=text("sns_subject"),
+            trace_header=text("trace_header"),
         )
 
     def to_json(self) -> str:
@@ -946,8 +987,17 @@ class PreparedMessage:
 
     @classmethod
     def from_json(cls, text: str | bytes) -> PreparedMessage:
-        """Parses :meth:`to_json` output."""
-        return cls.from_dict(json.loads(text))
+        """Parses :meth:`to_json` output.
+
+        Raises:
+            ValueError: ``text`` is no prepared message, or one of a version this version of fanferro does
+                not read.
+        """
+        try:
+            data = json.loads(text)
+        except (TypeError, RecursionError) as error:
+            raise ValueError(f"not a prepared message ({type(error).__name__}: {error})") from error
+        return cls.from_dict(data)
 
     @property
     def fifo_group(self) -> str | None:
