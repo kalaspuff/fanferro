@@ -200,7 +200,7 @@ These are relied upon across layers; tests cover each of them.
 | Behaviour around publishing/handling | publish/consume middleware | `python/fanferro/middleware.py` |
 | Observability | event hooks, `LoggingConfig`, OpenTelemetry providers | `python/fanferro/events.py`, `telemetry.py` |
 | Failure decisions | `RetryPolicy(classify=...)`, handler actions, `Fallback` | `policies.py`, `actions.py`, `provisioning.py` |
-| Idempotency/outbox storage | implement `IdempotencyStore` / `OutboxStore` | `idempotency.py`, `outbox.py` |
+| Idempotency/outbox storage | implement `IdempotencyStore` / `OutboxStore` (check it with `fanferro.testing.check_outbox_store`) | `idempotency.py`, `outbox.py` |
 | New AWS operations | extend a backend trait + both adapters | `crates/fanferro-core/src/backend/` |
 
 ## Where things live

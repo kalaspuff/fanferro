@@ -172,11 +172,15 @@ also its maximum).
 `InMemoryIdempotencyStore`: `clock` (`time.monotonic`), `sweep_interval` (60 s), `max_entries`
 (100,000; `None` for no bound; beyond it the oldest completed keys are forgotten first).
 
+`SqliteOutbox`: `path` (a database file), `table` (`"outbox"`), `lease` (60 s: how long a relay
+holds the records it claimed, longer than a round takes), `timeout` (30 s, for another writer of the
+database). `InMemoryOutbox`: `lease` (60 s).
+
 Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Heartbeat`,
 `Batch.max_wait`), in `AwsRetry`, `Timeouts` and `LargePayloads.presign_ttl`, in
 `Retry(delay=...)`, `Requeue(delay=...)`, `message.retry()`, `message.requeue()`,
 `message.extend()`, `consumer.stop()` and `run_until_idle()`, `IdempotencyMiddleware`,
-`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)`,
+`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)`, the outbox stores,
 `sqs_handler(timeout_margin=)` and a publish's `delay` are seconds or a `timedelta`; `Backoff`,
 `ShutdownPolicy`, `Batch` and `OutgoingMessage` keep them as float seconds, `Heartbeat`, `AwsRetry`,
 `Timeouts` and `LargePayloads` as given.

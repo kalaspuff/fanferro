@@ -421,9 +421,9 @@ class SqliteOutbox:
         await outbox.create_table()
 
         prepared = await orders_topic.prepare(OrderPlaced(...))
-        with db:  # one transaction (sqlite3)
-            db.execute("INSERT INTO orders ...")
-            outbox.add(db, prepared)
+        with sqlite3.connect("shop.db") as connection:  # one transaction
+            connection.execute("INSERT INTO orders ...")
+            outbox.add(connection, prepared)
 
         relay = fanferro.outbox.OutboxRelay(client, outbox)
 
@@ -489,7 +489,6 @@ class SqliteOutbox:
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
-
         claimed: list[OutboxRecord] = []
 
         def claim(db: sqlite3.Connection) -> None:
@@ -559,6 +558,9 @@ class SqliteOutbox:
         except asyncio.CancelledError:
             await asyncio.wait([running])
             raise
+
+
+# ruff: enable[S608]
 
 
 class OutboxRelay:

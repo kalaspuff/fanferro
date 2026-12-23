@@ -376,11 +376,29 @@ relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implement
 asyncio.create_task(relay.run())  # next to the consumers; a relay-only process: `async with client: await relay.run()`
 ```
 
-An `OutboxStore` has four methods: `claim_batch(limit)` returns `OutboxRecord(id, message,
-attempts)` for unpublished rows in insertion order (`message=fanferro.PreparedMessage.from_json(row)`),
-`mark_published(ids)`, `mark_failed(record, error)` (count the attempt, release the claim) and
-`mark_abandoned(record, error)`, and may define `release(records)` (claims a cancelled round did
-not publish); `fanferro.outbox.InMemoryOutbox` is one for tests. In tests, run a
+Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
+(`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
+`docs/guides/patterns.md` has the table and class for PostgreSQL, and `InMemoryOutbox` is for tests. For
+another database, implement `OutboxStore` (`help(fanferro.outbox.OutboxStore)` has its rules:
+`claim_batch(limit)`, `mark_published(ids)`, `mark_failed(record, error)`,
+`mark_abandoned(record, error)` and the optional `release(records)`). Test any store you copy or
+write against its real database; a failure names the rule it breaks (the group rule and leases
+are what hand-written stores get wrong):
+
+```python
+async def test_outbox_store(pool: asyncpg.Pool) -> None:  # an empty outbox in a test database
+    async def add(message: fanferro.PreparedMessage) -> None:
+        await pool.execute(
+            "INSERT INTO outbox (id, message, fifo_group) VALUES ($1, $2, $3)",
+            message.message_id,
+            message.to_json(),
+            message.fifo_group,
+        )
+
+    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
+```
+
+In tests, run a
 round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
 `run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
 from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.stop)`); a failing publish:
@@ -394,13 +412,9 @@ transaction, not inside it. `prepared.fifo_group` is a key of the destination an
 to eight FIFO groups at once: records keep their order within a group, not across groups. `record_published(client)` records messages when they are prepared, so in outbox tests
 look at the queues (`peek`, `drain`) to see what the relay published.
 
-`OutboxStore.claim_batch` must lock rows (`FOR UPDATE SKIP LOCKED`, or a lease column on databases
-without it, such as SQLite, longer than a relay round) and skip rows given up with
-`mark_abandoned` (records whose attempts failed for good `OutboxRelay(max_attempts=10)` times). With
-several relays, claims must also be exclusive per FIFO message group (store
-`prepared.fifo_group` in a column), else groups arrive out of order; or run one relay. A round
-cancelled at shutdown still marks what it published and releases the other claims
-(`OutboxStore.release`, optional). See `docs/guides/patterns.md`.
+A relay that dies between publishing and marking publishes those records again (at least once, with
+the same `message.id`), and the records it had claimed wait until its lease ends. Records whose
+attempts failed for good `OutboxRelay(max_attempts=10)` times are given up and kept.
 
 ## Idempotency
 

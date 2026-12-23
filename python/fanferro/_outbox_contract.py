@@ -70,6 +70,10 @@ _RULES: dict[OutboxRule, str] = {
 }
 
 
+_CALL_TIMEOUT = 10.0
+"""Seconds, besides twice the lease, after which a call of the store counts as hanging."""
+
+
 class OutboxContractError(AssertionError):
     """An outbox store breaks a rule of the :class:`~fanferro.outbox.OutboxStore` contract.
 
@@ -103,6 +107,8 @@ class _Entry:
     held_since: float = 0.0
     done: Literal["published", "given up"] | None = None
     done_at: float = 0.0
+    done_rule: OutboxRule = "published for good"
+    """The rule that a claim after :attr:`done_at` breaks."""
     marking: bool = False
     """``mark_published`` or ``mark_abandoned`` was called for it and has not returned."""
     last: str = "was added"
@@ -126,9 +132,12 @@ class _Check:
 
     def fail(self, rule: OutboxRule, what: str) -> None:
         if self.broken is None:
-            if self.longest_hold >= self.lease / 2:
+            now = time.monotonic()
+            held = [now - e.held_since for e in self.entries.values() if e.held_by is not None and not e.held_by.dead]
+            longest = max([self.longest_hold, *held])
+            if longest >= self.lease / 2:
                 self.broken = ConfigurationError(
-                    f"the check is inconclusive: a relay held records for {self.longest_hold:.2f} s, close to their"
+                    f"the check is inconclusive: a relay held records for {longest:.2f} s, close to their"
                     f" lease of {self.lease:g} s, and claims that ran out break the rules too. Give the store under"
                     " test a longer lease, and pass the same lease= here"
                 )
@@ -155,8 +164,7 @@ class _Check:
             claimed.append(entry)
         for entry in claimed:
             if entry.done is not None and entry.done_at <= started:
-                rule: OutboxRule = "published for good" if entry.done == "published" else "given up for good"
-                self.fail(rule, f"{relay.name} claimed {entry.name} after it was marked {entry.done}")
+                self.fail(entry.done_rule, f"{relay.name} claimed {entry.name} after it was marked {entry.done}")
             if entry.done is not None or entry.marking:
                 self.fail("exclusive claims", f"{relay.name} claimed {entry.name} while it was being marked")
             if entry.held_by is not None and self._still_held(entry, now):
@@ -171,6 +179,13 @@ class _Check:
                         f"{relay.name} claimed {_names(mine)} while {other.held_by.name} held {other.name}"
                         " of the same group",
                     )
+            lost = [e for e in waiting if e not in mine and e.held_by is not None and e.held_by.dead]
+            if lost and waiting.index(lost[0]) < waiting.index(mine[-1]):
+                self.fail(
+                    "claims end",
+                    f"{relay.name} claimed {_names(mine)}, but not {_names(lost)} before it, which a relay had claimed"
+                    " that died",
+                )
             if mine != waiting[: len(mine)]:
                 self.fail(
                     "oldest first",
@@ -208,8 +223,9 @@ class _Relay:
         """The entries it claimed, by the ids the store gave them."""
         self.dead = False
         """It crashed: nothing it does reaches the store any more."""
-        self.calls = 0
-        """Calls of the store that have not returned."""
+        self.idle = asyncio.Event()
+        """No call of the store is waiting for its answer."""
+        self.idle.set()
         release: Callable[[Sequence[OutboxRecord]], Awaitable[None]] | None = getattr(store, "release", None)
         self._store_release = release
         if release is not None:
@@ -217,8 +233,8 @@ class _Relay:
 
     async def _call[T](self, method: str, call: Awaitable[T], rule: OutboxRule = "calls succeed") -> T:
         """Awaits a call of the store: errors (and calls that hang) are failures of the check."""
-        limit = 2 * self.check.lease + 10
-        self.calls += 1
+        limit = 2 * self.check.lease + _CALL_TIMEOUT
+        self.idle.clear()
         try:
             async with asyncio.timeout(limit) as timeout:
                 return await call
@@ -230,11 +246,13 @@ class _Relay:
                 self.check.broken.__cause__ = error
             raise self.check.broken from error
         finally:
-            self.calls -= 1
+            self.idle.set()
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         started = time.monotonic()
         records = list(await self._call("claim_batch()", self.store.claim_batch(limit)))
+        if self._store_release is not None and any(r.message.message_id not in self.check.entries for r in records):
+            await self._store_release(records)  # someone's real records: the check fails, hands off
         self.check.claimed(self, records, limit, started)
         return records
 
@@ -243,24 +261,21 @@ class _Relay:
             return
         entries = [self.ids[identifier] for identifier in ids]
         again = any(entry.done is not None for entry in entries)
-        await self._finish(
-            entries,
-            "published",
-            self._call(
-                "mark_published() with an id marked before" if again else "mark_published()",
-                self.store.mark_published(ids),
-                "marking twice is harmless" if again else "calls succeed",
-            ),
+        call = self._call(
+            "mark_published() with an id marked before" if again else "mark_published()",
+            self.store.mark_published(ids),
+            "marking twice is harmless" if again else "calls succeed",
         )
+        await self._finish(entries, call, "published", "marking twice is harmless" if again else "published for good")
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         if self.dead:
             return
         call = self._call("mark_abandoned()", self.store.mark_abandoned(record, error))
-        await self._finish([self.ids[record.id]], "given up", call)
+        await self._finish([self.ids[record.id]], call, "given up", "given up for good")
 
     async def _finish(
-        self, entries: list[_Entry], done: Literal["published", "given up"], call: Awaitable[None]
+        self, entries: list[_Entry], call: Awaitable[None], done: Literal["published", "given up"], rule: OutboxRule
     ) -> None:
         for entry in entries:
             entry.marking = entry.done is None
@@ -269,7 +284,7 @@ class _Relay:
         for entry in entries:
             entry.marking = False
             if entry.done is None:
-                entry.done, entry.done_at = done, time.monotonic()
+                entry.done, entry.done_at, entry.done_rule = done, time.monotonic(), rule
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         if self.dead:
@@ -346,7 +361,7 @@ async def check_outbox_store(
 
         async def test_outbox_store(pool: asyncpg.Pool) -> None:
             async def add(message: fanferro.PreparedMessage) -> None:
-                await add_to_outbox(pool, message)
+                await pool.execute("INSERT INTO outbox ...", message.message_id, message.to_json(), message.fifo_group)
 
             await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
 
@@ -410,11 +425,9 @@ async def _expect(relay: _Relay, limit: int, expected: list[_Entry], rule: Outbo
         )
     for record, entry in zip(records, claimed, strict=True):
         if record.attempts != entry.attempts:
-            counting: OutboxRule = (
-                entry.last_rule
-                if entry.last_rule == "releases are not attempts"
-                else "failed attempts are released and counted"
-            )
+            counting: OutboxRule = "releases are not attempts"
+            if rule != counting:
+                counting = "failed attempts are released and counted"
             relay.check.fail(counting, f"{entry.name} has {record.attempts} attempts, not {entry.attempts}")
     return records
 
@@ -441,6 +454,7 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     others = await _expect(second, 10, [s4], "oldest first")
     second.ids.update(first.ids)
     await published(second, [mine[0], *others])
+    await _expect(first, 10, [], "marking twice is harmless")
     await published(second, others)
     await _expect(first, 10, [], "marking twice is harmless")
 
@@ -450,11 +464,10 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     mine = await _expect(first, 1, [a1], "oldest first")
     others = await _expect(second, 2, [b1, s5], "a busy group holds up no other")
     await published(first, mine)
-    mine = await _expect(first, 10, [a2, a3], "published for good")
+    mine = await _expect(first, 1, [a2], "published for good")
 
     # Failed attempts, releases and records given up.
-    for record in mine:
-        await first.mark_failed(record, error)
+    await first.mark_failed(mine[0], error)
     await published(second, others)
     others = await _expect(second, 10, [a2, a3], "failed attempts are released and counted")
     if second._store_release is not None:
@@ -472,10 +485,9 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     await published(first, mine[:1])
     first.dead = True
     c3 = await added("c")  # belongs to the group the dead relay holds
-    taken: list[OutboxRecord] = []
-    while check.unfinished and len(taken) < 3:
-        taken += await second.claim_batch(10)
-        missing = [entry for entry in (c2, s6, c3) if entry.held_by is not second]
+    while check.unfinished:
+        await published(second, await second.claim_batch(10))
+        missing = [entry for entry in (c2, s6, c3) if entry.done is None]
         waited = time.monotonic() - started
         if missing and waited > check.lease * 1.5 + 2:
             check.fail(
@@ -485,7 +497,6 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
                 f" {check.lease:g} s",
             )
         await asyncio.sleep(min(check.lease / 20, 0.25))
-    await published(second, taken)
     await _expect(second, 10, [], "published for good")
 
 
@@ -518,8 +529,7 @@ async def _all_at_once(
                 try:
                     await asyncio.wait([round_, publisher.ended], return_when=asyncio.FIRST_COMPLETED)
                     if publisher.ended.done() and publisher.ended.result() == "dies":
-                        while watched.calls:  # else nobody could tell whether the last one still applied
-                            await asyncio.sleep(0.001)
+                        await watched.idle.wait()  # else nobody could tell whether its last call applied
                         watched.dead = True
                 finally:
                     if not round_.done():

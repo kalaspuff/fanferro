@@ -13,6 +13,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal, assert_type
 
 from pydantic import BaseModel
@@ -25,13 +26,16 @@ from fanferro.codecs import CodecRegistry, EncodedBody, default_codecs
 from fanferro.envelopes import CloudEvents, Raw
 from fanferro.envelopes.compat import TomodachiJSON
 from fanferro.idempotency import Claim, IdempotencyMiddleware, InMemoryIdempotencyStore, idempotent
-from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, OutboxStore, SqliteOutbox
 from fanferro.testing import (
     DispatchResult,
     InjectedFault,
+    OutboxContractError,
+    OutboxRule,
     PublishedMessage,
     QueuedMessage,
     build_message,
+    check_outbox_store,
     consume_until,
     dispatch,
     dispatch_batch,
@@ -450,3 +454,15 @@ def test_telemetry_providers_are_typed() -> None:
     telemetry = fanferro.Telemetry(tracer_provider=NoOpTracerProvider(), meter_provider=NoOpMeterProvider())
     assert_type(telemetry.tracer_provider, TracerProvider | None)
     assert_type(telemetry.meter_provider, MeterProvider | None)
+
+
+async def test_outbox_stores_are_typed(tmp_path: Path) -> None:
+    sqlite = SqliteOutbox(tmp_path / "shop.db", lease=datetime.timedelta(minutes=1))
+    store: OutboxStore = sqlite
+    assert_type(sqlite.schema, str)
+    await sqlite.create_table()
+    assert_type(await store.claim_batch(1), Sequence[OutboxRecord])
+    memory = InMemoryOutbox(lease=0.5)
+    assert_type(await check_outbox_store(lambda: memory, memory.add, lease=0.5), None)
+    error = OutboxContractError("claims end", "nothing came back")
+    assert_type(error.rule, OutboxRule)

@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import fanferro
+from fanferro.outbox import InMemoryOutbox, OutboxRecord
+from fanferro.testing import check_outbox_store
 
 
 @dataclass
@@ -101,3 +103,14 @@ def telemetry_providers_of_the_wrong_kind() -> None:
 def faults_need_a_code(broker: fanferro.MemoryBroker) -> None:
     broker.fail("sns:Publish")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[missing-argument]  # pyrefly: ignore[missing-argument]
     broker.fail("sns:Publish", code="Throttling", times="2")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+
+
+class HalfAnOutbox:
+    async def claim_batch(self, limit: int) -> list[OutboxRecord]:
+        return []
+
+
+async def misused_outbox_checks(store: InMemoryOutbox) -> None:
+    await check_outbox_store(store, store.add, lease=1)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    await check_outbox_store(lambda: store, store.add)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[missing-argument]  # pyrefly: ignore[missing-argument]
+    await check_outbox_store(HalfAnOutbox, store.add, lease=1)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]

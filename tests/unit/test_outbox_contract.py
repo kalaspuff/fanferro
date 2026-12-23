@@ -1,0 +1,485 @@
+"""fanferro.testing.check_outbox_store: passes good stores, and names the rule a broken one breaks."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import pickle
+import sqlite3
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import pytest
+
+import fanferro
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxStore, SqliteOutbox
+from fanferro.testing import OutboxContractError, check_outbox_store
+
+LEASE = 0.5
+
+
+async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3) -> None:
+    await check_outbox_store(lambda: store, store.add, lease=lease, relays=relays)
+
+
+async def broken(store: InMemoryOutbox, *, lease: float = LEASE) -> OutboxContractError:
+    with pytest.raises(OutboxContractError) as failure:
+        await check(store, lease=lease)
+    text = str(failure.value)
+    assert text.startswith(f'the outbox store breaks the rule "{failure.value.rule}": ')
+    assert "\nThe rule: " in text
+    return failure.value
+
+
+@pytest.mark.parametrize("relays", [2, 5])
+async def test_the_in_memory_store_keeps_the_contract(relays: int) -> None:
+    store = InMemoryOutbox(lease=LEASE)
+    await check(store, relays=relays)
+    assert store.pending == []
+    assert len(store.abandoned) == 1
+
+
+async def test_a_store_without_release_keeps_the_contract() -> None:
+    class NoRelease:
+        """The four methods of the protocol."""
+
+        def __init__(self) -> None:
+            self.inner = InMemoryOutbox(lease=LEASE)
+            self.claim_batch = self.inner.claim_batch
+            self.mark_published = self.inner.mark_published
+            self.mark_failed = self.inner.mark_failed
+            self.mark_abandoned = self.inner.mark_abandoned
+
+    store = NoRelease()
+    typed: OutboxStore = store
+    await check_outbox_store(lambda: typed, store.inner.add, lease=LEASE)
+
+
+# -- broken stores -----------------------------------------------------------------------------
+
+
+class _NoGroupRule(InMemoryOutbox):
+    """SKIP LOCKED or a lease per row, and nothing about FIFO groups."""
+
+    async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+        now = time.monotonic()
+        free = [r for key, r in self._pending.items() if self._claimed.get(key, 0) <= now][:limit]
+        self._claimed.update(dict.fromkeys((r.id for r in free), now + self.lease))
+        return free
+
+
+async def test_no_group_rule() -> None:
+    error = await broken(_NoGroupRule(lease=LEASE))
+    assert error.rule == "one relay per FIFO group"
+    assert "relay 2 claimed a-2, a-3 while relay 1 held a-1 of the same group" in str(error)
+    assert "a second relay would send its later records before the earlier ones" in str(error)
+
+
+class _RacyGroupRule(InMemoryOutbox):
+    """Looks for busy groups first and claims afterwards: two claims at once both find one free."""
+
+    async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+        now = time.monotonic()
+        held = [self._pending[k] for k, until in self._claimed.items() if until > now and k in self._pending]
+        busy = {record.message.fifo_group for record in held} - {None}
+        await asyncio.sleep(0.002)
+        free = [
+            r
+            for key, r in self._pending.items()
+            if self._claimed.get(key, 0) <= now and r.message.fifo_group not in busy
+        ][:limit]
+        self._claimed.update(dict.fromkeys((r.id for r in free), now + self.lease))
+        return free
+
+
+async def test_a_group_rule_with_a_race_shows_with_several_relays() -> None:
+    error = await broken(_RacyGroupRule(lease=LEASE))
+    assert error.rule == "one relay per FIFO group"
+
+
+async def test_a_lease_that_never_ends() -> None:
+    error = await broken(InMemoryOutbox(lease=3600))
+    assert error.rule == "claims end"
+    assert "relay 1 died with c-2, standard-6 claimed" in str(error)
+    assert "though the lease is 0.5 s" in str(error)
+
+
+async def test_records_lost_when_a_relay_dies_mid_batch() -> None:
+    class Store(InMemoryOutbox):
+        """Takes a claim that ran out for a record that was sent."""
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            for key, until in self._claimed.items():
+                if until <= time.monotonic():
+                    self._pending.pop(key, None)
+            return await super().claim_batch(limit)
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "claims end"
+    assert "relay 2 claimed c-3, but not c-2 before it, which a relay had claimed that died" in str(error)
+
+
+async def test_a_lost_release() -> None:
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            pass
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "releases are not attempts"
+    assert "returned nothing, not a-2, a-3" in str(error)
+
+
+async def test_a_release_that_counts_an_attempt() -> None:
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            for record in records:
+                await self.mark_failed(record, RuntimeError())
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "releases are not attempts"
+    assert "a-2 has 2 attempts, not 1" in str(error)
+
+
+async def test_published_twice() -> None:
+    class Store(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            for identifier in ids:
+                self._claimed.pop(identifier, None)  # and forgets to mark them
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "published for good"
+    assert "relay 2 claimed standard-1 after it was marked published" in str(error)
+
+
+async def test_marking_twice_raises_or_loses_the_other_ids() -> None:
+    class Raises(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            for identifier in ids:
+                del self._pending[identifier]
+
+    error = await broken(Raises(lease=LEASE))
+    assert error.rule == "marking twice is harmless"
+    assert "mark_published() with an id marked before raised KeyError" in str(error)
+    assert isinstance(error.__cause__, KeyError)
+
+    class Skips(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            if all(identifier in self._pending for identifier in ids):  # a row count that must match
+                await super().mark_published(ids)
+            else:
+                for identifier in ids:
+                    self._claimed.pop(identifier, None)
+
+    error = await broken(Skips(lease=LEASE))
+    assert error.rule == "marking twice is harmless"
+    assert "relay 1 claimed standard-4 after it was marked published" in str(error)
+
+
+async def test_the_order_within_a_group() -> None:
+    class NewestFirst(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            self._pending = dict(reversed(self._pending.items()))
+            try:
+                return await super().claim_batch(limit)
+            finally:
+                self._pending = dict(reversed(self._pending.items()))
+
+    error = await broken(NewestFirst(lease=LEASE))
+    assert error.rule == "oldest first"
+    assert "claim_batch(2) of relay 1 returned standard-3, standard-2, not standard-1, standard-2" in str(error)
+
+    class Unordered(InMemoryOutbox):
+        """UPDATE ... RETURNING keeps no order."""
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            records = await super().claim_batch(limit)
+            return records if any(r.message.fifo_group is None for r in records) else records[::-1]
+
+    error = await broken(Unordered(lease=LEASE))
+    assert error.rule == "oldest first"
+    assert "a-3, a-2 of a FIFO group whose pending records were, in order, a-2, a-3" in str(error)
+
+    class FailedLast(InMemoryOutbox):
+        """A failed record goes to the end of the queue."""
+
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            await super().mark_failed(record, error)
+            self._pending[record.id] = self._pending.pop(record.id)
+
+    error = await broken(FailedLast(lease=LEASE))
+    assert error.rule == "oldest first"
+    assert "relay 2 claimed a-3, a-2 of a FIFO group" in str(error)
+
+
+async def test_a_limit_that_is_ignored_or_applied_before_the_group_rule() -> None:
+    class Ignores(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            return await super().claim_batch(1000)
+
+    error = await broken(Ignores(lease=LEASE))
+    assert (error.rule, "claim_batch(2) returned 3 records" in str(error)) == ("oldest first", True)
+
+    class LimitFirst(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            now = time.monotonic()
+            free = [key for key in self._pending if self._claimed.get(key, 0) <= now][:limit]
+            behind = {
+                key: self._pending.pop(key)
+                for key in list(self._pending)
+                if key not in free and key not in self._claimed
+            }
+            try:
+                return await super().claim_batch(limit)
+            finally:
+                self._pending |= behind
+
+    error = await broken(LimitFirst(lease=LEASE))
+    assert error.rule == "a busy group holds up no other"
+    assert "returned nothing, not b-1, standard-5" in str(error)
+
+
+async def test_claims_that_hold_nothing() -> None:
+    class Store(InMemoryOutbox):
+        """FOR UPDATE SKIP LOCKED in a transaction that ends with the call."""
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            records = await super().claim_batch(limit)
+            self._claimed.clear()
+            return records
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "exclusive claims"
+    assert "relay 2 claimed standard-1 while relay 1 held it" in str(error)
+
+
+async def test_failed_attempts() -> None:
+    class Keeps(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            until = self._claimed[record.id]
+            await super().mark_failed(record, error)
+            self._claimed[record.id] = until
+
+    error = await broken(Keeps(lease=LEASE))
+    assert error.rule == "failed attempts are released and counted"
+    assert "returned nothing, not a-2, a-3" in str(error)
+
+    class Counts(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            await self.release([record])
+
+    error = await broken(Counts(lease=LEASE))
+    assert error.rule == "failed attempts are released and counted"
+    assert "a-2 has 0 attempts, not 1" in str(error)
+
+
+async def test_records_given_up() -> None:
+    class Retries(InMemoryOutbox):
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            await self.mark_failed(record, error)
+
+    error = await broken(Retries(lease=LEASE))
+    assert error.rule == "given up for good"
+    assert "relay 1 claimed a-2 after it was marked given up" in str(error)
+
+    class Holds(InMemoryOutbox):
+        """The claim of the abandoned row still blocks its group."""
+
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            self.blocked = record.message.fifo_group
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if hasattr(self, "blocked"):
+                return []
+            return await super().claim_batch(limit)
+
+    error = await broken(Holds(lease=LEASE))
+    assert error.rule == "given up for good"
+    assert "returned nothing, not a-3" in str(error)
+
+
+async def test_messages_that_change() -> None:
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            records = await super().claim_batch(limit)
+            return [dataclasses.replace(r, message=dataclasses.replace(r.message, delay=None)) for r in records]
+
+    error = await broken(Store(lease=LEASE))
+    assert error.rule == "messages come back unchanged"
+
+
+async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Locked(InMemoryOutbox):
+        """Works alone, but not when several relays call it."""
+
+        calls = 0
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.calls += 1
+            if self.calls > 1:
+                self.calls -= 1
+                raise sqlite3.OperationalError("database is locked")
+            await asyncio.sleep(0.005)
+            self.calls -= 1
+            await super().mark_published(ids)
+
+    error = await broken(Locked(lease=LEASE))
+    assert error.rule == "calls succeed"
+    assert "raised OperationalError: database is locked" in str(error)
+    assert isinstance(error.__cause__, sqlite3.OperationalError)
+
+    class Waits(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if self.claimed:  # FOR UPDATE without SKIP LOCKED
+                await asyncio.Event().wait()
+            return await super().claim_batch(limit)
+
+    monkeypatch.setattr("fanferro._outbox_contract._CALL_TIMEOUT", 0.3)
+    error = await broken(Waits(lease=LEASE))
+    assert error.rule == "calls succeed"
+    assert "claim_batch() did not return within" in str(error)
+
+
+# -- how it is used ----------------------------------------------------------------------------
+
+
+async def test_the_outbox_must_be_empty() -> None:
+    store = InMemoryOutbox(lease=LEASE)
+    client = fanferro.testing.memory_client()
+    async with client:
+        identifier = store.add(await client.queue("real").prepare({"n": 1}))
+    with pytest.raises(
+        fanferro.ConfigurationError, match=f"returned record '{identifier}', which this check did not add"
+    ):
+        await check(store)
+    assert [record.id for record in store.pending] == [identifier]
+    assert store.pending[0].attempts == 0
+    assert store.claimed == []
+
+
+async def test_a_lease_too_short_for_the_store_is_not_called_a_broken_rule() -> None:
+    class Slow(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            await asyncio.sleep(0.25)
+            await super().mark_published(ids)
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            await asyncio.sleep(0.25)
+            return await super().claim_batch(limit)
+
+    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease"):
+        await check(Slow(lease=0.2), lease=0.2)
+
+
+async def test_arguments_are_checked() -> None:
+    with pytest.raises(ValueError, match="lease must be more than 0"):
+        await check(InMemoryOutbox(), lease=0)
+    with pytest.raises(ValueError, match="relays must be at least 2"):
+        await check(InMemoryOutbox(), relays=1)
+    with pytest.raises(ValueError, match="lease must be more than 0"):
+        InMemoryOutbox(lease=0)
+
+
+def test_the_error_pickles() -> None:
+    error = OutboxContractError("claims end", "nothing came back")
+    copy = pickle.loads(pickle.dumps(error))
+    assert (type(copy), copy.rule, str(copy)) == (OutboxContractError, "claims end", str(error))
+    assert isinstance(error, AssertionError)
+
+
+# -- SqliteOutbox ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def database(tmp_path: Path) -> Path:
+    return tmp_path / "app.db"
+
+
+def _adder(path: Path) -> Callable[[fanferro.PreparedMessage], None]:
+    """Adds messages the way an application does: its own connection, in its transaction."""
+
+    def add(message: fanferro.PreparedMessage) -> None:
+        with sqlite3.connect(path) as db:
+            SqliteOutbox(path).add(db, message)
+        db.close()
+
+    return add
+
+
+async def test_the_sqlite_store_keeps_the_contract(database: Path) -> None:
+    await SqliteOutbox(database).create_table()
+    await check_outbox_store(lambda: SqliteOutbox(database, lease=1), _adder(database), lease=1)
+    with sqlite3.connect(database) as db:
+        rows = db.execute("SELECT abandoned, attempts, error FROM outbox").fetchall()
+    db.close()
+    assert rows == [(1, 2, "ThrottledError: Rate exceeded (simulated by check_outbox_store)")]
+
+
+async def _prepared(count: int) -> list[fanferro.PreparedMessage]:
+    client = fanferro.testing.memory_client()
+    async with client:
+        queue = client.queue("sqlite")
+        return [await queue.prepare({"n": n}) for n in range(count)]
+
+
+async def test_sqlite_rows_commit_with_the_application(database: Path) -> None:
+    outbox = SqliteOutbox(str(database), table="messages_out")
+    await outbox.create_table()
+    await outbox.create_table()
+    first, second = await _prepared(2)
+    db = sqlite3.connect(database)
+    outbox.add(db, first)
+    db.rollback()
+    outbox.add(db.cursor(), second)
+    db.commit()
+    db.close()
+    assert [record.id for record in await outbox.claim_batch(10)] == [second.message_id]
+
+
+async def test_sqlite_given_up_records_can_be_published_after_all(database: Path) -> None:
+    outbox = SqliteOutbox(database)
+    await outbox.create_table()
+    (message,) = await _prepared(1)
+    _adder(database)(message)
+    (record,) = await outbox.claim_batch(1)
+    await outbox.mark_abandoned(record, ValueError("too large"))
+    assert await outbox.claim_batch(1) == []
+    db = sqlite3.connect(database)
+    assert db.execute("SELECT attempts, error FROM outbox WHERE abandoned = 1").fetchall() == [
+        (1, "ValueError: too large")
+    ]
+    with db:
+        db.execute("UPDATE outbox SET abandoned = 0")
+    db.close()
+    assert [(r.id, r.attempts) for r in await outbox.claim_batch(1)] == [(record.id, 1)]
+
+
+async def test_a_cancelled_sqlite_claim_holds_nothing(database: Path) -> None:
+    outbox = SqliteOutbox(database)
+    await outbox.create_table()
+    for message in await _prepared(2):
+        _adder(database)(message)
+    blocker = sqlite3.connect(database, isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    claim = asyncio.ensure_future(outbox.claim_batch(10))
+    await asyncio.sleep(0.1)
+    claim.cancel()
+    await asyncio.sleep(0.1)
+    assert not claim.done(), "its thread may still claim: it waits for it"
+    blocker.execute("COMMIT")
+    blocker.close()
+    with pytest.raises(asyncio.CancelledError):
+        await claim
+    assert len(await outbox.claim_batch(10)) == 2
+
+
+def test_sqlite_arguments_are_checked(database: Path) -> None:
+    for path in (":memory:", ""):
+        with pytest.raises(ValueError, match="needs a database file"):
+            SqliteOutbox(path)
+    with pytest.raises(ValueError, match="table must be a plain name"):
+        SqliteOutbox(database, table="outbox; DROP TABLE orders")
+    with pytest.raises(ValueError, match="lease must be more than 0"):
+        SqliteOutbox(database, lease=0)
+    store = SqliteOutbox(database)
+    assert (store.table, store.lease, store.timeout) == ("outbox", 60, 30)
