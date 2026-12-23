@@ -6,6 +6,7 @@ Each scenario runs in a fresh interpreter, because it ends (or forks) the proces
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 import textwrap
@@ -27,9 +28,13 @@ print("done")
 """
 
 
-def run_python(code: str) -> subprocess.CompletedProcess[str]:
+# Rounds of the tests that look for races (also in test_threads.py): search longer with, say, 50.
+ROUNDS = int(os.environ.get("FANFERRO_THREAD_ROUNDS", "3"))
+
+
+def run_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-X", "faulthandler", "-c", textwrap.dedent(code)],
+        [sys.executable, "-X", "faulthandler", "-c", textwrap.dedent(code), *args],
         capture_output=True,
         encoding="utf-8",
         timeout=60,
@@ -277,3 +282,92 @@ def test_a_child_refuses_what_its_parent_created_instead_of_reporting_its_state(
         "['broker', 'new client of the broker', 'stats', 'health', 'pause', 'metrics'] True",
         "child exit status 0 running",
     ], result.stdout + result.stderr
+
+
+BUSY_THREADS = """
+    import asyncio, logging, os, sys, threading, time, warnings
+    import fanferro
+    from fanferro.testing import memory_client
+
+    warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+    # Not fanferro's to fix: a daemon thread that CPython stops for good while it logs keeps the
+    # handler's lock, and finalizing then waits for it to log an exception nobody retrieved.
+    logging.getLogger("asyncio").disabled = True
+    delay = float(sys.argv[1])
+    working = threading.Semaphore(0)
+
+    async def main():
+        client = memory_client()
+        queue = client.queue("q", dead_letter=fanferro.DeadLetterQueue("dlq"))
+        consumer = client.consumer(queue, wait_time=1)
+
+        @consumer.default
+        async def handle(message: fanferro.Message[bytes]) -> None:
+            working.release()
+
+        async with client, consumer:
+            while True:
+                await asyncio.gather(*(queue.send(b"x", type="t") for _ in range(10)))
+
+    def run():
+        while True:
+            try:
+                asyncio.run(main())
+            except fanferro.ShutdownError:
+                return
+
+    for _ in range(4):
+        threading.Thread(target=run, daemon=True).start()
+"""
+
+
+def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
+    # Daemon threads go on while the interpreter shuts the runtime down and finalizes: right after
+    # they started (the runtime may be starting too) and in the middle of their work. Regression: a
+    # consumer started on the runtime that had just shut down waited for itself, attached to the
+    # interpreter, which then never finished (about 1 exit in 15 without the GIL).
+    chance = random.Random(7)
+    code = BUSY_THREADS + '\n    time.sleep(delay)\n    print("done", flush=True)\n'
+    for _ in range(ROUNDS * 4):
+        delay = chance.choice([0.0, chance.random() * 0.02, chance.random() * 0.3])
+        result = run_python(code, str(delay))
+        assert result.returncode == 0, f"{result.returncode} after {delay} s: {result.stderr[-3000:]}"
+        assert result.stdout.strip() == "done"
+        assert "Fatal Python error" not in result.stderr
+        assert "panicked" not in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_forking_while_threads_use_fanferro_leaves_the_child_working() -> None:
+    code = (
+        BUSY_THREADS
+        + """
+    for _ in range(4):
+        working.acquire()
+
+    async def child():
+        async with memory_client() as client:
+            await client.queue("child").send({"n": 1}, type="t")
+
+    for _ in range(5):
+        time.sleep(delay)
+        pid = os.fork()
+        if pid == 0:
+            asyncio.run(child())
+            os._exit(0)
+        deadline = time.monotonic() + 20
+        while (done := os.waitpid(pid, os.WNOHANG)) == (0, 0) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if done == (0, 0):
+            os.kill(pid, 9)
+            print("the child hangs", flush=True)
+            os._exit(1)
+        if done[1]:
+            print("the child failed", done[1], flush=True)
+            os._exit(1)
+    print("done", flush=True)
+"""
+    )
+    for round_ in range(ROUNDS):
+        result = run_python(code, str(0.003 * round_))
+        assert (result.returncode, result.stdout.strip()) == (0, "done"), result.stdout + result.stderr[-3000:]

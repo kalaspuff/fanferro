@@ -2882,3 +2882,23 @@ async fn a_lease_is_settled_only_once() {
     assert_eq!(fx.broker.queue_messages(&dlq).unwrap().len(), 1);
     engine.close(true).await;
 }
+
+#[test]
+fn starting_after_the_runtime_shut_down_does_not_deadlock() {
+    // A process that exits shuts the runtime down while other threads still use it. Tokio drops a
+    // task spawned from then on inside `spawn`: a receive loop dropped there took the lock that its
+    // engine held to spawn it, and the thread (attached to the Python interpreter) hung for good.
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let engine = runtime.block_on(async {
+        let fx = fixture(ClientConfig::default()).await;
+        ConsumerEngine::new(&fx.client, ConsumerConfig::new(fx.url.clone())).unwrap()
+    });
+    runtime.shutdown_background();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        engine.start().unwrap();
+        engine.inner.add_poller();
+        done.send(engine.stats().metrics["pollers"]).unwrap();
+    });
+    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(0), "starting the engine hangs");
+}

@@ -1051,7 +1051,8 @@ impl PyCoreClient {
         let client = self.client()?;
         let config: ConsumerConfig = depythonize(config).map_err(|err| config_error("consumer configuration", err))?;
         let envelopes = envelopes.map(|envelopes| builtin_set(&envelopes)).transpose()?;
-        let _guard = handle().enter();
+        let runtime = handle()?;
+        let _guard = runtime.enter();
         let engine = ConsumerEngine::with_envelopes(&client, config, envelopes).map_err(to_py_err)?;
         Ok(PyConsumerEngine::new(engine, self.pid))
     }
