@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator, Coroutine, Sequence
 from typing import Any
 
@@ -337,11 +338,56 @@ async def test_a_long_outage_with_many_records_does_not_keep_the_store_busy(
         relay = OutboxRelay(memory_client, outbox, batch_size=10, poll_interval=0.05)
         with memory_client.broker.fail("sqs:SendMessage", code="ThrottlingException", status=400):
             async with _running(relay):
+                await wait_for(lambda: 200 in claims, timeout=10)  # it has looked at all of them
+                claims.clear()
                 await asyncio.sleep(2)
-                # As many a second as a batch in each poll_interval, and some for the tries as it began.
+                # As many a second as a batch in each poll_interval, and some for the tries; it was 40 times all.
                 assert sum(claims) < 2 * (10 / 0.05) + 5 * 200
         async with _running(relay):
             await wait_for(lambda: not outbox.pending, timeout=5)
+
+
+async def test_records_behind_a_long_backlog_of_a_destination_in_trouble_go_out_soon(
+    memory_client: fanferro.Client,
+) -> None:
+    # The relay looks a batch further each round, and must not rest before it has seen them.
+    outbox = InMemoryOutbox()
+    refusing, works = memory_client.queue("outbox-backlog"), memory_client.queue("outbox-works")
+    gone = memory_client.queue("outbox-gone")
+    assert memory_client.broker is not None
+    async with memory_client:
+        for n in range(200):
+            outbox.add(await refusing.prepare({"n": n}))
+        last = outbox.add(await works.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox, batch_size=10, poll_interval=0.05)
+        with memory_client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403, resource=refusing.name):
+            async with _running(relay):
+                await wait_for(lambda: last in outbox.published, timeout=4)  # it took 10 s
+                # A destination whose records another relay published does not end the rest.
+                relay._troubles[(await gone.resolve()).url] = outbox_module._Trouble("outbox-gone", time.monotonic())
+                await wait_for(lambda: relay._idle() > 0.5, timeout=15)
+
+
+async def test_marks_that_failed_are_made_again_soon_however_many_records_wait(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    mark = outbox.mark_published
+    marks: list[str] = []
+
+    async def fails_once(ids: Sequence[str]) -> None:
+        marks.extend(ids)
+        if len(marks) == 1:
+            raise OSError("connection lost")
+        await mark(ids)
+
+    monkeypatch.setattr(outbox, "mark_published", fails_once)
+    async with memory_client:
+        record = outbox.add(await memory_client.queue("outbox-marks").prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox, poll_interval=0.05)
+        monkeypatch.setattr(relay, "_idle", lambda: 10.0)
+        async with _running(relay):
+            await wait_for(lambda: outbox.published == [record], timeout=3)
 
 
 @pytest.mark.parametrize(("lease", "warned"), [(20, True), (30, True), (60, False)])
