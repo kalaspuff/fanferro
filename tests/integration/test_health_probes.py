@@ -370,6 +370,10 @@ async def test_a_probe_that_arrived_is_answered_before_a_burst_of_connections_cl
             answer = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(probe, 1000), 10)
             assert answer.startswith(b"HTTP/1.1 200 ")
             await wait_for(lambda: len(server._connections) <= health._MAX_CONNECTIONS)
+        # Windows accepts one connection at a time: this one is answered after all before it were accepted.
+        # Left for later, one accepted as the server closes fails an assertion in asyncio's Server.
+        assert await status(server, "/livez") == 200
+        await wait_for(lambda: not server._connections)
 
 
 async def test_closing_with_open_connections() -> None:
