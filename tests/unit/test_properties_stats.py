@@ -111,9 +111,10 @@ consumer_health = st.builds(
     dispatch_gap=st.none() | _GAPS,
     active=st.integers(min_value=0, max_value=1000),
     in_flight=st.integers(min_value=0, max_value=1000),
+    failed=st.booleans(),
 )
 
-client_health = st.builds(fanferro.ClientHealth, consumers=_mappings(consumer_health))
+client_health = st.builds(fanferro.ClientHealth, consumers=_mappings(consumer_health), connected=st.booleans())
 
 _SNAPSHOTS = st.one_of(engine_stats, consumer_stats, client_metrics, receive_failures, consumer_health, client_health)
 
@@ -150,14 +151,15 @@ def test_consumer_health_verdicts_agree(
     problems = health.problems(**limits)
     assert all(isinstance(problem, str) and problem for problem in problems)
     assert health.healthy(**limits) == (not problems)
+    reasons = health.not_ready(**limits)
+    assert health.ready(**limits) == (not reasons)
+    assert set(problems) <= set(reasons), "what is not live is not ready either"
     if health.ready(**limits):
-        assert health.healthy(**limits)
         assert health.state == "running"
         assert not health.paused
-    if health.state in ("created", "stopped"):
-        assert not health.healthy(**limits)
-    if health.state in ("starting", "stopping"):
-        assert health.healthy(**limits)
+        assert not health.failed
+    if health.state != "running":
+        assert health.healthy(**limits) == (not (health.failed and health.state == "stopped"))
         assert not health.ready(**limits)
 
 
@@ -167,7 +169,8 @@ def test_client_health_is_that_of_its_consumers(health: fanferro.ClientHealth) -
     consumers = list(health.consumers.values())
     assert health.problems() == tuple(problem for consumer in consumers for problem in consumer.problems())
     assert health.healthy() == all(consumer.healthy() for consumer in consumers)
-    assert health.ready() == all(consumer.ready() for consumer in consumers)
+    assert health.ready() == (all(consumer.ready() for consumer in consumers) if consumers else health.connected)
+    assert health.ready() == (not health.not_ready())
 
 
 @settings(max_examples=examples(100), deadline=None)

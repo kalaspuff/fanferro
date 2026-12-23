@@ -126,15 +126,19 @@ def test_consumer_health_verdicts() -> None:
 
     assert _health().healthy()
     assert _health().ready()
-    # Starting and stopping consumers are alive but take no work; created and stopped ones are not alive.
-    for state in ("starting", "stopping"):
+    # Consumers that do not run take no work, but a restart would not help them.
+    for state, text in {
+        "created": "has not started",
+        "starting": "is starting",
+        "stopping": "is stopping",
+        "stopped": "is stopped",
+    }.items():
         assert _health(state=state, receive_gap=1e6, dispatch_gap=1e6).healthy()
-        assert not _health(state=state).ready()
-    for state in ("created", "stopped"):
-        assert _health(state=state).problems() == (f"consumer orders is {state}",)
+        assert _health(state=state).not_ready() == (f"consumer orders {text}",)
         assert not _health(state=state).ready()
     # Paused: the receive gap does not count (the engine leaves it out anyway), the dispatch gap does.
     assert _health(paused=True, receive_gap=1e6).healthy()
+    assert _health(paused=True).not_ready() == ("consumer orders is paused",)
     assert not _health(paused=True).ready()
     assert not _health(paused=True, dispatch_gap=31).healthy()
 
@@ -158,15 +162,55 @@ def test_consumer_health_verdicts() -> None:
         "consumer orders has not dispatched messages for 31 s; is the event loop blocked?",
     )
     assert _health(dispatch_gap=31).healthy(max_dispatch_gap=60)
-    assert _health(state="stopped", consecutive_receive_failures=3, last_error=failure).problems() == (
+    gave_up = _health(state="stopped", failed=True, consecutive_receive_failures=3, last_error=failure)
+    assert gave_up.problems() == (
         "consumer orders is stopped after 3 failed receives (last: AccessDeniedError AccessDenied)",
     )
+    assert gave_up.not_ready() == gave_up.problems()
+    assert dataclasses.replace(gave_up, state="stopping").healthy(), "its handlers may still drain"
+    assert not dataclasses.replace(gave_up, state="stopping").ready()
+    # A first receive that fails shows in readiness at once, so that a rollout does not go on.
+    denied = _health(consecutive_receive_failures=1, last_error=failure)
+    assert denied.healthy()
+    assert denied.not_ready() == (
+        "consumer orders has not received from queue orders yet: 1 receives failed"
+        " (last: AccessDeniedError AccessDenied)",
+    )
+    assert dataclasses.replace(denied, last_receive_at=failure.at).ready()
     with pytest.raises(ValueError, match="max_receive_gap"):
         _health().healthy(max_receive_gap=-1)
 
     as_dict = failing.as_dict()
     assert as_dict["last_error"]["at"] == "2026-11-01T12:00:00+00:00"
     assert json.loads(json.dumps(as_dict)) == as_dict
+
+
+def test_a_consumer_that_backs_off_is_healthy_but_not_ready() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    throttled = fanferro.ReceiveFailure(
+        error_type="fanferro.errors.ThrottledError",
+        category="throttling",
+        code="RequestThrottled",
+        message="slow down",
+        retryable=True,
+        at=now - timedelta(seconds=30),
+    )
+    health = _health(receive_gap=3600, consecutive_receive_failures=99, last_error=throttled)
+    assert health.healthy()
+    assert health.problems() == ()
+    assert health.healthy(max_receive_gap=1), "the wait between failed receives may exceed a short limit"
+    assert not health.ready()
+    (reason,) = health.not_ready()
+    assert reason.endswith("99 receives failed (last: ThrottledError RequestThrottled)")
+    # Receives that fail no more, but do not succeed either, hang.
+    hanging = dataclasses.replace(health, last_error=dataclasses.replace(throttled, at=now - timedelta(seconds=90)))
+    assert not hanging.healthy()
+    assert hanging.healthy(max_receive_gap=4000)
+    assert dataclasses.replace(hanging, receive_gap=100).healthy(max_receive_gap=95)
+    # An error from before the last success says nothing about the gap.
+    assert not dataclasses.replace(health, consecutive_receive_failures=0).healthy()
 
 
 def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> None:
@@ -184,26 +228,37 @@ def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> No
     failing = _health(
         sns_certificate_failures=3, sns_certificate_failing_since=since, last_sns_certificate_error=failure
     )
-    (problem,) = failing.problems()
+    (problem,) = failing.not_ready()
     assert problem.startswith("consumer orders has not fetched the certificate of SNS signatures for 9")
     assert "(3 messages released, last: FanferroError)" in problem
     assert "NAT gateway or an SNS interface VPC endpoint" in problem
-    assert not failing.healthy()
-    assert failing.healthy(max_receive_gap=120), "a run shorter than the receive gap limit is no problem"
+    assert not failing.ready()
+    assert failing.healthy(), "a restart does not open the network"
+    refused = dataclasses.replace(failing, last_sns_certificate_error=dataclasses.replace(failure, retryable=False))
+    assert refused.problems() == (problem,)
+    assert failing.ready(max_receive_gap=120), "a run shorter than the receive gap limit is no problem"
     # After a signature is checked again, only the latest failure is kept.
     assert _health(last_sns_certificate_error=failure).healthy()
     assert json.loads(json.dumps(failing.as_dict()))["sns_certificate_failures"] == 3
 
 
 def test_client_health_aggregates_consumers() -> None:
-    empty = fanferro.ClientHealth(consumers={})
+    empty = fanferro.ClientHealth(consumers={}, connected=True)
     assert empty.healthy()
     assert empty.ready()
-    health = fanferro.ClientHealth(consumers={"a": _health(name="a"), "b": _health(name="b", paused=True)})
+    unconnected = fanferro.ClientHealth(consumers={}, connected=False)
+    assert unconnected.healthy()
+    assert not unconnected.ready()
+    assert unconnected.not_ready() == ("the client is not connected: enter it with `async with client`",)
+    health = fanferro.ClientHealth(
+        consumers={"a": _health(name="a"), "b": _health(name="b", paused=True)}, connected=True
+    )
     assert health.healthy()
     assert not health.ready()
-    broken = fanferro.ClientHealth(consumers={"a": _health(name="a", state="stopped"), "b": _health(name="b")})
-    assert broken.problems() == ("consumer a is stopped",)
+    assert health.not_ready() == ("consumer b is paused",)
+    consumers = {"a": _health(name="a", state="stopped", failed=True), "b": _health(name="b")}
+    broken = fanferro.ClientHealth(consumers=consumers, connected=True)
+    assert broken.problems() == ("consumer a failed to start",)
     assert not broken.healthy()
     assert json.loads(json.dumps(broken.as_dict()))["consumers"]["a"]["state"] == "stopped"
 
@@ -213,8 +268,8 @@ def test_snapshots_with_read_only_mappings_convert_to_dicts() -> None:
     # their own type: a MappingProxyType raised TypeError.
     from types import MappingProxyType
 
-    health = fanferro.ClientHealth(consumers=MappingProxyType({"a": _health(name="a")}))
-    assert health.as_dict() == {"consumers": {"a": _health(name="a").as_dict()}}
+    health = fanferro.ClientHealth(consumers=MappingProxyType({"a": _health(name="a")}), connected=True)
+    assert health.as_dict() == {"consumers": {"a": _health(name="a").as_dict()}, "connected": True}
     metrics = testing.memory_client().metrics()
     metrics = dataclasses.replace(metrics, consumers=MappingProxyType({}))
     assert metrics.as_dict() == {"client": metrics.client.as_dict(), "consumers": {}}

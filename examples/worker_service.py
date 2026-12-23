@@ -1,7 +1,9 @@
-"""A production-style worker: configuration, several consumers, policies and graceful shutdown.
+"""A production-style worker: several consumers, policies, health probes and graceful shutdown.
 
 ``client.run()`` handles SIGINT/SIGTERM: the first signal drains in-flight messages (up to the
-shutdown policy's timeout), a second one stops immediately.
+shutdown policy's timeout), a second one stops immediately. The probes of an orchestrator are
+answered from before the client provisions until the consumers have stopped (HEALTH_PORT, 8080 in
+production; any free port here).
 Run: uv run python -m examples.worker_service   (stops by itself after the demo messages)
 """
 
@@ -46,7 +48,9 @@ async def main() -> None:
     configure_logging()
     client = make_client(source="urn:service:accounts")
     events, consumers = build(client)
-    async with client:
+    port = int(os.environ.get("HEALTH_PORT", "0"))
+    async with fanferro.health.serve(client, port=port) as probes, client:
+        print(f"curl http://localhost:{probes.port}/readyz")
         await events.publish({"email": "ada@example.com"}, type="user.signed_up")
         await events.publish({"user": "ada"}, type="user.profile_updated")
 

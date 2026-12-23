@@ -678,7 +678,7 @@ class Consumer:
         self._group_waits = 0  # settlements of sequenced messages whose group's next message waits
         self._last_activity = 0.0
         self._dispatched: tuple[float, float] | None = None  # when the dispatcher last ran: monotonic, wall
-        self._failure: BaseException | None = None  # the receive error that stopped the consumer
+        self._failure: BaseException | None = None  # why it stopped by itself: a failed start or receive
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
         self._stop_when_started = False  # a stop began while the consumer was starting
         self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
@@ -807,7 +807,7 @@ class Consumer:
         """Liveness and readiness: receive failures, the receive and dispatch gaps, the state.
 
         ``consumer.health().healthy()`` is the liveness verdict, ``ready()`` the readiness verdict
-        and ``problems()`` says what is wrong (see :class:`~fanferro.stats.ConsumerHealth`). Cheap:
+        and ``problems()`` and ``not_ready()`` say why not (see :class:`~fanferro.stats.ConsumerHealth`). Cheap:
         no AWS call; safe to call from another thread.
         """
         engine = self._engine
@@ -840,6 +840,7 @@ class Consumer:
             dispatch_gap=round(time.monotonic() - dispatched[0], 6) if dispatched is not None else None,
             active=self._active,
             in_flight=in_flight,
+            failed=self._failure is not None,
         )
 
     def pause(self) -> None:
@@ -877,7 +878,9 @@ class Consumer:
         try:
             self._emit(EventKind.CONSUMER_STARTING, f"consumer {self.name} starting")
             await self._start()
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):  # a cancelled start was asked to end
+                self._failure = error
             self._state = "stopped"
             self._client._unregister_consumer(self)
             raise
