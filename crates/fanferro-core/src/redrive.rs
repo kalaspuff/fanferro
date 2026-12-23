@@ -544,17 +544,18 @@ struct Moved {
     /// What the messages say (see [`content`]): a consumer that retries with requeued copies dead-letters
     /// one with an SQS id of its own, and a message need not have an id besides that.
     contents: HashMap<u64, Sent>,
-    /// The latest time that SQS gave a message received so far, by its clock: that of the client may
-    /// be another, and is not used.
-    latest: Option<OffsetDateTime>,
+    /// How far SQS's clock is ahead of the client's at least, by the times of the messages received.
+    ahead: Option<time::Duration>,
+    /// One of them was received for the first time, just then: that is how far it is ahead.
+    measured: bool,
     /// How many receives returned messages.
     receives: usize,
 }
 
 /// When messages of one content were sent first.
 struct Sent {
-    /// [`Moved::latest`] then: a copy made since is not older.
-    after: Option<OffsetDateTime>,
+    /// The client's time before the first was sent: a copy is not older.
+    at: OffsetDateTime,
     /// [`Moved::receives`] then: what was received until then is no copy.
     receives: usize,
     /// SQS did not say whether it stored one of them, so its id is not known.
@@ -565,16 +566,27 @@ impl Moved {
     /// Takes note of the messages of a receive.
     fn received(&mut self, messages: &[ReceivedMessage]) {
         self.receives += 1;
-        let times = messages
-            .iter()
-            .map(|message| message.system.sent_timestamp.max(message.system.approximate_first_receive_timestamp));
-        self.latest = self.latest.max(times.max().flatten());
+        let now = OffsetDateTime::now_utc();
+        for system in messages.iter().map(|message| &message.system) {
+            let latest = system.sent_timestamp.max(system.approximate_first_receive_timestamp);
+            self.ahead = self.ahead.max(latest.map(|time| time - now));
+            self.measured |=
+                system.approximate_receive_count == 1 && system.approximate_first_receive_timestamp.is_some();
+        }
     }
 
-    /// Takes note of a message sent, which says `content`, as `id`, or without an answer of SQS (`None`).
-    fn add(&mut self, content: u64, id: Option<&str>) {
+    /// The time by SQS's clock when the client's says `time`. Until a message was received for the first
+    /// time, the client's is taken to be right, unless messages have later times.
+    fn sqs_time(&self, time: OffsetDateTime) -> OffsetDateTime {
+        let ahead = self.ahead.unwrap_or_default();
+        time.saturating_add(if self.measured { ahead } else { ahead.max(time::Duration::ZERO) })
+    }
+
+    /// Takes note of a message sent since `at`, which says `content`, as `id`, or without an answer of
+    /// SQS (`None`).
+    fn add(&mut self, content: u64, at: OffsetDateTime, id: Option<&str>) {
         self.sent.extend(id.map(hash));
-        let first = Sent { after: self.latest, receives: self.receives, unanswered: false };
+        let first = Sent { at, receives: self.receives, unanswered: false };
         self.contents.entry(content).or_insert(first).unanswered |= id.is_none();
     }
 
@@ -586,11 +598,13 @@ impl Moved {
     }
 
     /// Whether `message`, which says `content`, is a copy of one that was sent. One that only says the
-    /// same as another can be told from a copy unless a consumer requeued it too.
+    /// same as another can be told from a copy if it was there before the other was sent, or if no
+    /// consumer requeued it.
     fn has_copy(&self, content: u64, message: &ReceivedMessage) -> bool {
         self.contents.get(&content).is_some_and(|sent| {
             let known_by_id = !sent.unanswered && !may_be_requeued(message);
-            !known_by_id && self.receives > sent.receives && message.system.sent_timestamp >= sent.after
+            let since = message.system.sent_timestamp.is_none_or(|time| time >= self.sqs_time(sent.at));
+            !known_by_id && self.receives > sent.receives && since
         })
     }
 }
@@ -936,6 +950,7 @@ impl<'a> Redrive<'a> {
     ) {
         let fifo = url.ends_with(".fifo");
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
+        let at = OffsetDateTime::now_utc();
         let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
@@ -948,12 +963,12 @@ impl<'a> Redrive<'a> {
         for (message, result) in messages.into_iter().zip(results) {
             match result {
                 Ok(id) => {
-                    self.moved.add(content(url, &message, self.scan.fifo()), Some(&id));
+                    self.moved.add(content(url, &message, self.scan.fifo()), at, Some(&id));
                     sent.push(message);
                 }
                 Err(error) => {
                     if error.is_retryable() && may_have_applied(&error) {
-                        self.moved.add(content(url, &message, self.scan.fifo()), None);
+                        self.moved.add(content(url, &message, self.scan.fifo()), at, None);
                     }
                     if fifo {
                         self.block_group(Some(url.to_owned()), &message);
