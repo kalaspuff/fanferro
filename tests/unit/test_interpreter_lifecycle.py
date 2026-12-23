@@ -465,7 +465,10 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
                 await topic.publish({"n": 1}, type="t")
                 await queue.send_batch([b"y", b"z"], type="t")
 
-        memory_client()  # imports what is imported lazily: CPython's import locks do not survive fork()
+        # Locks of CPython do not survive fork() either: those of imports, so what fanferro imports
+        # lazily is imported here, and the one asyncio creates its event loop policy under.
+        memory_client()
+        asyncio.run(asyncio.sleep(0))
         thread = threading.Thread(target=lambda: asyncio.run(use()))
         thread.start()
         children = []
@@ -512,7 +515,7 @@ def test_nothing_is_signed_while_a_process_forks() -> None:
         from fanferro.testing import memory_client
 
         memory_client()
-        (hook,) = [hook for hook in hooks if "before" in hook]
+        (hook,) = [hook for hook in hooks if hook.get("before") is _core._before_fork]
         signed = threading.Event()
 
         def sign():

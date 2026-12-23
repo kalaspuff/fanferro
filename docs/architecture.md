@@ -148,9 +148,10 @@ These are relied upon across layers; tests cover each of them.
     connections, waiting for a lock a thread of the parent held, or reporting the parent's state.
     Received messages stay the parent's to settle. Locks the Python layer shares between clients
     are `_fork.ForkSafeLock`s: free in the child. What the binding creates on first use is in cells
-    no thread waits for (`once.rs`), or made on import (`runtime::prepare`), so a `fork()` meanwhile
-    leaves none half-made. A fork waits until fanferro draws no random bytes from aws-lc
-    (`fanferro_core::fork`), whose lock a child would otherwise find taken.
+    no thread waits for (`once.rs`), and what PyO3 creates in cells of its own is created on import
+    (`runtime::prepare`), so a `fork()` meanwhile leaves none half-made. A fork waits until fanferro
+    draws no random bytes from aws-lc (`fanferro_core::fork`), whose lock a child would otherwise find
+    taken.
 11. **Clean interpreter exit.** An `atexit` hook stops the runtime (GIL released, bounded wait)
     before the interpreter finalizes, so no Rust thread touches Python during finalization
     (CPython 3.12 kills such threads, which crashes the process). Runtime threads hand results to
