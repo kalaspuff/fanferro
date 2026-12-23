@@ -16,8 +16,11 @@ import fanferro
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxStore, SqliteOutbox
 from fanferro.testing import OutboxContractError, check_outbox_store
 
-LEASE = 2
-"""Seconds: the check is inconclusive when a relay holds records for half of it, as on a busy CI runner."""
+LEASE = 0.5
+"""For broken stores: the check polls more often with a short lease, so that races show."""
+ROOMY_LEASE = 2
+"""For stores that must pass: the check is inconclusive when a relay holds records for half its lease, as on a
+busy CI runner."""
 
 
 async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3) -> None:
@@ -35,8 +38,8 @@ async def broken(store: InMemoryOutbox, *, lease: float = LEASE) -> OutboxContra
 
 @pytest.mark.parametrize("relays", [2, 5])
 async def test_the_in_memory_store_keeps_the_contract(relays: int) -> None:
-    store = InMemoryOutbox(lease=LEASE)
-    await check(store, relays=relays)
+    store = InMemoryOutbox(lease=ROOMY_LEASE)
+    await check(store, lease=ROOMY_LEASE, relays=relays)
     assert store.pending == []
     assert len(store.abandoned) == 1
 
@@ -46,7 +49,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
         """The four methods of the protocol."""
 
         def __init__(self) -> None:
-            self.inner = InMemoryOutbox(lease=LEASE)
+            self.inner = InMemoryOutbox(lease=ROOMY_LEASE)
             self.claim_batch = self.inner.claim_batch
             self.mark_published = self.inner.mark_published
             self.mark_failed = self.inner.mark_failed
@@ -54,7 +57,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
 
     store = NoRelease()
     typed: OutboxStore = store
-    await check_outbox_store(lambda: typed, store.inner.add, lease=LEASE)
+    await check_outbox_store(lambda: typed, store.inner.add, lease=ROOMY_LEASE)
 
 
 # -- broken stores -----------------------------------------------------------------------------
@@ -120,7 +123,7 @@ async def test_a_lease_that_never_ends() -> None:
     error = await broken(InMemoryOutbox(lease=3600))
     assert error.rule == "claims end"
     assert "relay 1 died with c-2, standard-6 claimed" in str(error)
-    assert "though the lease is 2 s" in str(error)
+    assert "though the lease is 0.5 s" in str(error)
 
 
 async def test_records_lost_when_a_relay_dies_mid_batch() -> None:
