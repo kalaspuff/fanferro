@@ -349,11 +349,27 @@ async def test_open_connections_are_bounded_and_do_not_keep_probes_out() -> None
         idle = [await asyncio.open_connection("127.0.0.1", server.port) for _ in range(health._MAX_CONNECTIONS + 20)]
         await wait_for(lambda: len(server._connections) == health._MAX_CONNECTIONS)
         assert await status(server, "/livez") == 200
-        assert len(server._connections) <= health._MAX_CONNECTIONS
+        await wait_for(lambda: len(server._connections) <= health._MAX_CONNECTIONS)
         for _, writer in idle:
             writer.close()
         await wait_for(lambda: not server._connections)
         assert await status(server, "/livez") == 200
+
+
+@pytest.mark.parametrize("behind", [health._MAX_CONNECTIONS, 90])
+async def test_a_probe_that_arrived_is_answered_before_a_burst_of_connections_closes_it(behind: int) -> None:
+    # asyncio accepts up to a hundred connections at once and reads them afterwards: with 64 behind it, a
+    # probe whose request had arrived was reset, and an orchestrator restarts the container for that.
+    async with health.serve(testing.memory_client(), port=0, host="127.0.0.1") as server:
+        with contextlib.ExitStack() as stack:
+            probe = stack.enter_context(socket.create_connection(("127.0.0.1", server.port), timeout=10))
+            probe.sendall(b"GET /livez HTTP/1.1\r\n\r\n")
+            for _ in range(behind):  # while the event loop is busy with this
+                stack.enter_context(socket.create_connection(("127.0.0.1", server.port), timeout=10))
+            probe.setblocking(False)
+            answer = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(probe, 1000), 10)
+            assert answer.startswith(b"HTTP/1.1 200 ")
+            await wait_for(lambda: len(server._connections) <= health._MAX_CONNECTIONS)
 
 
 async def test_closing_with_open_connections() -> None:
