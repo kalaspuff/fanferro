@@ -240,6 +240,22 @@ def _first_annotation(handler: AnyHandler | AnyBatchHandler) -> Any:
     return hints.get(first.name, inspect.Parameter.empty)
 
 
+def _unwrapped(annotation: Any) -> Any:
+    """What a ``type`` alias in a handler's annotation stands for.
+
+    Raises:
+        RoutingError: If it names what does not exist yet: an alias is evaluated when it is first used.
+    """
+    try:
+        return unwrap_alias(annotation)
+    except Exception as error:
+        raise RoutingError(
+            f"cannot resolve the type alias {annotation} in a handler's annotation: {error}. fanferro reads it when "
+            "the handler is registered: define the types it names before that, and import them outside "
+            "`if TYPE_CHECKING:`."
+        ) from error
+
+
 def inspect_handler(handler: AnyHandler | AnyBatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
     """Determines ``(body_type, pass_message)`` from the handler signature.
 
@@ -251,7 +267,7 @@ def inspect_handler(handler: AnyHandler | AnyBatchHandler, message_type: type | 
 
 def _from_annotation(annotation: Any, message_type: type | str | None) -> tuple[Any, bool]:
     explicit_class = message_type if isinstance(message_type, type) else None
-    annotation = unwrap_alias(annotation)
+    annotation = _unwrapped(annotation)
     if annotation is inspect.Parameter.empty:
         return (explicit_class or Any), True
     if annotation is Message:
@@ -271,7 +287,7 @@ def _body_type(annotation: Any, explicit_class: type | None) -> Any:
     validates). An annotation that does not admit the route's class (``bytes``, ``dict``) keeps the
     body as it asks.
     """
-    annotation = unwrap_alias(annotation)
+    annotation = _unwrapped(annotation)
     if explicit_class is not None and _admits(annotation, explicit_class):
         return explicit_class
     return annotation
@@ -279,7 +295,7 @@ def _body_type(annotation: Any, explicit_class: type | None) -> Any:
 
 def _admits(annotation: Any, cls: type) -> bool:
     """Whether a value of ``cls`` is a value of ``annotation``."""
-    annotation = unwrap_alias(annotation)
+    annotation = _unwrapped(annotation)
     if annotation is Any or annotation is object or annotation is cls:
         return True
     if typing.get_origin(annotation) is typing.Annotated:
@@ -306,7 +322,7 @@ def inspect_batch_handler(handler: AnyBatchHandler, message_type: type | str | N
     Raises:
         RoutingError: If the handler cannot be inspected or does not take a list.
     """
-    annotation = unwrap_alias(_first_annotation(handler))
+    annotation = _unwrapped(_first_annotation(handler))
     if annotation is inspect.Parameter.empty or annotation in _SEQUENCES:
         return _from_annotation(inspect.Parameter.empty, message_type)
     if typing.get_origin(annotation) in _SEQUENCES:

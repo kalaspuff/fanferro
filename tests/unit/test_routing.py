@@ -398,3 +398,24 @@ def test_hints_of_types_imported_for_type_checking_only_say_so() -> None:
 
     with pytest.raises(fanferro.RoutingError, match="outside `if TYPE_CHECKING:`"):
         fanferro.Router().add(handle)
+
+
+type Unresolvable = FundsDeposited | OnlyForTypeCheckers  # type: ignore[name-defined]  # noqa: F821
+
+
+def test_an_alias_of_a_type_that_does_not_exist_yet_says_so() -> None:
+    # Not a bare NameError: without the alias, the annotation raises a RoutingError too.
+    async def body(funds: Unresolvable) -> None: ...
+
+    async def message(message: fanferro.Message[Unresolvable]) -> None: ...
+
+    async def member(message: fanferro.Message[Unresolvable | int]) -> None: ...
+
+    async def batch(messages: list[fanferro.Message[Unresolvable]]) -> None: ...
+
+    expected = "type alias Unresolvable .*OnlyForTypeCheckers.*outside `if TYPE_CHECKING:`"
+    for handler in (body, message, member):
+        with pytest.raises(fanferro.RoutingError, match=expected):
+            fanferro.Router().route(FundsWithdrawn)(handler)
+    with pytest.raises(fanferro.RoutingError, match=expected):
+        fanferro.Router().add(batch, FundsWithdrawn, batch=fanferro.Batch(max_size=2))
