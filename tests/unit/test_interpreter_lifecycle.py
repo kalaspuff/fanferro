@@ -499,6 +499,45 @@ def test_importing_fanferro_creates_the_class_of_its_awaitables() -> None:
 
 
 @on_linux
+def test_nothing_is_signed_while_a_process_forks() -> None:
+    # Regression: aws-lc, which signs the SNS documents of the memory broker, locks its random
+    # generator at every draw, and never lets go in a child forked meanwhile.
+    result = run_python("""
+        import json, os, threading
+
+        hooks = []
+        register = os.register_at_fork
+        os.register_at_fork = lambda **kwargs: (hooks.append(kwargs), register(**kwargs))
+        from fanferro import MemoryBroker, _core
+        from fanferro.testing import memory_client
+
+        memory_client()
+        (hook,) = [hook for hook in hooks if "before" in hook]
+        signed = threading.Event()
+
+        def sign():
+            MemoryBroker.sign_sns_document(json.dumps({"Type": "Notification", "Message": "x"}))
+            signed.set()
+
+        hook["before"]()
+        threading.Thread(target=sign).start()
+        print(signed.wait(0.5))
+        hook["after_in_parent"]()
+        print(signed.wait(30))
+
+        hook["before"]()
+        pid = os.fork()  # the child is not held up by the fork its parent had begun
+        if pid == 0:
+            signed.clear()
+            threading.Thread(target=sign).start()
+            os._exit(0 if signed.wait(30) else 1)
+        print(os.waitpid(pid, 0)[1])
+        hook["after_in_parent"]()
+    """)
+    assert (result.returncode, result.stdout.split()) == (0, ["False", "True", "0"]), result.stdout + result.stderr
+
+
+@on_linux
 def test_a_forked_child_leaves_the_messages_and_faults_of_its_parent_alone() -> None:
     # Regression: acking a message of the parent in a child never resolved (no runtime thread of the
     # child settles it), and some methods of a parent's MemoryBroker took a lock that may be held.

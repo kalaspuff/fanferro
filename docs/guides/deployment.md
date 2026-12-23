@@ -9,7 +9,10 @@ Create clients **after** forking (gunicorn/uvicorn workers, multiprocessing): a 
 before `fork()` raises `ShutdownError` in the child instead of sharing connections with the parent.
 Fork before other threads create their first client, or import what they need first
 (`opentelemetry`, `pydantic`...): a module that another thread is importing at that moment can never be
-imported in the child, which is CPython's doing.
+imported in the child, which is CPython's doing. Fork before other threads open connections to AWS,
+too: a child forked at the instant when one of them draws random bytes for a TLS handshake hangs at its
+own first handshake, on a lock of the cryptography library (aws-lc). That takes bad luck (microseconds
+per connection), and the `spawn` and `forkserver` start methods of multiprocessing avoid it.
 fanferro's errors pickle, so one raised in a process pool worker or a multiprocessing child reaches
 the parent as itself, with its attributes (see the [error reference](../reference/errors.md)).
 

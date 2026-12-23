@@ -80,7 +80,11 @@ type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
 def _register_fork_hook() -> None:
     global _FORK_HOOK_REGISTERED
     if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
-        os.register_at_fork(after_in_child=_core._reset_after_fork)
+        os.register_at_fork(
+            before=_core._before_fork,
+            after_in_parent=_core._after_fork_in_parent,
+            after_in_child=_core._reset_after_fork,
+        )
         _FORK_HOOK_REGISTERED = True
 
 
