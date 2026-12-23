@@ -1253,6 +1253,28 @@ async fn messages_that_only_say_the_same_are_moved() {
         let report = report.unwrap();
         assert_eq!((report.moved, report.not_moved.len()), (2, 0), "{groups:?}, {requeues:?}: {report:?}");
     }
+    // Nor is one that SQS's redrive policy moved: it kept its id, and was not requeued.
+    let fx = Rejected::new(0, 0, "").await;
+    let sqs = &fx.plain.backend().sqs;
+    fx.dead_letter("tick", "first", None, None).await;
+    let options = RedriveOptions { wait_time: Duration::from_secs(5), ..options() };
+    let receive = || ReceiveRequest {
+        queue_url: fx.orders.clone(),
+        max_messages: 1,
+        wait_time: Duration::ZERO,
+        visibility_timeout: Some(Duration::ZERO),
+        attempt_id: None,
+    };
+    let (report, ()) = tokio::join!(fx.client.redrive(&fx.dlq, &options), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let first = sqs.receive_messages(receive()).await.unwrap().remove(0);
+        sqs.delete_message_batch(&fx.orders, vec![first.receipt_handle.clone()]).await.unwrap();
+        let second = SendRequest { body: first.body, attributes: first.attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.orders, second).await.unwrap();
+        while !sqs.receive_messages(receive()).await.unwrap().is_empty() {}
+    });
+    let report = report.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (2, 0), "{report:?}");
     // Nor are those that were dead-lettered before the run, requeued ones included.
     for behind in [0, 60, -60] {
         let fx = Rejected::new(behind, 0, "").await;
@@ -1260,7 +1282,7 @@ async fn messages_that_only_say_the_same_are_moved() {
             fx.dead_letter("tick", &id.to_string(), None, Some(1)).await;
             std::thread::sleep(Duration::from_millis(2)); // sent at different times by SQS's clock
         }
-        let report = fx.client.redrive(&fx.dlq, &options()).await.unwrap();
+        let report = fx.client.redrive(&fx.dlq, &options).await.unwrap();
         assert_eq!((report.moved, report.not_moved.len()), (15, 0), "{behind} s behind: {report:?}");
     }
 }
