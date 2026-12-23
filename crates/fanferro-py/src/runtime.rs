@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMapping, PySequence};
+use pyo3::types::{PyDict, PyList, PyMapping, PySequence, PyType};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::errors::{FanferroError, ShutdownError, to_py_err_with};
@@ -284,9 +284,11 @@ fn rust_future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 /// Creates what PyO3 would create on first use in cells of its own, which do not survive a `fork()`
 /// at that moment (see `once.rs`): the classes the module does not export, the abstract base classes
 /// arguments are checked against, the name pythonize looks up, what collecting an iterator asks its
-/// size with, the names of types in error messages, and what running Python source looks up (for
-/// `RustFuture`). Called on import, which other threads wait for.
-pub fn prepare(py: Python<'_>) -> PyResult<()> {
+/// size with, the names of types in error messages, what running Python source looks up (for
+/// `RustFuture`), what refusing an argument looks up, and what raising an exception waits for. Called
+/// on import, which other threads wait for, once `module` has its functions.
+pub fn prepare(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
     rust_future_type(py)?;
     py.get_type::<Abort>();
     py.get_type::<Drain>();
@@ -296,6 +298,13 @@ pub fn prepare(py: Python<'_>) -> PyResult<()> {
     pythonize::depythonize::<std::collections::BTreeMap<String, String>>(PyDict::new(py).as_any())?;
     let _ = PyList::empty(py).try_iter()?.size_hint();
     let _ = (nothing.get_type().name(), nothing.get_type().qualname());
+    // What is not a `bool` may be one of NumPy's: PyO3 looks at the module of its type, and then for
+    // `__bool__`.
+    let _ = nothing.extract::<bool>();
+    let numpy_like = PyDict::new(py);
+    numpy_like.set_item("__module__", "numpy")?;
+    let _ = py.get_type::<PyType>().call1(("bool", (), numpy_like))?.call0()?.extract::<bool>();
+    let _ = module.getattr("is_sqs_safe_text")?.call1((nothing,)); // refused
     Ok(())
 }
 
