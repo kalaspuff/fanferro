@@ -154,7 +154,7 @@ its consumers and outbox relays), consumers or relays.
 | `details` | `False` | Put the reasons into failing answers (they name consumers, relays, queues, topics and AWS error codes) |
 | `max_receive_gap` | `60.0` | Longest time a live consumer may receive nothing (seconds or a `timedelta`), unless it backs off from a retryable error; keep it well above the consumers' `wait_time` |
 | `max_dispatch_gap` | `30.0` | Longest time a live consumer's dispatcher may not run (seconds or a `timedelta`) |
-| `max_relay_gap` | `60.0` | Longest time a live outbox relay may wait for one answer of its store or AWS, and a ready one may publish nothing of what waits (seconds or a `timedelta`; at least twice the relay's `round_timeout` for the first) |
+| `max_relay_gap` | `60.0` | Longest time a live outbox relay may wait for one answer of its store or AWS, and a ready one may have records wait for a destination that accepts nothing (seconds or a `timedelta`; for the first at least twice the relay's `round_timeout` and four times the `timeout` of a `SqliteOutbox`) |
 
 ## `fanferro.health.touch_file(client, ...)`
 
@@ -207,7 +207,7 @@ holds the records it claimed, longer than a round takes), `timeout` (30 s, for a
 database). `InMemoryOutbox`: `lease` (60 s).
 
 `OutboxRelay`: `batch_size` (50 records claimed per round), `poll_interval` (1 s: the pause after a
-round that published nothing; it grows to 10 s while nothing works), `round_timeout` (30 s to claim and
+round that published nothing; it grows to 10 s while the store fails), `round_timeout` (30 s to claim and
 publish, below the store's lease; `None` for no limit), `max_attempts` (10 refusals of a record for
 what it is before it is given up; `None` for no limit), `name` (`"outbox"`, which health tells relays apart by).
 

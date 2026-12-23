@@ -603,11 +603,11 @@ class RelayHealth(_HealthSnapshot):
         round_gap: Seconds the relay has waited for an answer of its store or AWS; 0 while it pauses.
         round_timeout: The relay's ``round_timeout``.
         store_timeout: The ``timeout`` of the store, if it has one, as ``SqliteOutbox`` does.
-        publish_gap: Seconds between the first and the latest round since the last success that tried records
-            and could publish none; 0 while records go out. It stays while rounds find nothing, since another relay
-            may hold the records, and is forgotten after two minutes of that.
-        last_publish_error: The error of the latest such round, also after later ones published
-            (``None`` if there was none).
+        publish_gap: Seconds that records have waited for a destination that accepts nothing (AWS throttles, fails
+            or does not answer), of the one in trouble for longest; 0 while each accepts some. It stays while rounds
+            find no such records, since another relay may hold them, and is forgotten after two minutes of that.
+            A record refused for what it is, or too slow by itself, does not count: see :attr:`oldest_pending_at`.
+        last_publish_error: The latest error of that destination (``None`` if there is none).
         consecutive_store_failures: Rounds in which a call of the store failed since one without an error. When it
             was marking published records that failed, only marking some, or two minutes, ends the row.
         last_store_error: The latest error of the store, also after later calls succeeded (``None``
@@ -643,7 +643,8 @@ class RelayHealth(_HealthSnapshot):
         Args:
             max_relay_gap: Longest :attr:`round_gap` of a healthy relay (seconds or a ``timedelta``;
                 :data:`DEFAULT_MAX_RELAY_GAP`), well above what a call of the store takes. At least
-                twice its ``round_timeout`` and the ``timeout`` of its store, after which a call ends by itself. For
+                twice its ``round_timeout`` (10 minutes if that is ``None``) and four times the ``timeout`` of its
+                store, after which calls end by themselves. For
                 :meth:`not_ready` also the longest :attr:`publish_gap` of a ready one.
         """
         return tuple(text for text, fatal in self._findings(max_relay_gap) if fatal)
@@ -673,7 +674,10 @@ class RelayHealth(_HealthSnapshot):
             state = "has not started" if self.state == "created" else f"is {self.state}"
             return [(f"outbox relay {self.name} {state}", False)]
         findings: list[tuple[str, bool]] = []
-        if self.round_gap > max(limit, 2 * (self.round_timeout or 0.0), 2 * (self.store_timeout or 0.0)):
+        # A call of SqliteOutbox may wait for another writer twice, and so may the release of what it claimed.
+        # Without a round_timeout, the AWS SDK gives up by itself after some minutes.
+        rounds_limit = 2 * (self.round_timeout if self.round_timeout is not None else 300.0)
+        if self.round_gap > max(limit, rounds_limit, 4 * (self.store_timeout or 0.0)):
             text = (
                 f"outbox relay {self.name} has waited for an answer of {self.store} or AWS for {self.round_gap:.0f} s"
             )
