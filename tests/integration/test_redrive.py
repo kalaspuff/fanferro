@@ -234,7 +234,7 @@ async def test_types_are_read_from_every_builtin_envelope(client_factory: Client
 
 
 @pytest.mark.parametrize("filtered", [False, True])
-@pytest.mark.parametrize("strategy", ["visibility", "requeue", "sqs"])
+@pytest.mark.parametrize("strategy", ["visibility", "requeue", "requeue without ids", "sqs"])
 async def test_a_redrive_ends_while_its_messages_fail_again(
     client_factory: ClientFactory, name: Any, strategy: str, filtered: bool
 ) -> None:
@@ -247,8 +247,10 @@ async def test_a_redrive_ends_while_its_messages_fail_again(
     retry = fanferro.RetryPolicy(
         max_attempts=99 if strategy == "sqs" else 2,
         backoff=FAST_RETRY,
-        strategy="requeue" if strategy == "requeue" else "visibility",
+        strategy="requeue" if strategy.startswith("requeue") else "visibility",
     )
+    # Messages of another producer may have no id but SQS's, which a requeued copy does not keep.
+    envelope = Raw(id_attribute=None) if strategy == "requeue without ids" else None
     consumer = client.consumer(queue, wait_time=1, retry=retry, shutdown=POLITE)
     handled: list[int] = []
 
@@ -258,7 +260,7 @@ async def test_a_redrive_ends_while_its_messages_fail_again(
         raise ValueError("still broken")
 
     async with client:
-        await queue.send_batch([OrderCreated(order_id=n) for n in range(3)])
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(3)], envelope=envelope)
         await consumer.start()
 
         async def dead_lettered() -> bool:

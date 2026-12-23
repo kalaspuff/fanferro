@@ -516,22 +516,20 @@ impl<'a> Scan<'a> {
 struct Moved {
     /// The ids SQS gave the messages sent.
     sent: HashSet<u64>,
-    /// The application's message ids, by destination: a consumer that retries with requeued copies
-    /// dead-letters one with an SQS id of its own.
-    message_ids: HashSet<u64>,
+    /// What the messages say, with their destinations: a consumer that retries with requeued copies
+    /// dead-letters one with an SQS id of its own, and a message need not have an id besides that.
+    contents: HashSet<u64>,
     started: OffsetDateTime,
 }
 
 impl Moved {
     fn new() -> Self {
-        Self { sent: HashSet::new(), message_ids: HashSet::new(), started: OffsetDateTime::now_utc() }
+        Self { sent: HashSet::new(), contents: HashSet::new(), started: OffsetDateTime::now_utc() }
     }
 
     fn add(&mut self, url: &str, message: &ReceivedMessage, sent: &str) {
         self.sent.insert(hash(sent));
-        if let Some(id) = application_id(message) {
-            self.message_ids.insert(hash((url, id)));
-        }
+        self.contents.insert(content(url, message));
     }
 
     /// Whether `message`, which is to go to `url`, is one that was moved there before and failed again.
@@ -540,9 +538,9 @@ impl Moved {
         let dead_lettered = recorded(message, "sqs_message_id");
         self.sent.contains(&hash(message.message_id.as_str()))
             || dead_lettered.is_some_and(|id| self.sent.contains(&hash(id.as_str())))
-            // Two messages of the queue may have one application id: only one sent since is a copy.
+            // Two messages of the queue may say the same: only one sent since is a copy.
             || message.system.sent_timestamp.is_some_and(|sent| sent >= self.started)
-                && application_id(message).is_some_and(|id| self.message_ids.contains(&hash((url, id))))
+                && self.contents.contains(&content(url, message))
     }
 }
 
@@ -552,10 +550,13 @@ fn hash(value: impl std::hash::Hash) -> u64 {
     STATE.hash_one(value)
 }
 
-/// The id the application knows a message by, which copies of it keep.
-fn application_id(message: &ReceivedMessage) -> Option<String> {
-    recorded(message, "message_id")
-        .or_else(|| Some(message.attributes.get(reserved::MESSAGE_ID)?.as_text()?.to_owned()))
+/// What every copy of a message has: its body and attributes, but for those that count its attempts
+/// and say why it was dead-lettered.
+fn content(url: &str, message: &ReceivedMessage) -> u64 {
+    let mut attributes = message.attributes.clone();
+    attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::DEAD_LETTER].contains(&name.as_str()));
+    make_numbers_sendable(&mut attributes);
+    hash((url, &message.body, attributes))
 }
 
 /// A text of the `fanferro.dead-letter` attribute.
