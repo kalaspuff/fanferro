@@ -193,7 +193,8 @@ both. On SIGTERM the consumers drain first; then the relay ends its round, makes
 handlers added (up to `batch_size` rows, the rest waits for the next relay), and marks what it published.
 
 A web application that has to start while AWS is out takes `Provisioning.assume()` and `account_id=` (see
-[provisioning](provisioning.md)): then `prepare` needs no call. It may run the relay itself, in a task, since the
+[provisioning](provisioning.md)), and `large_payloads=` without `create_bucket=True`: then neither the start nor
+`prepare` needs a call. It may run the relay itself, in a task, since the
 web server has the signals:
 
 ```python
