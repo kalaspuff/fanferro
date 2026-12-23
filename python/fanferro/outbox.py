@@ -367,18 +367,23 @@ class _Round:
             async with limit:
                 await self._publish_group(records)
 
-        work = [self._publish_standard(records) for records in standard.values()]
-        # Of the destination: one that does not answer takes no turns from the others.
+        # Of the destination: one that does not answer takes no turns from the others, nor do the records
+        # that go alone, which have turns of their own.
         limits: dict[str, asyncio.Semaphore] = {}
-        for group in groups.values():
-            destination = self.relay._destination(group[0])
-            limit = limits.setdefault(destination, asyncio.Semaphore(_MAX_CONCURRENT_GROUPS))
-            work.append(in_turn(limit, group))
+
+        def limit(record: OutboxRecord, calls: int) -> asyncio.Semaphore:
+            alone = _turn(record) in self.relay._alone
+            name = _destination(record) + " alone" if alone else self.relay._destination(record)
+            return limits.setdefault(name, asyncio.Semaphore(calls))
+
+        work = [
+            self._publish_standard(records, limit(records[0], _MAX_CONCURRENT_BATCHES)) for records in standard.values()
+        ]
+        work.extend(in_turn(limit(group[0], _MAX_CONCURRENT_GROUPS), group) for group in groups.values())
         await _together(work)
 
-    async def _publish_standard(self, records: list[OutboxRecord]) -> None:
+    async def _publish_standard(self, records: list[OutboxRecord], limit: asyncio.Semaphore) -> None:
         """Publishes the records of a standard destination in batches, then marks them."""
-        limit = asyncio.Semaphore(_MAX_CONCURRENT_BATCHES)
 
         async def publish(records: list[OutboxRecord]) -> None:
             async with limit:
