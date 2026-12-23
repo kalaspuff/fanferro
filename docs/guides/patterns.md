@@ -168,8 +168,10 @@ the relay ends a round after 30 seconds, so make the lease longer than that: 60 
 
 A round marks the rows it published as soon as it knows, also when it fails or its task is
 cancelled at shutdown, and releases the claims of the rows it did not attempt with the optional
-`release(records)` (without the method the relay calls `mark_failed` for them). An error of the store while recording one row's failure is logged
-and does not end the round. A row may be marked published more than once.
+`release(records)`. Without that method the relay calls `mark_failed` for them, which counts an
+attempt, and leaves the claims of rows that wait for a destination that refuses every message
+(below) to run out with their lease. An error of the store while recording one row's failure is
+logged and does not end the round. A row may be marked published more than once.
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers
@@ -186,10 +188,11 @@ Every other row waits until it is published, however long that takes. Throttling
 errors and rounds spent behind an earlier row of a FIFO group do not count as attempts, and neither
 do errors that would refuse any message: a missing permission, expired credentials, a KMS key, a
 topic or queue that does not exist. The relay logs such a destination once as an error
-(`fanferro.outbox`), tries it with one row every `poll_interval`, and publishes to the other
-destinations meanwhile, looking past up to 1,000 rows that wait. Alert on the age of the oldest
-pending row, which shows all of these. While nothing can be published at all, the pauses between rounds grow from
-`poll_interval` to 10 seconds. Rows of a destination that is gone for good wait too: mark
+(`fanferro.outbox`), tries it with one row every `poll_interval` (once per lease with a store that
+has no `release`, whose waiting rows stay claimed), and publishes to the other destinations
+meanwhile, looking past up to 1,000 rows that wait. While nothing can be published at all, the
+pauses between rounds grow from `poll_interval` to 10 seconds. Alert on the age of the oldest
+pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
 
 Runnable version: `examples/transactional_outbox.py`.
