@@ -57,6 +57,7 @@ pub use self::filter::MessageFilter;
 use self::hold::Hold;
 use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
 use crate::client::Client;
+use crate::consumer::settle::may_have_applied;
 use crate::error::{Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
@@ -536,35 +537,68 @@ impl<'a> Scan<'a> {
 }
 
 /// The messages a redrive moved, to know those that come back. Hashes, as a run may move millions.
+#[derive(Default)]
 struct Moved {
     /// The ids SQS gave the messages sent.
     sent: HashSet<u64>,
-    /// What the messages say, with their destinations: a consumer that retries with requeued copies
-    /// dead-letters one with an SQS id of its own, and a message need not have an id besides that.
-    contents: HashSet<u64>,
-    started: OffsetDateTime,
+    /// What the messages say (see [`content`]): a consumer that retries with requeued copies dead-letters
+    /// one with an SQS id of its own, and a message need not have an id besides that.
+    contents: HashMap<u64, Sent>,
+    /// The latest time that SQS gave a message received so far, by its clock: that of the client may
+    /// be another, and is not used.
+    latest: Option<OffsetDateTime>,
+    /// How many receives returned messages.
+    receives: usize,
+}
+
+/// When messages of one content were sent first.
+struct Sent {
+    /// [`Moved::latest`] then: a copy made since is not older.
+    after: Option<OffsetDateTime>,
+    /// [`Moved::receives`] then: what was received until then is no copy.
+    receives: usize,
+    /// SQS did not say whether it stored one of them, so its id is not known.
+    unanswered: bool,
 }
 
 impl Moved {
-    fn new() -> Self {
-        Self { sent: HashSet::new(), contents: HashSet::new(), started: OffsetDateTime::now_utc() }
+    /// Takes note of the messages of a receive.
+    fn received(&mut self, messages: &[ReceivedMessage]) {
+        self.receives += 1;
+        let times = messages
+            .iter()
+            .map(|message| message.system.sent_timestamp.max(message.system.approximate_first_receive_timestamp));
+        self.latest = self.latest.max(times.max().flatten());
     }
 
-    fn add(&mut self, url: &str, message: &ReceivedMessage, sent: &str) {
-        self.sent.insert(hash(sent));
-        self.contents.insert(content(url, message));
+    /// Takes note of a message sent, which says `content`, as `id`, or without an answer of SQS (`None`).
+    fn add(&mut self, content: u64, id: Option<&str>) {
+        self.sent.extend(id.map(hash));
+        let first = Sent { after: self.latest, receives: self.receives, unanswered: false };
+        self.contents.entry(content).or_insert(first).unanswered |= id.is_none();
     }
 
-    /// Whether `message`, which is to go to `url`, is one that was moved there before and failed again.
-    fn has(&self, url: &str, message: &ReceivedMessage) -> bool {
-        // SQS's redrive policy keeps the id of a message; fanferro records it.
-        let dead_lettered = recorded(message, "sqs_message_id");
+    /// Whether `message` is one that was sent, by its id: SQS's redrive policy keeps it, and fanferro
+    /// records it.
+    fn has_id(&self, message: &ReceivedMessage) -> bool {
         self.sent.contains(&hash(message.message_id.as_str()))
-            || dead_lettered.is_some_and(|id| self.sent.contains(&hash(id.as_str())))
-            // Two messages of the queue may say the same: only one sent since is a copy.
-            || message.system.sent_timestamp.is_some_and(|sent| sent >= self.started)
-                && self.contents.contains(&content(url, message))
+            || recorded(message, "sqs_message_id").is_some_and(|id| self.sent.contains(&hash(id.as_str())))
     }
+
+    /// Whether `message`, which says `content`, is a copy of one that was sent. One that only says the
+    /// same as another can be told from a copy unless a consumer requeued it too.
+    fn has_copy(&self, content: u64, message: &ReceivedMessage) -> bool {
+        self.contents.get(&content).is_some_and(|sent| {
+            let known_by_id = !sent.unanswered && !may_be_requeued(message);
+            !known_by_id && self.receives > sent.receives && message.system.sent_timestamp >= sent.after
+        })
+    }
+}
+
+/// Whether a consumer may have dead-lettered `message` as a requeued copy, which has an SQS id of its
+/// own: those have an attempt, unless there was no room to say why it was dead-lettered.
+fn may_be_requeued(message: &ReceivedMessage) -> bool {
+    message.attributes.contains_key(reserved::ATTEMPT) || !message.attributes.contains_key(reserved::DEAD_LETTER)
 }
 
 fn hash(value: impl std::hash::Hash) -> u64 {
@@ -573,13 +607,14 @@ fn hash(value: impl std::hash::Hash) -> u64 {
     STATE.hash_one(value)
 }
 
-/// What every copy of a message has: its body and attributes, but for those that count its attempts
-/// and say why it was dead-lettered.
-fn content(url: &str, message: &ReceivedMessage) -> u64 {
+/// What every copy of a message sent to `url` has: its body and attributes, but for those that count its
+/// attempts and say why it was dead-lettered, and between FIFO queues its message group.
+fn content(url: &str, message: &ReceivedMessage, fifo: bool) -> u64 {
     let mut attributes = message.attributes.clone();
     attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::DEAD_LETTER].contains(&name.as_str()));
     make_numbers_sendable(&mut attributes);
-    hash((url, &message.body, attributes))
+    let group = message.system.message_group_id.as_ref().filter(|_| fifo && url.ends_with(".fifo"));
+    hash((url, &message.body, attributes, group))
 }
 
 /// A text of the `fanferro.dead-letter` attribute.
@@ -619,7 +654,7 @@ impl<'a> Redrive<'a> {
             arn: None,
             blocked_groups: HashSet::new(),
             next_send: Instant::now(),
-            moved: Moved::new(),
+            moved: Moved::default(),
         }
     }
 
@@ -640,7 +675,9 @@ impl<'a> Redrive<'a> {
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
-                received.extend(self.scan.next(max).await?);
+                let messages = self.scan.next(max).await?;
+                self.moved.received(&messages);
+                received.extend(messages);
                 if received.is_empty() {
                     return Ok(());
                 }
@@ -659,6 +696,19 @@ impl<'a> Redrive<'a> {
         while count < wanted
             && let Some(message) = received.pop_front()
         {
+            // Before the filter: it may have failed for another reason this time.
+            if self.came_back(&message).await {
+                let destination = self.destination(&message).await.ok();
+                if self.scan.fifo() {
+                    self.block_group(destination.clone(), &message);
+                }
+                let error = Error::validation(
+                    "this redrive moved the message before, or one that says the same, and it failed again: fix its \
+                     cause, then redrive it",
+                );
+                self.not_moved(message, destination, error);
+                continue;
+            }
             if self.options.filter.as_ref().is_some_and(|filter| filter.matches(&message).is_none()) {
                 self.report.skipped += 1;
                 if self.scan.fifo() {
@@ -670,15 +720,6 @@ impl<'a> Redrive<'a> {
             match self.destination(&message).await {
                 Ok(url) if url == self.queue_url => {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
-                }
-                Ok(url) if self.moved.has(&url, &message) => {
-                    if self.scan.fifo() {
-                        self.block_group(Some(url.clone()), &message);
-                    }
-                    let error = Error::validation(
-                        "this redrive moved the message before, and it failed again: fix its cause, then redrive it",
-                    );
-                    self.not_moved(message, Some(url), error);
                 }
                 Ok(url) if self.is_blocked(&url, &message) => {
                     self.behind(message, url);
@@ -704,6 +745,20 @@ impl<'a> Redrive<'a> {
         }
         for (url, messages) in sends {
             self.send(url, messages).await;
+        }
+    }
+
+    /// Whether this run moved the message before.
+    async fn came_back(&mut self, message: &ReceivedMessage) -> bool {
+        if self.moved.contents.is_empty() {
+            return false;
+        }
+        if self.moved.has_id(message) {
+            return true;
+        }
+        match self.destination(message).await {
+            Ok(url) => self.moved.has_copy(content(&url, message, self.scan.fifo()), message),
+            Err(_) => false,
         }
     }
 
@@ -891,10 +946,13 @@ impl<'a> Redrive<'a> {
         for (message, result) in messages.into_iter().zip(results) {
             match result {
                 Ok(id) => {
-                    self.moved.add(url, &message, &id);
+                    self.moved.add(content(url, &message, self.scan.fifo()), Some(&id));
                     sent.push(message);
                 }
                 Err(error) => {
+                    if error.is_retryable() && may_have_applied(&error) {
+                        self.moved.add(content(url, &message, self.scan.fifo()), None);
+                    }
                     if fifo {
                         self.block_group(Some(url.to_owned()), &message);
                         failed.insert(message.system.message_group_id.clone());

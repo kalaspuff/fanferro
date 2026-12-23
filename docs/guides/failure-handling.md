@@ -154,7 +154,9 @@ moves messages until the queue has no visible messages left or `limit` were move
   send) stay in the dead-letter queue, visible again, and are listed in `result.not_moved` with the
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong.
 * A message that fails again while the redrive runs comes back to the dead-letter queue. The redrive
-  moves each message once: it leaves such a message there and lists it in `result.not_moved`.
+  moves each message once: it leaves such a message there and lists it in `result.not_moved`, also when
+  it failed for another `reason` than the one the redrive was limited to. (A message without an id of
+  its own that says the same as one moved before, and was requeued too, is taken for a copy of it.)
 * A receive from the dead-letter queue that fails (after the SDK's retries) stops the redrive with
   a `RedriveError`, the receive error as its cause. What was moved stays moved, and the error's
   `result` says what the redrive did until then, messages left in both queues included: run it
