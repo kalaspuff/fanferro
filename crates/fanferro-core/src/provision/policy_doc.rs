@@ -503,7 +503,7 @@ pub fn merge_action(read: Option<&str>, queue_arn: &str) -> Option<String> {
     let count = document.statements.iter().filter(|s| topics_of(s, queue_arn).is_some()).filter(single).count();
     let statements = if count == 1 { "statement" } else { "statements" };
     (count > 0).then(|| {
-        format!("merged {count} {statements} for single topics in the policy of {queue_arn} into its list of topics")
+        format!("merged {count} single-topic {statements} in the policy of {queue_arn} into its list of topics")
     })
 }
 
@@ -770,5 +770,79 @@ mod tests {
         // No policy read at all: the spec's.
         let merged = with_recent_writes(None, QUEUE, Some(&spec), &[], &[]).unwrap();
         assert!(merged.contains("sqs:*"), "{merged}");
+    }
+
+    /// Statements a queue's policy may hold: fanferro's in both forms, those that only look like
+    /// them, and other people's.
+    fn statements() -> impl proptest::strategy::Strategy<Value = Vec<Value>> {
+        use proptest::prelude::*;
+        let topic = (0..5_usize).prop_map(topic).boxed();
+        let list = (proptest::sample::select(vec!["", "-2", "-3"]), proptest::collection::vec(topic.clone(), 0..5))
+            .prop_map(|(suffix, topics)| statement_for(&format!("{TOPICS_SID}{suffix}"), QUEUE, &json!(topics)))
+            .boxed();
+        let single = topic.clone().prop_map(|topic| single_topic_statement(QUEUE, &topic)).boxed();
+        let edits = proptest::sample::select(vec![
+            ("Effect", json!("Deny")),
+            ("Resource", json!("*")),
+            ("Action", json!(["sqs:SendMessage", "sqs:GetQueueUrl"])),
+            ("Principal", json!("*")),
+            ("Sid", json!("fanferro-sns-by-hand")),
+            ("Condition", json!({"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:*:events-1"}})),
+        ]);
+        let edited = (prop_oneof![list.clone(), single.clone()], edits)
+            .prop_map(|(mut statement, (key, value))| {
+                statement[key] = value;
+                statement
+            })
+            .boxed();
+        proptest::collection::vec(prop_oneof![list, single, edited], 0..7).prop_map(|statements| {
+            // Ids are unique in a policy.
+            let mut known = std::collections::HashSet::new();
+            statements.into_iter().filter(|statement| known.insert(statement["Sid"].to_string())).collect()
+        })
+    }
+
+    fn topic(index: usize) -> String {
+        format!("arn:aws:sns:us-east-1:111111111111:events-{index}")
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn writes_change_nothing_but_the_topic_they_are_about(statements in statements(), about in 0..5_usize) {
+            use proptest::{prop_assert, prop_assert_eq};
+            let others = |policy: &str| -> Vec<Value> {
+                let document = Document::parse(Some(policy)).unwrap();
+                document.statements.into_iter().filter(|statement| topics_of(statement, QUEUE).is_none()).collect()
+            };
+            let allowed = |policy: &str| -> Vec<bool> {
+                (0..5).map(|index| policy_allows(policy, QUEUE, &topic(index))).collect()
+            };
+            let listed = |policy: &str| -> std::collections::BTreeSet<String> {
+                listed_topics(policy, QUEUE).into_iter().collect()
+            };
+            let policy = if statements.is_empty() { String::new() } else { json!({"Statement": statements}).to_string() };
+            let written = for_writing(&policy, QUEUE);
+            prop_assert_eq!(others(&written), others(&policy));
+            prop_assert_eq!(allowed(&written), allowed(&policy));
+            prop_assert_eq!(listed(&written), listed(&policy));
+            prop_assert!(Document::parse(Some(&written)).unwrap().statements.len() <= others(&policy).len() + 1);
+            prop_assert!(same_but_for_grouping(&written, &policy, QUEUE) || policy.is_empty() || written.is_empty());
+
+            let about = topic(about);
+            let granted = with_topic_permission(Some(&policy), QUEUE, &about).unwrap();
+            let granted = granted.map_or_else(|| policy.clone(), |granted| for_writing(&granted, QUEUE));
+            prop_assert!(policy_allows(&granted, QUEUE, &about));
+            prop_assert_eq!(others(&granted), others(&policy));
+            for (index, before) in allowed(&policy).into_iter().enumerate() {
+                prop_assert!(!before || allowed(&granted)[index], "{} lost", topic(index));
+            }
+
+            let revoked = without_topic_permission(&granted, QUEUE, &about);
+            let revoked = revoked.map_or_else(|| granted.clone(), |revoked| for_writing(&revoked, QUEUE));
+            prop_assert_eq!(others(&revoked), others(&policy));
+            let mut left = listed(&granted);
+            left.remove(&about);
+            prop_assert_eq!(listed(&revoked), left);
+        }
     }
 }

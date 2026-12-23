@@ -159,8 +159,8 @@ broker answers without a source: the stricter answer where there was a choice.
 fanferro's own changes that came of it: provisioning subscribes to a topic that allows `sns:Subscribe`
 alone, reports a subscription that is not confirmed as drift instead of as missing, says what the other
 account has to allow, and reads `ArnEquals` and `ArnLike` in queue policies as IAM does (wildcards in
-both, component by component). It says what to do when a policy would exceed SQS's quota: provisioning
-adds a statement for each topic, so a queue takes at most 20 topics that way.
+both, component by component). It lists a queue's topics in one statement, since SQS refuses
+more than 20 (ADR 0024), and says what to do when a policy would exceed the 8,192 bytes.
 
 ### S3 and payloads
 
@@ -241,7 +241,7 @@ These scenarios ask real AWS what no recorded run has answered. To run them, som
 
 ```bash
 uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 4 \
-  --only '^limits\.' --only '^redrive\.allow_policy_tightened$' --only '^sns\.queue_policies$' --only '^sqs\.message_move_task'
+  --only '^limits\.' --only '^redrive\.allow_policy_tightened$' --only '^sns\.queue_policies$' --only '^sns\.topic_lists$' --only '^sqs\.message_move_task'
 ```
 
 | Scenario | Question |
@@ -249,6 +249,7 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 | `sqs.message_move_task`, `sqs.message_move_task_native` | Does SQS's own redrive move messages that fanferro sent to the dead-letter queue when the task names a destination (M15)? The second is the control: messages that SQS moved there itself |
 | `redrive.allow_policy_tightened` | When a policy becomes `denyAll` while a source uses the queue: does the source keep its redrive policy, do SQS and a move task still move messages, and does `CreateQueue` of the source still succeed? |
 | `sns.queue_policies` | Does a message that a queue's policy refuses reach the subscription's dead-letter queue, and in which form (X3)? The fifth run found none there about 3 s after the last delivery to the other queues |
+| `sns.topic_lists` | Does SQS take a statement that lists 11, 21 or 100 topics under `aws:SourceArn` (or do its 10 conditions count values), does SNS deliver for the last one of the list, does `GetQueueAttributes` answer with the policy as written, and what refuses 8,193 bytes (X7)? Do 25 topics subscribed by fanferro all deliver, and is one removed from the list refused? |
 | none yet | Does SNS sign the confirmation it sends to a queue of another account for a FIFO topic (S12)? It takes two accounts. fanferro refuses one that is not signed, so `auto_confirm_subscriptions` would not confirm it |
 
 ## Emulator differences fanferro's tests must not rely on

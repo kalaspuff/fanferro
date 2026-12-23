@@ -1535,7 +1535,7 @@ mod topic_lists {
         // The next topics are written anyway, which merges them, and says so once.
         let report = client.ensure_subscription(&spec(&topics[19], &queue, None)).await.unwrap();
         let merged =
-            format!("merged 19 statements for single topics in the policy of {} into its list of topics", queue.arn);
+            format!("merged 19 single-topic statements in the policy of {} into its list of topics", queue.arn);
         assert!(report.actions.contains(&merged), "{:?}", report.actions);
         let report = client.ensure_subscription(&spec(&topics[20], &queue, None)).await.unwrap();
         assert!(grants(&report) == 1 && !report.actions.iter().any(|action| action.starts_with("merged")));
@@ -1556,7 +1556,11 @@ mod topic_lists {
         let own = with_policy(&policy_of(&[serde_json::from_str(THEIRS).unwrap()]));
         let report = client.ensure_queue(&own).await.unwrap();
         assert!(report.error.is_none(), "{:?}", report.error);
-        assert!(report.actions.iter().any(|action| action.starts_with("merged 20 statements")), "{:?}", report.actions);
+        assert!(
+            report.actions.iter().any(|action| action.starts_with("merged 20 single-topic statements")),
+            "{:?}",
+            report.actions
+        );
         let policy = policy_text(&client, &queue).await;
         assert_eq!(statements(&policy).len(), 2);
         assert_eq!(policy_doc::managed_topics(&policy, &queue.arn).len(), 20);
