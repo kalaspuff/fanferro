@@ -447,7 +447,9 @@ impl Client {
     /// call was sent (it would be stored after it), and once an entry failed, the later entries of
     /// its group are not sent (they get its error). Failed batch calls are not retried: the SDK has
     /// retried them already, so their error is the result of each of their entries, as
-    /// [`Client::publish`] passes it through. Results are returned in input order.
+    /// [`Client::publish`] passes it through. The exception is a call that SNS refuses as invalid, which
+    /// it does for a single invalid entry: its entries are sent one by one, so that only those SNS
+    /// refuses fail. Results are returned in input order.
     pub async fn publish_batch(
         &self,
         destination: &Destination,
@@ -641,7 +643,67 @@ impl Client {
         }
     }
 
+    /// Sends the entries of `chunk` in one batch call, or, when SNS refuses that call for one of them,
+    /// each in a call of its own.
     async fn send_chunk(
+        &self,
+        destination: &Destination,
+        chunk: Vec<(usize, Prepared)>,
+    ) -> Vec<(usize, Prepared, Outcome)> {
+        let several = chunk.len() > 1;
+        let sent = self.send_call(destination, chunk).await;
+        match &sent[..] {
+            [(.., Outcome::CallFailed(error)), ..] if several && refused_for_an_entry(destination, error) => {
+                self.inner.events.emit(EventKind::PublishRetried, || {
+                    Event::new(EventKind::PublishRetried, "sending the entries of a refused batch call one by one")
+                        .field("destination", destination.address())
+                        .field("entries", sent.len())
+                        .error(error)
+                });
+                self.send_apart(destination, sent.into_iter().map(|(index, prepared, _)| (index, prepared))).await
+            }
+            _ => sent,
+        }
+    }
+
+    /// Sends each of `entries` in a call of its own, one after another. Once one of a FIFO group failed,
+    /// the group's later ones are not sent (they get its outcome); once a call failed for another reason
+    /// than its message, neither is what is left.
+    async fn send_apart(
+        &self,
+        destination: &Destination,
+        entries: impl Iterator<Item = (usize, Prepared)>,
+    ) -> Vec<(usize, Prepared, Outcome)> {
+        let mut outcomes: Vec<(usize, Prepared, Outcome)> = Vec::new();
+        let mut failed_groups: HashMap<Option<String>, Outcome> = HashMap::new();
+        let mut stopped: Option<Error> = None;
+        for (index, prepared) in entries {
+            if let Some(failure) = failed_groups.get(&prepared.group_id) {
+                outcomes.push((index, prepared, failure.clone()));
+                continue;
+            }
+            if let Some(error) = &stopped {
+                outcomes.push((index, prepared, Outcome::CallFailed(error.clone())));
+                continue;
+            }
+            self.inner.metrics.publish_retries.inc();
+            for (index, prepared, outcome) in self.send_call(destination, vec![(index, prepared)]).await {
+                if let Outcome::CallFailed(error) = &outcome
+                    && !refused_for_an_entry(destination, error)
+                {
+                    stopped = Some(error.clone());
+                }
+                if destination.is_fifo() && !matches!(outcome, Outcome::Sent(_)) {
+                    failed_groups.insert(prepared.group_id.clone(), outcome.clone());
+                }
+                outcomes.push((index, prepared, outcome));
+            }
+        }
+        outcomes
+    }
+
+    /// Sends `chunk` in one batch call.
+    async fn send_call(
         &self,
         destination: &Destination,
         chunk: Vec<(usize, Prepared)>,
@@ -689,7 +751,19 @@ impl Client {
     }
 }
 
+/// Whether a batch call may have been refused because of one of its entries: SNS refuses the whole
+/// `PublishBatch` for an entry it finds invalid, where SQS fails that entry (docs/parity M12, M14).
+/// Nothing of a refused call was stored. A topic ARN it does not take (docs/parity S3) fails every entry.
+fn refused_for_an_entry(destination: &Destination, error: &Error) -> bool {
+    matches!(destination, Destination::Topic { .. })
+        && error.aws().is_some_and(|aws| {
+            aws.kind == crate::error::AwsErrorKind::InvalidRequest
+                && !aws.message.as_deref().is_some_and(|text| text.contains("TopicArn"))
+        })
+}
+
 /// What became of one entry of a batch call.
+#[derive(Clone)]
 enum Outcome {
     /// Sent (and its checksums verified, if asked for).
     Sent(Receipt),

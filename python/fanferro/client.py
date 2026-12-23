@@ -234,7 +234,8 @@ class Client:
         timeouts: Timeouts of AWS calls.
         publish_retry_attempts: Attempts for batch entries the service reports as failed with a
             retryable error (or leaves out of its response), and for checksum mismatches. A batch
-            call that fails as a whole is retried by the AWS SDK only (``aws_retry``).
+            call that fails as a whole is retried by the AWS SDK only (``aws_retry``), except that the
+            entries of one SNS refuses as invalid are sent one by one.
         verify_md5: Verify SQS MD5 digests of sent and received messages (opt-in; TLS already
             protects messages in transit).
         verify_sns_signatures: Verify the signatures of SNS notifications (subscriptions without

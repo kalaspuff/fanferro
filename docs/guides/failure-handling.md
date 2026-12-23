@@ -284,7 +284,8 @@ would keep.
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
   64 KiB.
 * Batch entries the service reports as failed are retried individually
-  (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only. With
+  (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only, except that the
+  entries of one SNS refuses as invalid are sent one by one. With
   `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
   received messages and of messages sent to standard queues are verified.
 * The receive loop backs off on errors (1 s → 30 s) and recovers by itself (`receive.failed`).

@@ -956,7 +956,11 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
     }
     validate_each_attribute(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
     let size = request.body.len() + attributes_encoded_len(&request.attributes);
-    if size > queue.max_message_size() {
+    // A notification that quotes a message of up to 1 MiB is longer than any message a sender may send:
+    // SQS takes it (docs/parity M14). Assumed: it moves it to a dead-letter queue too, and a queue with
+    // a lower maximum does not take one longer than that.
+    let from_service = matches!(operation, "SnsDelivery" | "Redrive");
+    if size > queue.max_message_size() && !(from_service && queue.max_message_size() == DEFAULT_MAX_MESSAGE_SIZE) {
         return Err(invalid(
             "sqs",
             operation,
@@ -1932,6 +1936,28 @@ fn check_fifo_ids(operation: &'static str, request: &PublishRequest) -> Result<(
     Ok(())
 }
 
+/// SNS refuses `Number` attributes that SQS refuses, with its own text (docs/parity M11, M12).
+fn check_numbers(operation: &'static str, attributes: &MessageAttributes) -> Result<()> {
+    for (name, value) in attributes {
+        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+            && let Some(refusal) = number_refusal(text)
+        {
+            let reason = match refusal {
+                NumberRefusal::Precision => "must have less than 38 precision digits.",
+                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
+            };
+            return Err(aws_error(
+                "sns",
+                operation,
+                AwsErrorKind::InvalidRequest,
+                "ParameterValueInvalid",
+                format!("Message attribute '{name}' number value [{text}] {reason}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// SNS refuses requests with the code `InvalidParameter` (SQS with `InvalidParameterValue`).
 fn sns_invalid(operation: &'static str, message: impl Into<String>) -> Error {
     aws_error("sns", operation, AwsErrorKind::InvalidRequest, "InvalidParameter", message)
@@ -2109,26 +2135,9 @@ fn publish_locked(
             "Invalid parameter: Message contains invalid characters",
         ));
     }
-    for (name, value) in &request.attributes {
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && let Some(refusal) = number_refusal(text)
-        {
-            // docs/parity M11, M12
-            let reason = match refusal {
-                NumberRefusal::Precision => "must have less than 38 precision digits.",
-                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
-            };
-            return Err(aws_error(
-                "sns",
-                "Publish",
-                AwsErrorKind::InvalidRequest,
-                "ParameterValueInvalid",
-                format!("Message attribute '{name}' number value [{text}] {reason}"),
-            ));
-        }
-    }
-    // No limit on their number: SNS documents that it takes more than a hundred and discards the
-    // message for its raw subscriptions, whose queues refuse it (docs/parity M13).
+    check_numbers("Publish", &request.attributes)?;
+    // No limit on their number: SNS takes more than a hundred, and drops the message for its raw
+    // subscriptions, whose queues refuse it (docs/parity M13).
     validate_each_attribute(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
     let limit = topic.max_message_size();
     let size = request.message.len() + attributes_encoded_len(&request.attributes);
@@ -2369,8 +2378,11 @@ impl SnsApi for MemorySns {
                 check_fifo_ids("PublishBatch", entry)?;
             }
         }
-        // The topic's limit is on the entries together (docs/parity M14; the text is that of the API
-        // reference until a probe on AWS shows SNS's own).
+        // So does an invalid number (docs/parity M12).
+        for entry in &entries {
+            check_numbers("PublishBatch", &entry.attributes)?;
+        }
+        // The topic's limit is on the entries together (docs/parity M14).
         let size: usize =
             entries.iter().map(|entry| entry.message.len() + attributes_encoded_len(&entry.attributes)).sum();
         if size > topic.max_message_size() {
@@ -2379,7 +2391,7 @@ impl SnsApi for MemorySns {
                 "PublishBatch",
                 AwsErrorKind::InvalidRequest,
                 "BatchRequestTooLong",
-                "The length of all the batch messages put together is more than the limit.",
+                "The length of all the messages put together is more than the limit.",
             ));
         }
         // Like SNS: one trace header per call, kept only when every entry has the same one.

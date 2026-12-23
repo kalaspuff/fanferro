@@ -1,0 +1,1070 @@
+{
+  "probe_version": 1,
+  "target": "ministack",
+  "fanferro": "0.12.0",
+  "python": "3.15.0",
+  "endpoint_version": "light 1.6.4",
+  "region": "us-east-1",
+  "started": "2026-12-23T15:24:24Z",
+  "scenarios": {
+    "limits.attributes": {
+      "status": "ok",
+      "doc": "100 and 101 message attributes: to SQS, and through SNS to a raw and a wrapped subscription.",
+      "seconds": 4.8,
+      "error": null,
+      "facts": {
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "send.100": "ok",
+        "publish.100": "ok",
+        "send.101": "ok",
+        "publish.101": "ok",
+        "send_batch": "ok",
+        "send_batch.entries": {
+          "good": "ok",
+          "bad": "ok"
+        },
+        "publish_batch": "ok",
+        "publish_batch.entries": {
+          "good": "ok",
+          "bad": "ok"
+        },
+        "raw.received": {
+          "publish-100": 100,
+          "publish-101": 101,
+          "publish-batch-100": 100,
+          "publish-batch-101": 101,
+          "send-100": 100,
+          "send-101": 101,
+          "send-batch-100": 100,
+          "send-batch-101": 101
+        },
+        "wrapped.received": {
+          "publish-100": 100,
+          "publish-101": 101,
+          "publish-batch-100": 100,
+          "publish-batch-101": 101
+        }
+      }
+    },
+    "limits.batches": {
+      "status": "ok",
+      "doc": "Batches at and one byte over their total: 1 MiB to a queue, the topic's ``MaximumMessageSize`` to topics with the default, the smallest and the largest one.",
+      "seconds": 34.7,
+      "error": null,
+      "facts": {
+        "topic.default.maximum": null,
+        "topic.small.maximum": "1024",
+        "topic.large.maximum": "1048576",
+        "topic.under_1kib": "ok",
+        "topic.over_1mib": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "queue.at_total": "ok",
+        "queue.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok",
+          "e2": "ok",
+          "e3": "ok"
+        },
+        "queue.over_total": {
+          "type": "BatchRequestTooLong",
+          "code": "AWS.SimpleQueueService.BatchRequestTooLong",
+          "status": 400,
+          "message": "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes."
+        },
+        "queue.two_over_total": {
+          "type": "BatchRequestTooLong",
+          "code": "AWS.SimpleQueueService.BatchRequestTooLong",
+          "status": 400,
+          "message": "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes."
+        },
+        "default.at_total": "ok",
+        "default.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "default.over_total": "ok",
+        "default.over_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "default.entry_too_large": "ok",
+        "default.entry_too_large.entries": {
+          "e0": {
+            "code": "InvalidParameter",
+            "message": "Invalid parameter: Message too long. Maximum size is 262144 bytes."
+          }
+        },
+        "small.at_total": "ok",
+        "small.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "small.over_total": "ok",
+        "small.over_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "small.entry_too_large": "ok",
+        "small.entry_too_large.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "small.message_too_large": "ok",
+        "large.message_too_large": {
+          "type": "InvalidParameterException",
+          "code": "InvalidParameter",
+          "status": 400,
+          "message": "Invalid parameter: Message too long. Maximum size is 262144 bytes."
+        },
+        "large.at_total": "ok",
+        "large.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok",
+          "e2": "ok",
+          "e3": "ok"
+        },
+        "large.over_total": "ok",
+        "large.over_total.entries": {
+          "e0": "ok",
+          "e1": "ok",
+          "e2": "ok",
+          "e3": {
+            "code": "InvalidParameter",
+            "message": "Invalid parameter: Message too long. Maximum size is 262144 bytes."
+          }
+        },
+        "large.message_300kib": {
+          "type": "InvalidParameterException",
+          "code": "InvalidParameter",
+          "status": 400,
+          "message": "Invalid parameter: Message too long. Maximum size is 262144 bytes."
+        },
+        "large.message_1mib": {
+          "type": "InvalidParameterException",
+          "code": "InvalidParameter",
+          "status": 400,
+          "message": "Invalid parameter: Message too long. Maximum size is 262144 bytes."
+        },
+        "queue.received": [
+          "default.at_total-0",
+          "default.at_total-1",
+          "default.over_total-0",
+          "default.over_total-1",
+          "large.at_total-0",
+          "large.at_total-1",
+          "large.at_total-2",
+          "large.at_total-3",
+          "large.over_total-0",
+          "large.over_total-1",
+          "large.over_total-2",
+          "queue.at_total-0",
+          "queue.at_total-1",
+          "queue.at_total-2",
+          "queue.at_total-3",
+          "small.at_total-0",
+          "small.at_total-1",
+          "small.entry_too_large-0",
+          "small.entry_too_large-1",
+          "small.message_too_large",
+          "small.over_total-0",
+          "small.over_total-1"
+        ],
+        "wrapped.received": [
+          "large.at_total-0",
+          "large.at_total-1",
+          "large.at_total-2",
+          "large.at_total-3",
+          "large.over_total-0",
+          "large.over_total-1",
+          "large.over_total-2"
+        ]
+      }
+    },
+    "limits.numbers": {
+      "status": "ok",
+      "doc": "Numbers whose zeros or exponents decide whether they fit SQS's and SNS's precision and range, and a batch with one number out of range.",
+      "seconds": 2.8,
+      "error": null,
+      "facts": {
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "send.10{37}": "ok",
+        "publish.10{37}": "ok",
+        "send.10{38}": "ok",
+        "publish.10{38}": "ok",
+        "send.10{39}": "ok",
+        "publish.10{39}": "ok",
+        "send.9{38}0": "ok",
+        "publish.9{38}0": "ok",
+        "send.10{125}": "ok",
+        "publish.10{125}": "ok",
+        "send.1.0{37}": "ok",
+        "publish.1.0{37}": "ok",
+        "send.1.0{38}": "ok",
+        "publish.1.0{38}": "ok",
+        "send.1E+40": "ok",
+        "publish.1E+40": "ok",
+        "send.1E+125": "ok",
+        "publish.1E+125": "ok",
+        "send.9.9E+125": "ok",
+        "publish.9.9E+125": "ok",
+        "send.9.9{37}E+125": "ok",
+        "publish.9.9{37}E+125": "ok",
+        "send.0.0{36}1": "ok",
+        "publish.0.0{36}1": "ok",
+        "send.0.0{38}1": "ok",
+        "publish.0.0{38}1": "ok",
+        "send.0.0{127}1": "ok",
+        "publish.0.0{127}1": "ok",
+        "send.0{40}1": "ok",
+        "publish.0{40}1": "ok",
+        "send.1.5E-127": "ok",
+        "publish.1.5E-127": "ok",
+        "send.1.5E-128": "ok",
+        "publish.1.5E-128": "ok",
+        "send.0.0{40}": "ok",
+        "publish.0.0{40}": "ok",
+        "send.0E+40": "ok",
+        "publish.0E+40": "ok",
+        "send.0E+126": "ok",
+        "publish.0E+126": "ok",
+        "send.0E+127": "ok",
+        "publish.0E+127": "ok",
+        "send.0E+200": "ok",
+        "publish.0E+200": "ok",
+        "send.0E-128": "ok",
+        "publish.0E-128": "ok",
+        "send.0E-129": "ok",
+        "publish.0E-129": "ok",
+        "send_batch": "ok",
+        "send_batch.entries": {
+          "good": "ok",
+          "bad": "ok"
+        },
+        "publish_batch": "ok",
+        "publish_batch.entries": {
+          "good": "ok",
+          "bad": "ok"
+        },
+        "received": {
+          "sns 0.0{127}1": "0.0{127}1",
+          "sns 0.0{36}1": "0.0{36}1",
+          "sns 0.0{38}1": "0.0{38}1",
+          "sns 0.0{40}": "0.0{40}",
+          "sns 0E+126": "0E+126",
+          "sns 0E+127": "0E+127",
+          "sns 0E+200": "0E+200",
+          "sns 0E+40": "0E+40",
+          "sns 0E-128": "0E-128",
+          "sns 0E-129": "0E-129",
+          "sns 0{40}1": "0{40}1",
+          "sns 1.0{37}": "1.0{37}",
+          "sns 1.0{38}": "1.0{38}",
+          "sns 1.5E-127": "1.5E-127",
+          "sns 1.5E-128": "1.5E-128",
+          "sns 10{125}": "10{125}",
+          "sns 10{37}": "10{37}",
+          "sns 10{38}": "10{38}",
+          "sns 10{39}": "10{39}",
+          "sns 1E+125": "1E+125",
+          "sns 1E+40": "1E+40",
+          "sns 9.9E+125": "9.9E+125",
+          "sns 9.9{37}E+125": "9.9{37}E+125",
+          "sns 9{38}0": "9{38}0",
+          "sns batch bad": "1E+127",
+          "sns batch good": "1",
+          "sqs 0.0{127}1": "0.0{127}1",
+          "sqs 0.0{36}1": "0.0{36}1",
+          "sqs 0.0{38}1": "0.0{38}1",
+          "sqs 0.0{40}": "0.0{40}",
+          "sqs 0E+126": "0E+126",
+          "sqs 0E+127": "0E+127",
+          "sqs 0E+200": "0E+200",
+          "sqs 0E+40": "0E+40",
+          "sqs 0E-128": "0E-128",
+          "sqs 0E-129": "0E-129",
+          "sqs 0{40}1": "0{40}1",
+          "sqs 1.0{37}": "1.0{37}",
+          "sqs 1.0{38}": "1.0{38}",
+          "sqs 1.5E-127": "1.5E-127",
+          "sqs 1.5E-128": "1.5E-128",
+          "sqs 10{125}": "10{125}",
+          "sqs 10{37}": "10{37}",
+          "sqs 10{38}": "10{38}",
+          "sqs 10{39}": "10{39}",
+          "sqs 1E+125": "1E+125",
+          "sqs 1E+40": "1E+40",
+          "sqs 9.9E+125": "9.9E+125",
+          "sqs 9.9{37}E+125": "9.9{37}E+125",
+          "sqs 9{38}0": "9{38}0",
+          "sqs batch bad": "1E+127",
+          "sqs batch good": "1"
+        }
+      }
+    },
+    "redrive.allow_policy": {
+      "status": "ok",
+      "doc": "Which queues may name a dead-letter queue, by its ``RedriveAllowPolicy``: when the source is created, and when an existing queue gets the redrive policy.",
+      "seconds": 0.7,
+      "error": null,
+      "facts": {
+        "allow_all.dead_letter_queue": "ok",
+        "deny_all.dead_letter_queue": "ok",
+        "by_queue_listed.dead_letter_queue": "ok",
+        "by_queue_other.dead_letter_queue": "ok",
+        "by_queue_empty.dead_letter_queue": "ok",
+        "by_queue_without_arns.dead_letter_queue": "ok",
+        "allow_all.source_created": "ok",
+        "allow_all.source_set": "ok",
+        "deny_all.source_created": "ok",
+        "deny_all.source_set": "ok",
+        "by_queue_listed.source_created": "ok",
+        "by_queue_listed.source_set": "ok",
+        "by_queue_other.source_created": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueother-created failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_other.source_set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueother-set failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedrivePolicy",
+                "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq\", \"maxReceiveCount\": 3}",
+                null,
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_empty.source_created": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueempty-created failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_empty.source_set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueempty-set failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedrivePolicy",
+                "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq\", \"maxReceiveCount\": 3}",
+                null,
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueempty-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_without_arns.source_created": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueuewithoutarns-created failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_without_arns.source_set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueuewithoutarns-set failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedrivePolicy",
+                "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq\", \"maxReceiveCount\": 3}",
+                null,
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueuewithoutarns-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "redrive.allow_policy_malformed": {
+      "status": "ok",
+      "doc": "``RedriveAllowPolicy`` values that AWS's reference rules out, or says nothing about: at ``CreateQueue`` and at ``SetQueueAttributes``.",
+      "seconds": 0.8,
+      "error": null,
+      "facts": {
+        "no_json.create": "ok",
+        "no_json.set": "ok",
+        "no_json.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "json_string.create": "ok",
+        "json_string.set": "ok",
+        "json_string.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "empty_object.create": "ok",
+        "empty_object.set": "ok",
+        "empty_object.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "unknown_permission.create": "ok",
+        "unknown_permission.set": "ok",
+        "unknown_permission.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "unknown_key.create": "ok",
+        "unknown_key.set": "ok",
+        "unknown_key.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "arns_with_allow_all.create": "ok",
+        "arns_with_allow_all.set": "ok",
+        "arns_with_allow_all.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "arns_with_deny_all.create": "ok",
+        "arns_with_deny_all.set": "ok",
+        "arns_with_deny_all.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "arns_not_a_list.create": "ok",
+        "arns_not_a_list.set": "ok",
+        "arns_not_a_list.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "ten_arns.create": "ok",
+        "ten_arns.set": "ok",
+        "ten_arns.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "eleven_arns.create": "ok",
+        "eleven_arns.set": "ok",
+        "eleven_arns.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "not_an_arn.create": "ok",
+        "not_an_arn.set": "ok",
+        "not_an_arn.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "other_account.create": "ok",
+        "other_account.set": "ok",
+        "other_account.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "other_region.create": "ok",
+        "other_region.set": "ok",
+        "other_region.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        }
+      }
+    },
+    "redrive.allow_policy_subscription": {
+      "status": "ok",
+      "doc": "A subscription's dead-letter queue under ``denyAll``, next to one without a policy: whether SNS accepts it, and whether it gets a message whose queue is gone.",
+      "seconds": 18.2,
+      "error": null,
+      "facts": {
+        "without_policy.subscribe": "ok",
+        "deny_all.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 0,
+          "seconds": "<1s",
+          "live": true
+        },
+        "without_policy.dead_lettered": false,
+        "deny_all.dead_lettered": false
+      }
+    },
+    "redrive.allow_policy_tightened": {
+      "status": "ok",
+      "doc": "A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive policy, creating the source again, SQS's moves in both directions.",
+      "seconds": 4.8,
+      "error": null,
+      "facts": {
+        "tighten": "ok",
+        "source_keeps_policy": true,
+        "list_sources": "ok",
+        "listed_sources": 1,
+        "dead_letter_queue_count": 2,
+        "move_task.count_before": 2,
+        "move_task.start": "ok",
+        "move_task.task": {
+          "status": "COMPLETED",
+          "moved": 2,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "move_task.received": [
+          {
+            "label": "after",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id"
+            ]
+          },
+          {
+            "label": "before",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id"
+            ]
+          }
+        ],
+        "move_task.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        },
+        "create_source_again": "ok",
+        "set_same_policy_again": "ok",
+        "set_other_policy_again": "ok"
+      }
+    },
+    "redrive.filtered": {
+      "status": "ok",
+      "doc": "``queue.redrive()`` and ``queue.delete_messages()`` by type and reason, on a standard and a FIFO dead-letter queue: what moved, what was skipped, and that skipped messages are visible at once.",
+      "seconds": 18.4,
+      "error": null,
+      "facts": {
+        "standard.dead_lettered": 12,
+        "standard.redrive_a": "ok",
+        "standard.redrive_a.result": {
+          "skipped": 8,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 4,
+          "not_moved": []
+        },
+        "info.standard.redrive_a.seconds": "<2s",
+        "standard.preview_b": "ok",
+        "standard.preview_b.result": {
+          "skipped": 4,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 0,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.standard.preview_b.seconds": "<2s",
+        "standard.delete_b": "ok",
+        "standard.delete_b.result": {
+          "skipped": 4,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 4,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.standard.delete_b.seconds": "<2s",
+        "standard.redrive_late": "ok",
+        "standard.redrive_late.result": {
+          "skipped": 3,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 1,
+          "not_moved": []
+        },
+        "info.standard.redrive_late.seconds": "<2s",
+        "standard.left": [
+          "c11",
+          "c5",
+          "c8"
+        ],
+        "standard.back": [
+          "a0",
+          "a3",
+          "a6",
+          "a9",
+          "c2"
+        ],
+        "fifo.dead_lettered": 12,
+        "fifo.redrive_a": "ok",
+        "fifo.redrive_a.result": {
+          "skipped": 6,
+          "unreached": 2,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 2,
+          "not_moved": [
+            {
+              "type": "ValidationError",
+              "message": "validation failed: an earlier message of its FIFO message group stays in the queue: moving this one would change the group's order",
+              "category": "validation",
+              "retryable": false,
+              "info.request_id": false
+            },
+            {
+              "type": "ValidationError",
+              "message": "validation failed: an earlier message of its FIFO message group stays in the queue: moving this one would change the group's order",
+              "category": "validation",
+              "retryable": false,
+              "info.request_id": false
+            }
+          ]
+        },
+        "info.fifo.redrive_a.seconds": "<2s",
+        "fifo.preview_b": "ok",
+        "fifo.preview_b.result": {
+          "skipped": 6,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 0,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.fifo.preview_b.seconds": "<2s",
+        "fifo.delete_b": "ok",
+        "fifo.delete_b.result": {
+          "skipped": 6,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 4,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.fifo.delete_b.seconds": "<2s",
+        "fifo.redrive_late": "ok",
+        "fifo.redrive_late.result": {
+          "skipped": 5,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 1,
+          "not_moved": []
+        },
+        "info.fifo.redrive_late.seconds": "<2s",
+        "fifo.left": [
+          "a3",
+          "a9",
+          "c11",
+          "c5",
+          "c8"
+        ],
+        "fifo.left_by_group": {
+          "g": [
+            "a3",
+            "c5"
+          ],
+          "h": [
+            "c8",
+            "a9",
+            "c11"
+          ]
+        },
+        "fifo.back": [
+          "a0",
+          "a6",
+          "c2"
+        ],
+        "fifo.back_by_group": {
+          "g": [
+            "a0",
+            "c2"
+          ],
+          "h": [
+            "a6"
+          ]
+        }
+      }
+    },
+    "sns.pending_subscription": {
+      "status": "ok",
+      "doc": "A topic's owner subscribes the queue of another account (SNS does not look whether it exists): how the subscription is listed and read, subscribing again, and removing it before it is confirmed.",
+      "seconds": 0.0,
+      "error": null,
+      "facts": {
+        "first.subscribe": "ok",
+        "first.report": {
+          "status": "created",
+          "actions": [
+            "created subscription"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "first.attributes": {
+          "PendingConfirmation": "false",
+          "ConfirmationWasAuthenticated": "true",
+          "Owner": "<account>"
+        },
+        "again.subscribe": "ok",
+        "again.report": {
+          "status": "found",
+          "actions": [],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "again.attributes": {
+          "PendingConfirmation": "false",
+          "ConfirmationWasAuthenticated": "true",
+          "Owner": "<account>"
+        },
+        "lookup.subscribe": "ok",
+        "lookup.report": {
+          "status": "found",
+          "actions": [],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "unsubscribe": "ok",
+        "foreign_dead_letter_queue": "ok"
+      }
+    },
+    "sns.queue_policies": {
+      "status": "ok",
+      "doc": "Which queue policies let SNS deliver for a topic of the same account, and what a subscription's dead-letter queue gets of the messages a policy refuses.",
+      "seconds": 2.2,
+      "error": null,
+      "facts": {
+        "documented.subscribe": "ok",
+        "none.subscribe": "ok",
+        "denied.subscribe": "ok",
+        "arn_equals_wildcard.subscribe": "ok",
+        "arn_like_short.subscribe": "ok",
+        "string_like_short.subscribe": "ok",
+        "source_account.subscribe": "ok",
+        "source_owner.subscribe": "ok",
+        "topic_account.subscribe": "ok",
+        "anyone.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "documented.delivered": true,
+        "none.delivered": true,
+        "denied.delivered": true,
+        "arn_equals_wildcard.delivered": true,
+        "arn_like_short.delivered": true,
+        "string_like_short.delivered": true,
+        "source_account.delivered": true,
+        "source_owner.delivered": true,
+        "topic_account.delivered": true,
+        "anyone.delivered": true,
+        "none.dead_lettered": 0,
+        "denied.dead_lettered": 0,
+        "malformed.no_json.queue": "ok",
+        "malformed.no_json.topic": "ok",
+        "malformed.no_statements.queue": "ok",
+        "malformed.no_statements.topic": "ok",
+        "malformed.no_principal.queue": "ok",
+        "malformed.no_principal.topic": "ok",
+        "malformed.conditions_11.queue": "ok",
+        "malformed.conditions_11.topic": "ok",
+        "malformed.statements_21.queue": "ok",
+        "malformed.statements_21.topic": "ok"
+      }
+    },
+    "sqs.message_move_task": {
+      "status": "ok",
+      "doc": "SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter queue, which SQS's redrive policy did not move there: to their source, and to a named queue.",
+      "seconds": 20.9,
+      "error": null,
+      "facts": {
+        "to_source.count_before": 2,
+        "to_source.start": "ok",
+        "to_source.task": {
+          "status": "FAILED",
+          "moved": 0,
+          "to_move": 2,
+          "failure_reason": "CouldNotDetermineMessageSource"
+        },
+        "to_source.received": [],
+        "to_source.dead_letter_queue_counts": {
+          "visible": 2,
+          "in_flight": 0,
+          "delayed": 0
+        },
+        "to_queue.count_before": 2,
+        "to_queue.start": "ok",
+        "to_queue.task": {
+          "status": "COMPLETED",
+          "moved": 2,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "to_queue.received": [
+          {
+            "label": "rejected",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.dead-letter",
+              "fanferro.id",
+              "tenant"
+            ]
+          },
+          {
+            "label": "requeued",
+            "attempt": 2,
+            "raw_attribute_names": [
+              "fanferro.attempt",
+              "fanferro.dead-letter",
+              "fanferro.id",
+              "tenant"
+            ]
+          }
+        ],
+        "to_queue.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        }
+      }
+    },
+    "sqs.message_move_task_native": {
+      "status": "ok",
+      "doc": "The control of ``sqs.message_move_task``: messages SQS's own redrive policy moved to the dead-letter queue, then moved back to their source with ``StartMessageMoveTask``.",
+      "seconds": 3.7,
+      "error": null,
+      "facts": {
+        "to_source.count_before": 2,
+        "to_source.start": "ok",
+        "to_source.task": {
+          "status": "COMPLETED",
+          "moved": 2,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "to_source.received": [
+          {
+            "label": "one",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id",
+              "tenant"
+            ]
+          },
+          {
+            "label": "two",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id",
+              "tenant"
+            ]
+          }
+        ],
+        "to_source.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        }
+      }
+    }
+  }
+}
