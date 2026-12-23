@@ -1291,3 +1291,48 @@ async fn messages_that_only_say_the_same_are_moved() {
         assert_eq!((report.moved, report.not_moved.len()), (15, 0), "{behind} s behind: {report:?}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn messages_received_before_the_run_are_not_taken_for_copies() {
+    // Nothing the first receive returns was received then for the first time, which would tell SQS's time.
+    for (peeked, rate) in [(true, None), (false, None), (true, Some(1.0)), (false, Some(1.0))] {
+        for suffix in ["", ".fifo"] {
+            let case = format!("peeked {peeked}, rate {rate:?}, {suffix:?}");
+            let fx = Rejected::new(0, 0, suffix).await;
+            let sqs = &fx.plain.backend().sqs;
+            let group = |id: usize| (!suffix.is_empty()).then_some(if id.is_multiple_of(2) { "a" } else { "b" });
+            for id in 0..12 {
+                if peeked {
+                    fx.dead_letter("tick", &id.to_string(), group(id), Some(1)).await;
+                } else {
+                    let request = SendRequest {
+                        body: "tick".into(),
+                        attributes: MessageAttributes::from([(reserved::ATTEMPT.into(), AttributeValue::number("1"))]),
+                        group_id: group(id).map(str::to_owned),
+                        deduplication_id: group(id).map(|_| id.to_string()),
+                        ..SendRequest::default()
+                    };
+                    sqs.send_message(&fx.orders, request).await.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(2)); // sent at different times by SQS's clock
+                if peeked && id < 10 {
+                    receive_all(&fx.plain, &fx.dlq).await;
+                }
+            }
+            while fx.broker.queue_messages(&fx.dlq).unwrap().len() < 12 {
+                // SQS's redrive policy moves them once they were received five times.
+                let request = ReceiveRequest {
+                    queue_url: fx.orders.clone(),
+                    max_messages: 10,
+                    wait_time: Duration::ZERO,
+                    visibility_timeout: Some(Duration::ZERO),
+                    attempt_id: None,
+                };
+                sqs.receive_messages(request).await.unwrap();
+            }
+            let options = RedriveOptions { max_per_second: rate, ..options() };
+            let report = fx.client.redrive(&fx.dlq, &options).await.unwrap();
+            assert_eq!((report.moved, report.not_moved.len()), (12, 0), "{case}: {report:?}");
+        }
+    }
+}
