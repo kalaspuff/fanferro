@@ -17,7 +17,9 @@ use crate::events::EventKind;
 use crate::events::FieldValue;
 use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
+use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
+use crate::types::attributes::attributes_encoded_len;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage};
 
 struct Fixture {
@@ -2851,6 +2853,41 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
     assert_eq!(requeued[0].attributes.len(), 100);
     assert_eq!(requeued[0].attributes.get("fanferro.attempt"), Some(&AttributeValue::number("2")));
     engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_near_the_size_limit_are_dead_lettered() {
+    // The metadata took the copy over the limit: SQS refused it each time, and the message came back
+    // forever. The limit is SQS's, or a lower one of the dead-letter queue.
+    for limit in [SQS_MAX_MESSAGE_SIZE, 262_144] {
+        let fx = fixture(ClientConfig::default()).await;
+        let sqs = &fx.client.backend().sqs;
+        let attributes = StringMap::from([("MaximumMessageSize".to_string(), limit.to_string())]);
+        let dlq = sqs.create_queue("work-dlq", &attributes, &StringMap::new()).await.unwrap();
+        let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+        for (room, metadata) in [(0, false), (150, false), (2000, true)] {
+            let request = SendRequest { body: "x".repeat(limit - room), ..SendRequest::default() };
+            sqs.send_message(&fx.url, request).await.unwrap();
+            let delivery = collect(&engine, 1).await.remove(0);
+            delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+            let dead = fx.broker.queue_messages(&dlq).unwrap();
+            let last = &dead.last().unwrap().attributes;
+            assert_eq!(last.contains_key("fanferro.dead-letter"), metadata, "{room} bytes left of {limit}");
+        }
+        // One dead-lettered before (it was in another dead-letter queue): what that recorded is out of date.
+        let before = AttributeValue::string(r#"{"reason":"an earlier one"}"#);
+        let attributes = MessageAttributes::from([("fanferro.dead-letter".to_string(), before)]);
+        let room = limit - attributes_encoded_len(&attributes);
+        let request = SendRequest { body: "x".repeat(room), attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.url, request).await.unwrap();
+        let delivery = collect(&engine, 1).await.remove(0);
+        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        assert_eq!(dead.len(), 4);
+        assert!(dead.last().unwrap().attributes.is_empty(), "of {limit}");
+        assert!(fx.stored().is_empty());
+        engine.close(true).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

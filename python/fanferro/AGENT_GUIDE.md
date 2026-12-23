@@ -256,6 +256,8 @@ def wire(consumer: fanferro.Consumer, stock: Stock) -> None:
 (`Callable[[list[T]], Awaitable[BatchResult | None]]`). Annotate factories, registries and helpers
 that take handlers with them.
 
+Annotations are read at run time: import the types a handler takes outside `if TYPE_CHECKING:`.
+
 Supported body types: pydantic models (and `list[Model]`, discriminated unions), dataclasses,
 `msgspec.Struct`, protobuf messages, `dict`/`list` (JSON), `str`, `bytes`; anything else via a
 custom `Codec`.

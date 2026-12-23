@@ -627,3 +627,12 @@ def test_msgspec_decode_errors_escape_unknown_field_names() -> None:
     # Field names are kept (they tell what to fix), with what could control a terminal escaped.
     assert "\x1b" not in str(raised.value)
     assert "a\\x1b[31mb" in str(raised.value)
+
+
+type Handle = str
+type Listed[T] = list[T]
+
+
+def test_registry_decodes_into_what_a_type_alias_stands_for(registry: CodecRegistry) -> None:
+    assert registry.decode(b'"ada"', Handle, "application/json") == registry.decode(b'"ada"', str, "application/json")
+    assert registry.decode(b"[1, 2]", Listed[int], "application/json") == [1, 2]
