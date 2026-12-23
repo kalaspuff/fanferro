@@ -548,3 +548,66 @@ def test_a_forked_child_leaves_the_messages_and_faults_of_its_parent_alone() -> 
         asyncio.run(main())
     """)
     assert result.stdout.splitlines() == ["[] True True", "child 0 left 0"], result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("raises", ["when resolving", "when registering"])
+def test_what_a_signal_handler_raises_inside_fanferro_reaches_the_caller(raises: str) -> None:
+    # Regressions: what a signal handler raised while the binding called the event loop was dropped.
+    # Resolving an awaitable, its task never woke up and Ctrl-C did nothing. Asking whether the loops of
+    # other threads are closed, a live one counted as closed and its awaitables never resolved.
+    result = run_python(
+        """
+        import asyncio, signal, sys, threading
+        from fanferro.testing import memory_client
+
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        when = {"when resolving": "call_soon", "when registering": "is_closed"}[sys.argv[1]]
+        armed = threading.Event()
+
+        def interrupt(method: str) -> None:
+            if method == when and armed.is_set() and threading.current_thread() is threading.main_thread():
+                armed.clear()
+                signal.raise_signal(signal.SIGINT)
+
+        class Loop(asyncio.SelectorEventLoop):
+            def call_soon(self, *args, **kwargs):
+                interrupt("call_soon")
+                return super().call_soon(*args, **kwargs)
+
+            def is_closed(self):
+                interrupt("is_closed")
+                return super().is_closed()
+
+        async def wait():
+            core = await memory_client()._core()
+            events = core.next_events(1, 0.5)
+            waiting.set()
+            await events
+            return "resolved"
+
+        waiting = threading.Event()
+        other = []
+        thread = threading.Thread(target=lambda: other.append(asyncio.run(wait(), loop_factory=Loop)))
+        thread.start()
+        waiting.wait()
+
+        async def main():
+            core = await memory_client()._core()
+            if when == "is_closed":
+                armed.set()
+            awaitable = core.next_events(1, 0.05)
+            asyncio.get_running_loop().call_later(0.01, armed.set)
+            done, _ = await asyncio.wait([asyncio.ensure_future(awaitable)], timeout=5)
+            print("done" if done else "stuck")
+
+        loop = Loop()
+        try:
+            loop.run_until_complete(main())
+        except KeyboardInterrupt:
+            print("interrupted")
+        thread.join()
+        print(other)
+        """,
+        raises,
+    )
+    assert result.stdout.split() == ["interrupted", "['resolved']"], result.stdout + result.stderr

@@ -1125,10 +1125,10 @@ impl ConsumerEngine {
     /// Waits until the settlements running in the background (acks that were not awaited...)
     /// completed.
     pub async fn wait_settlements(&self) {
-        let settlements = &self.inner.settlements;
-        settlements.close();
-        settlements.wait().await;
-        settlements.reopen();
+        // Settlements can still be spawned on a closed tracker, and closing it for good keeps one
+        // caller from reopening it while another waits for the last of them.
+        self.inner.settlements.close();
+        self.inner.settlements.wait().await;
     }
 
     /// Waits up to `timeout` for deliveries and returns at most `max` of them. Returns an
