@@ -321,8 +321,11 @@ async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None
 async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
     class Outbox(InMemoryOutbox):
         async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
-            await asyncio.sleep(60)
+            if hanging:
+                await asyncio.sleep(60)
+            await super().mark_abandoned(record, error)
 
+    hanging = True
     client = memory_client()
     seen = _events(client)
     outbox = Outbox()
@@ -334,4 +337,7 @@ async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
         with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
             for _ in range(4):
                 await relay.run_once()
+            hanging = False
+            await relay.run_once()
+    assert len(outbox.abandoned) == 1
     assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]

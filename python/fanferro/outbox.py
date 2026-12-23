@@ -1117,6 +1117,8 @@ class OutboxRelay:
         self._store_failures = 0
         self._calling = "claim_batch"
         """The method of the store that was called last."""
+        self._cut_off: dict[str, None] = {}
+        """Records reported as given up, although the call that told the store was cut off."""
         self._store_reported: dict[str, float] = {}
         """When a failure of each method of the store was last reported (monotonic)."""
         self._marks_fail: float | None = None
@@ -1475,12 +1477,12 @@ class OutboxRelay:
                     if not await self._tells(record, error, "mark_abandoned", abandon):
                         return False
                 except asyncio.CancelledError:
-                    # The store may have done it, and then no round sees the record again: told, but once only.
-                    if count == self.max_attempts:
-                        self._abandoned(record, error, count)
+                    # The store may have done it, and then no round sees the record again.
+                    self._abandoned(record, error, count)
                     raise
                 failures.pop(record.id, None)
                 self._abandoned(record, error, count)
+                self._cut_off.pop(record.id, None)
                 return True
             if not self._warned_store:
                 self._warned_store = True
@@ -1511,6 +1513,12 @@ class OutboxRelay:
         return True
 
     def _abandoned(self, record: OutboxRecord, error: BaseException, attempts: int) -> None:
+        """Reports a record as given up, once, also when the store has to be told again."""
+        if record.id in self._cut_off:
+            return
+        self._cut_off[record.id] = None
+        if len(self._cut_off) > _MAX_FAILING_RECORDS:
+            del self._cut_off[next(iter(self._cut_off))]
         message = record.message
         telemetry = getattr(self.client, "_telemetry", None)
         if telemetry is not None:
