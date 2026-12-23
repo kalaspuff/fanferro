@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use super::hold::HELD_PER_SECOND;
 use super::*;
-use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
-use crate::backend::testing::{DeleteFailure, FailingDeletes};
+use crate::backend::testing::{DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends};
+use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
 
@@ -1040,6 +1040,60 @@ async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
 }
 
+/// Runs a filtered redrive that holds one message for about 70 s, longer than the visibility timeout,
+/// and returns how many messages it says may still be hidden, and how many are.
+async fn unreleased_and_hidden(wrap: impl FnOnce(Arc<dyn SqsApi>) -> Arc<dyn SqsApi>) -> (usize, usize) {
+    let (broker, plain) = client();
+    let mut backend = broker.backend();
+    backend.sqs = wrap(backend.sqs.clone());
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
+        let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
+        let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
+        plain.backend().sqs.send_message(&dlq, request).await.unwrap();
+    }
+    let options = RedriveOptions {
+        to: Some(to),
+        filter: Some(MessageFilter::of_types(["move"])),
+        limit: Some(7),
+        max_per_second: Some(1.0 / 11.0),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+    (report.unreleased, hidden)
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
+    // SQS applied the extensions, but their answers were lost: the run took the messages for visible.
+    for lost in [1, 4, 6, 100] {
+        let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
+        assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
+    }
+    // Refused ones applied nothing: the message is visible, and not counted.
+    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_next_to_zero_waits() {
+    // It panicked, and left the messages hidden.
+    let (broker, client) = client();
+    let (dlq, _) = queue(&client, "dlq").await;
+    let (to, _) = queue(&client, "to").await;
+    for body in ["a", "b"] {
+        client.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+    }
+    let options = RedriveOptions { to: Some(to), max_per_second: Some(1e-300), ..options() };
+    let run = tokio::time::timeout(Duration::from_secs(3600), client.redrive(&dlq, &options)).await;
+    assert!(run.is_err(), "still waiting: {run:?}");
+    client.stop_background().await;
+    let left = broker.queue_messages(&dlq).unwrap();
+    assert_eq!((left.len(), left[0].in_flight), (1, false));
+}
+
 /// A client whose first deletes fail as listed.
 fn client_with_failing_deletes(broker: &MemoryBroker, failures: Vec<DeleteFailure>) -> Client {
     let mut backend = broker.backend();
@@ -1074,5 +1128,206 @@ async fn a_delete_that_fails_for_a_moment_leaves_no_copy_behind() {
         assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (1, 1, 1), "{failure:?}: {report:?}");
         plain.purge_queue(&dlq).await.unwrap();
         tokio::time::sleep(Duration::from_secs(61)).await; // SQS takes a purge a minute
+    }
+}
+
+/// A dead-letter queue and the queue it is of, FIFO queues or not, and a client whose SQS has a clock that is
+/// `behind` (in seconds) and loses the answers of the first `lost` sends.
+struct Rejected {
+    broker: MemoryBroker,
+    plain: Client,
+    client: Client,
+    dlq: String,
+    orders: String,
+    arn: String,
+}
+
+impl Rejected {
+    async fn new(behind: i64, lost: usize, suffix: &str) -> Self {
+        let (broker, plain) = client();
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(OddSends::new(backend.sqs.clone(), ::time::Duration::seconds(behind), lost));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let (dlq, dlq_arn) = queue(&plain, &format!("dlq{suffix}")).await;
+        let (orders, arn) = source_queue(&plain, &format!("orders{suffix}"), Some(&dlq_arn)).await;
+        Self { broker, plain, client, dlq, orders, arn }
+    }
+
+    /// Puts a message in the dead-letter queue that a consumer rejected after `requeues` requeues.
+    async fn dead_letter(&self, body: &str, id: &str, group: Option<&str>, requeues: Option<u32>) {
+        let mut request = dead_lettered(body, Some(&self.arn), requeues);
+        let info = serde_json::json!({"reason": "boom", "source": self.arn, "sqs_message_id": id});
+        request.attributes.insert(reserved::DEAD_LETTER.into(), AttributeValue::string(info.to_string()));
+        request.group_id = group.map(str::to_owned);
+        request.deduplication_id = group.map(|_| id.to_owned());
+        self.plain.backend().sqs.send_message(&self.dlq, request).await.unwrap();
+    }
+
+    /// Rejects every message of the source queue after `requeues` copies, as consumers do, for ever.
+    async fn reject(&self, requeues: u32, handled: &std::sync::atomic::AtomicUsize) {
+        let sqs = &self.plain.backend().sqs;
+        loop {
+            let request = ReceiveRequest {
+                queue_url: self.orders.clone(),
+                max_messages: 10,
+                wait_time: Duration::from_secs(1),
+                visibility_timeout: None,
+                attempt_id: None,
+            };
+            for message in sqs.receive_messages(request).await.unwrap() {
+                handled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let attempt = message.attributes.get(reserved::ATTEMPT).and_then(|value| value.as_text());
+                let attempt: u32 = attempt.map_or(0, |attempt| attempt.parse().unwrap());
+                let mut copy = SendRequest {
+                    body: message.body.clone(),
+                    attributes: message.attributes.clone(),
+                    ..SendRequest::default()
+                };
+                let (name, value) = if attempt < requeues {
+                    (reserved::ATTEMPT, AttributeValue::number((attempt + 1).to_string()))
+                } else {
+                    let id = &message.message_id;
+                    let info = serde_json::json!({"reason": "again", "source": self.arn, "sqs_message_id": id});
+                    (reserved::DEAD_LETTER, AttributeValue::string(info.to_string()))
+                };
+                copy.attributes.insert(name.into(), value);
+                let url = if attempt < requeues { &self.orders } else { &self.dlq };
+                sqs.send_message(url, copy).await.unwrap();
+                sqs.delete_message_batch(&self.orders, vec![message.receipt_handle.clone()]).await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_that_fail_again_are_moved_once() {
+    let reason = || Some(MessageFilter { reason: Some("boom".into()), ..MessageFilter::default() });
+    for (requeues, behind, lost, filter) in [
+        (0, 0, 0, None),
+        (1, 0, 0, None),
+        // By the client's clock the copies were sent before the run started.
+        (1, 3600, 0, None),
+        (1, -3600, 0, None),
+        // They fail for another reason than the filter's.
+        (0, 0, 0, reason()),
+        (1, 0, 0, reason()),
+        // Stored by SQS, whose answers were lost.
+        (0, 0, 100, None),
+        (1, 0, 100, None),
+    ] {
+        let case = format!("{requeues} requeues, clock {behind} s behind, {lost} lost, filter {}", filter.is_some());
+        let fx = Rejected::new(behind, lost, "").await;
+        for body in ["a", "b", "c"] {
+            fx.dead_letter(body, body, None, None).await;
+        }
+        let handled = std::sync::atomic::AtomicUsize::new(0);
+        let options =
+            RedriveOptions { filter, wait_time: Duration::from_secs(2), max_per_second: Some(10.0), ..options() };
+        let report = tokio::select! {
+            () = fx.reject(requeues, &handled) => unreachable!(),
+            report = fx.client.redrive(&fx.dlq, &options) => report.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(300)) => panic!("{case}: did not end"),
+        };
+        let again = report.not_moved.iter().filter(|left| left.error.to_string().contains("failed again")).count();
+        assert_eq!((again, report.skipped), (3, 0), "{case}: {report:?}");
+        assert_eq!(handled.into_inner(), 3 * (requeues as usize + 1), "{case}");
+        // Those whose answers were lost are there twice: nothing says that the first can go.
+        let left = fx.broker.queue_messages(&fx.dlq).unwrap().len();
+        assert_eq!(left, if lost > 0 { 6 } else { 3 }, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_that_only_say_the_same_are_moved() {
+    // "tick" is moved, and handled this time. Another one is not taken for a copy that failed again.
+    for (suffix, groups, requeues) in
+        [("", [None, None], None), (".fifo", [Some("a"), Some("b")], None), (".fifo", [Some("a"), Some("b")], Some(1))]
+    {
+        let fx = Rejected::new(0, 0, suffix).await;
+        fx.dead_letter("tick", "first", groups[0], requeues).await;
+        let options = RedriveOptions { wait_time: Duration::from_secs(5), ..options() };
+        let (report, ()) = tokio::join!(fx.client.redrive(&fx.dlq, &options), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fx.dead_letter("tick", "second", groups[1], requeues).await;
+        });
+        let report = report.unwrap();
+        assert_eq!((report.moved, report.not_moved.len()), (2, 0), "{groups:?}, {requeues:?}: {report:?}");
+    }
+    // Nor is one that SQS's redrive policy moved: it kept its id, and was not requeued.
+    let fx = Rejected::new(0, 0, "").await;
+    let sqs = &fx.plain.backend().sqs;
+    fx.dead_letter("tick", "first", None, None).await;
+    let options = RedriveOptions { wait_time: Duration::from_secs(5), ..options() };
+    let receive = || ReceiveRequest {
+        queue_url: fx.orders.clone(),
+        max_messages: 1,
+        wait_time: Duration::ZERO,
+        visibility_timeout: Some(Duration::ZERO),
+        attempt_id: None,
+    };
+    let (report, ()) = tokio::join!(fx.client.redrive(&fx.dlq, &options), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let first = sqs.receive_messages(receive()).await.unwrap().remove(0);
+        sqs.delete_message_batch(&fx.orders, vec![first.receipt_handle.clone()]).await.unwrap();
+        let second = SendRequest { body: first.body, attributes: first.attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.orders, second).await.unwrap();
+        while !sqs.receive_messages(receive()).await.unwrap().is_empty() {}
+    });
+    let report = report.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (2, 0), "{report:?}");
+    // Nor are those that were dead-lettered before the run, requeued ones included.
+    for behind in [0, 60, -60] {
+        let fx = Rejected::new(behind, 0, "").await;
+        for id in 0..15 {
+            fx.dead_letter("tick", &id.to_string(), None, Some(1)).await;
+            std::thread::sleep(Duration::from_millis(2)); // sent at different times by SQS's clock
+        }
+        let report = fx.client.redrive(&fx.dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.not_moved.len()), (15, 0), "{behind} s behind: {report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_received_before_the_run_are_not_taken_for_copies() {
+    // Nothing the first receive returns was received then for the first time, which would tell SQS's time.
+    for (peeked, rate) in [(true, None), (false, None), (true, Some(1.0)), (false, Some(1.0))] {
+        for suffix in ["", ".fifo"] {
+            let case = format!("peeked {peeked}, rate {rate:?}, {suffix:?}");
+            let fx = Rejected::new(0, 0, suffix).await;
+            let sqs = &fx.plain.backend().sqs;
+            let group = |id: usize| (!suffix.is_empty()).then_some(if id.is_multiple_of(2) { "a" } else { "b" });
+            for id in 0..12 {
+                if peeked {
+                    fx.dead_letter("tick", &id.to_string(), group(id), Some(1)).await;
+                } else {
+                    let request = SendRequest {
+                        body: "tick".into(),
+                        attributes: MessageAttributes::from([(reserved::ATTEMPT.into(), AttributeValue::number("1"))]),
+                        group_id: group(id).map(str::to_owned),
+                        deduplication_id: group(id).map(|_| id.to_string()),
+                        ..SendRequest::default()
+                    };
+                    sqs.send_message(&fx.orders, request).await.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(2)); // sent at different times by SQS's clock
+                if peeked && id < 10 {
+                    receive_all(&fx.plain, &fx.dlq).await;
+                }
+            }
+            while fx.broker.queue_messages(&fx.dlq).unwrap().len() < 12 {
+                // SQS's redrive policy moves them once they were received five times.
+                let request = ReceiveRequest {
+                    queue_url: fx.orders.clone(),
+                    max_messages: 10,
+                    wait_time: Duration::ZERO,
+                    visibility_timeout: Some(Duration::ZERO),
+                    attempt_id: None,
+                };
+                sqs.receive_messages(request).await.unwrap();
+            }
+            let options = RedriveOptions { max_per_second: rate, ..options() };
+            let report = fx.client.redrive(&fx.dlq, &options).await.unwrap();
+            assert_eq!((report.moved, report.not_moved.len()), (12, 0), "{case}: {report:?}");
+        }
     }
 }

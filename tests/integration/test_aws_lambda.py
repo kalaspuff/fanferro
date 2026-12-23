@@ -135,9 +135,9 @@ async def test_fifo_groups_after_a_failure_are_reported_unprocessed(client_facto
 async def test_handlers_still_running_at_the_deadline_are_reported(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = client.queue(name("fn"))
-    errors: list[fanferro.Event] = []
-    client.on("consumer.error", errors.append)
-    handler = fanferro.aws_lambda.sqs_handler(client, timeout_margin=0.5)
+    failures: list[fanferro.Event] = []
+    client.on("message.failed", failures.append)
+    handler = fanferro.aws_lambda.sqs_handler(client, timeout_margin=0.5, retry=FAST_RETRY)
 
     @handler.route(OrderCreated)
     async def on_order(message: fanferro.Message[OrderCreated]) -> None:
@@ -153,13 +153,13 @@ async def test_handlers_still_running_at_the_deadline_are_reported(client_factor
         response = await handler.handle(event, _Context(remaining=1.5))
         slow = next(r["messageId"] for r in event["Records"] if json.loads(r["body"])["order_id"] == 2)
         assert _failed(response) == [slow]
-        # The cancelled handler's message was released; the next invocation of the warm handler
-        # starts afresh and processes it.
+        # The cancelled handler's message is retried after the policy's backoff; the next invocation
+        # of the warm handler starts afresh and processes it.
         core = await client._core()
         await core.delete_records(queue.url, [r["receiptHandle"] for r in event["Records"] if r["messageId"] != slow])
         assert await invoke_sqs_handler(handler, queue, wait_time=1) == {"batchItemFailures": []}
         assert await queue.approximate_count() == fanferro.QueueCounts(visible=0, in_flight=0, delayed=0)
-    assert any("cancelled 1 unfinished" in event.message for event in errors)
+    assert [type(event.exception) for event in failures] == [fanferro.errors.HandlerTimeoutError]
 
 
 async def test_without_batch_item_failures_a_failure_fails_the_invocation(

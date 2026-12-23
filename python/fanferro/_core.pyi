@@ -10,6 +10,18 @@ __version__: str
 
 type AttributeInput = AttributeValue | str | bytes | bytearray | memoryview | int | float | Decimal | bool
 type HeaderValue = str | int | bool
+type AwsErrorKind = Literal[
+    "throttling",
+    "transient",
+    "timeout",
+    "network",
+    "not_found",
+    "access_denied",
+    "invalid_request",
+    "kms",
+    "receipt_handle_invalid",
+    "service",
+]
 
 class FanferroError(Exception):
     retryable: bool
@@ -25,7 +37,7 @@ class MessageTooLargeError(ValidationError):
 class AwsError(FanferroError):
     service: str
     operation: str
-    kind: str
+    kind: AwsErrorKind
     code: str | None
     aws_message: str | None
     request_id: str | None

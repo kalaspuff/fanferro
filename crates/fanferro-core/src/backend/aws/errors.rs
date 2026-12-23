@@ -3,8 +3,7 @@
 use aws_credential_types::provider::error::CredentialsError;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::Response as HttpResponse;
-use aws_smithy_types::error::display::DisplayErrorContext;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
+use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use aws_types::request_id::RequestId;
 
 use crate::error::{AwsError, AwsErrorKind, Error};
@@ -17,28 +16,51 @@ where
     let request_id = err.request_id().map(str::to_string);
     let status = err.raw_response().map(|response| response.status().as_u16());
     let (kind, code, message) = match &err {
-        SdkError::ConstructionFailure(_) => {
-            (AwsErrorKind::InvalidRequest, None, Some(DisplayErrorContext(&err).to_string()))
-        }
-        SdkError::TimeoutError(_) => (AwsErrorKind::Timeout, None, Some(DisplayErrorContext(&err).to_string())),
+        SdkError::ConstructionFailure(_) => (AwsErrorKind::InvalidRequest, None, Some(describe(&err))),
+        SdkError::TimeoutError(_) => (AwsErrorKind::Timeout, None, Some(describe(&err))),
         SdkError::DispatchFailure(failure) => {
             let kind = if failure.is_timeout() {
                 AwsErrorKind::Timeout
             } else {
                 credentials_failure(&err).unwrap_or(AwsErrorKind::Network)
             };
-            (kind, None, Some(DisplayErrorContext(&err).to_string()))
+            (kind, None, Some(describe(&err)))
         }
-        SdkError::ResponseError(_) => (AwsErrorKind::Transient, None, Some(DisplayErrorContext(&err).to_string())),
+        SdkError::ResponseError(_) => (AwsErrorKind::Transient, None, Some(describe(&err))),
         SdkError::ServiceError(context) => {
             let service_error = context.err();
             let code = service_error.code().map(str::to_string);
-            let message = service_error.message().map(str::to_string);
+            let mut message = service_error.message().map(str::to_string);
+            // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
+            let empty = service_error.source().is_some_and(|source| source.is::<ErrorMetadata>());
+            if code.is_none() && message.is_none() && !empty {
+                // Not an answer of AWS's, such as a proxy's page: say what the SDK made of it.
+                message = Some(describe(service_error));
+            }
             (classify(code.as_deref(), message.as_deref(), status), code, message)
         }
-        _ => (AwsErrorKind::Service, None, Some(DisplayErrorContext(&err).to_string())),
+        _ => (AwsErrorKind::Service, None, Some(describe(&err))),
     };
     Error::from(AwsError { service, operation, kind, code, message, request_id, status })
+}
+
+/// An error and what caused it, from the outside in. The SDK's `DisplayErrorContext` adds the debug
+/// output of every struct in between, hundreds of characters that say the same again. A failure to
+/// load credentials starts there: the layers around it are those of a request that was never sent.
+pub(super) fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = Vec::new();
+    let mut source = Some(error);
+    while let Some(error) = source {
+        if error.is::<CredentialsError>() {
+            parts.clear();
+        }
+        let part = error.to_string();
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+        source = error.source();
+    }
+    parts.join(": ")
 }
 
 /// How a call failed because no credentials could be loaded. The SDK resolves them before it sends
@@ -203,6 +225,71 @@ mod tests {
         // A provider that could not reach its source (IMDS, STS) may succeed when retried.
         let error = call_with(FailingCredentials(|| CredentialsError::provider_error("connection refused"))).await;
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::Network), "{error:?}");
+    }
+
+    /// Messages reach people through logs and `str(error)`: they held the debug output of the SDK's structs.
+    #[tokio::test]
+    async fn messages_say_what_went_wrong_without_dumps() {
+        let message = |error: &Error| error.aws().and_then(|aws| aws.message.clone()).unwrap_or_default();
+
+        let error =
+            call_with(FailingCredentials(|| CredentialsError::not_loaded("no credentials found in chain"))).await;
+        assert_eq!(message(&error), "the credential provider was not enabled: no credentials found in chain");
+
+        // An address that refuses connections, and a server whose answer is not one of AWS's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let page = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 6\r\nconnection: close\r\n\r\n<html>";
+                let _ = stream.write_all(page).await;
+            }
+        });
+        for (address, expected) in [("127.0.0.1:9".to_string(), "refused"), (answering.to_string(), "unhandled")] {
+            let config = aws_sdk_sqs::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .endpoint_url(format!("http://{address}"))
+                .credentials_provider(aws_credential_types::Credentials::new("a", "b", None, None, "test"))
+                .retry_config(RetryConfig::disabled())
+                .build();
+            let error =
+                aws_sdk_sqs::Client::from_conf(config).get_queue_url().queue_name("q").send().await.unwrap_err();
+            let message = message(&map_sdk_error("sqs", "GetQueueUrl", error));
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains(" { ") && !message.contains("DispatchFailure("), "{message}");
+        }
+    }
+
+    /// S3 answers `HeadBucket` without a body: what the SDK makes of it is a struct of request ids.
+    #[tokio::test]
+    async fn an_empty_answer_adds_no_message() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let answer = b"HTTP/1.1 403 Forbidden\r\nx-amz-request-id: R1\r\nx-amz-id-2: I2\r\n\
+                    content-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .credentials_provider(aws_credential_types::Credentials::new("a", "b", None, None, "test"))
+            .retry_config(RetryConfig::disabled())
+            .build();
+        let error = aws_sdk_s3::Client::from_conf(config).head_bucket().bucket("b").send().await.unwrap_err();
+        let error = map_sdk_error("s3", "HeadBucket", error);
+        let aws = error.aws().unwrap();
+        assert_eq!((aws.kind, aws.status, aws.message.as_deref()), (AwsErrorKind::AccessDenied, Some(403), None));
+        assert_eq!(aws.request_id.as_deref(), Some("R1"));
     }
 
     #[tokio::test]
