@@ -163,14 +163,15 @@ class BatchPublishError(FanferroError):
 class RedriveError(FanferroError):
     """A redrive stopped before the queue was empty: a receive failed (the cause, ``__cause__``).
 
-    A redrive with a filter also stops when it holds 100,000 messages that stay: SQS hands out no
-    more than about 120,000 at a time. One that gets no more messages because consumers hold them,
-    so that the queue is at that limit, stops with a retryable :class:`ThrottledError` as the cause.
-    So does one whose client is closed (with a :class:`ShutdownError`).
-    The messages moved until then stay moved. Inspect :attr:`result` for what the redrive did, such
-    as the messages it left in both queues
-    (:attr:`RedriveResult.not_deleted
-    <fanferro.RedriveResult.not_deleted>`), and run it again.
+    Or SQS refused every send or delete, for a missing permission, KMS key or queue (the cause): fix
+    that first. When it refused the deletes, the messages sent just before, at most ten, are in both
+    queues, and each further run would copy as many. A redrive with a filter also stops when it holds
+    100,000 messages that stay: SQS hands out no more than about 120,000 at a time. One that gets no
+    more messages because consumers hold them, so that the queue is at that limit, stops with a
+    retryable :class:`ThrottledError` as the cause. So does one whose client is closed (with a
+    :class:`ShutdownError`). The messages moved until then stay moved. Inspect :attr:`result` for
+    what the redrive did, such as the messages it left in both queues
+    (:attr:`RedriveResult.not_deleted <fanferro.RedriveResult.not_deleted>`), and run it again.
     """
 
     def __init__(self, message: str, result: RedriveResult, *, retryable: bool = False) -> None:
@@ -182,8 +183,9 @@ class RedriveError(FanferroError):
 class DeleteMessagesError(FanferroError):
     """:meth:`Queue.delete_messages <fanferro.Queue.delete_messages>` stopped before the end of the queue.
 
-    As for :class:`RedriveError`: a receive failed (the cause, ``__cause__``), or too many messages
-    that stay were held. The messages deleted until then are gone; :attr:`result` says how many.
+    As for :class:`RedriveError`: a receive failed or SQS refused every delete (the cause,
+    ``__cause__``), or too many messages that stay were held. The messages deleted until then are
+    gone; :attr:`result` says how many.
     """
 
     def __init__(self, message: str, result: DeleteMessagesResult, *, retryable: bool = False) -> None:
