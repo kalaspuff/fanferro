@@ -285,6 +285,8 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("assumed-role", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRole"),
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
         ("sso", "denied", False, "run `aws sso login`"),
+        ("sso-token-expired", "down", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 500"),
+        ("sso-token-expired", "gone", True, r"\(SSO\) at 127\.0\.0\.1:\d+ could not be reached"),
         ("sso-expired", "ok", False, "run `aws sso login`"),
         ("sso-legacy-signed-out", "ok", False, "run `aws sso login`"),
         ("unreachable", "ok", True, f"the container credentials endpoint at .* {UNREACHABLE}"),
@@ -317,6 +319,8 @@ async def test_failures_say_what_to_do_and_no_secret(
         case "no-token-file":
             environment.use_web_identity()
             environment.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(environment.home / "gone"))
+        case "sso-token-expired":  # it can be renewed, by the service that does not answer now
+            environment.use_sso(expires_in=-60)
         case "sso-expired":
             environment.use_sso()
             for path in (environment.home / ".aws" / "sso" / "cache").iterdir():
@@ -454,6 +458,72 @@ async def test_expired_credentials_are_no_reason_to_give_up_while_the_source_is_
         assert caught.value.retryable
         aws.mode = "ok"
         await send(client)
+
+
+async def test_a_client_keeps_the_profile_that_it_started_with(
+    environment: Environment, aws: FakeAws, services: FakeServices
+) -> None:
+    aws.lifetime = 2.0
+    environment.config(
+        "[profile a]\nrole_arn = arn:aws:iam::123456789012:role/a\nsource_profile = base\n"
+        "[profile base]\naws_access_key_id = AKIABASE\naws_secret_access_key = base\n"
+        "[profile b]\naws_access_key_id = AKIAB\naws_secret_access_key = b\n"
+    )
+    environment.setenv("AWS_PROFILE", "a")
+    async with connect(services) as client:
+        environment.setenv("AWS_PROFILE", "b")  # for another client
+        async with connect(services) as other:
+            await send(other)
+        await send(client)
+        await asyncio.sleep(2.5)
+        await send(client)
+    assert services.keys[0] == "AKIAB"
+    assert "AKIAB" not in services.keys[1:]
+    assert services.distinct == 3
+
+
+async def test_renewed_credentials_are_never_those_of_another_source(
+    environment: Environment, aws: FakeAws, services: FakeServices
+) -> None:
+    """A tool writes the profile's file anew: for a moment, it is empty."""
+    aws.lifetime = 3.0
+    environment.use_assumed_role()
+    environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"{aws.url}/creds")  # what comes after the profile
+    config = environment.home / ".aws" / "config"
+    async with connect(services, attempts=1) as client:
+        await send(client)
+        text = config.read_text(encoding="utf-8")
+        config.write_text("", encoding="utf-8")
+        await asyncio.sleep(2.2)
+        await send(client)  # starts a load
+        await wait_for(lambda: "GET /creds" in aws.requests)
+        await asyncio.sleep(1.2)  # past the expiry
+        with pytest.raises(fanferro.AwsError, match="works with those of the AWS profile") as caught:
+            await send(client)
+        assert caught.value.retryable
+        accepted = set(services.keys)
+        config.write_text(text, encoding="utf-8")
+        await send(client)
+    assert len(accepted) == 1
+    assert services.distinct == 2
+
+
+async def test_a_retry_whose_visibility_change_is_refused_keeps_its_delay(
+    environment: Environment, services: FakeServices
+) -> None:
+    environment.use_container()
+    async with connect(services, attempts=3) as client:
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            services.revoked.update(services.keys)
+            raise fanferro.Retry(delay=2)
+
+        await send(client)
+        client.consumer(client.queue("q"), handle, wait_time=1, visibility_timeout=60)
+        run = asyncio.create_task(client.run(install_signal_handlers=False))
+        await wait_for(lambda: bool(services.refused) and services.visible_in("message-1") < 3)
+        client.stop()
+        await run
 
 
 async def test_keys_renewed_in_the_credentials_file_are_read(environment: Environment, services: FakeServices) -> None:

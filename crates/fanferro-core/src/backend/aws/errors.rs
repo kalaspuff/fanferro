@@ -186,32 +186,34 @@ mod tests {
     use super::*;
     use crate::events::EventBus;
 
-    /// A source without credentials.
+    /// A source without credentials, and how long it takes to say so.
     #[derive(Debug)]
-    struct Failing(LoadFailure);
+    struct Failing(LoadFailure, Duration);
 
     #[async_trait::async_trait]
     impl Source for Failing {
         async fn load(&self, _: &Exchange, _: bool) -> Result<Credentials, LoadFailure> {
+            tokio::time::sleep(self.1).await;
             Err(self.0.clone())
         }
     }
 
-    fn failing(failure: LoadFailure) -> Cache {
-        Cache::new(Failing(failure), Arc::new(EventBus::new(8)))
+    fn failing(failure: LoadFailure, after: Duration) -> Cache {
+        Cache::new(Failing(failure, after), Arc::new(EventBus::new(8)))
     }
 
-    /// The error of a call without credentials, and how long it tried.
-    async fn call_with(failure: LoadFailure) -> (Error, Duration) {
-        let credentials = failing(failure);
+    /// The error of a call whose source fails `after` a while, and how long it tried.
+    async fn call_with(failure: LoadFailure, after: Duration, attempts: u32) -> (Error, Duration) {
+        let credentials = failing(failure, after);
         let config = aws_sdk_sqs::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .endpoint_url("http://127.0.0.1:9") // never reached: the request is not signed
             .credentials_provider(Credentials::new("", "", None, None, "chain"))
             .identity_cache(credentials.clone())
-            .retry_classifier(Refusals(Some(credentials)))
-            .retry_config(RetryConfig::standard().with_max_attempts(3))
+            .retry_classifier(Refusals(Some(credentials.clone())))
+            .interceptor(Refusals(Some(credentials)))
+            .retry_config(RetryConfig::standard().with_max_attempts(attempts))
             .build();
         let started = tokio::time::Instant::now();
         let error = aws_sdk_sqs::Client::from_conf(config).get_queue_url().queue_name("q").send().await.unwrap_err();
@@ -226,12 +228,19 @@ mod tests {
             // It took half a minute already.
             (LoadFailure::timed_out("AWS STS did not answer in time"), false),
         ] {
-            let (error, took) = call_with(failure.clone()).await;
+            let (error, took) = call_with(failure.clone(), Duration::ZERO, 3).await;
             let aws = error.aws().unwrap();
             assert_eq!((aws.kind, aws.status), (failure.kind, None), "{error:?}");
             assert_eq!(aws.message.as_deref(), Some(&*format!("cannot load AWS credentials: {}", failure.message)));
             assert_eq!(!took.is_zero(), retries, "{error}: {took:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_does_not_wait_for_ever_for_a_source_that_fails_slowly() {
+        let failure = LoadFailure::passing("the container credentials endpoint answered 500");
+        let (_, took) = call_with(failure, Duration::from_secs(12), 10).await;
+        assert!((24..30).contains(&took.as_secs()), "{took:?}");
     }
 
     /// Messages reach people through logs and `str(error)`: they held the debug output of the SDK's structs.
@@ -307,7 +316,7 @@ mod tests {
             .endpoint_url("http://127.0.0.1:9")
             .force_path_style(true)
             .credentials_provider(Credentials::new("", "", None, None, "chain"))
-            .identity_cache(failing(LoadFailure::lasting("no credentials")))
+            .identity_cache(failing(LoadFailure::lasting("no credentials"), Duration::ZERO))
             .retry_config(RetryConfig::disabled())
             .build();
         let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));

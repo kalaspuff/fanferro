@@ -42,14 +42,14 @@ use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryA
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::{ConfigBag, Storable, StoreReplace};
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rand::RngExt as _;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use super::credential_source::Exchange;
-use crate::error::{AwsError, AwsErrorKind, Error};
+use crate::error::{AwsError, AwsErrorKind, CREDENTIAL_REFUSALS, Error};
 use crate::events::{Event, EventBus, EventKind};
 
 /// The longest that credentials are loaded ahead of their expiry.
@@ -61,6 +61,8 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REST: Duration = Duration::from_secs(60);
 /// The longest rest between failed loads that calls are waiting for.
 const MAX_REST_WITHOUT: Duration = Duration::from_secs(2);
+/// A call that waited this long for credentials in vain is not tried again.
+const MAX_WAITED: Duration = Duration::from_secs(15);
 /// How long credentials that a source hands out after their expiry are used before it is asked again.
 const EXPIRED_REST: Duration = Duration::from_secs(10);
 /// The rest between the first and the second load for a refusal by AWS: it doubles with each up to
@@ -169,6 +171,24 @@ struct Load {
     task: OnceLock<AbortHandle>,
 }
 
+impl Load {
+    /// Waits for its end.
+    async fn ended(&self) -> Result<(), LoadFailure> {
+        let mut outcome = self.outcome.subscribe();
+        // The load has the sender, and always sends.
+        outcome.wait_for(Option::is_some).await.map_or(Ok(()), |outcome| outcome.clone().unwrap_or(Ok(())))
+    }
+}
+
+/// What the next attempt of a call waits for that AWS refused.
+#[derive(Debug)]
+struct Renewal {
+    rejected: Credentials,
+    /// The load that the refusal started, or found. It may have ended before the attempt begins. `None`
+    /// once it failed: the attempt after that has another one.
+    load: Option<Arc<Load>>,
+}
+
 /// What was told of the loads that fail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Told {
@@ -205,10 +225,9 @@ enum Need {
 }
 
 impl State {
-    /// `refused`: for the next attempt of a call that AWS refused.
-    fn need(&self, now: SystemTime, refused: bool) -> Need {
+    fn need(&self, now: SystemTime) -> Need {
         let Some(held) = &self.held else { return Need::Credentials };
-        if (refused && held.refused) || (held.expired(now) && !(held.outlast && self.failures > 0)) {
+        if held.expired(now) && !(held.outlast && self.failures > 0) {
             Need::Credentials
         } else if held.refresh.is_some_and(|refresh| now >= refresh) && self.rest(now, false).is_zero() {
             Need::Refresh
@@ -407,13 +426,17 @@ impl Cache {
     /// AWS refused `credentials`, perhaps because they `expired`: they are loaded again, which the next
     /// attempt of the call waits for. Not when others are in hand by now, nor while that rests, since the last load for
     /// a refusal did not help.
-    fn refused(&self, credentials: &Credentials, expired: bool) -> Verdict {
+    fn refused(&self, credentials: &Credentials, expired: bool) -> (Verdict, Option<Renewal>) {
+        let renewal = |load| Some(Renewal { rejected: credentials.clone(), load: Some(load) });
         let mut state = self.0.state.lock();
         let away = state.failures > 0;
-        let State { held, reloads, reloaded, .. } = &mut *state;
-        let Some(held) = held else { return Verdict::Renews };
-        if key_of(&held.credentials) != key_of(credentials) || held.refused {
-            return Verdict::Renews;
+        let State { held, load, reloads, reloaded, .. } = &mut *state;
+        let Some(held) = held else { return (Verdict::Renews, None) };
+        if key_of(&held.credentials) != key_of(credentials) {
+            return (Verdict::Renews, None);
+        }
+        if held.refused {
+            return (Verdict::Renews, load.clone().and_then(renewal));
         }
         let since = reloaded.map_or(REFUSED_CALM, |reloaded| reloaded.elapsed());
         if since >= REFUSED_CALM {
@@ -421,14 +444,13 @@ impl Cache {
         } else if since < backoff(REFUSED_REST, *reloads).min(MAX_REST) {
             // Temporary ones that expired are replaced sooner or later.
             let passes = away || (expired && held.credentials.expiry().is_some());
-            return if passes { Verdict::Passes } else { Verdict::Lasts };
+            return (if passes { Verdict::Passes } else { Verdict::Lasts }, None);
         }
         held.refused = true;
         *reloads += 1;
         *reloaded = Some(Instant::now());
         drop(state);
-        self.join(true);
-        Verdict::Renews
+        (Verdict::Renews, renewal(self.join(true).0))
     }
 
     /// Starts a load (`load`, which the state has already) after `rest`.
@@ -462,6 +484,17 @@ impl Cache {
         if let Some(load) = &state.load {
             return (Arc::clone(load), true);
         }
+        (self.begin(state, now, waited, given_up), false)
+    }
+
+    /// Starts a load, of which there is none, but perhaps one that was `given_up`.
+    fn begin(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        now: SystemTime,
+        waited: bool,
+        given_up: Option<Arc<Load>>,
+    ) -> Arc<Load> {
         let load = Arc::new(Load {
             outcome: watch::Sender::new(None),
             started: now,
@@ -477,56 +510,64 @@ impl Cache {
             task.abort();
         }
         self.start(&load, rest, worked);
-        (load, false)
+        load
     }
 
-    /// The credentials in hand, when a call can go on with them at once. `refused`: the next attempt
-    /// of one that AWS refused.
-    fn at_hand(&self, refused: bool) -> Option<Identity> {
+    /// The credentials in hand, when a call can go on with them at once.
+    fn at_hand(&self) -> Option<Identity> {
         let now = (self.0.now)();
         let state = self.0.state.lock();
-        let need = state.need(now, refused);
+        let need = state.need(now);
         if matches!(need, Need::Credentials) {
             return None;
         }
         let identity = state.held.as_ref()?.identity.clone();
-        let refresh = matches!(need, Need::Refresh) && state.load.is_none();
-        drop(state);
-        if refresh {
-            self.join(false);
+        if matches!(need, Need::Refresh) && state.load.is_none() {
+            self.begin(state, now, false, None);
         }
         Some(identity)
     }
 
+    /// Credentials for the next attempt of a call that AWS refused: others than those, if there are any.
+    /// It fails when they could not be loaded, as AWS would refuse it again.
+    async fn renewed(&self, renewal: &Mutex<Option<Renewal>>) -> Result<Identity, LoadFailure> {
+        let taken = renewal.lock().take();
+        if let Some(Renewal { rejected, load }) = taken {
+            let still =
+                || self.0.state.lock().held.as_ref().is_some_and(|it| key_of(&it.credentials) == key_of(&rejected));
+            let load = load.or_else(|| still().then(|| self.join(true).0));
+            if let Some(load) = load
+                && let Err(failure) = load.ended().await
+                && still()
+            {
+                *renewal.lock() = Some(Renewal { rejected, load: None });
+                return Err(failure);
+            }
+        }
+        self.awaited().await
+    }
+
     /// Credentials for a call that has to wait for them.
-    async fn awaited(&self, refused: bool) -> Result<Identity, LoadFailure> {
+    async fn awaited(&self) -> Result<Identity, LoadFailure> {
         let end = Instant::now() + LOAD_TIMEOUT;
         let mut earlier = None;
         loop {
-            if let Some(identity) = self.at_hand(refused) {
+            if let Some(identity) = self.at_hand() {
                 return Ok(identity);
             }
             let (load, joined) = self.join(true);
-            let mut outcome = load.outcome.subscribe();
-            // The load has the sender, and always sends.
-            let outcome = async {
-                outcome.wait_for(Option::is_some).await.map_or(Ok(()), |outcome| outcome.clone().unwrap_or(Ok(())))
-            };
+            let outcome = load.ended();
             let outcome = match earlier.take() {
                 None => outcome.await,
                 // The second one gets what is left of the time of one: a source that hangs takes no more.
                 Some(failure) => match tokio::time::timeout_at(end, outcome).await {
-                    Ok(Err(failure)) => return self.at_hand(refused).ok_or(failure),
+                    Ok(Err(failure)) => return self.at_hand().ok_or(failure),
                     Ok(Ok(())) => Ok(()),
                     Err(_) => return Err(failure),
                 },
             };
             let Err(failure) = outcome else { continue };
-            // Those in hand are the ones that AWS refused.
-            if refused {
-                return Err(failure);
-            }
-            if let Some(identity) = self.at_hand(refused) {
+            if let Some(identity) = self.at_hand() {
                 return Ok(identity);
             }
             // A load that ran before this call came may have failed for what is over by now (the
@@ -548,17 +589,28 @@ impl ResolveCachedIdentity for Cache {
         _: &'a RuntimeComponents,
         cfg: &'a ConfigBag,
     ) -> IdentityFuture<'a> {
-        let refused = cfg.load::<Refusal>().is_some_and(|refusal| refusal.verdict.get() == Some(&Verdict::Renews));
-        match self.at_hand(refused) {
-            Some(identity) => IdentityFuture::ready(Ok(identity)),
-            None => IdentityFuture::new(async move { Ok(self.awaited(refused).await?) }),
+        let renewal = cfg.load::<Refusal>().map(|refusal| &refusal.renewal).filter(|renewal| renewal.lock().is_some());
+        if renewal.is_none()
+            && let Some(identity) = self.at_hand()
+        {
+            return IdentityFuture::ready(Ok(identity));
         }
+        IdentityFuture::new(async move {
+            let started = Instant::now();
+            let awaited = match renewal {
+                Some(renewal) => self.renewed(renewal).await,
+                None => self.awaited().await,
+            };
+            Ok(awaited.map_err(|failure| Unloaded { failure, waited: started.elapsed() })?)
+        })
     }
 
     // The SDK calls it after an attempt that AWS refused as expired, and as `Refusals` asks it to.
     fn invalidate(&self, rejected: &Identity, _: &RuntimeComponents, cfg: &ConfigBag) {
         if let (Some(credentials), Some(refusal)) = (rejected.data::<Credentials>(), cfg.load::<Refusal>()) {
-            let _ = refusal.verdict.set(self.refused(credentials, refusal.expired));
+            let (verdict, renewal) = self.refused(credentials, refusal.expired);
+            let _ = refusal.verdict.set(verdict);
+            *refusal.renewal.lock() = renewal;
         }
     }
 }
@@ -580,9 +632,38 @@ enum Verdict {
 struct Refusal {
     expired: bool,
     verdict: Arc<OnceLock<Verdict>>,
+    renewal: Arc<Mutex<Option<Renewal>>>,
 }
 
 impl Storable for Refusal {
+    type Storer = StoreReplace<Self>;
+}
+
+/// How an attempt fails that got no credentials.
+#[derive(Debug)]
+struct Unloaded {
+    failure: LoadFailure,
+    /// How long the attempt waited for them.
+    waited: Duration,
+}
+
+impl fmt::Display for Unloaded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.failure.fmt(f)
+    }
+}
+
+impl StdError for Unloaded {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&self.failure)
+    }
+}
+
+/// How long the attempts of a call waited for credentials in vain.
+#[derive(Clone, Copy, Debug)]
+struct Waited(Duration);
+
+impl Storable for Waited {
     type Storer = StoreReplace<Self>;
 }
 
@@ -593,16 +674,6 @@ struct Quota(TokenBucket);
 impl Storable for Quota {
     type Storer = StoreReplace<Self>;
 }
-
-/// Codes with which AWS refuses the credentials themselves, and may accept others.
-const REFUSALS: [&str; 6] = [
-    "ExpiredToken",
-    "ExpiredTokenException",
-    "InvalidClientTokenId",
-    "UnrecognizedClientException",
-    "InvalidAccessKeyId",
-    "InvalidToken",
-];
 
 /// Attached to a response that refused the request's credentials: whether another attempt may get
 /// others.
@@ -623,13 +694,13 @@ pub struct Refused {
 #[derive(Clone, Debug)]
 pub struct Refusals(pub Option<Cache>);
 
-/// The code of an error that AWS answered with, if it is one of [`REFUSALS`]. No operation models
+/// The code of an error that AWS answered with, if it is one of [`CREDENTIAL_REFUSALS`]. No operation models
 /// them, so they arrive as the SDK's metadata behind its `Unhandled`.
 fn refusal<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a str> {
     error_chain(error)
         .find_map(|error| error.downcast_ref::<ErrorMetadata>())
         .and_then(ProvideErrorMetadata::code)
-        .filter(|code| REFUSALS.contains(code))
+        .filter(|code| CREDENTIAL_REFUSALS.contains(code))
 }
 
 impl Intercept for Refusals {
@@ -648,7 +719,8 @@ impl Intercept for Refusals {
             Ok(_) => None,
         };
         if let Some(code) = code {
-            let refusal = Refusal { expired: code.starts_with("Expired"), verdict: Arc::default() };
+            let refusal =
+                Refusal { expired: code.starts_with("Expired"), verdict: Arc::default(), renewal: Arc::default() };
             cfg.interceptor_state().store_put(refusal);
             cfg.interceptor_state().store_put(InvalidateResolvedIdentity);
         }
@@ -662,7 +734,11 @@ impl Intercept for Refusals {
         cfg: &mut ConfigBag,
     ) -> Result<(), BoxError> {
         let Some(Err(error)) = context.output_or_error() else { return Ok(()) };
-        let mut free = load_failure(error).is_some();
+        let unloaded = error_chain(error).find_map(|error| error.downcast_ref::<Unloaded>());
+        let waited = unloaded.map_or(Duration::ZERO, |unloaded| {
+            unloaded.waited + cfg.load::<Waited>().map_or(Duration::ZERO, |waited| waited.0)
+        });
+        let mut free = unloaded.is_some();
         if error.as_operation_error().is_some_and(|error| refusal(error).is_some()) {
             let verdict = cfg.load::<Refusal>().filter(|_| self.0.is_some());
             let verdict = verdict.and_then(|refusal| refusal.verdict.get().copied()).unwrap_or(Verdict::Lasts);
@@ -673,7 +749,10 @@ impl Intercept for Refusals {
         }
         if free && let Some(quota) = cfg.load::<TokenBucket>().cloned() {
             cfg.interceptor_state().store_put(Quota(quota));
-            cfg.interceptor_state().store_put(TokenBucket::unlimited());
+            cfg.interceptor_state().store_put(Waited(waited));
+            // A quota of nothing ends the call.
+            let quota = if waited < MAX_WAITED { TokenBucket::unlimited() } else { TokenBucket::new(0) };
+            cfg.interceptor_state().store_put(quota);
         }
         Ok(())
     }

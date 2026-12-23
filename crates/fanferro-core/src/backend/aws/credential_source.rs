@@ -2,7 +2,7 @@
 //! their requests, and what a failure means.
 
 use std::error::Error as StdError;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,6 +11,7 @@ use aws_config::meta::ProviderChainError;
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
+use aws_credential_types::credential_feature::AwsCredentialFeature;
 use aws_credential_types::provider::{ProvideCredentials, error::CredentialsError};
 use aws_sdk_sts::operation::assume_role::AssumeRoleError;
 use aws_sdk_sts::operation::assume_role_with_web_identity::AssumeRoleWithWebIdentityError;
@@ -237,12 +238,79 @@ impl HttpConnector for ProviderConnector {
 }
 
 /// The SDK's default chain: environment, profile, web identity, container, instance metadata.
+///
+/// A client keeps the identity it started with: other credentials are those of the same profile, and
+/// from the same link of the chain. The environment and the files may change meanwhile, for another client
+/// of the process (`AWS_PROFILE`), or for a moment (a tool that writes the profile's file anew), and the chain
+/// would go on to whatever comes next.
 #[derive(Debug)]
 pub struct Chain {
-    pub region: Option<Region>,
-    pub profile: Option<String>,
-    pub app_name: AppName,
-    pub http: ProviderHttp,
+    region: Option<Region>,
+    profile: String,
+    app_name: AppName,
+    http: ProviderHttp,
+    used: OnceLock<Link>,
+}
+
+impl Chain {
+    /// Of `profile`, or of the one that the environment names now.
+    pub fn new(region: Option<Region>, profile: Option<String>, app_name: AppName, http: ProviderHttp) -> Self {
+        let profile = profile.or_else(|| std::env::var("AWS_PROFILE").ok()).unwrap_or_else(|| "default".to_owned());
+        Self { region, profile, app_name, http, used: OnceLock::new() }
+    }
+
+    /// Takes credentials only from the link that the first ones came from.
+    fn same_link(&self, credentials: Credentials) -> Result<Credentials, LoadFailure> {
+        let Some(link) = Link::of(&credentials) else { return Ok(credentials) };
+        let used = *self.used.get_or_init(|| link);
+        if link == used {
+            return Ok(credentials);
+        }
+        Err(LoadFailure::passing(format!(
+            "the client works with those of {}, which has none now, or {} came before it: those of the latter are not \
+             used, since they may be another identity's (restart the application if they are meant)",
+            used.describe(),
+            link.describe()
+        )))
+    }
+}
+
+/// A link of the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Environment,
+    Profile,
+    WebIdentity,
+    Container,
+    Instance,
+}
+
+impl Link {
+    /// The one that `credentials` came from, by the marks that the SDK's providers leave for the user
+    /// agent header.
+    fn of(credentials: &Credentials) -> Option<Self> {
+        let marks = credentials.get_property::<Vec<AwsCredentialFeature>>()?;
+        // The profile's first: its credentials have the marks of the providers it uses, too.
+        [
+            (AwsCredentialFeature::CredentialsProfile, Self::Profile),
+            (AwsCredentialFeature::CredentialsEnvVars, Self::Environment),
+            (AwsCredentialFeature::CredentialsProfileStsWebIdToken, Self::WebIdentity),
+            (AwsCredentialFeature::CredentialsHttp, Self::Container),
+            (AwsCredentialFeature::CredentialsImds, Self::Instance),
+        ]
+        .into_iter()
+        .find_map(|(mark, link)| marks.contains(&mark).then_some(link))
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Environment => "the environment variables",
+            Self::Profile => "the AWS profile",
+            Self::WebIdentity => "the web identity token",
+            Self::Container => "the container credentials endpoint",
+            Self::Instance => "the EC2 instance metadata service",
+        }
+    }
 }
 
 #[async_trait]
@@ -258,12 +326,10 @@ impl Source for Chain {
             .retry_config(RetryConfig::standard())
             .timeout_config(TimeoutConfig::builder().operation_attempt_timeout(ATTEMPT_TIMEOUT).build())
             .app_name(self.app_name.clone())
-            .http_client(http);
+            .http_client(http)
+            .profile_name(&self.profile);
         if let Some(region) = &self.region {
             loader = loader.region(region.clone());
-        }
-        if let Some(profile) = &self.profile {
-            loader = loader.profile_name(profile);
         }
         let shared = loader.load().await;
         let Some(provider) = shared.credentials_provider() else {
@@ -272,7 +338,8 @@ impl Source for Chain {
         // A hanging `credential_process` is left running when the load is given up: the SDK does not
         // kill it (aws-config 1.13, `credential_process.rs`: no `kill_on_drop`), and does not tell
         // its process id.
-        provider.provide_credentials().await.map_err(|error| explain(&error, exchange.asked().as_ref(), worked))
+        let loaded = provider.provide_credentials().await;
+        self.same_link(loaded.map_err(|error| explain(&error, exchange.asked().as_ref(), worked))?)
     }
 }
 
@@ -330,14 +397,19 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
         }
         return failure(message, worked);
     }
+    // Not when renewing the session's token failed because its service is away.
+    let away = asked.is_some_and(|asked| match asked.answer {
+        Answer::Status(status) => status >= 500 || matches!(status, 408 | 429),
+        _ => true,
+    });
     // Without an sso-session, a missing token is only a file that cannot be read, named by its path.
-    if says("SSO token").is_some() || says(".aws/sso/cache").is_some() {
+    if !away && (says("SSO token").is_some() || says(".aws/sso/cache").is_some()) {
         return failure(
             "the SSO session of the profile has expired, or there is none: run `aws sso login`".into(),
             false,
         );
     }
-    if says("cached Login token").is_some() {
+    if !away && says("cached Login token").is_some() {
         return failure(
             "the login session of the profile has expired, or there is none: run `aws login`".into(),
             false,

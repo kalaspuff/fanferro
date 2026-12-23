@@ -44,7 +44,7 @@ the policy come from dynamoxy (its ADR 0063), so that both libraries behave alik
 * **Failures are not the calls'** while the credentials are valid. The next load starts after a rest of 1 second that doubles up to
   60, and is never more than a quarter of the time left. Without valid credentials, calls wait for the load and fail with it; the rest is then 0.1 to 2 seconds.
 * **A failure says whether it passes.** A source that timed out, refused the connection, or answered 5xx or a throttle is
-  retryable, and the call tries again within `AwsRetry.max_attempts`, unless the source took its whole time. No source, an unusable profile, an ended SSO session
+  retryable, and the call tries again within `AwsRetry.max_attempts`, until it waited for 15 seconds. No source, an unusable profile, an ended SSO session
   and a refusal by STS are not. What cannot be told (a `credential_process` that failed, a token file that cannot be read) is
   retryable once the client has loaded credentials before.
 * **Messages are fanferro's own.** They name the service, its host and the status, never what a source printed or answered.
@@ -58,6 +58,9 @@ the policy come from dynamoxy (its ADR 0063), so that both libraries behave alik
   as the source is back, and leave SQS's own failures without retries. `AwsRetry.max_attempts` still ends them.
 * **Credentials of EC2 instance metadata outlast their expiry** while the service does not answer. Credentials that had expired when a source handed them out
   never replace valid ones; without any, they are used, and asked for again after 10 seconds: AWS decides.
+* **A client keeps its identity.** The profile is the one that `AWS_PROFILE` named as the client connected, and renewed credentials come from the same link of the chain (environment, profile, web
+  identity, container, instance) as the first. Otherwise the load fails, and calls go on with what they have: the chain would sign with
+  the credentials of whatever comes next when a tool rewrites the profile's file and leaves it empty for a moment, or the application sets variables for another client.
 * **A chain for each load**, which reads the files anew: the SDK's keeps what it read at first, and with a profile
   that does not exist it goes on to the next source only once. Requests to link-local addresses, the IPv6 addresses of the metadata services and this host pass by
   `HTTP_PROXY` and `HTTPS_PROXY`.

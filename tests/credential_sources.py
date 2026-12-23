@@ -204,6 +204,10 @@ class FakeServices(Server):
             else:
                 self.deleted += 1
 
+    def visible_in(self, receipt_handle: str) -> float:
+        """How long the message stays invisible."""
+        return self._visible_at[receipt_handle] - time.monotonic()
+
     @property
     def distinct(self) -> int:
         return len(set(self.keys))
@@ -363,7 +367,7 @@ class Environment:
         )
         self.setenv("AWS_PROFILE", "app")
 
-    def use_sso(self) -> None:
+    def use_sso(self, expires_in: float = 60) -> None:
         """An SSO session whose access token expires soon, so it is renewed as well."""
         self.config(
             "[profile app]\nsso_session = corp\nsso_account_id = 123456789012\nsso_role_name = app\n"
@@ -373,7 +377,7 @@ class Environment:
         now = time.time()
         token = {
             "accessToken": "first",
-            "expiresAt": _iso(now + 60),
+            "expiresAt": _iso(now + expires_in),
             "refreshToken": "r1",
             "clientId": "client",
             "clientSecret": SECRET,

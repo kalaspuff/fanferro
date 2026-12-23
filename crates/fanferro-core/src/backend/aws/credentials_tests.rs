@@ -121,21 +121,33 @@ fn cache(does: Does) -> (Cache, Fake) {
 
 /// The access key a call signs with, and how long it waited for it.
 async fn call(cache: &Cache) -> (Result<String, LoadFailure>, Duration) {
-    attempt(cache, false).await
+    ended(async {
+        match cache.at_hand() {
+            Some(identity) => Ok(identity),
+            None => cache.awaited().await,
+        }
+    })
+    .await
 }
 
-/// The next attempt of a call that AWS refused.
-async fn call_again(cache: &Cache) -> (Result<String, LoadFailure>, Duration) {
-    attempt(cache, true).await
+/// AWS refused a call, which is not sent again.
+fn refuse(cache: &Cache, credentials: &Credentials, expired: bool) -> Verdict {
+    cache.refused(credentials, expired).0
 }
 
-async fn attempt(cache: &Cache, refused: bool) -> (Result<String, LoadFailure>, Duration) {
+/// AWS refused a call for the credentials in hand, `after` which it is sent again.
+async fn refused_call(cache: &Cache, after: Duration) -> (Result<String, LoadFailure>, Duration) {
+    let (verdict, renewal) = cache.refused(&in_hand(cache), false);
+    assert_eq!(verdict, Verdict::Renews);
+    sleep(after).await;
+    ended(cache.renewed(&Mutex::new(renewal))).await
+}
+
+async fn ended(
+    identity: impl Future<Output = Result<Identity, LoadFailure>>,
+) -> (Result<String, LoadFailure>, Duration) {
     let started = Instant::now();
-    let identity = match cache.at_hand(refused) {
-        Some(identity) => Ok(identity),
-        None => cache.awaited(refused).await,
-    };
-    let key = identity.map(|identity| identity.data::<Credentials>().unwrap().access_key_id().to_owned());
+    let key = identity.await.map(|identity| identity.data::<Credentials>().unwrap().access_key_id().to_owned());
     // What the call does next: a background load gets to run.
     sleep(Duration::from_millis(1)).await;
     (key, started.elapsed() - Duration::from_millis(1))
@@ -323,23 +335,22 @@ async fn refused_credentials_are_loaded_again_once() {
     let first = in_hand(&cache);
     source.loads();
     // Every call in flight hears of it; all wait for one load.
-    assert_eq!([cache.refused(&first, false), cache.refused(&first, true)], [Verdict::Renews; 2]);
-    let (one, other, new) = tokio::join!(call_again(&cache), call_again(&cache), call(&cache));
+    let (one, other, new) =
+        tokio::join!(refused_call(&cache, Duration::ZERO), refused_call(&cache, Duration::ZERO), call(&cache));
     assert_eq!((one, other), ((ok(2), SECOND), (ok(2), SECOND)));
     assert_eq!(new, (ok(1), Duration::ZERO), "AWS may accept those of others");
     assert_eq!(source.loads(), 1);
     // A late refusal of the old ones: others are there already.
-    assert_eq!(cache.refused(&first, false), Verdict::Renews);
+    assert_eq!(refuse(&cache, &first, false), Verdict::Renews);
     assert_eq!(call(&cache).await, (ok(2), Duration::ZERO));
     // The next refusal is not worth a load yet.
     source.does(Does::Repeats(60 * MINUTE));
     let second = in_hand(&cache);
-    assert_eq!(cache.refused(&second, false), Verdict::Lasts);
-    assert_eq!(cache.refused(&second, true), Verdict::Passes, "expired ones are replaced sooner or later");
+    assert_eq!(refuse(&cache, &second, false), Verdict::Lasts);
+    assert_eq!(refuse(&cache, &second, true), Verdict::Passes, "expired ones are replaced sooner or later");
     assert_eq!((call(&cache).await.0, source.loads()), (ok(2), 0));
     sleep(REFUSED_REST).await;
-    assert_eq!(cache.refused(&second, false), Verdict::Renews, "later they may be");
-    assert_eq!((call_again(&cache).await.0, source.loads()), (ok(2), 1));
+    assert_eq!((refused_call(&cache, Duration::ZERO).await.0, source.loads()), (ok(2), 1));
 }
 
 /// Calls once a second for `time`, whose credentials AWS refuses: the loads that this takes.
@@ -348,8 +359,9 @@ async fn refused_for(cache: &Cache, source: &Fake, time: Duration) -> usize {
     let end = Instant::now() + time;
     while Instant::now() < end {
         assert!(call(cache).await.0.is_ok());
-        if cache.refused(&in_hand(cache), false) == Verdict::Renews {
-            assert!(call_again(cache).await.0.is_ok());
+        let (verdict, renewal) = cache.refused(&in_hand(cache), false);
+        if verdict == Verdict::Renews {
+            assert!(cache.renewed(&Mutex::new(renewal)).await.is_ok());
         }
         sleep(SECOND).await;
     }
@@ -369,11 +381,10 @@ async fn a_refusal_of_all_credentials_does_not_hammer_the_source() {
         // Once they were accepted for a while, a refusal is news again.
         use_for(&cache, 5 * MINUTE).await;
         source.loads();
-        assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-        assert!(call_again(&cache).await.0.is_ok());
+        assert!(refused_call(&cache, Duration::ZERO).await.0.is_ok());
         assert_eq!(source.loads(), 1);
         sleep(REFUSED_REST).await;
-        assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews, "and the rest is short again");
+        assert_eq!(refuse(&cache, &in_hand(&cache), false), Verdict::Renews, "and the rest is short again");
     }
 }
 
@@ -382,13 +393,11 @@ async fn refused_keys_without_an_expiry_are_not_worth_a_retry_until_the_source_h
     let (cache, source) = cache(Does::Unlimited);
     assert_eq!(call(&cache).await.0, ok(1));
     source.does(Does::UnlimitedAgain);
-    assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    assert_eq!(call_again(&cache).await.0, ok(1));
-    assert_eq!([true, false].map(|expired| cache.refused(&in_hand(&cache), expired)), [Verdict::Lasts; 2]);
+    assert_eq!(refused_call(&cache, Duration::ZERO).await.0, ok(1));
+    assert_eq!([true, false].map(|expired| refuse(&cache, &in_hand(&cache), expired)), [Verdict::Lasts; 2]);
     source.does(Does::Unlimited);
     sleep(REFUSED_REST).await;
-    assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    assert_eq!(call_again(&cache).await.0, ok(2));
+    assert_eq!(refused_call(&cache, Duration::ZERO).await.0, ok(2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -398,16 +407,32 @@ async fn refused_credentials_stay_in_use_while_the_source_is_down() {
     source.does(Does::Fails);
     for _ in 0..5 {
         // The source is away, so nobody knows that it has no others.
-        assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-        let (key, waited) = call_again(&cache).await;
+        let (key, waited) = refused_call(&cache, Duration::ZERO).await;
         assert!(key.is_err() && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
         // AWS decides again: the refusal may have been a mistake of the moment.
         assert_eq!(call(&cache).await, (ok(1), Duration::ZERO));
     }
     source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
-    assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-    let (key, waited) = call_again(&cache).await;
+    let (key, waited) = refused_call(&cache, Duration::ZERO).await;
     assert!(key == ok(2) && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_call_hears_of_a_load_that_failed_before_it_is_sent_again() {
+    // The SDK rests before the next attempt, and the load takes less than that.
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    source.loads();
+    let renewal = Mutex::new(cache.refused(&in_hand(&cache), false).1);
+    for loads in 1..=3 {
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(ended(cache.renewed(&renewal)).await.0, down(), "not the ones that AWS refused");
+        assert_eq!(source.loads(), 1, "{loads}");
+    }
+    source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(ended(cache.renewed(&renewal)).await.0, ok(2));
+    assert_eq!(call(&cache).await, (ok(2), Duration::ZERO));
 }
 
 #[tokio::test(start_paused = true)]
@@ -420,8 +445,7 @@ async fn refusals_of_some_calls_do_not_hold_up_the_others() {
         let cache = cache.clone();
         async move {
             for _ in 0..4 {
-                assert_eq!(cache.refused(&in_hand(&cache), false), Verdict::Renews);
-                let (key, waited) = call_again(&cache).await;
+                let (key, waited) = refused_call(&cache, Duration::ZERO).await;
                 assert!(key.is_err() && waited <= LOAD_TIMEOUT + MAX_REST_WITHOUT, "{key:?} {waited:?}");
             }
         }

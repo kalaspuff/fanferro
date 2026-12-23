@@ -249,12 +249,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
 
     // One for all clients.
     let credentials = config.credentials.is_none().then(|| {
-        let chain = Chain {
-            region: sdk_config.region().cloned(),
-            profile: config.profile.clone(),
-            app_name,
-            http: provider_http,
-        };
+        let chain = Chain::new(sdk_config.region().cloned(), config.profile.clone(), app_name, provider_http);
         Cache::new(chain, Arc::clone(events))
     });
     let mut sdk_config = sdk_config.into_builder();
