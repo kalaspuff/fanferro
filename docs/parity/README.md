@@ -219,9 +219,10 @@ Neither probe covers a dead-letter queue's `RedriveAllowPolicy` yet, on AWS eith
 refuses a source that a `byQueue` policy does not list, on `CreateQueue` and `SetQueueAttributes`, and
 shows the refused policy as `RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=...)` rather than the
 JSON it was sent. It accepts sources under `denyAll`, and every malformed policy: invalid JSON, an
-unknown permission, 11 ARNs, ARNs with `allowAll`, an empty object. The memory broker follows AWS's
-[API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html)
-in all of these (#426); AWS's text for a malformed policy is not known.
+unknown permission, 11 ARNs, ARNs with `allowAll`, an empty object. The memory broker (#426) follows AWS's
+[API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html):
+it refuses both, except for an empty object, on which the reference says nothing. AWS's text for a
+malformed policy is not known.
 
 LocalStack (2026.x) differs in: queue attribute ranges (Q1), FIFO throughput attributes (Q3), the
 other dead-letter queue type (Q4), `QueueDeletedRecently` and the purge limit, FIFO receipt handles
