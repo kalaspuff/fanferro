@@ -988,14 +988,15 @@ class SqliteOutbox:
 
         # Not a task (asyncio.to_thread): asyncio.run cancels every task as it ends, and the thread goes on.
         running = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, transaction)
-        try:
-            await asyncio.shield(running)
-        except asyncio.CancelledError:
-            while not running.done():  # however often it is cancelled
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.wait([running])
-            running.exception()  # retrieved: the cancellation goes first
-            raise
+        cancelled: asyncio.CancelledError | None = None
+        while not running.done():  # however often it is cancelled
+            try:
+                await asyncio.wait([running])
+            except asyncio.CancelledError as error:
+                cancelled = error
+        if cancelled is not None:
+            raise cancelled from running.exception()  # which says what the database did meanwhile
+        running.result()
 
 
 # ruff: enable[S608]
