@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import enum
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
@@ -26,8 +26,16 @@ from fanferro._core import (
     validate_wire,
 )
 from fanferro._utils import Duration, LoopLocal, optional_seconds, seconds
+from fanferro.envelopes import _BUILTIN_ENVELOPES, default_envelopes
 from fanferro.envelopes.compat import _outgoing_metadata
-from fanferro.errors import ConfigurationError, RedriveError, ResourceUnavailableError, ValidationError
+from fanferro.errors import (
+    ConfigurationError,
+    DeleteMessagesError,
+    RedriveError,
+    ResourceUnavailableError,
+    ShutdownError,
+    ValidationError,
+)
 from fanferro.events import EventKind
 from fanferro.messages import (
     BatchFailure,
@@ -50,7 +58,7 @@ from fanferro.provisioning import (
     TopicInfo,
     attributes_to_aws,
 )
-from fanferro.redrive import PeekedMessage, RedriveResult
+from fanferro.redrive import DeleteMessagesResult, PeekedMessage, RedriveResult
 from fanferro.stats import QueueCounts
 from fanferro.telemetry import monotonic
 
@@ -1003,6 +1011,8 @@ class Queue(_Destination):
         self,
         to: Queue | str | None = None,
         *,
+        types: Sequence[type | str] | None = None,
+        reason: str | None = None,
         limit: int | None = None,
         max_per_second: float | None = None,
         reset_attempts: bool = True,
@@ -1024,20 +1034,47 @@ class Queue(_Destination):
         Runs until the queue has no visible messages left or ``limit`` messages were moved. FIFO
         messages keep their message group; within a group they are moved in order.
 
+        With ``types`` or ``reason`` only the messages they match are moved::
+
+            await dlq.redrive(types=[OrderPlaced, "billing.invoice_paid.v1"], limit=100)
+
+        Every message is received to look at it. Those that do not match are kept hidden until the
+        redrive ends, then made visible again, and counted in
+        :attr:`RedriveResult.skipped <fanferro.RedriveResult.skipped>`: the same messages, with a
+        higher receive count (a queue with a redrive policy of its own is refused, since that count
+        could move them out of it). On a FIFO queue, a message behind one of its group that stays is
+        not moved to another FIFO queue, which would change the group's order (``not_moved``), and
+        what SQS does not hand out behind it is counted in
+        :attr:`RedriveResult.unreached <fanferro.RedriveResult.unreached>`.
+
+        A redrive that is cancelled finishes the batch it is moving and makes the other messages
+        visible again in the background; ``client.close()`` waits for that.
+
         Args:
             to: The queue to move every message to (a declared :class:`Queue` or a queue name),
                 instead of each message's source.
+            types: Move only messages of these types: message classes (their type name and aliases)
+                or type names. A message's type is the one fanferro recorded when it dead-lettered it,
+                else the one in its envelope (``fanferro.type``, a CloudEvents ``type``,
+                ``aws.s3.event``...) as the client's built-in ``accept_envelopes`` read it. Offloaded
+                payloads are not fetched. A message without a type matches none.
+            reason: Move only messages fanferro dead-lettered for exactly this reason
+                (``dead_letter_info.reason``, such as ``"retries exhausted"``).
             limit: How many messages to move at most (default: all).
             max_per_second: The most messages to move per second (default: no limit), so that the
                 consumers of the source queue are not flooded.
             reset_attempts: Remove ``fanferro.attempt`` so that the retry budget starts over.
-            visibility_timeout: How long messages stay hidden while they are being moved.
+            visibility_timeout: How long received messages stay hidden if the process dies; while
+                the redrive runs, it is extended, for longer (minutes) when it holds many thousands.
             wait_time: Long polling wait of each receive.
 
         Raises:
-            RedriveError: When receiving from this queue fails (its cause): the messages moved
+            RedriveError: When receiving from this queue fails (its cause), a filter holds 100,000
+                messages that stay, or the client is closed meanwhile: the messages moved
                 until then stay moved, and its ``result`` says what the redrive did.
+            ValidationError: For invalid arguments, or a filter on a queue with a redrive policy.
         """
+        filters = self._message_filter(types, reason)
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
             raise ValidationError(f"limit must be a positive integer or None, got {limit!r}")
         if max_per_second is not None and not (max_per_second > 0 and max_per_second != float("inf")):
@@ -1045,9 +1082,14 @@ class Queue(_Destination):
         visibility = seconds(visibility_timeout, "visibility_timeout")
         wait = seconds(wait_time, "wait_time")
         target = self._client.queue(to) if isinstance(to, str) else to
+        closes = self._client._closes
         info = await self.resolve()
         target_url = (await target.resolve()).url if target is not None else None
         core = await self._client._core()
+        if self._client._closes != closes:
+            closed = ShutdownError("the client was closed")
+            raise RedriveError(f"stopped before moving a message: {closed}", RedriveResult(moved=0)) from closed
+        self._client._redrives_started = True  # client.close() stops it
         report = await core.redrive(
             info.url,
             to=target_url,
@@ -1056,6 +1098,7 @@ class Queue(_Destination):
             reset_attempts=reset_attempts,
             visibility_timeout=visibility,
             wait_time=wait,
+            **filters,
         )
         result = RedriveResult.from_core(report)
         error = report["error"]
@@ -1067,8 +1110,111 @@ class Queue(_Destination):
             ) from error
         return result
 
+    async def delete_messages(
+        self,
+        *,
+        types: Sequence[type | str] | None = None,
+        reason: str | None = None,
+        limit: int | None = None,
+        dry_run: bool = False,
+        visibility_timeout: Duration = 60,
+        wait_time: Duration = 1,
+    ) -> DeleteMessagesResult:
+        """Deletes the messages that ``types`` and ``reason`` match, and leaves the others.
+
+        For known-bad messages in a dead-letter queue; look first with ``dry_run=True``::
+
+            preview = await dlq.delete_messages(types=["billing.invoice_paid.v1"], dry_run=True)
+            print(preview.matched, preview.skipped)
+            await dlq.delete_messages(types=["billing.invoice_paid.v1"])
+
+        At least one of the two is needed; :meth:`purge` deletes every message. With both, a message
+        must match both. Messages are matched, held and released as :meth:`redrive` does. On a FIFO
+        queue SQS does not hand out what is further behind a message that stays: see
+        :attr:`DeleteMessagesResult.unreached <fanferro.DeleteMessagesResult.unreached>`.
+
+        A deleted message is gone. The payload of an offloaded one stays in S3, as when a consumer acks
+        it: copies of the message in other queues may point to it.
+
+        Args:
+            types: Delete only messages of these types (classes or type names, see :meth:`redrive`).
+            reason: Delete only messages fanferro dead-lettered for exactly this reason.
+            limit: How many messages to delete at most (default: all that match).
+            dry_run: Only count what matches. A dry run receives the messages like a real one, but on a
+                FIFO queue it sees the front of each message group only (see
+                :attr:`DeleteMessagesResult.matched <fanferro.DeleteMessagesResult.matched>`).
+            visibility_timeout: How long received messages stay hidden if the process dies; while
+                this runs, it is extended, for longer (minutes) when it holds many thousands.
+            wait_time: Long polling wait of each receive.
+
+        Raises:
+            DeleteMessagesError: For the reasons of :meth:`redrive`: the messages deleted until then
+                are gone, and its ``result`` says how many.
+            ValidationError: Without ``types`` or ``reason``, for invalid arguments, or on a queue
+                with a redrive policy of its own.
+        """
+        filters = self._message_filter(types, reason)
+        if not filters:
+            raise ValidationError(
+                "delete_messages() needs types or reason to say which messages to delete; "
+                "purge() deletes every message in the queue"
+            )
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise ValidationError(f"limit must be a positive integer or None, got {limit!r}")
+        visibility = seconds(visibility_timeout, "visibility_timeout")
+        wait = seconds(wait_time, "wait_time")
+        closes = self._client._closes
+        info = await self.resolve()
+        core = await self._client._core()
+        if self._client._closes != closes:
+            nothing = DeleteMessagesResult(deleted=0, dry_run=dry_run)
+            closed = ShutdownError("the client was closed")
+            raise DeleteMessagesError(f"stopped before deleting a message: {closed}", nothing) from closed
+        self._client._redrives_started = True  # client.close() stops it
+        report = await core.delete_messages(
+            info.url, limit=limit, dry_run=dry_run, visibility_timeout=visibility, wait_time=wait, **filters
+        )
+        result = DeleteMessagesResult.from_core(report, dry_run=dry_run)
+        error = report["error"]
+        if error is not None:
+            raise DeleteMessagesError(
+                f"stopped after deleting {result.deleted} message(s): {error}",
+                result,
+                retryable=bool(getattr(error, "retryable", False)),
+            ) from error
+        return result
+
+    def _message_filter(self, types: Sequence[type | str] | None, reason: str | None) -> dict[str, Any]:
+        """The core's filter arguments (empty without a filter)."""
+        if types is None and reason is None:
+            return {}
+        names: list[str] | None = None
+        if types is not None:
+            if isinstance(types, str | type) or not isinstance(types, Iterable):
+                raise ValidationError(f"types must be a list of message classes and type names, got {types!r}")
+            names = []
+            for item in types:
+                if isinstance(item, type):
+                    names.extend(self._client.types.names_of(item))
+                elif isinstance(item, str) and item:
+                    names.append(item)
+                else:
+                    raise ValidationError(f"types must hold message classes and type names, got {item!r}")
+            if not names:
+                raise ValidationError("types must name at least one message type (leave it out for no filter)")
+        if reason is not None and (not isinstance(reason, str) or not reason):
+            raise ValidationError(f"reason must be a non-empty string, got {reason!r}")
+        # A custom envelope is Python code the core cannot run: the type its consumer read is in
+        # the messages fanferro dead-lettered.
+        envelopes = [
+            envelope
+            for envelope in self._client.accept_envelopes or default_envelopes()
+            if isinstance(envelope, _BUILTIN_ENVELOPES)
+        ]
+        return {"types": names, "reason": reason, "envelopes": envelopes}
+
     async def purge(self) -> None:
-        """Deletes every message in the queue."""
+        """Deletes every message in the queue (:meth:`delete_messages`: those of some types)."""
         info = await self.resolve()
         core = await self._client._core()
         await core.purge_queue(info.url)

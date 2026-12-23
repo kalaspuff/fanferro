@@ -41,6 +41,13 @@ async def mistyped_values(client: fanferro.Client, queue: fanferro.Queue, consum
     fanferro.Payload(b"{}").replace(mesage_type="x")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
 
 
+async def mistyped_dead_letter_filters(dlq: fanferro.Queue) -> None:
+    await dlq.redrive(types=[1])  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    await dlq.redrive(types=OrderPlaced)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    await dlq.delete_messages([OrderPlaced])  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[too-many-positional-arguments]  # pyrefly: ignore[bad-argument-count]
+    await dlq.delete_messages(type=OrderPlaced)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
+
+
 def handlers_of_another_type(consumer: fanferro.Consumer) -> None:
     @consumer.route(OrderPlaced)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType, reportCallIssue, reportUntypedFunctionDecorator]  # ty: ignore[no-matching-overload]  # pyrefly: ignore[no-matching-overload]
     async def shipped(order: OrderShipped) -> None: ...

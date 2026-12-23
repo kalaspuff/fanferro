@@ -60,6 +60,37 @@ is resolved: by `client.provision()`, `subscription.resolve()`, a consumer start
 resolving late subscriptions. Two at once could otherwise drop the statement the other has just
 added, and SNS would silently drop that topic's messages.
 
+SQS can answer a read of a queue's attributes with their values from before a recent change: AWS
+documents that a change "can take up to 60 seconds for most of the attributes to propagate". A
+policy read that way and written back with another statement would drop the statement added just
+before. So a client remembers for two minutes the statements it added to each queue's policy, the
+ids of those it removed, and the statements of the queue spec's `policy` it wrote (with those that
+policy replaced), and merges them into every policy it writes, keeping the statements of other
+tools; a subscription granted before subscribing is not read again. Whether to write is still
+decided from the policy as SQS answered (a statement this client removed recently counts as
+missing): a statement missing from it is written again (a repeated write when the read was stale,
+a repair when another process dropped it), and a verify-only run reports what SQS answered.
+Deleting a queue with `queue.delete()` forgets what was written to it. Within one client, any
+number of subscriptions, deletions, prunings, consumers starting and queue updates in a row keep
+every topic's permission.
+
+What remains possible:
+
+* **Two processes changing one queue's policy within a minute of each other** can drop each other's
+  statements: SQS has no conditional write, and a read cannot tell a stale policy from one another
+  process wrote. Replicas of one service subscribe the same topics, and their last write holds all
+  of them, so they converge; services that subscribe *different* topics to a shared queue, or a
+  queue `policy` changed in one deployment while another subscribes, can race. Provision a queue's
+  subscriptions from one place (the service that consumes it, or one deployment step), or
+  provision again a minute later: each run adds back what is missing, and a `verify`-only run
+  (`Provisioning(create=False, update=False)`) reports a missing permission as drift
+  (`QueuePolicy(<queue arn>)`).
+* **A statement another process adds within two minutes of this client removing it** (the same
+  topic subscribed again elsewhere right after `subscription.delete()` here) is removed again when
+  this client next changes that queue's policy; provisioning the other process again restores it.
+* Other attributes (`RedrivePolicy`, KMS settings, topic and subscription attributes) are written
+  whole from the spec rather than changed from what is read, so a stale read only repeats a write.
+
 `subscription.delete()` unsubscribes and, with `manage_queue_policy`, removes the statements that
 subscribing added for its topic, from its queue and its dead-letter queue, unless another
 subscription of that topic still delivers to the queue (as its endpoint or its dead-letter queue):

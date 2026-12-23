@@ -7,7 +7,7 @@ use time::format_description::well_known::Rfc3339;
 use super::{any_attribute, any_time};
 use crate::envelope::decode_tomodachi_topic;
 use crate::types::arn::{Arn, parse_queue_url};
-use crate::types::attributes::{number_within_range, significant_digits, validate_attribute_name};
+use crate::types::attributes::{number_refusal, sendable_number, significant_digits, validate_attribute_name};
 use crate::types::text::{as_sqs_safe_text, is_sqs_safe_char, is_sqs_safe_text};
 
 /// Text with the characters SQS refuses mixed in.
@@ -20,6 +20,18 @@ fn awkward_text() -> impl Strategy<Value = String> {
         0..150,
     )
     .prop_map(|chars| chars.into_iter().collect())
+}
+
+/// The exact value of a decimal number: sign, digits without zeros around them, decimal places.
+fn exact(text: &str) -> (bool, String, i64) {
+    let unsigned = text.trim_start_matches(['-', '+']);
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let written = format!("{whole}{fraction}");
+    let digits = written.trim_end_matches('0');
+    let scale = fraction.len() as i64 - (written.len() - digits.len()) as i64 - exponent.parse::<i64>().unwrap();
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() { (false, String::new(), 0) } else { (text.starts_with('-'), digits.to_owned(), scale) }
 }
 
 proptest! {
@@ -41,7 +53,8 @@ proptest! {
         let _ = validate_attribute_name(&name);
         let _ = value.validate(&name);
         let _ = significant_digits(&name);
-        let _ = number_within_range(&name);
+        let _ = number_refusal(&name);
+        let _ = sendable_number(&name);
     }
 
     #[test]
@@ -51,40 +64,36 @@ proptest! {
     }
 
     #[test]
-    fn numbers_within_range_agree_with_their_float_value(
-        digits in "[1-9][0-9]{0,37}",
-        exponent in -200i64..200,
-        negative in any::<bool>(),
-        leading in 0usize..3,
-        point in 0usize..40,
+    fn sendable_numbers_keep_their_value_and_are_accepted(
+        sign in "[-+]?",
+        whole in "0{0,3}[0-9]{0,45}",
+        fraction in "[0-9]{0,45}0{0,45}",
+        exponent in proptest::option::of(-200i64..200),
     ) {
-        // #361: away from the bounds, a float tells the order of magnitude well enough.
-        let point = point.min(digits.len());
+        prop_assume!(!whole.is_empty() || !fraction.is_empty());
+        let point = if fraction.is_empty() { "" } else { "." };
         let text = format!(
-            "{}{}{}.{}E{}",
-            if negative { "-" } else { "" },
-            "0".repeat(leading),
-            &digits[..point],
-            &digits[point..],
-            exponent
+            "{sign}{whole}{point}{fraction}{}",
+            exponent.map(|exponent| format!("E{exponent}")).unwrap_or_default()
         );
-        let magnitude = text.parse::<f64>().unwrap().abs().log10().floor();
-        prop_assume!(magnitude.is_finite() && (magnitude - 126.0).abs() > 1.0 && (magnitude + 128.0).abs() > 1.0);
-        prop_assert_eq!(number_within_range(&text), (-128.0..126.0).contains(&magnitude), "{}", text);
-    }
-
-    #[test]
-    fn numbers_at_the_bounds_are_within_range(zeros in 0usize..4, negative in any::<bool>()) {
-        let sign = if negative { "-" } else { "" };
-        let zeros = "0".repeat(zeros);
-        for (text, within) in [
-            (format!("{sign}1.{zeros}E+126"), true),
-            (format!("{sign}{zeros}1E-128"), true),
-            (format!("{sign}1.{zeros}1E+126"), false),
-            (format!("{sign}9.{zeros}9E-129"), false),
-            (format!("{sign}0.{zeros}E+9999"), true),
-        ] {
-            prop_assert_eq!(number_within_range(&text), within, "{}", text);
+        match sendable_number(&text) {
+            Ok(sendable) => {
+                prop_assert_eq!(exact(&sendable), exact(&text), "{} sent as {}", text, sendable);
+                prop_assert_eq!(number_refusal(&sendable), None, "{} sent as {}", text, sendable);
+                let mantissa = sendable.split(['e', 'E']).next().unwrap();
+                prop_assert!(mantissa.bytes().filter(u8::is_ascii_digit).count() <= 38, "{}", sendable);
+                let again = sendable_number(&sendable);
+                prop_assert_eq!(again.as_deref(), Ok(&*sendable));
+            }
+            Err(_) => {
+                // Neither the text nor the shortest equal one passes.
+                let (_, digits, scale) = exact(&text);
+                prop_assert!(number_refusal(&text).is_some(), "{}", text);
+                prop_assert!(
+                    digits.len() > 38 || scale > 128 || digits.len() as i64 - scale > 126,
+                    "{} refused", text
+                );
+            }
         }
     }
 

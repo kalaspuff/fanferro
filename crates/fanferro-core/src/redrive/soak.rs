@@ -4,7 +4,11 @@
 //! Checked: no message is lost; a message is moved twice only when an answer was lost or a delete
 //! was reported failed; each report's `moved` counts what reached the destination during its run
 //! (more arrives only where the answer of a send that applied was lost); on FIFO queues
-//! (where entries fail only with their whole call) each group arrives in order.
+//! each group arrives in order, also when SQS fails an entry of a call.
+//!
+//! With a filter ([`filtered`]), redrives and deletes of one message type, some of them dropped
+//! midway, take only that type: every other message is still the same message, once, in its place,
+//! and on FIFO queues nothing is moved ahead of a message that stayed.
 //!
 //! The clock is paused. `FANFERRO_SOAK_SEEDS=100` runs seeds 1-100, `FANFERRO_SOAK_SEED=7` one,
 //! and `FANFERRO_SOAK_MESSAGES` sets the messages per run, as for the consumer soak.
@@ -38,10 +42,7 @@ fn env_number(name: &str) -> Option<u64> {
 async fn run(seed: u64, messages: usize, fifo: bool) {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
-    // Entries of a FIFO batch fail on their own only rarely, and then nothing can keep their group
-    // in order (a later entry of the group in the same call was stored): left out there.
-    let rates = if fifo { ChaosRates { entry_error: 0.0, ..RATES } } else { RATES };
-    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), rates, seed));
+    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, seed));
     backend.sqs = chaos.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let direct = broker.backend().sqs;
@@ -161,8 +162,181 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
     );
 }
 
+const TAKEN: &str = "x";
+
+/// Runs filtered redrives (or deletes) of type `x` over a queue of three types until one finds
+/// nothing more to take.
+async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
+    let what = format!("seed {seed} (fifo: {fifo}, delete: {delete})");
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, seed));
+    backend.sqs = chaos.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let direct = broker.backend().sqs;
+    let suffix = if fifo { ".fifo" } else { "" };
+    let attributes =
+        if fifo { StringMap::from([("FifoQueue".to_string(), "true".to_string())]) } else { StringMap::new() };
+    let dlq = direct.create_queue(&format!("dlq{suffix}"), &attributes, &StringMap::new()).await.unwrap();
+    let target = direct.create_queue(&format!("target{suffix}"), &attributes, &StringMap::new()).await.unwrap();
+    let groups = messages / 6 + 1;
+    let mut types = Vec::new();
+    for index in 0..messages {
+        let message_type = [TAKEN, "y", "", TAKEN][(chaos.random() * 4.0) as usize];
+        types.push(message_type);
+        let mut request = SendRequest { body: index.to_string(), ..SendRequest::default() };
+        request.attributes.insert("n".into(), crate::types::AttributeValue::number(index.to_string()));
+        if !message_type.is_empty() {
+            let value = crate::types::AttributeValue::string(message_type);
+            request.attributes.insert(reserved::MESSAGE_TYPE.into(), value);
+        }
+        if fifo {
+            request.group_id = Some(format!("g{}", index % groups));
+            request.deduplication_id = Some(format!("d{index}"));
+        }
+        direct.send_message(&dlq, request).await.unwrap();
+    }
+    let index_of = |body: &str| body.parse::<usize>().unwrap();
+    let initial = broker.queue_messages(&dlq).unwrap();
+    let stay = |snapshot: Vec<crate::backend::memory::MessageSnapshot>| -> Vec<_> {
+        snapshot
+            .into_iter()
+            .filter(|message| types[index_of(&message.body)] != TAKEN)
+            .map(|message| (message.message_id, message.body, message.attributes, message.group_id))
+            .collect()
+    };
+    let others = stay(initial.clone());
+
+    let filter = MessageFilter::of_types([TAKEN]);
+    let limit = seed.is_multiple_of(5).then_some(messages / 8 + 1);
+    let max_per_second = seed.is_multiple_of(3).then_some(20.0);
+    let (mut runs, mut deleted, mut dropped) = (0, 0, 0);
+    loop {
+        runs += 1;
+        assert!(runs < 300, "{what}: the runs never ended");
+        if runs > 40 {
+            chaos.set_rates(ChaosRates::NONE);
+        }
+        // Some runs are dropped, like a cancelled awaitable.
+        let patience = if chaos.random() < 0.3 && runs <= 40 {
+            Duration::from_secs_f64(chaos.random() * 20.0)
+        } else {
+            Duration::from_secs(100_000)
+        };
+        let (taken, skipped, clean) = if delete {
+            let options = DeleteOptions {
+                limit,
+                wait_time: Duration::ZERO,
+                visibility_timeout: Duration::from_secs(30),
+                ..DeleteOptions::new(filter.clone())
+            };
+            match tokio::time::timeout(patience, client.delete_messages(&dlq, &options)).await {
+                Ok(report) => {
+                    let report = report.unwrap();
+                    deleted += report.deleted;
+                    assert!(report.matched.keys().all(|name| name == TAKEN), "{what}: {report:?}");
+                    let matched = report.matched.values().sum::<usize>();
+                    assert_eq!(matched, report.deleted + report.not_deleted.len(), "{what}: {report:?}");
+                    (matched, report.skipped, report.error.is_none())
+                }
+                Err(_) => (1, 0, false),
+            }
+        } else {
+            let options = RedriveOptions {
+                to: Some(target.clone()),
+                filter: Some(filter.clone()),
+                limit,
+                max_per_second,
+                wait_time: Duration::ZERO,
+                visibility_timeout: Duration::from_secs(30),
+                ..RedriveOptions::default()
+            };
+            match tokio::time::timeout(patience, client.redrive(&dlq, &options)).await {
+                Ok(report) => {
+                    let report = report.unwrap();
+                    (report.moved, report.skipped, report.error.is_none())
+                }
+                Err(_) => (1, 0, false),
+            }
+        };
+        dropped += usize::from((taken, skipped, clean) == (1, 0, false));
+        client.stop_background().await;
+        assert_eq!(stay(broker.queue_messages(&dlq).unwrap()), others, "{what}: run {runs} changed what should stay");
+        assert!(skipped <= others.len(), "{what}: {skipped} skipped, a message counted twice");
+        if runs > 40 {
+            let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+            assert_eq!(hidden, 0, "{what}: run {runs} left messages hidden");
+            if clean && taken == 0 {
+                assert!(fifo || skipped == others.len(), "{what}: {skipped} of {} skipped", others.len());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(31)).await;
+    }
+
+    // A message of the type is gone from the queue once, and still there only behind one that stays.
+    let left: BTreeSet<usize> = broker.queue_messages(&dlq).unwrap().iter().map(|m| index_of(&m.body)).collect();
+    let behind = |index: usize| (0..index).any(|i| i % groups == index % groups && types[i] != TAKEN);
+    for index in (0..messages).filter(|index| types[*index] == TAKEN && left.contains(index)) {
+        assert!(fifo && behind(index), "{what}: message {index} was not taken");
+    }
+    let mut copies: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut order: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for message in broker.queue_messages(&target).unwrap() {
+        let index = index_of(&message.body);
+        assert_eq!(types[index], TAKEN, "{what}: message {index} should have stayed");
+        let original = &initial[index].attributes;
+        assert_eq!(&message.attributes, original, "{what}: message {index} changed");
+        assert!(!fifo || !behind(index), "{what}: message {index} was moved ahead of one that stayed");
+        *copies.entry(index).or_default() += 1;
+        order.entry(message.group_id.unwrap_or_default()).or_default().push(index);
+    }
+    let lost_answers = chaos.counts.lost_answers.load(Ordering::Relaxed);
+    let not_applied = chaos.counts.deletes_not_applied.load(Ordering::Relaxed);
+    if delete {
+        assert!(copies.is_empty());
+        let gone = messages - left.len();
+        assert!(deleted <= gone, "{what}: {deleted} reported deleted, {gone} gone");
+        assert!(gone <= deleted + 10 * (lost_answers + dropped * 20), "{what}: {gone} gone, {deleted} reported");
+    } else {
+        for index in (0..messages).filter(|index| types[*index] == TAKEN) {
+            assert!(left.contains(&index) || copies.contains_key(&index), "{what}: message {index} was lost");
+        }
+        let extra: usize = copies.values().map(|count| count - 1).sum();
+        assert!(extra <= not_applied + 10 * lost_answers, "{what}: {extra} extra copies");
+        if fifo {
+            assert_eq!(extra, 0, "{what}: FIFO deduplication keeps a message from being moved twice");
+            assert!(order.values().all(|indexes| indexes.is_sorted()), "{what}: a group was reordered");
+        }
+    }
+    println!("filtered soak {what}: {messages} messages in {runs} runs ({dropped} dropped), {} left", left.len());
+}
+
+#[test]
+fn filtered_soak_under_faults() {
+    soak(|seed, messages| {
+        Box::pin(async move {
+            for fifo in [false, true] {
+                for delete in [false, true] {
+                    filtered(seed, messages, fifo, delete).await;
+                }
+            }
+        })
+    });
+}
+
 #[test]
 fn redrive_soak_under_faults() {
+    soak(|seed, messages| {
+        Box::pin(async move {
+            for fifo in [false, true] {
+                run(seed, messages, fifo).await;
+            }
+        })
+    });
+}
+
+fn soak(run: impl Fn(u64, usize) -> std::pin::Pin<Box<dyn Future<Output = ()>>>) {
     let messages = env_number("FANFERRO_SOAK_MESSAGES").unwrap_or(300) as usize;
     let seeds: Vec<u64> = match (env_number("FANFERRO_SOAK_SEED"), env_number("FANFERRO_SOAK_SEEDS")) {
         (Some(seed), _) => vec![seed],
@@ -170,13 +344,11 @@ fn redrive_soak_under_faults() {
         (None, None) => (1..=5).collect(),
     };
     for seed in seeds {
-        for fifo in [false, true] {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-                .unwrap()
-                .block_on(run(seed, messages, fifo));
-        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(run(seed, messages));
     }
 }

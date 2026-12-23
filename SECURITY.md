@@ -42,7 +42,8 @@ During 0.x only the latest minor release receives fixes.
 * **Dead-letter redrive**: `redrive()` and `fanferro dlq redrive` move a message back to the queue
   SQS recorded as its source, or to the `source` of its `fanferro.dead-letter` attribute only when
   that queue's `RedrivePolicy` names the dead-letter queue, since the sender of a message can set
-  its attributes.
+  its attributes. `types` and `reason` select messages by what they say about themselves, which their
+  sender chooses too: look at a `dry_run` before deleting from a queue that untrusted senders reach.
 * **Untrusted input**: message bodies are parsed by the configured codecs; prefer validating codecs
   (pydantic, msgspec) for messages from other trust domains. Whatever a body holds (nesting too deep
   to parse, numbers out of range, invalid bytes), the built-in codecs, `message.json()` and body

@@ -323,6 +323,7 @@ class MemoryBroker:
         after: int = 0,
     ) -> InjectedFault: ...
     def clear_faults(self) -> None: ...
+    def lag_queue_attributes(self, seconds: float) -> None: ...
 
 @final
 class InjectedFault:
@@ -400,12 +401,28 @@ class CoreClient:
         url: str,
         *,
         to: str | None = None,
+        types: Sequence[str] | None = None,
+        reason: str | None = None,
+        envelopes: Sequence[Any] | None = None,
         limit: int | None = None,
         max_per_second: float | None = None,
         reset_attempts: bool = True,
         visibility_timeout: float = 60.0,
         wait_time: float = 1.0,
     ) -> Awaitable[dict[str, Any]]: ...
+    def delete_messages(
+        self,
+        url: str,
+        *,
+        types: Sequence[str] | None = None,
+        reason: str | None = None,
+        envelopes: Sequence[Any] | None = None,
+        limit: int | None = None,
+        dry_run: bool = False,
+        visibility_timeout: float = 60.0,
+        wait_time: float = 1.0,
+    ) -> Awaitable[dict[str, Any]]: ...
+    def stop_background(self) -> Awaitable[None]: ...
     def topic_attributes(self, arn: str) -> Awaitable[dict[str, str]]: ...
     def receive_records(
         self,

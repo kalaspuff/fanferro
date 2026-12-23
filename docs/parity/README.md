@@ -64,7 +64,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | Q6 | A queue encrypted with a KMS key reports `SqsManagedSseEnabled=false` | memory reports `true`; MiniStack omits the attribute | **Fixed** (#146): memory reports `false` |
 | Q7 | Creating a queue within 60 seconds of deleting one of the same name fails: `AWS.SimpleQueueService.QueueDeletedRecently` (400) "You must wait 60 seconds after deleting a queue before you can create another with the same name." | memory, MiniStack, LocalStack create it | **Fixed** (#148): memory refuses for 60 seconds; fanferro classifies the error as throttling (retryable) |
 | Q8 | A second `PurgeQueue` within 60 seconds fails: `AWS.SimpleQueueService.PurgeQueueInProgress` (403) "Only one PurgeQueue operation on `<queue name>` is allowed every 60 seconds." | memory, MiniStack, LocalStack purge again | **Fixed** (#148): memory refuses for 60 seconds; fanferro classifies the error as throttling (retryable) |
-| Q9 | A missing queue is `AWS.SimpleQueueService.NonExistentQueue` with status 400 "The specified queue does not exist." | memory reports status 404; MiniStack 1.5.27 added "for this wsdl version" (1.6.2 does not) | **Fixed** (#150): memory reports 400 |
+| Q9 | A missing queue is `AWS.SimpleQueueService.NonExistentQueue` with status 400 "The specified queue does not exist." | memory reports status 404; MiniStack 1.5.27 added "for this wsdl version" (1.6.2 and later do not) | **Fixed** (#150): memory reports 400 |
 | Q10 | A queue URL or owner id of an account that does not exist (`123456789012`): `InvalidAddress` (404) "The address https://sqs.`<region>`.amazonaws.com/ is not valid for this endpoint." | memory, emulators: `NonExistentQueue` | No change: an artefact of the made-up account; queues of real accounts answer `NonExistentQueue` or access denied |
 
 ### SQS messages and receipt handles
@@ -81,8 +81,8 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | M8 | FIFO `MessageGroupId` and `MessageDeduplicationId`: 1-128 alphanumeric or punctuation characters, else `InvalidParameterValue` "Value `<v>` for parameter MessageGroupId is invalid. Reason: MessageGroupId can only include alphanumeric and punctuation characters. 1 to 128 in length." | fanferro sends them unchecked; memory, MiniStack accept them | **Fixed** (#151): fanferro validates them before sending (architecture invariant 6); memory refuses them like SQS |
 | M9 | Batch entry errors carry only the service's text, e.g. `EmptyValue` "No Value Found for SendMessageBatchRequestEntry.2.MessageBody."; a too large message: "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes." | memory's entry texts include fanferro's own error formatting; its size text lacks the first sentence | **Fixed** (#150): memory uses the AWS texts. Attribute names, numbers and receive parameters SQS refuses keep the broker's texts: fanferro refuses them before the network with its own |
 | M10 | A long poll that is aborted on the client goes on on the server until its wait time ends, and a message sent meanwhile goes to it: it comes back after its visibility timeout, with a receive count of 2 (ADR 0007; the receive count is from the second run) | memory: the poll ends with the connection; MiniStack (seen with 1.6.1) and LocalStack like AWS | **Fixed** (#155) as an option: `MemoryBroker(orphaned_polls=True)` serves aborted polls like SQS, and the engine protects released messages on any backend that does. Off by default, so that tests that stop a consumer and go on at once do not wait for visibility timeouts |
-| M11 | A `Number` value with more than 38 significant digits fails: `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits." (39 digits; 38 pass; second run) | fanferro sends it; memory, emulators accept it | **Fixed** (#160): fanferro refuses it before sending (architecture invariant 6); memory refuses it with the AWS text |
-| M12 | Not yet probed: the SQS developer guide documents `Number` values from 10^-128 to 10^+126 (taken as zero, or an absolute value within those bounds, inclusive); whether SQS refuses values beyond them, what it answers, and what SNS does with them are open. Exponent notation is accepted (`1.0E2`, `1e-3`, second run); a signed exponent (`1e+16`, as fanferro writes floats from 10^16) is not yet confirmed. `scripts/probe_backends.py` (`sqs.number_range`) and `scripts/probe_aws_cli.sh` send the values | memory, MiniStack accept them all | **Following the documentation** (#361): fanferro refuses values beyond the bounds before sending (architecture invariant 6), and memory refuses them with `InvalidParameterValue` and a text modelled on M11's. Revisit both, and the text, after the probe on AWS |
+| M11 | A `Number` value of more than 38 digits fails: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] must have less than 38 precision digits." 38 digits pass (second run). Trailing zeros count: 10^126 written as a 1 and 126 zeros fails with this error (2026-12-22) | memory counted significant digits only; emulators accept them all | **Fixed** (#160, #429): fanferro sends such a number without its trailing zeros (10^40 as `1E+40`) and refuses more than 38 significant digits before sending (architecture invariant 6); memory refuses what AWS refuses, with its texts |
+| M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22) | memory, MiniStack accept them all | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
 
 ### SNS
 
@@ -91,7 +91,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S1 | Errors use the code `InvalidParameter`: topic names "Invalid parameter: Topic Name" (also a `.fifo` name without `FifoTopic=true`, or the reverse); an existing topic "Invalid parameter: Attributes Reason: Topic already exists with different attributes"; `ContentBasedDeduplication` on a standard topic "Invalid parameter: Attributes Reason: Unknown attribute ContentBasedDeduplication"; `SignatureVersion` 3: "Invalid parameter: Attributes Reason: SignatureVersion: Invalid value '[3]'. Must be 1 or 2." (`SetTopicAttributes`: "Invalid parameter: SignatureVersion: ..."); changing `FifoTopic`: "Invalid parameter: AttributeName" | memory uses `InvalidParameterValue`, other texts, and accepts the attributes; MiniStack accepts most and turns a topic FIFO | **Fixed** (#152): memory follows AWS |
 | S2 | Topics report `Policy` (the default policy) and `EffectiveDeliveryPolicy`; subscriptions report `SubscriptionPrincipal`, and `FilterPolicyScope=MessageAttributes` once they have a filter policy | memory omits them | **Fixed** (#152, #159): memory reports them, with AWS's default values and the default `Policy` in AWS's text. No change: `SubscriptionPrincipal` is the subscriber's IAM ARN on AWS, while the broker has no caller and reports the account root |
 | S3 | Every topic operation with a topic ARN of another region (`Publish`, `PublishBatch`, `GetTopicAttributes`, `SetTopicAttributes`, `Subscribe`, `ListSubscriptionsByTopic`, `DeleteTopic`; second run) answers `InvalidParameter` (400) "Invalid parameter: TopicArn" | memory, MiniStack: `NotFound`; LocalStack like AWS | **Fixed** (#152, #159): memory follows AWS in every topic operation |
-| S4 | Subscribing a FIFO queue to a standard topic: "Invalid parameter: Invalid parameter: Endpoint Reason: FIFO SQS Queues can not be subscribed to standard SNS topics"; again with other attributes: "Invalid parameter: Attributes Reason: Subscription already exists with different attributes" | memory's code and texts differ; MiniStack accepts both (1.6.2 refuses the second like AWS) | **Fixed** (#152): memory follows AWS (fanferro refuses the first before the network) |
+| S4 | Subscribing a FIFO queue to a standard topic: "Invalid parameter: Invalid parameter: Endpoint Reason: FIFO SQS Queues can not be subscribed to standard SNS topics"; again with other attributes: "Invalid parameter: Attributes Reason: Subscription already exists with different attributes" | memory's code and texts differ; MiniStack accepts both (1.6.2 and later refuse the second like AWS) | **Fixed** (#152): memory follows AWS (fanferro refuses the first before the network) |
 | S5 | Filter policies are validated with "Invalid parameter: Attributes Reason: FilterPolicy: `<reason>`": "Unrecognized match type glob", "Filter policy can not have more than 5 keys", "Filter policy is too complex", "Value of > must be numeric", "Empty arrays are not allowed", "exists match pattern must be either true or false.", "failed to parse JSON. ..."; nested in the attribute scope: "Invalid parameter: Attributes Reason: Filter policy scope MessageAttributes does not support nested filter policy" | memory refuses the same policies with other texts; MiniStack accepts them all; LocalStack does not support `wildcard` | **Fixed** (#152): memory uses the AWS reasons, except for a policy that is no JSON: after "failed to parse JSON." it gives its own parser's reason and position, not SNS's ("... at [Source: ...; line: 1, column: N]", which differs between AWS APIs) |
 | S6 | Filter policy matching, 19 policies (attributes and body, every operator) over 8 messages | memory matches AWS exactly; MiniStack and LocalStack let numeric operators match `String` attributes; LocalStack matches no message with an exact number (`{"price": [15]}`) and does not support `wildcard` (third run) | No change |
 | S7 | With `TracingConfig=Active`, SNS passes the X-Ray trace header on with its own `Parent` (same `Root` and `Sampled`); with `PassThrough` unchanged | memory passes it unchanged; MiniStack drops it | **Fixed** (#153): memory replaces `Parent` on active topics |
@@ -120,6 +120,29 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | ID | Real AWS | Differences | Status |
 | --- | --- | --- | --- |
 | C1 | Unknown credentials: `InvalidClientTokenId` (403) "The security token included in the request is invalid." from STS, SQS and SNS, `InvalidAccessKeyId` (403) from S3; fanferro reports access denied | emulators accept any credentials; memory has none | No change |
+
+## The rule for `Number` values
+
+AWS's texts speak of precision and scale, the two parts of a Java `BigDecimal`: an integer
+(`precision` is its number of digits, trailing zeros included, at least 1) times 10^-`scale`. One
+rule on them fits every value the probes sent (M1, M11, M12):
+
+* `precision` is at most 38, or the "precision digits" error follows;
+* `scale` is at most 128, and `precision - scale` is at most 126 (the value is below 10^126), or the
+  "between 10^-128 and 10^126" error follows.
+
+The memory broker refuses by this rule. fanferro sends a number that passes as it is written, and
+another in an equal form that passes: without trailing zeros, with an exponent when it is longer than
+38 digits without one, and any zero as `0`. A number without such a form is refused before the
+network.
+
+Where the probes leave a case open, fanferro takes the safe side:
+
+* `1.5E-128` lies within the documented range but has a scale of 129. Whether AWS checks the scale or
+  the value is not known, so it is refused.
+* Zeros with an exponent, and numbers whose leading zeros take them past 38 written digits
+  (`0.<38 zeros>1`), are rewritten rather than sent as they are.
+* `1E+40` itself was not probed; `1e+16` and `1E-128` were, and the documentation covers it.
 
 ## Questions the second run answered
 
@@ -150,13 +173,13 @@ attributes (S6), X-Ray headers through SNS, empty `Binary` values in notificatio
 and credentials (C1).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
 
-Both probes run again against MiniStack 1.6.2 (the version in `uv.lock`; 2026-12-22, not recorded)
-find these differences from the recorded MiniStack runs, apart from fanferro's own changes and the
-scenarios added since: the missing-queue (Q9) and unsubscribed-subscription texts and two SNS error
-codes (`InvalidParameter`) are now AWS's, and subscribing again with other attributes is refused
-(S4). 1.6.2 also refuses a `RedrivePolicy` whose dead-letter queue lists other source queues in a
-`byQueue` `RedriveAllowPolicy`; it still accepts one under `denyAll`, and the in-memory broker
-accepts both. Neither probe covers redrive allow policies, and they were not tried on AWS.
+Both probes run again against MiniStack 1.6.4 (the version in `uv.lock`; 2026-12-23) find these
+differences from the recorded MiniStack runs, apart from fanferro's own changes and the scenarios
+added since: the missing-queue (Q9) and unsubscribed-subscription texts and two SNS error codes
+(`InvalidParameter`) are now AWS's, and subscribing again with other attributes is refused (S4).
+1.6.2 already answered so. Both versions also refuse a `RedrivePolicy` whose dead-letter queue lists
+other source queues in a `byQueue` `RedriveAllowPolicy`, and still accept one under `denyAll`.
+Neither probe covers redrive allow policies, and they were not tried on AWS.
 
 LocalStack (2026.x) differs in: queue attribute ranges (Q1), FIFO throughput attributes (Q3), the
 other dead-letter queue type (Q4), `QueueDeletedRecently` and the purge limit, FIFO receipt handles

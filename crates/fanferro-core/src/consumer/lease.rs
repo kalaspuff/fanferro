@@ -30,7 +30,7 @@ use super::settle::{Reply, SettleCommand, SettleKind};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
-use crate::types::attributes::MAX_ATTRIBUTES;
+use crate::types::attributes::{MAX_ATTRIBUTES, make_numbers_sendable};
 use crate::types::{AttributeValue, reserved};
 
 /// Lifecycle state of a lease.
@@ -506,6 +506,7 @@ impl Lease {
             info.insert(key.clone(), truncate(value, MAX_DETAIL_LEN).into());
         }
         let mut attributes = message.attributes.clone();
+        make_numbers_sendable(&mut attributes);
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             attributes.insert(
                 reserved::DEAD_LETTER.into(),
@@ -534,6 +535,7 @@ impl Lease {
         self.begin(true).await?;
         let message = &self.message;
         let mut attributes = message.attributes.clone();
+        make_numbers_sendable(&mut attributes);
         let result = if attributes.len() >= MAX_ATTRIBUTES && !attributes.contains_key(reserved::ATTEMPT) {
             Err(Error::validation(
                 "cannot requeue: the message already has 10 attributes (no room for fanferro.attempt)",

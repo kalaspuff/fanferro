@@ -5,13 +5,14 @@
 use std::sync::Arc;
 
 use fanferro_core::envelope::{
-    AwsNotifications, CloudEventsJson, CloudEventsProtobuf, Envelope, IMPLICIT_CONTENT_TYPE, MetadataProtobuf,
-    RawEnvelope, TOMODACHI_COMPRESS_THRESHOLD, TomodachiDestination, TomodachiJson, TomodachiProtobuf,
+    AwsNotifications, CloudEventsJson, CloudEventsProtobuf, Envelope, EnvelopeSet, IMPLICIT_CONTENT_TYPE,
+    MetadataProtobuf, RawEnvelope, TOMODACHI_COMPRESS_THRESHOLD, TomodachiDestination, TomodachiJson,
+    TomodachiProtobuf,
 };
 use pyo3::prelude::*;
 
 use crate::convert::Repr;
-use crate::errors::{ConfigurationError, to_py_err};
+use crate::errors::{ConfigurationError, ValidationError, to_py_err};
 use crate::types::{PyPayload, PyWireMessage};
 
 fn wrap(envelope: &dyn Envelope, payload: &Bound<'_, PyPayload>) -> PyResult<PyWireMessage> {
@@ -20,6 +21,19 @@ fn wrap(envelope: &dyn Envelope, payload: &Bound<'_, PyPayload>) -> PyResult<PyW
 
 fn unwrap(envelope: &dyn Envelope, wire: &Bound<'_, PyWireMessage>) -> PyResult<Option<PyPayload>> {
     envelope.unwrap(&wire.get().inner).map(|payload| payload.map(|inner| PyPayload { inner })).map_err(to_py_err)
+}
+
+/// The set of `envelopes`, which must be built-in ones.
+pub fn builtin_set(envelopes: &[Bound<'_, PyAny>]) -> PyResult<EnvelopeSet> {
+    envelopes
+        .iter()
+        .map(|envelope| {
+            builtin(envelope).ok_or_else(|| {
+                ValidationError::new_err("the engine only unwraps built-in envelopes (CloudEvents, Raw...)")
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()
+        .map(EnvelopeSet::new)
 }
 
 /// The Rust envelope behind a built-in envelope object (`None` for envelopes implemented in Python).

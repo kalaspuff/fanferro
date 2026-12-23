@@ -48,8 +48,7 @@ use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
-    MAX_NUMBER_DIGITS, attributes_encoded_len, md5_of_attributes, md5_of_body, number_within_range, significant_digits,
-    validate_attributes,
+    NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal, validate_attributes,
 };
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
@@ -207,6 +206,9 @@ struct Queue {
     /// Long polls their clients aborted, which take messages until their wait time ends
     /// ([`MemoryOptions::orphaned_polls`]), oldest first.
     orphans: Vec<Orphan>,
+    /// While reads of attributes lag ([`MemoryBroker::lag_queue_attributes`]): when each recent
+    /// `SetQueueAttributes` applied, with the attributes from before it, oldest first.
+    attribute_history: Vec<(Instant, StringMap)>,
 }
 
 /// A `ReceiveMessage` long poll whose client went away while it waited.
@@ -285,6 +287,8 @@ struct State {
     /// When queues were deleted, by name (SQS refuses to create them again for 60 seconds).
     deleted_queues: HashMap<String, Instant>,
     sequence: u64,
+    /// How far reads of queue attributes lag behind their writes ([`MemoryBroker::lag_queue_attributes`]).
+    attribute_lag: Duration,
 }
 
 impl State {
@@ -540,6 +544,21 @@ impl MemoryBroker {
     pub fn clear_faults(&self) {
         self.inner.faults.clear_all();
     }
+
+    /// Makes `GetQueueAttributes` answer with the attributes a queue had `lag` ago, as SQS may for
+    /// up to 60 seconds after `SetQueueAttributes` ("the change can take up to 60 seconds for most
+    /// of the attributes to propagate"): for tests of code that reads, changes and writes back an
+    /// attribute such as a queue's `Policy`. Message counts stay current. A zero `lag` turns it off
+    /// (as does [`reset`](Self::reset)); writes made before it was turned on are not delayed.
+    pub fn lag_queue_attributes(&self, lag: Duration) {
+        let mut state = self.inner.state.lock();
+        state.attribute_lag = lag;
+        if lag.is_zero() {
+            for queue in state.queues.values_mut() {
+                queue.attribute_history.clear();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -721,31 +740,24 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
             ),
         ));
     }
-    // SQS refuses numbers of more than 38 significant digits, with its own text (docs/parity M11).
-    for (name, value) in &request.attributes {
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && significant_digits(text).is_some_and(|digits| digits > MAX_NUMBER_DIGITS)
-        {
-            return Err(invalid(
-                "sqs",
-                operation,
-                format!(
-                    "Message (user) attribute '{name}' number value [{text}] must contain fewer than 38 precision digits."
-                ),
-            ));
-        }
-        // SQS documents the range of Number values (docs/parity M12): the text is modelled on M11's
-        // until a probe on AWS shows SQS's own.
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && !number_within_range(text)
-        {
-            return Err(invalid(
-                "sqs",
-                operation,
-                format!(
-                    "Message (user) attribute '{name}' number value [{text}] must be zero or between 10^-128 and 10^+126 in absolute value."
-                ),
-            ));
+    // A message SQS moves to a dead-letter queue keeps its numbers as SQS wrote them, in full: they
+    // were checked when it was sent.
+    if request.redriven.is_none() {
+        for (name, value) in &request.attributes {
+            if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+                && let Some(refusal) = number_refusal(text)
+            {
+                // docs/parity M11, M12
+                let reason = match refusal {
+                    NumberRefusal::Precision => "must contain fewer than 38 precision digits.",
+                    NumberRefusal::Range => "must be between 10^-128 and 10^126.",
+                };
+                return Err(invalid(
+                    "sqs",
+                    operation,
+                    format!("Message (user) attribute '{name}' number value [{text}] {reason}"),
+                ));
+            }
         }
     }
     validate_attributes(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
@@ -1215,6 +1227,16 @@ impl SqsApi for MemorySqs {
         if entries.is_empty() || entries.len() > 10 {
             return Err(invalid("sqs", "SendMessageBatch", "a batch must contain 1-10 entries"));
         }
+        let size: usize = entries.iter().map(|e| e.body.len() + attributes_encoded_len(&e.attributes)).sum();
+        if size > 1024 * 1024 {
+            return Err(aws_error(
+                "sqs",
+                "SendMessageBatch",
+                AwsErrorKind::InvalidRequest,
+                "AWS.SimpleQueueService.BatchRequestTooLong",
+                format!("Batch requests cannot be longer than 1048576 bytes. You have sent {size} bytes."),
+            ));
+        }
         let mut state = self.0.state.lock();
         if !state.queues.contains_key(queue_url) {
             return Err(queue_not_found("SendMessageBatch"));
@@ -1393,9 +1415,15 @@ impl SqsApi for MemorySqs {
         let mut state = self.0.state.lock();
         let now = Instant::now();
         serve_orphans(&mut state, queue_url, now);
+        let lag = state.attribute_lag;
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("GetQueueAttributes"))?;
         queue.messages.promote(now);
-        let mut attributes = queue.attributes.clone();
+        // With a lag, the attributes from before the oldest write made less than `lag` ago.
+        let since = now.checked_sub(lag);
+        let mut attributes = (!lag.is_zero())
+            .then(|| queue.attribute_history.iter().find(|(at, _)| since.is_none_or(|since| *at > since)))
+            .flatten()
+            .map_or_else(|| queue.attributes.clone(), |(_, before)| before.clone());
         let (visible, in_flight, delayed) = queue.messages.counts();
         attributes.insert("ApproximateNumberOfMessages".into(), visible.to_string());
         attributes.insert("ApproximateNumberOfMessagesNotVisible".into(), in_flight.to_string());
@@ -1487,6 +1515,7 @@ impl SqsApi for MemorySqs {
                 notify: Arc::new(Notify::new()),
                 purged_at: None,
                 orphans: Vec::new(),
+                attribute_history: Vec::new(),
             },
         );
         Ok(url)
@@ -1503,7 +1532,13 @@ impl SqsApi for MemorySqs {
         {
             RedrivePolicy::validate(&state, "SetQueueAttributes", policy, fifo, &source_arn)?;
         }
+        let lag = state.attribute_lag;
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
+        if !lag.is_zero() {
+            let now = Instant::now();
+            queue.attribute_history.retain(|(at, _)| now.checked_sub(lag).is_none_or(|since| *at > since));
+            queue.attribute_history.push((now, queue.attributes.clone()));
+        }
         for (key, value) in attributes {
             if value.is_empty() {
                 queue.attributes.remove(key);
@@ -1755,6 +1790,24 @@ fn publish_locked(
             "InvalidParameter",
             "Invalid parameter: Message contains invalid characters",
         ));
+    }
+    for (name, value) in &request.attributes {
+        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+            && let Some(refusal) = number_refusal(text)
+        {
+            // docs/parity M11, M12
+            let reason = match refusal {
+                NumberRefusal::Precision => "must have less than 38 precision digits.",
+                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
+            };
+            return Err(aws_error(
+                "sns",
+                "Publish",
+                AwsErrorKind::InvalidRequest,
+                "ParameterValueInvalid",
+                format!("Message attribute '{name}' number value [{text}] {reason}"),
+            ));
+        }
     }
     validate_attributes(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
     let limit = topic

@@ -14,7 +14,7 @@ import fanferro.errors
 from fanferro import testing
 from fanferro.messages import BatchFailure, BatchPublishResult, OutgoingMessage, PublishResult
 from fanferro.provisioning import ProvisioningReport
-from fanferro.redrive import RedriveResult
+from fanferro.redrive import DeleteMessagesResult, RedriveResult
 
 ALL = sorted(
     (
@@ -35,6 +35,8 @@ def make(error_type: type[Exception]) -> Exception:
     if error_type is fanferro.RedriveError:
         result = RedriveResult(moved=2, destinations={"https://sqs/orders": 2})
         return fanferro.RedriveError("boom", result, retryable=True)
+    if error_type is fanferro.DeleteMessagesError:
+        return fanferro.DeleteMessagesError("boom", DeleteMessagesResult(deleted=2, matched={"t": 2}), retryable=True)
     if error_type is fanferro.BatchItemFailuresError:
         return fanferro.BatchItemFailuresError("boom", ["m-1", "m-2"])
     return error_type("boom")

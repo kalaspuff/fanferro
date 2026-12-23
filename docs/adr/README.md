@@ -24,3 +24,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0016](0016-metadata-protobuf-envelope.md) | A metadata protobuf envelope for tomodachi services with envelopes of their own: the name is a setting, correlation ids are headers |
 | [0017](0017-batch-routes.md) | Batch routes collect decoded messages in Python, per route, after middleware; each message keeps its lease and is settled on its own |
 | [0018](0018-timedeltas-are-iso-8601-durations.md) | Timedeltas are written as ISO 8601 durations, exact to the microsecond, as pydantic and msgspec write them; seconds are still read |
+| [0019](0019-filtered-redrives-hold-what-they-skip.md) | Filtered redrives and deletes hold every message they skip until they end, in a task of their own |
