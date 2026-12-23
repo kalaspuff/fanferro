@@ -359,6 +359,8 @@ def _as_models(target: Any, aliases: tuple[Any, ...] = ()) -> Any:
     if origin in (typing.Union, types.UnionType):
         forms = [arg if arg is type(None) else _as_models(arg, aliases) for arg in args]
         return None if None in forms else _union(forms)
+    if not args:  # a class, or a bare `typing.List` or `typing.Dict`
+        return target if origin is None and _is_model(target) else None
     if origin in (list, set, frozenset) or (origin is tuple and args[1:] == (...,)):
         item = _as_models(args[0], aliases)
         if item is None:
@@ -367,7 +369,7 @@ def _as_models(target: Any, aliases: tuple[Any, ...] = ()) -> Any:
     if origin in (dict, Mapping, MutableMapping):
         item = _as_models(args[1], aliases) if _key_type(args[0]) is str else None
         return None if item is None else dict[str, item]
-    return target if origin is None and _is_model(target) else None
+    return None
 
 
 def _is_model(target: Any) -> bool:

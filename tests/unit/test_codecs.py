@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import typing
 import uuid
 from collections.abc import Callable, Sequence
 from typing import Annotated, Any, Literal, NamedTuple, NewType
@@ -295,6 +296,13 @@ BIRD = {"name": "a", "wings": 2}
 )
 def test_what_fits_without_a_model_is_read_without_one(target: Any, value: Any, expected: Any) -> None:
     assert convert(value, target) == expected
+
+
+@pytest.mark.parametrize("bare", [typing.List, typing.Dict, typing.Tuple, typing.Set, list, dict], ids=str)  # noqa: UP006
+def test_a_union_of_a_model_and_a_bare_collection_refuses_what_fits_neither(bare: Any) -> None:
+    with pytest.raises(fanferro.DecodeError):
+        convert(1, Kitten | bare)
+    assert convert({"name": "a"}, Kitten | Puppy | bare) in (Kitten(name="a"), {"name": "a"})
 
 
 @dataclasses.dataclass
