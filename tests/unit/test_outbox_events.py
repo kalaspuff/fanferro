@@ -1,0 +1,348 @@
+"""What an OutboxRelay reports: events for hooks and logs, and OpenTelemetry instruments."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import Coroutine, Sequence
+from typing import Any
+
+import pytest
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+import fanferro
+from fanferro import outbox as outbox_module
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
+from fanferro.testing import memory_client, wait_for
+
+
+def _events(client: fanferro.Client) -> list[fanferro.Event]:
+    seen: list[fanferro.Event] = []
+    client.on("outbox.*", seen.append)
+    return seen
+
+
+class _Failing(InMemoryOutbox):
+    """Fails the methods named in ``failing``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing: set[str] = set()
+
+    def _check(self, method: str) -> None:
+        if method in self.failing:
+            raise sqlite3.OperationalError("database is locked")
+
+    async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+        self._check("claim_batch")
+        return await super().claim_batch(limit)
+
+    async def mark_published(self, ids: Sequence[str]) -> None:
+        self._check("mark_published")
+        await super().mark_published(ids)
+
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+        self._check("mark_abandoned")
+        await super().mark_abandoned(record, error)
+
+
+async def test_a_refusing_destination_is_reported_once_and_its_recovery_too() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    queue = client.queue("events-refused")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, name="orders")
+        with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            for _ in range(3):
+                await relay.run_once()
+        assert await relay.run_once() == 1
+    refused, recovered = seen
+    assert refused.kind is fanferro.EventKind.OUTBOX_DESTINATION_REFUSED
+    assert isinstance(refused.exception, fanferro.AccessDeniedError)
+    assert dict(refused.fields) == {"relay": "orders", "destination": "events-refused"}
+    assert recovered.kind is fanferro.EventKind.OUTBOX_DESTINATION_RECOVERED
+    assert dict(recovered.fields) == {"relay": "orders", "destination": "events-refused", "reason": "published"}
+
+
+async def test_a_refusal_that_nothing_waits_for_any_more_is_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    assert client.broker is not None
+    async with client:
+        outbox.add(await client.queue("events-forgotten").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            await relay.run_once()
+        outbox._pending.clear()  # an operator gave it up
+        monkeypatch.setattr(outbox_module, "_FORGOTTEN_AFTER", -1.0)
+        for _ in range(2):
+            await relay.run_once()
+    assert [event.fields.get("reason") for event in seen] == [None, "nothing waits"]
+
+
+async def test_a_record_given_up_is_reported_when_the_store_has_it() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    outbox.failing.add("mark_abandoned")
+    queue = client.queue("events-given-up")
+    assert client.broker is not None
+    async with client:
+        prepared = await queue.prepare({"n": 1}, type="orders.placed.v1")
+        record = outbox.add(prepared)
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            for _ in range(3):
+                await relay.run_once()
+            assert [event.kind.value for event in seen] == ["outbox.store_failed"]
+            assert seen[0].fields["method"] == "mark_abandoned"
+            assert seen[0].fields["record_id"] == record
+            outbox.failing.clear()
+            await relay.run_once()  # not after as many attempts again
+    assert [given_up.id for given_up in outbox.abandoned] == [record]
+    abandoned = seen[-1]
+    assert abandoned.kind is fanferro.EventKind.OUTBOX_RECORD_ABANDONED
+    assert abandoned.exception is not None
+    fields = dict(abandoned.fields)
+    assert fields.pop("attempt") >= 2
+    assert fields == {
+        "relay": "outbox",
+        "record_id": record,
+        "destination": "events-given-up",
+        "message_id": prepared.message_id,
+        "message_type": "orders.placed.v1",
+    }
+
+
+async def test_a_failing_store_is_reported_once_a_minute_for_each_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    queue = client.queue("events-store")
+    async with client:
+        outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        outbox.failing.add("claim_batch")
+        for _ in range(5):
+            with pytest.raises(sqlite3.OperationalError):
+                await relay.run_once()
+        outbox.failing = {"mark_published"}
+        assert await relay.run_once() == 1
+        assert await relay.run_once() == 0  # marking again fails too: said once
+        assert [(e.fields["method"], e.fields["consecutive_failures"]) for e in seen] == [
+            ("claim_batch", 1),
+            ("mark_published", 6),
+        ]
+        assert seen[0].fields["store"] == "_Failing"
+        assert isinstance(seen[0].exception, sqlite3.OperationalError)
+        monkeypatch.setattr(outbox_module, "_REPORTED_EVERY", 0.0)
+        outbox.failing = {"claim_batch"}
+        with pytest.raises(sqlite3.OperationalError):
+            await relay.run_once()
+        assert len(seen) == 3
+
+
+async def test_a_relay_that_ends_for_good_says_so() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    outbox.failing.add("claim_batch")
+    async with client:
+        OutboxRelay(client, outbox, poll_interval=0.01, max_store_failures=2)
+        with pytest.raises(sqlite3.OperationalError):
+            await asyncio.wait_for(client.run(install_signal_handlers=False), 10)
+    assert "stops" in seen[-1].message
+    assert seen[-1].fields["consecutive_failures"] == 2
+
+
+async def test_a_relay_that_works_reports_nothing() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    queue = client.queue("events-quiet")
+    async with client:
+        for n in range(30):
+            outbox.add(await queue.prepare({"n": n}))
+        assert await OutboxRelay(client, outbox).run_once() == 30
+    assert seen == []
+
+
+def _outbox_metrics(reader: InMemoryMetricReader) -> dict[str, dict[str, Any]]:
+    data = reader.get_metrics_data()
+    found: dict[str, dict[str, Any]] = {}
+    for resource in data.resource_metrics if data is not None else ():
+        for scope in resource.scope_metrics:
+            for metric in scope.metrics:
+                if metric.name.startswith("fanferro.outbox."):
+                    points = {str((p.attributes or {})["fanferro.relay"]): p.value for p in metric.data.data_points}  # type: ignore[union-attr]
+                    found[metric.name.removeprefix("fanferro.outbox.")] = points
+    return found
+
+
+async def test_opentelemetry_gets_what_waits_and_what_was_given_up() -> None:
+    reader = InMemoryMetricReader()
+    client = memory_client(telemetry=fanferro.Telemetry(meter_provider=MeterProvider(metric_readers=[reader])))
+    outbox = _Failing()
+    refused, invalid = client.queue("metrics-refused"), client.queue("metrics-invalid")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await refused.prepare({"n": 1}))
+        outbox.add(await invalid.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, name="orders", poll_interval=0.01, max_attempts=1)
+        assert "refusing" not in _outbox_metrics(reader)  # it does not run
+        with (
+            client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403, resource="metrics-refused"),
+            client.broker.fail(
+                "sqs:SendMessage", code="InvalidMessageContents", status=400, resource="metrics-invalid"
+            ),
+        ):
+            run = asyncio.create_task(relay.run())
+            await wait_for(lambda: bool(relay.health().refusing and outbox.abandoned))
+            metrics = _outbox_metrics(reader)
+            assert metrics["refusing"] == {"orders": 1}
+            assert metrics["abandoned"] == {"orders": 1}
+            assert 0 < metrics["oldest_pending_age"]["orders"] < 60
+        await wait_for(lambda: not outbox.pending and not relay.health().refusing)
+        await wait_for(lambda: relay.health().oldest_pending_at is None)
+        assert _outbox_metrics(reader)["oldest_pending_age"] == {"orders": 0}
+        outbox.failing.add("claim_batch")
+        await wait_for(lambda: _outbox_metrics(reader)["store_failures"]["orders"] >= 1)
+        relay.stop()
+        await run
+
+
+async def test_a_store_that_raises_when_called_does_not_end_the_round() -> None:
+    class Outbox(InMemoryOutbox):
+        def mark_failed(self, record: OutboxRecord, error: BaseException) -> Coroutine[Any, Any, None]:
+            raise ConnectionError("the pool is closed")  # no coroutine that raises when awaited
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    invalid, good = client.queue("events-invalid"), client.queue("events-good")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await invalid.prepare({"n": 1}))
+        for n in range(10):
+            outbox.add(await good.prepare({"n": n}))
+        relay = OutboxRelay(client, outbox)
+        with client.broker.fail(
+            "sqs:SendMessage", code="InvalidMessageContents", status=400, resource="events-invalid"
+        ):
+            assert await relay.run_once() == 10
+        assert outbox.claimed == []
+    assert [event.fields["method"] for event in seen] == ["mark_failed"]
+
+
+async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            await super().mark_abandoned(record, error)
+            await asyncio.sleep(60)  # it is done, and the relay does not hear of it
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    queue = client.queue("events-cut-off")
+    assert client.broker is not None
+    async with client:
+        record = outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, max_attempts=1, round_timeout=0.2)
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            await relay.run_once()
+            assert await relay.run_once() == 0
+            assert [event.fields["record_id"] for event in seen] == [record]
+            # Somebody relays it again later: that it fails again is news.
+            outbox.add(outbox.abandoned.pop().message, record)
+            monkeypatch.setattr(outbox_module, "_FORGOTTEN_AFTER", 0.0)
+            await relay.run_once()
+        assert len(seen) == 2
+
+
+async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            raise asyncio.CancelledError
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    async with client:
+        outbox.add(await client.queue("events-cancelled").prepare({"n": 1}))
+        with pytest.raises(RuntimeError, match="CancelledError"):
+            await OutboxRelay(client, outbox).run_once()
+    assert [event.fields["method"] for event in seen] == ["mark_published"]
+
+
+async def test_a_bucket_that_recovers_is_not_a_destination_that_does() -> None:
+    client = memory_client(large_payloads=fanferro.LargePayloads(bucket="events-payloads", threshold=1000))
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    queue = client.queue("events-large")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"text": "x" * 5000}))
+        relay = OutboxRelay(client, outbox, poll_interval=0.01)
+        with client.broker.fail("s3:PutObject", code="AccessDenied", status=403):
+            await relay.run_once()
+            assert list(relay.health().refusing) == ["events-large (large payloads)"]
+        with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            await wait_for(lambda: _round(relay, len(seen) >= 3))
+        assert len(outbox.pending) == 1
+    assert [event.fields.get("reason", event.kind.value) for event in seen] == [
+        "outbox.destination_refused",
+        "uploaded",
+        "outbox.destination_refused",
+    ]
+
+
+async def _round(relay: OutboxRelay, done: bool) -> bool:
+    if not done:
+        await relay.run_once()
+    return done
+
+
+async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    async with client:
+        outbox.add(await client.queue("events-both").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        outbox.failing.add("mark_published")
+        assert await relay.run_once() == 1
+        assert "published again when their claims run out" in seen[0].message
+        outbox.failing.add("claim_batch")
+        with pytest.raises(sqlite3.OperationalError):
+            await relay.run_once()
+    assert [event.fields["method"] for event in seen] == ["mark_published", "claim_batch"]
+
+
+async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            if hanging:
+                await asyncio.sleep(60)
+            await super().mark_abandoned(record, error)
+
+    hanging = True
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    queue = client.queue("events-hanging")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, max_attempts=2, round_timeout=0.1)
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            for _ in range(4):
+                await relay.run_once()
+            hanging = False
+            await relay.run_once()
+            assert len(outbox.abandoned) == 1
+            assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]

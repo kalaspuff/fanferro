@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import gc
 import json
 import pickle
 import sqlite3
@@ -981,6 +982,24 @@ async def test_a_sqlite_relay_ends_when_cancelled_while_the_database_is_locked(d
         await asyncio.wait([running], timeout=10)
         assert running.cancelled()
     blocker.close()
+
+
+async def test_a_round_that_ends_while_the_database_is_locked_says_so(
+    database: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # asyncio logged the error of the database by itself, and the relay's told only of the limit.
+    outbox = SqliteOutbox(database, timeout=0.3)
+    await outbox.create_table()
+    client = fanferro.testing.memory_client()
+    with contextlib.closing(sqlite3.connect(database, isolation_level=None)) as blocker:
+        blocker.execute("BEGIN EXCLUSIVE")
+        async with client:
+            relay = fanferro.outbox.OutboxRelay(client, outbox, round_timeout=0.1)
+            with pytest.raises(TimeoutError):
+                await relay.run_once()
+    gc.collect()
+    assert {record.name for record in caplog.records} == {"fanferro.outbox"}
+    assert "database is locked" in caplog.text
 
 
 async def test_a_cancelled_sqlite_claim_stays_cancelled_when_its_release_fails(

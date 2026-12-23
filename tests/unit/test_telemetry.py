@@ -26,6 +26,7 @@ from fanferro.telemetry import (
     _CONSUMER_INSTRUMENTS,
     _ENGINE_INSTRUMENTS,
     _NO_SPAN,
+    _RELAY_INSTRUMENTS,
     TelemetryRuntime,
 )
 from fanferro.testing import memory_client
@@ -220,7 +221,10 @@ def test_clients_of_the_global_provider_share_one_set_of_instruments() -> None:
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""  # no warning (of a duplicate instrument, say)
     found = json.loads(result.stdout)
-    one_set = 4 + len(_ENGINE_INSTRUMENTS) + len(_CONSUMER_INSTRUMENTS) + len(_CLIENT_INSTRUMENTS)
+    one_set = 4 + sum(
+        len(instruments)
+        for instruments in (_ENGINE_INSTRUMENTS, _CONSUMER_INSTRUMENTS, _CLIENT_INSTRUMENTS, _RELAY_INSTRUMENTS)
+    )
     assert found["before_sdk"] == found["after_sdk"] == [one_set]
     # The clients created before and after the SDK report through the instruments the proxy forwards.
     assert found["bytes_published"] == found["expected"] > 0

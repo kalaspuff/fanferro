@@ -176,3 +176,19 @@ complete them; `as_dict()` gives the plain dictionary, e.g. to log it as JSON
 For liveness and readiness (when a receive last succeeded, the failures since, whether the event
 loop still dispatches), use `client.health()` and `consumer.health()`, or serve them to probes with
 `fanferro.health`; see [health checks](deployment.md#health-checks).
+
+### Outbox relays
+
+A relay reports little, since it goes on by itself: what it cannot mend needs you.
+
+| Event | When | Fields besides `relay` |
+| --- | --- | --- |
+| `outbox.destination_refused` | a destination refuses every message (a missing permission, topic or KMS key); once | `destination` |
+| `outbox.destination_recovered` | it accepts them again, or no record has waited for it for two minutes | `destination`, `reason` (`published`, `uploaded` for large payloads, or `nothing waits`) |
+| `outbox.store_failed` | a call of the store failed; at most once a minute per method (and without `method`: `max_store_failures` ends the relay) | `store`, `method`, `consecutive_failures`, and `record_id` or up to ten `record_ids` if it was about records |
+| `outbox.record_abandoned` | a record was given up after `max_attempts` | `record_id`, `destination`, `message_id`, `message_type`, `attempt` |
+
+They reach `client.on("outbox.*", hook)` and the log (`fanferro.outbox`), with the exception. OpenTelemetry gets
+metrics for them: `fanferro.outbox.oldest_pending_age` (seconds since the oldest record that could not be
+published was prepared) and `store_failures` (rounds in a row), the two to alert on, `refusing` and
+`abandoned`, by relay (`fanferro.relay`). A publish that failed is a `publish.failed` event too.

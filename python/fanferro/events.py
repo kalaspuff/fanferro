@@ -104,6 +104,10 @@ class EventKind(StrEnum):
     LEASE_EXPIRED = "lease.expired"
     SUBSCRIPTION_CONFIRMED = "sns.subscription_confirmed"
     SNS_CERTIFICATE_UNAVAILABLE = "sns.certificate_unavailable"
+    OUTBOX_RECORD_ABANDONED = "outbox.record_abandoned"
+    OUTBOX_DESTINATION_REFUSED = "outbox.destination_refused"
+    OUTBOX_DESTINATION_RECOVERED = "outbox.destination_recovered"
+    OUTBOX_STORE_FAILED = "outbox.store_failed"
     HOOK_FAILED = "hook.failed"
     CONFIG_WARNING = "config.warning"
     EVENTS_DROPPED = "events.dropped"
@@ -171,6 +175,10 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.LEASE_EXPIRED: logging.WARNING,
     EventKind.SUBSCRIPTION_CONFIRMED: logging.INFO,
     EventKind.SNS_CERTIFICATE_UNAVAILABLE: logging.WARNING,
+    EventKind.OUTBOX_RECORD_ABANDONED: logging.ERROR,
+    EventKind.OUTBOX_DESTINATION_REFUSED: logging.ERROR,
+    EventKind.OUTBOX_DESTINATION_RECOVERED: logging.INFO,
+    EventKind.OUTBOX_STORE_FAILED: logging.ERROR,
     EventKind.HOOK_FAILED: logging.ERROR,
     EventKind.CONFIG_WARNING: logging.WARNING,
     EventKind.EVENTS_DROPPED: logging.WARNING,

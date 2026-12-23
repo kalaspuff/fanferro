@@ -224,7 +224,18 @@ def render_metrics() -> str:
         "",
         "`messages_published` and `publish_failures` are only on `client.metrics()`:",
         "`messaging.client.sent.messages` and `messaging.client.operation.duration` record publishing.",
+        "",
+        "## Outbox relays",
+        "",
+        "One observation per name of the relays that run, with the attribute `fanferro.relay`: the highest value",
+        "of those of that name. The counter also has `messaging.destination.name`. `relay.health()` tells what the",
+        "gauges do.",
+        "",
+        "| Instrument | Kind | Unit | Description |",
+        "| --- | --- | --- | --- |",
     ]
+    for metric, kind, unit, description in telemetry._RELAY_INSTRUMENTS:
+        lines.append(f"| `fanferro.outbox.{metric}` | {kind} | `{unit}` | {description} |")
     return "\n".join(lines) + "\n"
 
 
