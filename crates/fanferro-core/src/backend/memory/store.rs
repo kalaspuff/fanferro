@@ -79,11 +79,11 @@ impl Messages {
 
     /// Makes [`Self::reported_counts`] say what the counts were `lag` ago (changes made before this
     /// call are not delayed).
-    pub fn set_count_lag(&mut self, lag: Duration) {
+    pub fn set_count_lag(&mut self, lag: Duration, now: Instant) {
+        // What became visible until now did so before the lag.
+        self.promote(now);
+        self.count_history.clear();
         self.count_lag = lag;
-        if lag.is_zero() {
-            self.count_history.clear();
-        }
     }
 
     /// Keeps the counts from before a change made `now`, if reads of them lag. What became visible until
@@ -452,9 +452,13 @@ mod tests {
         assert_eq!((messages.counts(), messages.reported_counts(now)), ((0, 0, 0), (2, 0, 0)));
         assert_eq!(messages.reported_counts(now + second * 10), (0, 0, 0));
         messages.push(message("new", now, None), now);
-        messages.set_count_lag(Duration::ZERO);
+        messages.set_count_lag(Duration::ZERO, now);
         assert_eq!(messages.reported_counts(now), (1, 0, 0));
         assert!(messages.count_history.is_empty());
+        // Turning the lag on delays no earlier change, nor one that nothing had noticed yet.
+        messages.push(message("due", now + second, None), now);
+        messages.set_count_lag(second * 60, now + second * 5);
+        assert_eq!(messages.reported_counts(now + second * 5), (2, 0, 0));
     }
 
     #[tokio::test(start_paused = true)]

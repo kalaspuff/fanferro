@@ -702,9 +702,10 @@ impl MemoryBroker {
     /// [`reset`](Self::reset)); changes made before it was turned on are not delayed.
     pub fn lag_message_counts(&self, lag: Duration) {
         let mut state = self.inner.state.lock();
+        let now = Instant::now();
         state.count_lag = lag;
         for queue in state.queues.values_mut() {
-            queue.messages.set_count_lag(lag);
+            queue.messages.set_count_lag(lag, now);
         }
     }
 }
