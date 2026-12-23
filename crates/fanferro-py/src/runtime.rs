@@ -284,8 +284,10 @@ fn rust_future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 /// Creates what PyO3 would create on first use in cells of its own, which do not survive a `fork()`
 /// at that moment (see `once.rs`): the classes the module does not export, the abstract base classes
 /// arguments are checked against, the name pythonize looks up, what collecting an iterator asks its
-/// size with, and the names of types in error messages. Called on import, which other threads wait for.
+/// size with, the names of types in error messages, and what running Python source looks up (for
+/// `RustFuture`). Called on import, which other threads wait for.
 pub fn prepare(py: Python<'_>) -> PyResult<()> {
+    rust_future_type(py)?;
     py.get_type::<Abort>();
     py.get_type::<Drain>();
     let nothing = py.None().into_bound(py);

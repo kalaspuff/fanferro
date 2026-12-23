@@ -485,6 +485,19 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
         assert (result.returncode, result.stdout.strip()) == (0, "[0, 0, 0, 0, 0]"), result.stdout + result.stderr
 
 
+def test_importing_fanferro_creates_the_class_of_its_awaitables() -> None:
+    # Regression: it was created for the first awaitable, by PyO3's `Python::run()`, which lets go of the
+    # GIL while it fills a cell of its own. A thread that forked right then left a child that waited for
+    # that cell forever (one in 150 of the test above on Python 3.14, on a busy machine).
+    result = run_python("""
+        import asyncio
+        import fanferro
+
+        print("RustFuture" in [cls.__name__ for cls in asyncio.Future.__subclasses__()])
+    """)
+    assert (result.returncode, result.stdout.strip()) == (0, "True"), result.stdout + result.stderr
+
+
 @on_linux
 def test_a_forked_child_leaves_the_messages_and_faults_of_its_parent_alone() -> None:
     # Regression: acking a message of the parent in a child never resolved (no runtime thread of the
