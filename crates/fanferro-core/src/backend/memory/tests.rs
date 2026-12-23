@@ -1709,7 +1709,7 @@ async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
 
 #[tokio::test(start_paused = true)]
 async fn numbers_are_refused_with_the_texts_of_sqs_and_sns() {
-    // docs/parity M11, M12: as probed on AWS on 2026-12-22.
+    // docs/parity M11, M12: as probed on AWS on 2026-12-22 and 2026-12-23.
     let (_, backend) = broker();
     let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
     let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -1720,7 +1720,7 @@ async fn numbers_are_refused_with_the_texts_of_sqs_and_sns() {
         ..PublishRequest::default()
     };
     let ones = "1".repeat(38);
-    for number in ["1E-128", "-1E-128", "1e+16", "0.000", ones.as_str()] {
+    for number in ["1E-128", "-1E-128", "1.5E-128", "1e+16", "0.000", "0E+40", ones.as_str()] {
         backend.sqs.send_message(&url, SendRequest { attributes: with_number(number), ..send("x") }).await.unwrap();
         backend.sns.publish(&topic, to_topic(number)).await.unwrap();
     }
@@ -1733,6 +1733,7 @@ async fn numbers_are_refused_with_the_texts_of_sqs_and_sns() {
         ("-1E+126", range),
         ("1E-129", range),
         ("0E-200", range),
+        ("0E+126", range),
         ("1e+300", range),
         (ones.as_str(), precision),
         (power.as_str(), precision),
