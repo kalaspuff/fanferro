@@ -945,8 +945,9 @@ class PreparedMessage:
         if destination_name is None or message_id is None:
             raise TypeError("destination_name and message_id are required")
         delay = data.get("delay")
-        if delay is not None and (isinstance(delay, bool) or not 0 <= delay <= 900):
-            raise ValueError("delay is not a number of seconds from 0 to 900")
+        # One over the 900 seconds of SQS is read: only its own message is refused, and an outbox gives it up.
+        if delay is not None and (isinstance(delay, bool) or not 0 <= delay < 2**63):
+            raise ValueError("delay is not a non-negative, finite number of seconds")
         body_data = data["body"]
         body: bytes | str = body_data["text"] if "text" in body_data else base64.b64decode(body_data["base64"])
         attributes = {name: _decode_attribute(value) for name, value in data.get("attributes", {}).items()}

@@ -258,6 +258,8 @@ def test_prepared_message_roundtrip() -> None:
         {"delay": True},
         {"delay": -1},
         {"delay": float("nan")},
+        {"delay": float("inf")},
+        {"delay": 1e300},
         {"version": [1]},
     ],
 )
