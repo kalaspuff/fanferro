@@ -113,7 +113,7 @@ fn access_denied(
         code,
         format!(
             "User: {} is not authorized to perform: {action} on resource: {resource} {because}",
-            access::root_arn(account)
+            access::client_arn(account)
         ),
     )
 }
@@ -541,13 +541,22 @@ impl MemoryBroker {
     /// signs those it delivers, so that consumers of its clients accept it: for tests that craft
     /// SNS messages. (Notifications of FIFO topics are accepted without: SNS does not sign them.)
     pub fn sign_sns_document(document: &str) -> Result<String> {
-        let mut document: serde_json::Value = serde_json::from_str(document)
-            .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
-        if !document.is_object() {
-            return Err(Error::validation("an SNS document must be a JSON object"));
+        Self::sns_document_signer()(document)
+    }
+
+    /// What [`Self::sign_sns_document`] signs with. Taking it is instant but locks, so a process
+    /// that forks takes it where no thread forks meanwhile; signing itself may happen anywhere.
+    pub fn sns_document_signer() -> impl Fn(&str) -> Result<String> + Send + Sync {
+        let signing = sns_signing::Signing::of_process();
+        move |document| {
+            let mut document: serde_json::Value = serde_json::from_str(document)
+                .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
+            if !document.is_object() {
+                return Err(Error::validation("an SNS document must be a JSON object"));
+            }
+            sns_signing::sign(&mut document, &signing);
+            Ok(document.to_string())
         }
-        sns_signing::sign(&mut document, &sns_signing::Signing::of_process());
-        Ok(document.to_string())
     }
 
     /// Creates a bucket, owned by `owner` (the broker's account when `None`), as infrastructure

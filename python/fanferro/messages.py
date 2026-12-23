@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, overload
 from urllib.parse import urlsplit
 
 from fanferro._core import AttributeValue, Delivery, Payload, WireMessage, is_sqs_safe_text, new_message_id
-from fanferro._utils import Duration, optional_seconds, seconds
+from fanferro._utils import Duration, encodable, optional_seconds, seconds
 from fanferro.codecs._base import loads_json
 from fanferro.errors import DecodeError, LeaseError
 
@@ -951,6 +951,8 @@ class PreparedMessage:
             value = data.get(name)
             if value is not None and not isinstance(value, str):
                 raise TypeError(f"{name} is not text")
+            if value is not None and not encodable(value):
+                raise ValueError(f"{name} has a lone surrogate")
             return value
 
         destination, destination_name, message_id = data["destination"], text("destination_name"), text("message_id")

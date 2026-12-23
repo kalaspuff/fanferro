@@ -190,7 +190,8 @@ string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over 
 (a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
 their users and roles, so an account may do anything with its own queues and topics, and a client is
 the role that a statement about its account means (whom it allows, in `Principal` or
-`aws:PrincipalArn`, or whom a `Deny` leaves out); IAM policies and the policies of KMS keys are not
+`aws:PrincipalArn`, or whom a `Deny` leaves out; an account's root ARN is the whole account in
+`Principal`, but only its root user in `aws:PrincipalArn`, which no client is); IAM policies and the policies of KMS keys are not
 modelled; policy variables (`${aws:PrincipalAccount}`) are compared as written; and a condition on
 something it does not know (`aws:PrincipalOrgID`, `aws:SourceIp`, `aws:PrincipalType`) is evaluated as
 on a request without it.

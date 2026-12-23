@@ -108,10 +108,9 @@ fn action_allows_send(action: Option<&Value>) -> bool {
 }
 
 fn resource_matches(resource: Option<&Value>, queue_arn: &str) -> bool {
-    match resource {
-        None => true,
-        Some(resource) => as_list(resource).iter().any(|r| r.as_str().is_some_and(|r| glob_match(r, queue_arn))),
-    }
+    // One without a Resource has a NotResource, which is not evaluated here.
+    resource
+        .is_some_and(|resource| as_list(resource).iter().any(|r| r.as_str().is_some_and(|r| glob_match(r, queue_arn))))
 }
 
 /// Whether an ARN matches a pattern as IAM's ARN operators compare them: each of the six components
@@ -147,11 +146,15 @@ fn condition_allows(condition: Option<&Value>, topic_arn: &str) -> bool {
         clauses.iter().all(|(key, values)| {
             let actual = match key.to_ascii_lowercase().as_str() {
                 "aws:sourcearn" => topic_arn,
-                "aws:sourceaccount" => account,
+                // Not with an ARN operator: an account id is no ARN.
+                "aws:sourceaccount" if !operator.starts_with("Arn") => account,
                 _ => return false,
             };
-            let matched = as_list(values).iter().any(|v| v.as_str().is_some_and(|v| matches(v, actual)));
-            matched != negated
+            // An account id written as a number excludes the account too.
+            let Some(values) = as_list(values).into_iter().map(Value::as_str).collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            values.iter().any(|value| matches(value, actual)) != negated
         })
     })
 }
@@ -436,17 +439,40 @@ mod tests {
             ("ArnNotLike", "arn:aws:sns:*:222222222222:*", true),
         ] {
             let policy = json!({"Statement": [{
-                "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+                "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage", "Resource": QUEUE,
                 "Condition": {operator: {"aws:SourceArn": pattern}}
             }]});
             assert_eq!(allows_topic(&policy, QUEUE, TOPIC), allowed, "{operator} {pattern}");
         }
         // SNS documents aws:SourceArn and aws:SourceAccount for its deliveries, not this one.
         let owner = json!({"Statement": [{
-            "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+            "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage", "Resource": QUEUE,
             "Condition": {"StringEquals": {"aws:SourceOwner": "111111111111"}}
         }]});
         assert!(!allows_topic(&owner, QUEUE, TOPIC));
+    }
+
+    #[test]
+    fn statements_that_leave_the_topic_or_queue_out_do_not_count() {
+        // These were taken to allow the topic, whose messages SNS then dropped.
+        let statement = |part: &str, value: Value| {
+            let mut statement = json!({"Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage"});
+            statement[part] = value;
+            if part != "NotResource" {
+                statement["Resource"] = QUEUE.into();
+            }
+            json!({"Statement": [statement]})
+        };
+        for policy in [
+            statement("NotResource", json!([QUEUE])),
+            statement("Condition", json!({"StringNotEquals": {"aws:SourceAccount": 111_111_111_111_u64}})),
+            statement("Condition", json!({"ArnLike": {"aws:SourceAccount": "*"}})),
+            statement("Condition", json!({"ArnNotEquals": {"aws:SourceAccount": "111111111111"}})),
+        ] {
+            assert!(!allows_topic(&policy, QUEUE, TOPIC), "{policy}");
+            let written = with_topic_permission(Some(&policy.to_string()), QUEUE, TOPIC).unwrap().unwrap();
+            assert!(allows_topic(&serde_json::from_str(&written).unwrap(), QUEUE, TOPIC), "{written}");
+        }
     }
 
     #[test]

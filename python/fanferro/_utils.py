@@ -21,6 +21,7 @@ __all__ = [
     "LoopLocal",
     "by_identity",
     "check_choice",
+    "encodable",
     "maybe_await",
     "optional_seconds",
     "seconds",
@@ -30,6 +31,17 @@ __all__ = [
 
 type Duration = float | int | timedelta
 """What options in seconds take: a number of seconds, or a ``timedelta``."""
+
+
+def encodable(text: str) -> bool:
+    """Whether UTF-8 can encode ``text`` (it cannot encode a lone surrogate)."""
+    if text.isascii():
+        return True
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
