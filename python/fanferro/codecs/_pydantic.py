@@ -8,7 +8,7 @@ import sys
 import typing
 from typing import Any
 
-from fanferro._utils import printable
+from fanferro._utils import by_identity, printable
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -26,32 +26,20 @@ def _pydantic() -> Any:
     return sys.modules.get("pydantic")
 
 
+@by_identity
 def _adapter(target: Any) -> Any:
-    """The ``TypeAdapter`` of ``target``, made once.
+    """The ``TypeAdapter`` of ``target``, made once for each spelling of a type.
 
-    Not found by equality alone: ``A | B == B | A``, but where a message fits both, pydantic takes the
-    first, so whichever was used first would decide for the other. Routes keep their types for all
-    messages, so an adapter is found by the identity of its type, and by its spelling only once.
+    ``A | B == B | A``, but where a message fits both, pydantic takes the first: found by equality alone,
+    the adapter of whichever was used first would decide for the other.
     """
-    known = _ADAPTERS.get(id(target))
-    if known is not None:
-        return known[1]
     try:
-        adapter = _spelled_adapter(target, repr(target))
+        return _spelled_adapter(target, repr(target))
     except TypeError:  # unhashable, such as Annotated with a dict (or not a type: raises again)
-        adapter = _new_adapter(target)
-    if len(_ADAPTERS) >= _MAX_ADAPTERS:  # types written out for each message: start over
-        _ADAPTERS.clear()
-    _ADAPTERS[id(target)] = (target, adapter)
-    return adapter
+        return _new_adapter(target)
 
 
-_MAX_ADAPTERS = 512
-_ADAPTERS: dict[int, tuple[Any, Any]] = {}
-"""By id of a type: the type (kept, so that no other gets its id) and its adapter."""
-
-
-@functools.lru_cache(maxsize=_MAX_ADAPTERS)
+@functools.lru_cache(maxsize=512)
 def _spelled_adapter(target: Any, _spelling: str) -> Any:
     return _new_adapter(target)
 
