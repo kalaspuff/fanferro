@@ -149,7 +149,7 @@ assert broker.object_keys("uploads", prefix="incoming/") == ["incoming/photo.jpg
 ### Topics and queues of other accounts
 
 SNS delivers to a queue only when the queue's policy lets the topic send, also within one account.
-Subscriptions declared with fanferro add that statement, so most tests need nothing; one declared
+Subscriptions declared with fanferro see to that, so most tests need nothing; one declared
 with `manage_queue_policy=False` receives nothing on the broker until something else allows the topic,
 as on AWS. Who does (Terraform, another team) is worth a test with the policy they write.
 

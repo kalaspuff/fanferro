@@ -2778,6 +2778,86 @@ def delete_rule(events: Any, name: str) -> None:
     events.delete_rule(Name=name)
 
 
+@scenario("sns.topic_lists", timeout=600)
+async def sns_topic_lists(probe: Probe) -> None:
+    """How many topics one statement of a queue's policy can list, and whether 25 topics that fanferro
+    subscribed to a queue all deliver."""
+    client = probe.client()
+    topic = client.topic(probe.name("lists-topic"))
+    arn = (await topic.resolve()).arn
+    sns = {"Service": "sns.amazonaws.com"}
+
+    def listing(count: int) -> str:
+        """A policy that lists ``count`` topics, the one that exists last."""
+        others = [f"{arn.rsplit(':', 1)[0]}:other-{number:03}" for number in range(count - 1)]
+        statement = allow_sns(sns, {"ArnEquals": {"aws:SourceArn": [*others, arn]}}, Sid="topics")
+        return json.dumps({"Version": "2012-10-17", "Statement": [statement]}, separators=(",", ":"))
+
+    listed: dict[int, fanferro.Queue] = {}
+    for count in (1, 11, 21, 100):
+        policy = listing(count)
+        queue = client.queue(probe.name(f"list-{count}"), attributes={"Policy": policy})
+        if await probe.outcome(f"list_{count}.queue", queue.resolve()) is None:
+            continue
+        probe.fact(f"list_{count}.returned_as_written", (await queue.get_attributes()).get("Policy") == policy)
+        subscription = client.subscription(topic, queue, manage_queue_policy=False)
+        if await probe.outcome(f"list_{count}.subscribe", subscription.resolve()) is not None:
+            listed[count] = queue
+    for size in (8192, 8193):
+        # Spaces between the members of the document count, or do not.
+        padded = listing(100).replace("{", "{" + " " * (size - len(listing(100))), 1)
+        queue = client.queue(probe.name(f"bytes-{size}"), attributes={"Policy": padded})
+        await probe.outcome(f"bytes_{size}.queue", queue.resolve())
+    async with Collector(probe, client, listed.values()) as collector:
+        await warm_up(probe, topic, collector, listed[1])
+        await topic.publish({"label": "listed"})
+        await collector.wait(lambda: all("listed" in collector.labels(queue) for queue in listed.values()))
+        for count, queue in listed.items():
+            probe.fact(f"list_{count}.delivered", "listed" in collector.labels(queue))
+
+    # As provisioning does it: each topic is added to what the one before wrote.
+    shared = client.queue(probe.name("list-shared"))
+    topics = [client.topic(probe.name(f"shared-{number}")) for number in range(25)]
+    subscriptions = [client.subscription(each, shared) for each in topics]
+    for number, subscription in enumerate(subscriptions):
+        try:
+            await subscription.resolve()
+        except fanferro.FanferroError as error:
+            probe.fact("provisioned.refused", {"topic": number, **(describe_error(error) or {})})
+            break
+    provisioned = [each for each, subscription in zip(topics, subscriptions, strict=True) if subscription.resolved]
+    probe.fact("provisioned.topics", len(provisioned))
+    if not provisioned:
+        return
+    async with Collector(probe, client, [shared]) as collector:
+        await warm_up(probe, provisioned[-1], collector, shared)
+        for number, each in enumerate(provisioned):
+            await each.publish({"label": f"topic-{number}"})
+        wanted = {f"topic-{number}" for number in range(len(provisioned))}
+        await collector.wait(lambda: wanted <= set(collector.labels(shared)))
+        probe.fact("provisioned.not_delivered", sorted(wanted - set(collector.labels(shared))))
+    if probe.target.real:
+        await asyncio.sleep(65)  # reads of the policy may be as old as that
+    policy = json.loads((await shared.get_attributes()).get("Policy") or "{}")
+    probe.fact("provisioned.statements", [statement.get("Sid") for statement in policy.get("Statement", [])])
+    # Out of the list, a topic is refused: subscribed again without its permission, it delivers nothing.
+    await subscriptions[0].delete()
+    again = probe.client()  # a consumer of the first client would provision its subscription again
+    listener = again.queue(shared.name)
+    there = again.subscription(again.topic(topics[0].name), listener, manage_queue_policy=False)
+    await probe.outcome("removed.subscribe", there.resolve())
+    if probe.target.real:
+        await asyncio.sleep(65)
+    async with Collector(probe, again, [listener]) as collector:
+        await topics[0].publish({"label": "removed"})
+        await topics[1].publish({"label": "kept"})
+        await collector.wait(lambda: "kept" in collector.labels(listener))
+        if probe.target.real:
+            await asyncio.sleep(20)
+        probe.fact("removed.delivered", "removed" in collector.labels(listener))
+        probe.fact("kept.delivered", "kept" in collector.labels(listener))
+
+
 @scenario("sns.pending_subscription")
 async def sns_pending_subscription(probe: Probe) -> None:
     """A topic's owner subscribes the queue of another account (SNS does not look whether it exists):

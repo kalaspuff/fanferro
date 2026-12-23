@@ -159,8 +159,8 @@ broker answers without a source: the stricter answer where there was a choice.
 fanferro's own changes that came of it: provisioning subscribes to a topic that allows `sns:Subscribe`
 alone, reports a subscription that is not confirmed as drift instead of as missing, says what the other
 account has to allow, and reads `ArnEquals` and `ArnLike` in queue policies as IAM does (wildcards in
-both, component by component). It says what to do when a policy would exceed SQS's quota: provisioning
-adds a statement for each topic, so a queue takes at most 20 topics that way.
+both, component by component). It lists a queue's topics in one statement, since SQS refuses
+more than 20 (ADR 0024), and says what to do when a policy would exceed the 8,192 bytes.
 
 ### S3 and payloads
 
@@ -230,8 +230,8 @@ Use credentials of a role (as AWS IAM Identity Center and `aws sts assume-role` 
 `sqs.principal_arn` has questions about sessions that an IAM user cannot answer:
 
 ```bash
-uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 5 \
-  --only '^s3\.object_keys$' --only '^sqs\.principal_arn$' --only '^sns\.(source_account|queue_policies)$' \
+uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 6 \
+  --only '^s3\.object_keys$' --only '^sqs\.principal_arn$' --only '^sns\.(source_account|queue_policies|topic_lists)$' \
   --only '^redrive\.allow_policy_tightened$'
 ```
 
@@ -242,6 +242,7 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 | `sns.source_account` | Does a queue policy's condition on `aws:SourceAccount` match an account id written as a number, and what do ARN operators make of an account id? Provisioning assumes that such statements may not allow the topic, and adds its own (#488) |
 | `redrive.allow_policy_tightened` | When a dead-letter queue's policy becomes `denyAll`, does SQS still move the messages of a queue that names it already (Q11)? The memory broker does. In the fifth run, 45 seconds of receives did not raise the queue's count for the second message, nor was it received from its source in the 48 seconds after; at the end the queue counted 1 message, which may be that one or a count that lagged |
 | `sns.queue_policies` | Does a message that a queue's policy refuses, or that is longer than the queue takes, reach the subscription's dead-letter queue, and in which form (X3)? The fifth run found none there about 3 s after the last delivery to the other queues; this one waits for three minutes. Which text refuses a policy with one part missing or two statements of one id, and which actions may a topic's policy name (X7)? |
+| `sns.topic_lists` | Does SQS take a statement that lists 11, 21 or 100 topics under `aws:SourceArn` (or do its 10 conditions count values), does SNS deliver for the last one of the list, does `GetQueueAttributes` answer with the policy as written, and what refuses 8,193 bytes (X7)? Do 25 topics subscribed by fanferro all deliver, and is one removed from the list refused? |
 | none yet | Does SNS sign the confirmation it sends to a queue of another account for a FIFO topic (S12)? It takes two accounts. fanferro refuses one that is not signed, so `auto_confirm_subscriptions` would not confirm it |
 
 ## Emulator differences fanferro's tests must not rely on

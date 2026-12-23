@@ -2,6 +2,7 @@
 
 use super::drift::{Drift, compare};
 use super::policy_doc;
+use super::recent_writes::Topics;
 use super::{ProvisionStatus, Report, SubscriptionSpec, explain_denied, is_denied, with_note};
 use crate::backend::StringMap;
 use crate::client::Client;
@@ -322,44 +323,52 @@ impl Client {
     ) -> Result<StringMap> {
         let _turn = self.inner.queue_policies.turn(queue_arn).await;
         let mut attributes = self.queue_attributes(queue_url).await?;
-        // Whether to write is decided from the policy as read: when it lacks the statement, the read
+        // Whether to write is decided from the policy as read: when it lacks the topic, the read
         // is stale or another process dropped it, and writing it again is right either way. A
-        // statement this client removed recently counts as missing even when the read shows it
+        // topic this client removed recently counts as missing even when the read shows it
         // (a read from before the removal). What is written is the read with this client's recent
-        // writes merged in.
+        // writes merged in, and fanferro's topics in one statement.
         let mut decisive = attributes.clone();
         self.inner.queue_policies.without_removed(queue_arn, &mut decisive);
         if policy_doc::with_topic_permission(decisive.get("Policy").map(String::as_str), queue_arn, topic_arn)?
             .is_some()
         {
+            let read = attributes.get("Policy").map(String::as_str);
             let mut merged = attributes.clone();
-            self.inner.queue_policies.merge_into(queue_arn, &mut merged);
+            self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Listed);
             let current = merged.get("Policy").map(String::as_str);
-            let policy = match policy_doc::with_topic_permission(current, queue_arn, topic_arn)? {
+            let mut policy = match policy_doc::with_topic_permission(current, queue_arn, topic_arn)? {
                 Some(policy) => policy,
-                // This client added the statement recently: write the merged policy again.
+                // This client added the topic recently: write the merged policy again.
                 None => current.unwrap_or_default().to_string(),
             };
+            let listed = std::mem::take(&mut policy);
+            policy = policy_doc::for_writing(&listed, queue_arn);
+            policy_doc::check_quota(&policy, read, queue_arn, Some(topic_arn))?;
+            let last = self.inner.queue_policies.listed(queue_arn);
+            let merge_action = policy_doc::merge_action(read, last.as_deref(), queue_arn);
+            let left_out = policy_doc::left_out(&listed, &policy, queue_arn);
+            let earlier = self.inner.queue_policies.left_out(queue_arn);
+            let room_action = policy_doc::room_action(read, &earlier, &left_out, queue_arn);
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
-            self.inner.queue_policies.granted(queue_arn, policy_doc::topic_statement(queue_arn, topic_arn));
+            let before = self.inner.queue_policies.granting(queue_arn, topic_arn, &policy);
             if let Err(err) = self.backend().sqs.set_queue_attributes(queue_url, &update).await {
+                if was_refused(&err) {
+                    self.inner.queue_policies.refused(queue_arn, before);
+                }
                 let refused = err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest);
                 return Err(match policy_doc::over_quota(&policy).filter(|_| refused) {
-                    Some(size) => with_note(
-                        err,
-                        &format!(
-                            "the policy of {queue_arn} would have {size}, and SQS allows 20 statements and 8,192 bytes: \
-                             fanferro adds a statement for each topic, so allow the topics together in one statement of \
-                             the queue's own policy (an aws:SourceArn pattern, or the topics' aws:SourceAccount)"
-                        ),
-                    ),
+                    Some(size) => with_note(err, &policy_doc::quota_note(&policy, &size, queue_arn)),
                     None => err,
                 });
             }
+            self.inner.queue_policies.granted(queue_arn, topic_arn);
+            self.inner.queue_policies.leaving_out(queue_arn, left_out);
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
+            report.actions.extend(merge_action.into_iter().chain(room_action));
             self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
                 e.field("topic_arn", topic_arn)
             });
@@ -367,12 +376,12 @@ impl Client {
         Ok(attributes)
     }
 
-    /// Deletes a subscription. With `revoke`, also removes the statements fanferro added for its
-    /// topic to the policies of its queue and of its dead-letter queue, from each queue that no
+    /// Deletes a subscription. With `revoke`, also takes its topic out of the statements
+    /// fanferro wrote into the policies of its queue and of its dead-letter queue, of each queue that no
     /// other subscription of the topic still delivers to (as its endpoint or its dead-letter
     /// queue). The topic and queues are those SNS reports for the subscription, or those of
-    /// `revoke` when SNS no longer knows it (a retry after the statements could not be removed).
-    /// Returns the ARNs of the queues whose statement was removed.
+    /// `revoke` when SNS no longer knows it (a retry after the policies could not be changed).
+    /// Returns the ARNs of the queues that no longer allow the topic.
     ///
     /// Callers that also add statements (subscribing) must not rewrite the same queue policies
     /// meanwhile: each change reads and writes the whole policy.
@@ -412,7 +421,7 @@ impl Client {
                 Ok(false) => {}
                 Err(err) => {
                     let note = format!(
-                        "unsubscribed {subscription_arn}, but the statement that lets {} send to {queue_arn} was not \
+                        "unsubscribed {subscription_arn}, but the permission that lets {} send to {queue_arn} was not \
                          removed: delete the subscription again, or call prune_topic_permissions() on the queue",
                         targets.topic_arn
                     );
@@ -423,14 +432,17 @@ impl Client {
         Ok(revoked)
     }
 
-    /// Removes the statements fanferro added to a queue's policy for topics that no longer deliver
-    /// to it: topics without a subscription whose endpoint or dead-letter queue is the queue (or
+    /// Takes the topics that no longer deliver to a queue out of the statements fanferro wrote into
+    /// its policy: topics without a subscription whose endpoint or dead-letter queue is the queue (or
     /// that no longer exist). A topic whose subscriptions cannot be listed (another account's,
-    /// without `sns:ListSubscriptionsByTopic`) keeps its statement, with a `config.warning`.
-    /// Returns the ARNs of the topics whose statements were removed.
+    /// without `sns:ListSubscriptionsByTopic`) keeps its permission, with a `config.warning`.
+    /// Returns the ARNs of the topics that were removed.
     pub async fn prune_topic_permissions(&self, queue_url: &str, queue_arn: &str) -> Result<Vec<String>> {
-        let attributes = self.queue_attributes(queue_url).await?;
-        let topics = attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy)).unwrap_or_default();
+        // A stale read lacks the topics allowed just before; SNS says which of them still deliver.
+        let mut attributes = self.queue_attributes(queue_url).await?;
+        self.inner.queue_policies.merge_into(queue_arn, &mut attributes, Topics::Own);
+        let topics =
+            attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy, queue_arn)).unwrap_or_default();
         let mut revoked = Vec::new();
         for topic_arn in topics {
             if self.revoke_unused_permission(queue_arn, Some(queue_url), &topic_arn, None).await? {
@@ -440,8 +452,8 @@ impl Client {
         Ok(revoked)
     }
 
-    /// Removes the statement of `topic_arn` from the policy of `queue_arn` unless a subscription of
-    /// the topic other than `excluding` delivers to the queue; whether it removed one.
+    /// Takes `topic_arn` out of fanferro's statements in the policy of `queue_arn` unless a subscription
+    /// of the topic other than `excluding` delivers to the queue; whether it did.
     async fn revoke_unused_permission(
         &self,
         queue_arn: &str,
@@ -457,7 +469,7 @@ impl Client {
                     Event::new(
                         EventKind::ConfigWarning,
                         format!(
-                            "kept the statement that lets {topic_arn} send to {queue_arn}: the topic's subscriptions \
+                            "kept the permission that lets {topic_arn} send to {queue_arn}: the topic's subscriptions \
                              could not be listed to tell whether another one still delivers to the queue ({err})"
                         ),
                     )
@@ -480,19 +492,37 @@ impl Client {
             }
         };
         let _turn = self.inner.queue_policies.turn(queue_arn).await;
-        let attributes = match self.queue_attributes_to_change(&queue_url, queue_arn).await {
+        let mut attributes = match self.queue_attributes(&queue_url).await {
             Ok(attributes) => attributes,
             Err(err) if err.is_not_found() => return Ok(false),
             Err(err) => return Err(err),
         };
-        let Some(policy) =
-            attributes.get("Policy").and_then(|policy| policy_doc::without_topic_permission(policy, topic_arn))
-        else {
+        // Whether there is something to remove is decided from the policy as read and what this
+        // client allowed; what is written keeps what others allowed, too.
+        let mut own = attributes.clone();
+        self.inner.queue_policies.merge_into(queue_arn, &mut own, Topics::Own);
+        if own
+            .get("Policy")
+            .and_then(|policy| policy_doc::without_topic_permission(policy, queue_arn, topic_arn))
+            .is_none()
+        {
             return Ok(false);
-        };
-        let update = StringMap::from([("Policy".to_string(), policy)]);
-        self.backend().sqs.set_queue_attributes(&queue_url, &update).await?;
-        self.inner.queue_policies.revoked(queue_arn, &policy_doc::statement_id(topic_arn));
+        }
+        let read = attributes.get("Policy").cloned();
+        self.inner.queue_policies.merge_into(queue_arn, &mut attributes, Topics::Listed);
+        let policy = attributes.remove("Policy").unwrap_or_default();
+        let policy = policy_doc::without_topic_permission(&policy, queue_arn, topic_arn).unwrap_or(policy);
+        let policy = policy_doc::for_writing(&policy, queue_arn);
+        policy_doc::check_quota(&policy, read.as_deref(), queue_arn, None)?;
+        let update = StringMap::from([("Policy".to_string(), policy.clone())]);
+        let before = self.inner.queue_policies.revoking(queue_arn, topic_arn, &policy);
+        if let Err(err) = self.backend().sqs.set_queue_attributes(&queue_url, &update).await {
+            if was_refused(&err) {
+                self.inner.queue_policies.refused(queue_arn, before);
+            }
+            return Err(err);
+        }
+        self.inner.queue_policies.revoked(queue_arn, topic_arn);
         self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
             e.field("topic_arn", topic_arn).field("revoked", true)
         });
@@ -534,7 +564,14 @@ impl Client {
     }
 }
 
-/// The topic and queues of a subscription whose queue-policy statements to revoke.
+/// Whether AWS refused a write, which then did not apply (an error without that may hide one that did).
+fn was_refused(error: &Error) -> bool {
+    error.aws().is_some_and(|aws| {
+        matches!(aws.kind, AwsErrorKind::InvalidRequest | AwsErrorKind::AccessDenied | AwsErrorKind::NotFound)
+    })
+}
+
+/// The topic and queues of a subscription whose permission to revoke.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubscriptionTargets {
