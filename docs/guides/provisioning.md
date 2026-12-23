@@ -128,8 +128,11 @@ AWS SDK's own retries), or answered that a queue or topic does not exist that pr
 created or resolved. AWS makes a new queue usable by every call only after a moment, so the
 subscriptions of a queue created a moment earlier can otherwise fail. Each attempt finds what an
 earlier one created. Every retry emits a `resource.retried` event (warning) with the error,
-`attempt` and `delay`. Other errors, such as access denied, invalid attributes, or a queue name
-deleted less than 60 seconds ago, fail at once.
+`attempt` and `delay`. While AWS still throttles after that, `async with client` tries what was
+throttled again, up to 30 seconds later each time, for up to `Client(startup_patience=...)` (5
+minutes); a resource that is first used by a publish or `resolve()` raises instead. Other errors,
+such as access denied, invalid attributes, or a queue name deleted less than 60 seconds ago, fail
+at once.
 
 Each policy has `on_missing`, `on_drift` and `on_error`, each one of:
 
