@@ -62,13 +62,21 @@ impl Client {
         Box::pin(async move { self.with_provisioning_retries(|| self.ensure_queue_inner(spec)).await })
     }
 
+    /// The ARN of the queue at `url`: of the name in it, which need not be the one the queue was
+    /// declared with.
+    fn arn_of_queue_url(&self, url: &str) -> Result<String> {
+        arn::parse_queue_url(url).map(|(account, name)| arn::queue_arn(self.region(), &account, &name))
+    }
+
     async fn ensure_queue_inner(&self, spec: &QueueSpec) -> Result<Report<QueueInfo>> {
         let name = match (&spec.name, &spec.url) {
             (Some(name), _) => name.clone(),
             (None, Some(url)) => arn::queue_name_from_url(url)?,
             (None, None) => return Err(Error::validation("a queue spec needs a name or a url")),
         };
-        let fifo = name.ends_with(".fifo");
+        // A URL says which queue it is, whatever name it was declared with.
+        let of_url = spec.url.as_deref().and_then(|url| arn::queue_name_from_url(url).ok());
+        let fifo = of_url.as_ref().unwrap_or(&name).ends_with(".fifo");
         let mut report: Report<QueueInfo> = Report::new(ResourceKind::Queue, name.clone());
         let mut desired = spec.attributes.clone();
         if fifo {
@@ -104,10 +112,11 @@ impl Client {
         }
 
         if !spec.policy.lookup {
+            let of_url = spec.url.as_deref().map(arn::parse_queue_url).transpose()?;
             let account = match &spec.owner_account_id {
                 Some(account) => account.clone(),
-                None => match &spec.url {
-                    Some(url) => arn::parse_queue_url(url)?.0,
+                None => match &of_url {
+                    Some((account, _)) => account.clone(),
                     None => match self.account_id().await {
                         Ok(account) => account,
                         Err(err) => return Ok(report.failed(err)),
@@ -117,7 +126,8 @@ impl Client {
             let url = spec.url.clone().unwrap_or_else(|| queue_url_for(self, &account, &name));
             report.status = ProvisionStatus::Assumed;
             report.resource = Some(QueueInfo {
-                arn: arn::queue_arn(self.region(), &account, &name),
+                // The queue is the one of its URL, which may have been declared under another name.
+                arn: arn::queue_arn(self.region(), &account, of_url.as_ref().map_or(&name, |(_, name)| name)),
                 name,
                 url,
                 fifo,
@@ -171,7 +181,7 @@ impl Client {
 
         // A policy of the spec is written whole: from reading the queue's policy to writing it, no
         // other change of it by this client may come in between (see `recent_writes`).
-        let derived_arn = arn::parse_queue_url(&url).map(|(account, _)| arn::queue_arn(self.region(), &account, &name));
+        let derived_arn = self.arn_of_queue_url(&url);
         let _turn = match &derived_arn {
             Ok(queue_arn) if desired.contains_key("Policy") => Some(self.inner.queue_policies.turn(queue_arn).await),
             _ => None,
@@ -184,15 +194,8 @@ impl Client {
             }
             Err(err) if !spec.policy.verify && report.status != ProvisionStatus::Created => {
                 // Without verification we can still use the queue; derive what we know.
-                let (account, _) = arn::parse_queue_url(&url)?;
                 report.status = ProvisionStatus::Found;
-                report.resource = Some(QueueInfo {
-                    arn: arn::queue_arn(self.region(), &account, &name),
-                    name,
-                    url,
-                    fifo,
-                    attributes: desired,
-                });
+                report.resource = Some(QueueInfo { arn: derived_arn?, name, url, fifo, attributes: desired });
                 report.error = Some(err);
                 return Ok(report);
             }
@@ -272,7 +275,7 @@ impl Client {
 
         let queue_arn = match current.get("QueueArn") {
             Some(queue_arn) => queue_arn.clone(),
-            None => arn::queue_arn(self.region(), &arn::parse_queue_url(&url)?.0, &name),
+            None => self.arn_of_queue_url(&url)?,
         };
         report.resource = Some(QueueInfo { name, url, arn: queue_arn, fifo, attributes: current });
         Ok(report)

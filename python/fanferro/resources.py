@@ -734,6 +734,12 @@ class Topic(_Destination):
         return f"Topic({self.name!r})"
 
 
+def queue_of_url(url: str) -> tuple[str, str]:
+    """The account id and queue name that end a queue URL (the account is ``""`` when there is none)."""
+    *_, account, name = ("", *url.split("?", 1)[0].rstrip("/").split("/"))
+    return account, name
+
+
 class Queue(_Destination):
     """An SQS queue. Its ``name`` is the AWS name, including the client's ``queue_prefix``."""
 
@@ -741,6 +747,12 @@ class Queue(_Destination):
     def kind(self) -> Literal["queue"]:
         """``"queue"``."""
         return "queue"
+
+    @property
+    def fifo(self) -> bool:
+        """Whether the queue is FIFO (``.fifo`` suffix, in the URL when it was declared with one)."""
+        name = self.name if self._url is None else queue_of_url(self._url)[1]
+        return name.endswith(".fifo")
 
     def __init__(
         self,
@@ -774,11 +786,12 @@ class Queue(_Destination):
         self.dead_letter = dead_letter
         self._dead_letter_queue: Queue | None = None
         if dead_letter is not None:
-            if dead_letter.name.endswith(".fifo") != self.fifo:
+            declared = client._declared_queue(dead_letter.name, prefixed=dead_letter.prefixed)
+            if (dead_letter.name.endswith(".fifo") if declared is None else declared.fifo) != self.fifo:
                 raise ConfigurationError(
                     f"the dead-letter queue of {name!r} must be {'FIFO' if self.fifo else 'standard'}"
                 )
-            if client._declared_queue(dead_letter.name, prefixed=dead_letter.prefixed) is not None:
+            if declared is not None:
                 # Shared with another queue, or declared on its own: that declaration stands, and only
                 # what this one sets explicitly has to agree with it.
                 self._dead_letter_queue = client.queue(
@@ -831,7 +844,7 @@ class Queue(_Destination):
         if self.dead_letter is not None and self._dead_letter_queue is not None:
             spec["dead_letter"] = {
                 "queue": self._dead_letter_queue._spec(),
-                "max_receive_count": self.dead_letter.resolved_max_receive_count,
+                "max_receive_count": self.dead_letter._max_receive_count(fifo=self.fifo),
             }
         return spec
 

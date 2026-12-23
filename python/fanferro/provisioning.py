@@ -478,9 +478,13 @@ class DeadLetterQueue:
         message behind it before they get their own attempts. 20 leaves room for three such
         messages in a row.
         """
+        return self._max_receive_count(fifo=self.name.endswith(".fifo"))
+
+    def _max_receive_count(self, *, fifo: bool) -> int:
+        """The value for a FIFO or standard queue: a queue declared with a URL need not have the suffix in its name."""
         if self.max_receive_count is not None:
             return self.max_receive_count
-        return _FIFO_MAX_RECEIVE_COUNT if self.name.endswith(".fifo") else _MAX_RECEIVE_COUNT
+        return _FIFO_MAX_RECEIVE_COUNT if fifo else _MAX_RECEIVE_COUNT
 
 
 def attributes_to_aws(attributes: QueueAttributes | TopicAttributes | Mapping[str, str] | None) -> dict[str, str]:

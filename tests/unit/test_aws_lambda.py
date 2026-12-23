@@ -345,6 +345,95 @@ async def test_records_of_another_queue_are_refused() -> None:
     await client.close()
 
 
+def _of(name: str, *, account: str = "000000000000") -> dict[str, Any]:
+    return {"Records": [{**RAW, "eventSourceARN": f"arn:aws:sqs:us-east-1:{account}:{name}"}]}
+
+
+async def _accept(body: Any) -> None:
+    """A handler every record succeeds with."""
+
+
+@pytest.mark.parametrize("given", [True, False], ids=["queue", "no queue"])
+async def test_a_queue_declared_with_a_url_and_another_name_is_the_one_of_the_url(given: bool) -> None:
+    broker = fanferro.MemoryBroker()
+    async with memory_client(broker=broker) as owner:
+        url = (await owner.queue("prod-orders").resolve()).url
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", url=url)
+    handler = fanferro.aws_lambda.sqs_handler(client, _accept, queue=queue if given else None)
+    assert await handler.handle(_of("prod-orders")) == {"batchItemFailures": []}
+    # The declared queue, with its options, rather than one the handler made up.
+    assert [consumer.queue for consumer in handler.consumers.values()] == [queue]
+    assert list(client.queues) == ["orders"]
+    await client.close()
+
+
+async def test_a_queue_declared_with_a_url_does_not_take_the_records_of_its_declared_name() -> None:
+    broker = fanferro.MemoryBroker()
+    async with memory_client(broker=broker) as owner:
+        url = (await owner.queue("prod-orders").resolve()).url
+        await owner.queue("orders").resolve()
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", url=url)
+    refusing = fanferro.aws_lambda.sqs_handler(client, _accept, queue=queue)
+    with pytest.raises(fanferro.ConfigurationError, match=r"received records of queue 'orders'.*/prod-orders\)"):
+        await refusing.handle(_of("orders"))
+    # Without queue=, the record's queue is used as is: its name is taken by the declared one.
+    handler = fanferro.aws_lambda.sqs_handler(client, _accept)
+    assert await handler.handle(_of("orders")) == {"batchItemFailures": []}
+    (consumer,) = handler.consumers.values()
+    assert consumer.queue is not queue
+    assert consumer.queue.arn.endswith(":orders")
+    assert client.queues["orders"] is queue
+    await client.close()
+
+
+@pytest.mark.parametrize("given", [True, False], ids=["queue", "no queue"])
+async def test_a_fifo_queue_declared_with_a_url_and_a_name_without_the_suffix_keeps_its_order(given: bool) -> None:
+    broker = fanferro.MemoryBroker()
+    async with memory_client(broker=broker) as owner:
+        url = (await owner.queue("prod-orders.fifo").resolve()).url
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", url=url)
+    assert queue.fifo
+    seen: list[str] = []
+
+    async def fail_first(message: fanferro.Message[Any]) -> None:
+        seen.append(str(message.sqs_message_id))
+        if message.sqs_message_id == "one":
+            raise ConnectionError("downstream unavailable")
+
+    handler = fanferro.aws_lambda.sqs_handler(client, fail_first, queue=queue if given else None)
+    arn = "arn:aws:sqs:us-east-1:000000000000:prod-orders.fifo"
+    records = [
+        record("{}", message_id=message_id, system={"MessageGroupId": "g", "SequenceNumber": str(number)}, arn=arn)
+        for number, message_id in enumerate(("one", "two"), 1)
+    ]
+    response = await handler.handle({"Records": records})
+    assert [item["itemIdentifier"] for item in response["batchItemFailures"]] == ["one", "two"]
+    assert seen == ["one"]
+    info = await queue.resolve()
+    assert info.fifo
+    assert queue.last_report is not None
+    assert not queue.last_report.drift
+    await client.close()
+
+
+async def test_queues_of_two_accounts_with_one_name_are_told_apart_by_their_urls() -> None:
+    client = memory_client(provisioning=fanferro.Provisioning.assume())
+    base = "https://sqs.us-east-1.amazonaws.com"
+    ours = client.queue("ours", url=f"{base}/111111111111/orders")
+    theirs = client.queue("theirs", url=f"{base}/222222222222/orders/")
+    handler = fanferro.aws_lambda.sqs_handler(client, _accept)
+    await handler.handle(_of("orders", account="222222222222"))
+    await handler.handle(_of("orders", account="111111111111"))
+    assert [consumer.queue for consumer in handler.consumers.values()] == [theirs, ours]
+    refusing = fanferro.aws_lambda.sqs_handler(client, _accept, queue=ours)
+    with pytest.raises(fanferro.ConfigurationError, match="222222222222"):
+        await refusing.handle(_of("orders", account="222222222222"))
+    await client.close()
+
+
 async def test_invalid_records_fail_the_invocation() -> None:
     client = memory_client()
     client.queue("orders")

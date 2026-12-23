@@ -50,7 +50,7 @@ from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.consumer import Consumer
 from fanferro.errors import BatchItemFailuresError, ConfigurationError
 from fanferro.provisioning import Provisioning
-from fanferro.resources import Queue
+from fanferro.resources import Queue, queue_of_url
 from fanferro.routing import Router
 
 if TYPE_CHECKING:
@@ -270,23 +270,26 @@ class SqsEventHandler:
     def _queue_of(self, arn: str) -> Queue:
         name = _queue_name(arn)
         if self.queue is not None:
-            if name is not None and name != self.queue.name:
+            if name is not None and not _is_queue_of(self.queue, arn):
+                url = self.queue._url
                 raise ConfigurationError(
-                    f"received records of queue {name!r} ({arn}), but this handler consumes {self.queue.name!r}; "
-                    "create a handler per queue, or one without a queue"
+                    f"received records of queue {name!r} ({arn}), but this handler consumes {self.queue.name!r}"
+                    f"{f' ({url})' if url else ''}; create a handler per queue, or one without a queue"
                 )
             return self.queue
         if name is None:
             raise ConfigurationError(
                 f"an SQS event record names no queue (eventSourceARN {arn!r}); pass queue= to sqs_handler()"
             )
-        declared = self._client.queues.get(name)
-        if declared is not None:
-            return declared
+        declared = [queue for queue in self._client.queues.values() if _is_queue_of(queue, arn)]
+        if declared:
+            # One declared with its URL first: a name alone may be that of another account's queue.
+            return next((queue for queue in declared if queue._url), declared[0])
         # Not declared by the application: the queue exists (Lambda receives from it) and is used as is.
-        return self._client.queue(
-            name, prefixed=False, owner_account_id=arn.split(":")[4], provisioning=Provisioning.existing()
-        )
+        account, existing = arn.split(":")[4], Provisioning.existing()
+        if name in self._client.queues:  # the name another queue was declared with, with its URL
+            return Queue(self._client, name, owner_account_id=account, provisioning=existing)
+        return self._client.queue(name, prefixed=False, owner_account_id=account, provisioning=existing)
 
     async def _flush_events(self) -> None:
         """Dispatches the events of the invocation and waits for running hooks (Lambda freezes after it)."""
@@ -304,6 +307,20 @@ def _queue_name(arn: str) -> str | None:
     if len(parts) == 6 and parts[0] == "arn" and parts[2] == "sqs" and parts[5]:
         return parts[5]
     return None
+
+
+def _is_queue_of(queue: Queue, arn: str) -> bool:
+    """Whether ``arn`` is that of ``queue``, going by the URL when the queue was declared with one."""
+    *_, account, name = arn.split(":", 5)
+    if queue._url is None:
+        return queue.name == name
+    url_account, url_name = queue_of_url(queue._url)
+    # Emulators and proxies may have something else than an account id there.
+    return url_name == name and (url_account == account or not _is_account_id(url_account))
+
+
+def _is_account_id(text: str) -> bool:
+    return len(text) == 12 and text.isdecimal()
 
 
 def sqs_handler(
@@ -341,6 +358,7 @@ def sqs_handler(
         queue: The queue the event source mapping receives from (a handle, or a name the client's
             ``queue_prefix`` is prepended to). Records of other queues are refused. Default: the
             queue each record names (``eventSourceARN``), a declared one when the client has it.
+            A queue declared with a URL is the one of the URL, whatever name it was given.
         report_batch_item_failures: Return failed records as ``batchItemFailures`` (the event
             source mapping must report them). ``False`` raises
             :class:`~fanferro.errors.BatchItemFailuresError` instead when records failed.

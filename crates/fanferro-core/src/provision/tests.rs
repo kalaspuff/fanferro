@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::faults::Fault;
 use crate::client::ClientConfig;
 
 fn client() -> Client {
@@ -201,6 +202,27 @@ async fn assumed_queue_urls_use_the_partition_of_the_region() {
         let queue = client.ensure_queue(&spec).await.unwrap().resource.unwrap();
         assert_eq!(queue.url, url);
         assert_eq!(queue.arn, crate::types::arn::queue_arn(region, "000000000000", "ghost"));
+    }
+}
+
+#[tokio::test]
+async fn queues_declared_with_a_url_and_another_name_have_the_arn_of_the_url() {
+    // Subscriptions and queue policies go by the ARN: the declared name's is another queue's.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    let real = QueueSpec { name: Some("prod-orders".into()), policy: create(), ..QueueSpec::default() };
+    let real = client.ensure_queue(&real).await.unwrap().resource.unwrap();
+    let spec =
+        |policy| QueueSpec { name: Some("orders".into()), url: Some(real.url.clone()), policy, ..QueueSpec::default() };
+    let assumed = ProvisionPolicy { lookup: false, ..ProvisionPolicy::default() };
+    // Without verification, a queue whose attributes cannot be read is used all the same.
+    let unverified = ProvisionPolicy { verify: false, ..ProvisionPolicy::default() };
+    for policy in [ProvisionPolicy::default(), assumed, unverified.clone()] {
+        if policy == unverified {
+            broker.fail(Fault::new("sqs:GetQueueAttributes", "AccessDenied")).unwrap();
+        }
+        let queue = client.ensure_queue(&spec(policy)).await.unwrap().resource.unwrap();
+        assert_eq!((queue.name.as_str(), queue.arn.as_str()), ("orders", real.arn.as_str()));
     }
 }
 
