@@ -42,7 +42,7 @@ from fanferro.provisioning import (
 )
 from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
 from fanferro.routing import Router
-from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics, ConsumerHealth
+from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
 
 if TYPE_CHECKING:
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from fanferro.consumer import Consumer
     from fanferro.middleware import ConsumeMiddleware, PublishMiddleware
     from fanferro.options import ConsumerOptions
+    from fanferro.outbox import OutboxRelay
     from fanferro.routing import AnyHandler
 
 __all__ = ["Client"]
@@ -351,6 +352,7 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._relays: list[OutboxRelay] = []
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
         self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
@@ -1150,6 +1152,11 @@ class Client:
         """Consumers created by this client."""
         return list(self._consumers)
 
+    @property
+    def relays(self) -> list[OutboxRelay]:
+        """Outbox relays created with this client."""
+        return list(self._relays)
+
     def _forget(self, consumer: Consumer) -> None:
         """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
         if consumer in self._consumers:
@@ -1399,23 +1406,17 @@ class Client:
         )
 
     def health(self) -> ClientHealth:
-        """Liveness and readiness of this client and every consumer it created, for health checks.
+        """Liveness and readiness of this client, its consumers and its outbox relays, for health checks.
 
         ``client.health().healthy()`` (liveness) and ``ready()`` (readiness), with ``problems()``
         and ``not_ready()`` saying why not; see :class:`~fanferro.stats.ClientHealth`. Cheap: no
         AWS call; safe to call from another thread. :mod:`fanferro.health` serves both to
         orchestrators' probes.
         """
-        consumers: dict[str, ConsumerHealth] = {}
-        for consumer in self._consumers:
-            # Names need not be unique (they default to the queue's): none may hide another.
-            key, count = consumer.name, 1
-            while key in consumers:
-                count += 1
-                key = f"{consumer.name}#{count}"
-            consumers[key] = consumer.health()
+        consumers = _by_name([(consumer.name, consumer.health()) for consumer in list(self._consumers)])
+        relays = _by_name([(relay.name, relay.health()) for relay in list(self._relays)])
         connected = self._core_client is not None and not self._entering and not self._closed
-        return ClientHealth(consumers=consumers, connected=connected)
+        return ClientHealth(consumers=consumers, relays=relays, connected=connected)
 
     async def account(self) -> str:
         """The AWS account id of the configured credentials."""
@@ -1425,6 +1426,18 @@ class Client:
     def __repr__(self) -> str:
         backend = "memory" if self.broker is not None else (self.endpoint_url or "aws")
         return f"Client(backend={backend!r}, region={self.region!r})"
+
+
+def _by_name[T](items: list[tuple[str, T]]) -> dict[str, T]:
+    """``items`` by name. Names need not be unique (a consumer's defaults to its queue's): none may hide another."""
+    named: dict[str, T] = {}
+    for name, item in items:
+        key, count = name, 1
+        while key in named:
+            count += 1
+            key = f"{name}#{count}"
+        named[key] = item
+    return named
 
 
 def _raises(outcome: ProvisioningReport | BaseException | None) -> TypeGuard[BaseException]:

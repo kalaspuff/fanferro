@@ -4,7 +4,9 @@
 * :class:`ConsumerStats` with :class:`EngineStats` - :meth:`Consumer.stats() <fanferro.Consumer.stats>`.
 * :class:`ClientMetrics` with :class:`ClientCounters` - :meth:`Client.metrics() <fanferro.Client.metrics>`.
 * :class:`ConsumerHealth` with :class:`ReceiveFailure` - :meth:`Consumer.health() <fanferro.Consumer.health>`,
-  and :class:`ClientHealth` - :meth:`Client.health() <fanferro.Client.health>`: liveness and readiness.
+  :class:`RelayHealth` with :class:`RelayFailure` -
+  :meth:`OutboxRelay.health() <fanferro.outbox.OutboxRelay.health>`, and :class:`ClientHealth` -
+  :meth:`Client.health() <fanferro.Client.health>`: liveness and readiness.
 
 Each is a frozen dataclass read by attribute (``counts.visible``), so type checkers catch misspelt
 names and editors complete them; ``as_dict()`` gives the plain dictionary, e.g. to log it as JSON.
@@ -17,17 +19,19 @@ from __future__ import annotations
 import dataclasses
 import datetime
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 
 from fanferro._utils import Duration, seconds
 
 if TYPE_CHECKING:
     from fanferro.consumer import ConsumerState
+    from fanferro.outbox import RelayState
 
 __all__ = [
     "DEFAULT_MAX_DISPATCH_GAP",
     "DEFAULT_MAX_RECEIVE_GAP",
+    "DEFAULT_MAX_RELAY_GAP",
     "ClientCounters",
     "ClientHealth",
     "ClientMetrics",
@@ -37,6 +41,8 @@ __all__ = [
     "EngineStats",
     "QueueCounts",
     "ReceiveFailure",
+    "RelayFailure",
+    "RelayHealth",
 ]
 
 DEFAULT_MAX_RECEIVE_GAP = 60.0
@@ -51,6 +57,12 @@ DEFAULT_MAX_DISPATCH_GAP = 30.0
 
 The dispatcher runs at least twice a second while the event loop is responsive; a longer gap
 means the loop was blocked (a CPU-bound or blocking handler)."""
+
+DEFAULT_MAX_RELAY_GAP = 60.0
+"""Seconds an outbox relay may wait for one answer before it counts as unhealthy, or publish nothing before it
+is not ready.
+
+Twice the ``round_timeout`` of a relay and the ``timeout`` of ``SqliteOutbox``: a call that takes longer hangs."""
 
 type EngineState = Literal["created", "running", "stopping", "stopped"]
 """State of a consumer's receive engine."""
@@ -531,21 +543,172 @@ class ConsumerHealth(_HealthSnapshot):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ClientHealth(_HealthSnapshot):
-    """Liveness and readiness of a client and all its consumers (see :class:`ConsumerHealth`).
+class RelayFailure(_HealthSnapshot):
+    """What an outbox relay last failed with: an error of its store, or of publishing.
 
-    A client with consumers is ready when they all are; one without (it only publishes, or its
-    consumers are not created yet) when it is :attr:`connected`.
+    Attributes:
+        error_type: Qualified name of the exception, e.g. ``sqlite3.OperationalError``.
+        category: The error's category if it is one of fanferro's, e.g. ``access_denied``, ``throttling``,
+            else ``unknown``.
+        code: The AWS error code, e.g. ``AccessDenied``, if AWS answered.
+        message: The error message.
+        retryable: Whether AWS may accept the same call later unchanged; ``False`` for errors that do
+            not say, such as those of a store.
+        at: When it failed (UTC).
+    """
+
+    error_type: str
+    category: str
+    code: str | None
+    message: str
+    retryable: bool
+    at: datetime.datetime
+
+    @classmethod
+    def _from_error(cls, error: BaseException, at: datetime.datetime) -> Self:
+        kind = type(error)
+        code = getattr(error, "code", None)
+        return cls(
+            error_type=f"{kind.__module__}.{kind.__qualname__}",
+            category=str(getattr(error, "category", "unknown")),
+            code=code if isinstance(code, str) else None,
+            message=str(error),
+            retryable=bool(getattr(error, "retryable", False)),
+            at=at,
+        )
+
+    def _text(self) -> str:
+        name = self.error_type.rpartition(".")[2]
+        return f"{name} {self.code}" if self.code else name
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RelayHealth(_HealthSnapshot):
+    """Liveness and readiness of an outbox relay, for health checks and dashboards.
+
+    The same split as :class:`ConsumerHealth`. :meth:`healthy` is the liveness verdict: ``False`` when only
+    a restart may help, because a round is stuck: its store or AWS gives no answer, not even an error.
+    :meth:`ready` is the readiness verdict: ``True`` while the relay does its work. It is ``False`` before the
+    relay runs and once it stops, while its store fails, while a destination refuses every message, and
+    when records waited for long without one being published. A restart would not help these, so such a
+    relay stays healthy. :meth:`problems` and :meth:`not_ready` say why.
+
+    Attributes:
+        name: The relay's name.
+        store: The class of its store.
+        state: The relay's state.
+        last_round_at: When a round last ended without an error of the store, an empty one included (UTC;
+            ``None`` before the first).
+        round_gap: Seconds the relay has waited for an answer of its store or AWS; 0 while it pauses.
+        round_timeout: The relay's ``round_timeout``.
+        publish_gap: Seconds since rounds began to find records and could publish none, because AWS throttles,
+            fails or does not answer; 0 while records go out or there are none.
+        last_publish_error: The error of the latest such round, also after later ones published
+            (``None`` if there was none).
+        consecutive_store_failures: Rounds in a row in which a call of the store failed.
+        last_store_error: The latest error of the store, also after later calls succeeded (``None``
+            if there was none).
+        refusing: Destinations that refuse every message (a missing permission or topic, expired
+            credentials), by name, with their errors. ``"orders (large payloads)"`` is the bucket of the
+            large payloads for ``orders``.
+        waiting: Records that waited for such destinations in the last round (at most 1,000 are looked at).
+        oldest_pending_at: When the oldest record was prepared that the latest round claimed and has not
+            published (UTC; ``None``: there was none). Records claimed by another relay, and those that cannot
+            be read, do not count. It is known from the message id fanferro gives (a UUIDv7) or the
+            ``created_at`` that the store sets; for a record with neither it is when it was claimed.
+    """
+
+    name: str
+    store: str
+    state: RelayState
+    last_round_at: datetime.datetime | None
+    round_gap: float
+    round_timeout: float | None
+    publish_gap: float
+    last_publish_error: RelayFailure | None
+    consecutive_store_failures: int
+    last_store_error: RelayFailure | None
+    refusing: Mapping[str, RelayFailure]
+    waiting: int
+    oldest_pending_at: datetime.datetime | None
+
+    def problems(self, *, max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP) -> tuple[str, ...]:
+        """Why the relay is not :meth:`healthy`; empty when it is.
+
+        Args:
+            max_relay_gap: Longest :attr:`round_gap` of a healthy relay (seconds or a ``timedelta``;
+                :data:`DEFAULT_MAX_RELAY_GAP`), well above what a call of the store takes. At least
+                twice its ``round_timeout``, after which the relay gives up a call by itself. For
+                :meth:`not_ready` also the longest :attr:`publish_gap` of a ready one.
+        """
+        return tuple(text for text, fatal in self._findings(max_relay_gap) if fatal)
+
+    def not_ready(self, *, max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP) -> tuple[str, ...]:
+        """Why the relay is not :meth:`ready`, its :meth:`problems` included; empty when it is.
+
+        See :meth:`problems` for the argument.
+        """
+        return tuple(text for text, _ in self._findings(max_relay_gap))
+
+    def healthy(self, *, max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP) -> bool:
+        """Liveness: no restart is needed. Also ``True`` before the start and after a stop.
+
+        See :meth:`problems` for the argument.
+        """
+        return not self.problems(max_relay_gap=max_relay_gap)
+
+    def ready(self, *, max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP) -> bool:
+        """Readiness: the relay is running and publishes what there is (see :meth:`not_ready`)."""
+        return not self.not_ready(max_relay_gap=max_relay_gap)
+
+    def _findings(self, max_relay_gap: Duration) -> list[tuple[str, bool]]:
+        """What keeps the relay from being ready, and whether it makes it unhealthy too."""
+        limit = seconds(max_relay_gap, "max_relay_gap")
+        if self.state != "running":
+            state = "has not started" if self.state == "created" else f"is {self.state}"
+            return [(f"outbox relay {self.name} {state}", False)]
+        findings: list[tuple[str, bool]] = []
+        if self.round_gap > max(limit, 2 * (self.round_timeout or 0.0)):
+            text = (
+                f"outbox relay {self.name} has waited for an answer of {self.store} or AWS for {self.round_gap:.0f} s"
+            )
+            findings.append((text, True))
+        if self.consecutive_store_failures:
+            rounds = "round" if self.consecutive_store_failures == 1 else "rounds"
+            error = f" (last: {self.last_store_error._text()})" if self.last_store_error is not None else ""
+            text = (
+                f"{self.store} of outbox relay {self.name} failed in {self.consecutive_store_failures} {rounds}{error}"
+            )
+            findings.append((text, False))
+        findings.extend(
+            (f"outbox relay {self.name} cannot publish to {name}: {error._text()}", False)
+            for name, error in self.refusing.items()
+        )
+        if self.publish_gap > limit:
+            error = f" (last: {self.last_publish_error._text()})" if self.last_publish_error is not None else ""
+            text = f"outbox relay {self.name} could publish nothing for {self.publish_gap:.0f} s{error}"
+            findings.append((text, False))
+        return findings
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClientHealth(_HealthSnapshot):
+    """Liveness and readiness of a client with all its consumers and outbox relays.
+
+    See :class:`ConsumerHealth` and :class:`RelayHealth`. A client that has some is ready when they all
+    are; one without (it only publishes, or they are not created yet) when it is :attr:`connected`.
 
     Attributes:
         consumers: Health of each consumer, by consumer name; consumers that share a name (by default
             the queue's) after the first are ``name#2``, ``name#3``... in the order they were created.
+        relays: Health of each outbox relay, by relay name, told apart in the same way.
         connected: Whether the client is connected and not provisioning: once ``async with client``
             has provisioned (or ``client.connect()``, or a first operation, has connected) and until
             the client closes.
     """
 
     consumers: Mapping[str, ConsumerHealth]
+    relays: Mapping[str, RelayHealth] = field(default_factory=dict)
     connected: bool
 
     def problems(
@@ -553,43 +716,57 @@ class ClientHealth(_HealthSnapshot):
         *,
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+        max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
     ) -> tuple[str, ...]:
-        """Why the client is not :meth:`healthy` (see :meth:`ConsumerHealth.problems`)."""
-        return tuple(
+        """Why the client is not :meth:`healthy` (see :meth:`ConsumerHealth.problems`, :meth:`RelayHealth.problems`)."""
+        consumers = (
             problem
             for health in self.consumers.values()
             for problem in health.problems(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
         )
+        relays = (
+            problem for health in self.relays.values() for problem in health.problems(max_relay_gap=max_relay_gap)
+        )
+        return (*consumers, *relays)
 
     def not_ready(
         self,
         *,
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+        max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
     ) -> tuple[str, ...]:
-        """Why the client is not :meth:`ready` (see :meth:`ConsumerHealth.not_ready`)."""
-        if not self.consumers:
+        """Why the client is not :meth:`ready` (see :meth:`ConsumerHealth.not_ready`, :meth:`RelayHealth.not_ready`)."""
+        if not self.consumers and not self.relays:
             return () if self.connected else ("the client is not connected: enter it with `async with client`",)
-        return tuple(
+        consumers = (
             reason
             for health in self.consumers.values()
             for reason in health.not_ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
         )
+        relays = (reason for health in self.relays.values() for reason in health.not_ready(max_relay_gap=max_relay_gap))
+        return (*consumers, *relays)
 
     def healthy(
         self,
         *,
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+        max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
     ) -> bool:
-        """Liveness: every consumer is healthy (see :meth:`ConsumerHealth.healthy`)."""
-        return not self.problems(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
+        """Liveness: every consumer and relay is healthy (see :meth:`ConsumerHealth.healthy`)."""
+        return not self.problems(
+            max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap, max_relay_gap=max_relay_gap
+        )
 
     def ready(
         self,
         *,
         max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
         max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+        max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
     ) -> bool:
-        """Readiness: every consumer is ready, or without consumers, the client is connected."""
-        return not self.not_ready(max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap)
+        """Readiness: every consumer and relay is ready, or without any, the client is connected."""
+        return not self.not_ready(
+            max_receive_gap=max_receive_gap, max_dispatch_gap=max_dispatch_gap, max_relay_gap=max_relay_gap
+        )

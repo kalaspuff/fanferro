@@ -152,6 +152,8 @@ from fanferro.stats import (
     EngineStats,
     QueueCounts,
     ReceiveFailure,
+    RelayFailure,
+    RelayHealth,
 )
 from fanferro.telemetry import Carrier, Propagation, Telemetry
 
@@ -249,6 +251,8 @@ __all__ = [
     "RedriveFailure",
     "RedriveResult",
     "Reject",
+    "RelayFailure",
+    "RelayHealth",
     "Requeue",
     "ResourceNotFoundError",
     "ResourceUnavailableError",

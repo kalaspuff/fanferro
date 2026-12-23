@@ -144,20 +144,23 @@ records Lambda received: `name`, `concurrency`, `retry`, `dead_letter`, `handler
 ## `fanferro.health.serve(client, ...)`
 
 An HTTP server that answers liveness and readiness probes (see
-[health checks](../guides/deployment.md#health-checks)). Takes one or more clients or consumers.
+[health checks](../guides/deployment.md#health-checks)). Takes one or more clients (each with
+its consumers and outbox relays), consumers or relays.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `port` | `8080` | Port to listen on; `0` takes any free one (`server.port` tells which) |
 | `host` | `None` | Address to listen on; `None` is every interface, IPv4 and IPv6 |
-| `details` | `False` | Put the reasons into failing answers (they name consumers, queues and AWS error codes) |
+| `details` | `False` | Put the reasons into failing answers (they name consumers, relays, queues, topics and AWS error codes) |
 | `max_receive_gap` | `60.0` | Longest time a live consumer may receive nothing (seconds or a `timedelta`), unless it backs off from a retryable error; keep it well above the consumers' `wait_time` |
 | `max_dispatch_gap` | `30.0` | Longest time a live consumer's dispatcher may not run (seconds or a `timedelta`) |
+| `max_relay_gap` | `60.0` | Longest time a live outbox relay may wait for one answer of its store or AWS, and a ready one may publish nothing of what waits (seconds or a `timedelta`; at least twice the relay's `round_timeout` for the first) |
 
 ## `fanferro.health.touch_file(client, ...)`
 
 A file that is touched while the process is live, for probes that run a command (see
-[ECS](../guides/deployment.md#ecs)). Takes one or more clients or consumers.
+[ECS](../guides/deployment.md#ecs)). Takes one or more clients (each with
+its consumers and outbox relays), consumers or relays.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
@@ -165,6 +168,7 @@ A file that is touched while the process is live, for probes that run a command 
 | `interval` | `5.0` | How often to touch it (seconds or a `timedelta`) |
 | `max_receive_gap` | `60.0` | As for `serve` |
 | `max_dispatch_gap` | `30.0` | As for `serve` |
+| `max_relay_gap` | `60.0` | As for `serve` |
 
 ## Policies
 
@@ -205,7 +209,7 @@ database). `InMemoryOutbox`: `lease` (60 s).
 `OutboxRelay`: `batch_size` (50 records claimed per round), `poll_interval` (1 s: the pause after a
 round that published nothing; it grows to 10 s while nothing works), `round_timeout` (30 s to claim and
 publish, below the store's lease; `None` for no limit), `max_attempts` (10 refusals of a record for
-what it is before it is given up; `None` for no limit).
+what it is before it is given up; `None` for no limit), `name` (`"outbox"`, which health tells relays apart by).
 
 Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Heartbeat`,
 `Batch.max_wait`), in `AwsRetry`, `Timeouts` and `LargePayloads.presign_ttl`, in

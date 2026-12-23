@@ -269,7 +269,7 @@ def test_snapshots_with_read_only_mappings_convert_to_dicts() -> None:
     from types import MappingProxyType
 
     health = fanferro.ClientHealth(consumers=MappingProxyType({"a": _health(name="a")}), connected=True)
-    assert health.as_dict() == {"consumers": {"a": _health(name="a").as_dict()}, "connected": True}
+    assert health.as_dict() == {"consumers": {"a": _health(name="a").as_dict()}, "relays": {}, "connected": True}
     metrics = testing.memory_client().metrics()
     metrics = dataclasses.replace(metrics, consumers=MappingProxyType({}))
     assert metrics.as_dict() == {"client": metrics.client.as_dict(), "consumers": {}}

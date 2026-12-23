@@ -235,9 +235,32 @@ topic or queue that does not exist. The relay logs such a destination once as an
 (`fanferro.outbox`), tries it with one row every `poll_interval` (with a store that has no
 `release`, a FIFO group may have to wait for its lease), and publishes to the other destinations
 meanwhile, looking past up to 1,000 rows that wait. Rows whose large payload S3 refuses wait in the
-same way, and hold back no others but those of their FIFO group. Alert on the age of the oldest
-pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
+same way, and hold back no others but those of their FIFO group. Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
+
+### Watching a relay
+
+`relay.health()` tells whether the relay works, `client.health()` includes every relay created with the
+client, and so do the probes of [`fanferro.health`](deployment.md#health-checks). The split is that of
+consumers:
+
+* **not live** (`problems()`): a round is stuck, waiting for one answer of the store or AWS for more than a
+  minute. A restart helps.
+* **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every
+  message (`refusing`), or nothing of what waits could be published for a minute. A restart does not
+  help, so the relay stays live and goes on trying.
+
+```python
+health = relay.health()                  # fanferro.RelayHealth
+health.not_ready()                       # e.g. ("outbox relay outbox cannot publish to orders: AccessDeniedError AccessDenied",)
+health.oldest_pending_at                 # when the oldest row that the relay could not publish was prepared, or None
+```
+
+`oldest_pending_at` needs nothing from the store: the message ids that fanferro gives tell when they were
+made (a message with an id of your own counts from the `created_at` that the store puts into
+`OutboxRecord`, or else from its latest claim). It knows the rows that the relay claims, which are the
+oldest ones, but not those another relay holds or that cannot be read. Alert on readiness, or on its age.
+To count every row, query the table.
 
 Runnable version: `examples/transactional_outbox.py`.
 

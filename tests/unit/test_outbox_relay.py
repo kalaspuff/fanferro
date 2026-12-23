@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import time
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -324,7 +326,9 @@ async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
         record = store.add(await queue.prepare({"n": 1}))
         store.add(await refusing.prepare({"n": 2}))
         relay = OutboxRelay(memory_client, store, batch_size=2, poll_interval=60)
-        relay._refusing[(await refusing.resolve()).url] = float("inf")  # its record is released, not tried
+        failure = fanferro.RelayFailure._from_error(RuntimeError("refused"), datetime.now(UTC))
+        refusal = outbox_module._Refusal("refusing", failure, again=float("inf"), seen=time.monotonic())
+        relay._refusing[(await refusing.resolve()).url] = refusal  # its record is released, not tried
         task = asyncio.create_task(relay.run())
         await asyncio.wait_for(store.settling.wait(), 5)
         for _ in range(cancels):

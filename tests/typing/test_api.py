@@ -26,7 +26,7 @@ from fanferro.codecs import CodecRegistry, EncodedBody, default_codecs
 from fanferro.envelopes import CloudEvents, Raw
 from fanferro.envelopes.compat import TomodachiJSON
 from fanferro.idempotency import Claim, IdempotencyMiddleware, InMemoryIdempotencyStore, idempotent
-from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, OutboxStore, SqliteOutbox
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, OutboxStore, RelayState, SqliteOutbox
 from fanferro.testing import (
     DispatchResult,
     InjectedFault,
@@ -424,6 +424,15 @@ async def test_application_protocols_and_middleware_are_accepted() -> None:
         assert_type(record_id, str)
         assert_type(await OutboxRelay(client, outbox).run_once(), int)
         assert_type(await relay.run_once(), int)
+        assert_type(client.relays, list[OutboxRelay])
+        assert_type(relay.state, RelayState)
+        health = relay.health()
+        assert_type(health, fanferro.RelayHealth)
+        assert_type(health.healthy(max_relay_gap=90), bool)
+        assert_type(health.not_ready(), tuple[str, ...])
+        assert_type(health.refusing, Mapping[str, fanferro.RelayFailure])
+        assert_type(health.oldest_pending_at, datetime.datetime | None)
+        assert_type(client.health().relays, Mapping[str, fanferro.RelayHealth])
     unsubscribe()
     assert consumer.name == "typed-protocols"
     assert outbox.pending == []
@@ -506,7 +515,8 @@ async def test_health_probes_are_typed(tmp_path: Path) -> None:
     client = memory_client()
     queue = client.queue("typed-probes")
     consumer = client.consumer(queue)
-    probes = fanferro.health.serve(client, consumer, port=0, max_receive_gap=datetime.timedelta(minutes=2))
+    relay = OutboxRelay(client, InMemoryOutbox(), name="orders", round_timeout=datetime.timedelta(seconds=20))
+    probes = fanferro.health.serve(client, consumer, relay, port=0, max_receive_gap=datetime.timedelta(minutes=2))
     async with probes as server, client:
         assert_type(server, fanferro.health.HealthServer)
         assert_type(server.port, int)

@@ -119,4 +119,5 @@ async def misused_outbox_checks(store: InMemoryOutbox) -> None:
 def misused_health_probes(client: fanferro.Client, queue: fanferro.Queue) -> None:
     fanferro.health.serve(client, 8080)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
     fanferro.health.serve(queue)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    fanferro.health.serve(client, max_round_gap=5)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]  # pyrefly: ignore[unexpected-keyword]
     fanferro.health.touch_file(client)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # ty: ignore[missing-argument]  # pyrefly: ignore[missing-argument]
