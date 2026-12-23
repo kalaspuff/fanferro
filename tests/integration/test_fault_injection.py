@@ -202,35 +202,109 @@ async def test_a_client_that_is_throttled_while_it_starts_waits_instead_of_raisi
                 await entering
         assert client.health().ready()
         await client.close()
-    assert any("AWS throttles provisioning" in event.message for event in retried)
+    assert [event.fields["attempt"] for event in retried if "AWS throttles" in event.message] == [1]
 
 
 async def test_startup_patience_ends_and_is_for_throttling_only(
     broker: fanferro.MemoryBroker, name: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rounds = 0
+    rounds: list[fanferro.Event] = []
 
-    def failing_with(error: Exception) -> Any:
-        async def provision(*_: object) -> None:
-            nonlocal rounds
-            rounds += 1
-            report = fanferro.ProvisioningReport(
-                kind="queue", name="orders", status="failed", resource=None, error=error
-            )
-            raise fanferro.ProvisioningError("failed", report)
-
-        return provision
+    def starting(**options: Any) -> fanferro.Client:
+        rounds.clear()
+        client = memory_client(broker=broker, **options)
+        client.on("resource.retried", lambda event: rounds.append(event) if "AWS throttles" in event.message else None)
+        return client
 
     monkeypatch.setattr("fanferro.client._STARTUP_BACKOFF", (0.02, 0.02))
-    client = memory_client(broker=broker, startup_patience=0.2)
-    monkeypatch.setattr(client, "provision", failing_with(fanferro.ThrottledError("Rate exceeded")))
+    client = starting(startup_patience=0.2)
+    monkeypatch.setattr(client, "_ensure", _failing(fanferro.ThrottledError("Rate exceeded")))
+    client.queue(name("orders"))
     with pytest.raises(fanferro.ProvisioningError):
         await client.__aenter__()
-    assert 2 <= rounds <= 21
+    assert 1 <= len(rounds) <= 20
     for patience, error in ((0, fanferro.ThrottledError("Rate exceeded")), (60, fanferro.TransportError("refused"))):
-        rounds = 0
-        client = memory_client(broker=broker, startup_patience=patience)
-        monkeypatch.setattr(client, "provision", failing_with(error))
+        client = starting(startup_patience=patience)
+        monkeypatch.setattr(client, "_ensure", _failing(error))
+        client.queue(name("orders"))
         with pytest.raises(fanferro.ProvisioningError):
             await client.__aenter__()
-        assert rounds == 1
+        assert not rounds
+
+
+def _failing(error: Exception, *names: str) -> Any:
+    async def ensure(kind: Any, spec: Any) -> fanferro.ProvisioningReport:
+        status: Any = "failed" if not names or spec["name"] in names else "found"
+        return fanferro.ProvisioningReport(
+            kind=kind, name=spec["name"], status=status, resource=None, error=error if status == "failed" else None
+        )
+
+    return ensure
+
+
+async def test_only_what_aws_throttled_is_provisioned_again_at_startup(
+    broker: fanferro.MemoryBroker, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each round looked up everything declared: more calls while AWS refuses calls for their number.
+    monkeypatch.setattr("fanferro.client._STARTUP_BACKOFF", (0.01, 0.02))
+    client = memory_client(broker=broker)
+    orders = client.queue(name("orders"), dead_letter=fanferro.DeadLetterQueue(name("orders-dlq")))
+    events = client.topic(name("events"))
+    client.subscription(events, orders)
+    missing = client.queue(name("missing"), provisioning=fanferro.Provisioning(create=False, on_missing="log"))
+    logged: list[fanferro.Event] = []
+    client.on("resource.missing", logged.append)
+    ensure, calls, throttled = client._ensure, list[str](), {events.name: 3}
+
+    async def throttling(kind: Any, spec: Any) -> fanferro.ProvisioningReport:
+        resource = kind if kind == "subscription" else spec["name"]
+        calls.append(resource)
+        if throttled.get(resource, 0) > 0:
+            throttled[resource] -= 1
+            error = fanferro.ThrottledError("Rate exceeded")
+            return fanferro.ProvisioningReport(kind=kind, name=resource, status="failed", resource=None, error=error)
+        return await ensure(kind, spec)
+
+    monkeypatch.setattr(client, "_ensure", throttling)
+    async with client:
+        assert sorted(calls) == sorted([orders.name, missing.name, "subscription", *[events.name] * 4])
+        await events.publish({"id": 1})
+        assert (await orders.approximate_count()).visible == 1
+        assert len(logged) == 1
+
+
+async def test_an_error_that_waiting_cannot_help_ends_the_startup_at_once(
+    broker: fanferro.MemoryBroker, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = memory_client(broker=broker)
+    throttled, denied = client.queue(name("throttled")), client.queue(name("denied"))
+    slow, refused = (
+        _failing(error) for error in (fanferro.ThrottledError("Rate exceeded"), fanferro.AccessDeniedError("denied"))
+    )
+
+    async def ensure(kind: Any, spec: Any) -> fanferro.ProvisioningReport:
+        return await (slow if spec["name"] == throttled.name else refused)(kind, spec)
+
+    monkeypatch.setattr(client, "_ensure", ensure)
+    async with asyncio.timeout(1):  # the first pause alone takes a second or more
+        with pytest.raises(fanferro.ProvisioningError, match=denied.name):
+            await client.__aenter__()
+
+
+async def test_closing_a_client_ends_its_wait_for_throttled_resources(
+    broker: fanferro.MemoryBroker, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It slept on and provisioned, and `async with` went into its block with a closed client.
+    monkeypatch.setattr("fanferro.client._STARTUP_BACKOFF", (60.0, 60.0))
+    client = memory_client(broker=broker)
+    client.queue(name("orders"))
+    monkeypatch.setattr(client, "_ensure", _failing(fanferro.ThrottledError("Rate exceeded")))
+    waiting = asyncio.Event()
+    client.on("resource.retried", lambda _: waiting.set())
+    entering = asyncio.create_task(client.__aenter__())
+    async with asyncio.timeout(10):
+        await waiting.wait()
+        await client.close()
+        with pytest.raises(fanferro.ProvisioningError, match="Rate exceeded"):
+            await entering
+    assert not client.health().ready()

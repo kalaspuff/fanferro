@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import os
 import random
 import re
 import signal
-from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
 from fanferro._core import CoreClient, MemoryBroker
@@ -70,6 +71,10 @@ _PUBLISH_CONCURRENCY = 8
 _REDRIVE_STOP_TIMEOUT = 30.0
 """Seconds ``client.close()`` waits for redrives and deletes to stop and release their messages: they
 let a receive in progress finish (up to 20 seconds of long polling), which would take messages otherwise."""
+
+
+type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
+"""What provisioning is done with: resources by their ``id()``, buckets by name."""
 
 
 def _register_fork_hook() -> None:
@@ -348,6 +353,8 @@ class Client:
         self._entering = 0  # blocks connecting and provisioning
         self._closed = False
         self._provisioned = False
+        self._starting: set[asyncio.Event] = set()
+        """Set by :meth:`close`: one for each ``async with client`` that waits for throttled resources."""
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
         self._create_payload_buckets = False
         """Create every large payload bucket while provisioning, as if it set ``create_bucket`` (memory clients)."""
@@ -421,30 +428,38 @@ class Client:
         return self
 
     async def _provision_patiently(self) -> None:
-        """Provisions what is declared, and again for up to ``startup_patience`` while AWS throttles it."""
+        """Provisions what is declared, and what AWS throttled again for up to ``startup_patience``."""
         started = monotonic()
         delay, maximum = _STARTUP_BACKOFF
-        while True:
-            try:
-                await self.provision()
-            except ProvisioningError as error:
-                pause = delay * random.uniform(0.5, 1)  # so that processes don't ask in step
-                if not isinstance(error.report.error, ThrottledError) or (
-                    monotonic() - started + pause > self.startup_patience
-                ):
-                    raise
-                self.events.emit(
-                    EventKind.RESOURCE_RETRIED,
-                    f"AWS throttles provisioning; trying again in {pause:.0f} s",
-                    exception=error.report.error,
-                    resource=error.report.kind,
-                    name=error.report.name,
-                    delay=pause,
-                )
-            else:
-                return
-            await asyncio.sleep(pause)
-            delay = min(delay * 2, maximum)
+        done: _Provisioned = {}
+        closed = asyncio.Event()
+        self._starting.add(closed)
+        try:
+            for attempt in itertools.count(1):
+                try:
+                    await self._provision((), done)
+                except ProvisioningError as error:
+                    pause = delay * random.uniform(0.5, 1)  # so that processes don't ask in step
+                    if not _throttled(error) or monotonic() - started + pause > self.startup_patience:
+                        raise
+                    self.events.emit(
+                        EventKind.RESOURCE_RETRIED,
+                        f"AWS throttles provisioning; trying again in {pause:.0f} s",
+                        exception=error.report.error,
+                        resource=error.report.kind,
+                        name=error.report.name,
+                        attempt=attempt,
+                        delay=pause,
+                    )
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(closed.wait(), pause)
+                    if closed.is_set():
+                        raise  # nobody waits for the resources any more
+                    delay = min(delay * 2, maximum)
+                else:
+                    return
+        finally:
+            self._starting.discard(closed)
 
     async def __aexit__(self, *exc_info: object) -> None:
         if self._entered > 1:
@@ -464,6 +479,8 @@ class Client:
         blocks.
         """
         self._closed = True  # not ready from now on, see health()
+        for closed in self._starting:
+            closed.set()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
@@ -854,6 +871,17 @@ class Client:
         subscriptions, those of the same queue one after another. When a resource raises, the
         others finish first, and the error of the first in declaration order is raised.
         """
+        return await self._provision(resources)
+
+    async def _provision(
+        self, resources: tuple[Topic | Queue | Subscription, ...], done: _Provisioned | None = None
+    ) -> list[ProvisioningReport | BaseException]:
+        """:meth:`provision`, leaving out what is in ``done`` and adding what need not be tried again.
+
+        With ``done``, an error that waiting cannot help is raised rather than one before it that it can.
+        """
+        starting = done is not None
+        done = {} if done is None else done
         if not resources:
             self._provisioned = True
         targets: list[Topic | Queue | Subscription] = list(resources) or [
@@ -867,7 +895,9 @@ class Client:
         buckets: dict[str, str | None] = {}
         for s in settings:
             if s is not None and (s.create_bucket or self._create_payload_buckets):
-                buckets.setdefault(s.bucket_name(self.bucket_prefix), s.bucket_owner)
+                bucket_name = s.bucket_name(self.bucket_prefix)
+                if bucket_name not in done:
+                    buckets.setdefault(bucket_name, s.bucket_owner)
         limit = asyncio.Semaphore(_PROVISION_CONCURRENCY)
 
         async def bucket(name: str, owner: str | None) -> BaseException | None:
@@ -878,20 +908,28 @@ class Client:
                     await self._settle_report(report, Provisioning.create_missing())
                 except Exception as error:  # noqa: BLE001 - raised below, once the others have finished
                     return error
+            done[name] = report
             return None
 
         async def resolve(resource: Topic | Queue | Subscription) -> ProvisioningReport | BaseException:
+            if id(resource) in done:
+                return done[id(resource)]
             async with limit:
                 try:
                     info = await resource._resolve(force=True)
                 except Exception as error:  # noqa: BLE001 - raised below, once the others have finished
-                    return error
+                    return settled(resource, error)
             report = resource.last_report
-            return (
-                report
-                if report is not None
-                else ProvisioningReport(kind=resource.kind, name=resource.name, status="found", resource=info)
-            )
+            if report is None:
+                report = ProvisioningReport(kind=resource.kind, name=resource.name, status="found", resource=info)
+            return settled(resource, report)
+
+        def settled(
+            resource: Topic | Queue | Subscription, outcome: ProvisioningReport | BaseException
+        ) -> ProvisioningReport | BaseException:
+            if not _raises(outcome):
+                done[id(resource)] = outcome
+            return outcome
 
         async def in_turn(group: list[Subscription]) -> list[ProvisioningReport | BaseException]:
             return [await resolve(subscription) for subscription in group]
@@ -919,11 +957,13 @@ class Client:
                 if id(queue) in adopted:
                     # None when its queue failed before provisioning it: then it is resolved alone.
                     outcome = queue._adopted
-                    outcomes[id(queue)] = outcome if outcome is not None else await resolve(queue)
+                    outcomes[id(queue)] = await resolve(queue) if outcome is None else settled(queue, outcome)
         finally:
             for queue in queues:
                 queue._adopted = None
-        _raise_first([*failed, *(outcomes[id(target)] for target in targets if id(target) in outcomes)])
+        _raise_first(
+            [*failed, *(outcomes[id(target)] for target in targets if id(target) in outcomes)], throttled_last=starting
+        )
         # Subscriptions after the topics and queues they need. Those sharing a queue would wait for
         # each other's policy writes anyway (_queue_policy_turn), so they run one after another in
         # declaration order, without taking the slots of subscriptions of other queues meanwhile.
@@ -932,7 +972,7 @@ class Client:
             outcomes.update(zip(map(id, group), results, strict=True))
         self._drain_core_events()
         ordered = [outcomes[id(target)] for target in targets]
-        _raise_first(ordered)
+        _raise_first(ordered, throttled_last=starting)
         return ordered
 
     async def _provision_subscriptions_for(self, queue: Queue) -> None:
@@ -1333,11 +1373,24 @@ class Client:
         return f"Client(backend={backend!r}, region={self.region!r})"
 
 
-def _raise_first(outcomes: Iterable[ProvisioningReport | BaseException | None]) -> None:
+def _raises(outcome: ProvisioningReport | BaseException | None) -> TypeGuard[BaseException]:
+    """Whether the failure modes do not let ``outcome`` pass."""
+    return isinstance(outcome, BaseException) and not isinstance(outcome, ResourceUnavailableError)
+
+
+def _throttled(error: BaseException) -> bool:
+    return isinstance(error, ProvisioningError) and isinstance(error.report.error, ThrottledError)
+
+
+def _raise_first(
+    outcomes: Iterable[ProvisioningReport | BaseException | None], *, throttled_last: bool = False
+) -> None:
     """Raises the first error that the failure modes do not let pass (in declaration order)."""
-    for outcome in outcomes:
-        if isinstance(outcome, BaseException) and not isinstance(outcome, ResourceUnavailableError):
-            raise outcome
+    errors = [outcome for outcome in outcomes if _raises(outcome)]
+    if throttled_last:
+        errors.sort(key=_throttled)
+    if errors:
+        raise errors[0]
 
 
 def _sharing_queues(subscriptions: list[Subscription]) -> list[list[Subscription]]:

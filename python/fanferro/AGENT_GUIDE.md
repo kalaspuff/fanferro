@@ -121,7 +121,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Connect | `fanferro.Client(region=..., endpoint_url=..., credentials=fanferro.Credentials(...))`; without `endpoint_url=` the SDK reads `AWS_ENDPOINT_URL` like boto3; an emulator (MiniStack, LocalStack) also needs `verify_sns_signatures=False`: it does not sign SNS notifications |
 | Network | consumers fetch the certificate of SNS signatures over HTTPS from `sns.<region>.amazonaws.com`: a private subnet needs a NAT gateway or an SNS interface VPC endpoint, else SNS-wrapped messages are released and retried (`sns.certificate_unavailable` event, `consumer.health()`); `verify_sns_signatures=False` only when nothing but your topics may send to the queue |
 | Declare | `client.topic(name, attributes=TopicAttributes(...))`, `client.queue(name, attributes=QueueAttributes(...), dead_letter=DeadLetterQueue(...))`, `client.subscription(topic, queue, filter_policy=...)` (raw message delivery by default: the queue gets the message as published, attributes included) |
-| Provision now | `async with client:` or `await client.provision()` |
+| Provision now | `async with client:` (waits while AWS throttles, up to `startup_patience`, 5 minutes: no retry loop of your own) or `await client.provision()` |
 | Publish | `await topic.publish(obj, **options)`, `await queue.send(obj, **options)` (typed: `TopicPublishOptions`/`QueuePublishOptions`; not with an `OutgoingMessage`) |
 | Batch | `await topic.publish_batch([...])`, `await queue.send_batch([...])` |
 | Prepare (outbox) | `prepared = await topic.prepare(obj)`, `prepared.to_json()`, `await client.publish_prepared(prepared)` |

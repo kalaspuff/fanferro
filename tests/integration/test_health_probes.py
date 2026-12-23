@@ -231,14 +231,14 @@ async def test_a_blocked_event_loop_does_not_answer() -> None:
 async def test_a_client_without_consumers_is_ready_while_it_is_open() -> None:
     client = testing.memory_client()
     provisioning, go_on = asyncio.Event(), asyncio.Event()
-    provision = client.provision
+    provision = client._provision
 
-    async def slow(*resources: Any) -> Any:
+    async def slow(*arguments: Any) -> Any:
         provisioning.set()
         await go_on.wait()
-        return await provision(*resources)
+        return await provision(*arguments)
 
-    client.provision = slow  # type: ignore[method-assign]
+    client._provision = slow  # type: ignore[method-assign]
     async with health.serve(client, port=0) as server:
         assert await status(server, "/readyz") == 503
         entering = asyncio.ensure_future(client.__aenter__())
