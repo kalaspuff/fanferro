@@ -14,9 +14,10 @@ so that they answer before provisioning and until the consumers have stopped::
 *Live* means that no restart is needed: ``client.health().healthy()``. It holds while the client
 starts, provisions and shuts down, and while AWS throttles it or the network fails; it does not
 when the event loop is blocked (the server cannot answer, the file is not touched), a consumer is
-stuck or stopped by itself, or receives fail with an error that retrying cannot fix. *Ready* means
-that every consumer does its work: ``client.health().ready()``. It turns false as soon as a
-shutdown begins, while the server goes on answering until the consumers have stopped.
+stuck or stopped by itself, receives fail with an error that retrying cannot fix, or a round of an
+outbox relay is stuck. *Ready* means that every consumer and relay does its work:
+``client.health().ready()``. It turns false as soon as a shutdown begins, while the server goes on
+answering until they have stopped.
 
 A web application that serves HTTP anyway can answer probes from ``client.health()`` in a route of
 its own instead.
@@ -37,13 +38,21 @@ from typing import TYPE_CHECKING, Self, cast, override
 
 from fanferro._utils import Duration, printable, seconds
 from fanferro.errors import ConfigurationError
-from fanferro.stats import DEFAULT_MAX_DISPATCH_GAP, DEFAULT_MAX_RECEIVE_GAP
+from fanferro.stats import (
+    DEFAULT_MAX_DISPATCH_GAP,
+    DEFAULT_MAX_RECEIVE_GAP,
+    DEFAULT_MAX_RELAY_GAP,
+    ClientHealth,
+    ConsumerHealth,
+    RelayHealth,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fanferro.client import Client
     from fanferro.consumer import Consumer
+    from fanferro.outbox import OutboxRelay
 
 __all__ = ["HealthFile", "HealthServer", "serve", "touch_file"]
 
@@ -60,34 +69,47 @@ _ROUNDS_TO_READ = 3
 
 
 class _Probes:
-    """What the probes of some clients and consumers answer now; logs when it changes."""
+    """What the probes of some clients, consumers and relays answer now; logs when it changes."""
 
     def __init__(
-        self, targets: tuple[Client | Consumer, ...], max_receive_gap: Duration, max_dispatch_gap: Duration
+        self,
+        targets: tuple[Client | Consumer | OutboxRelay, ...],
+        max_receive_gap: Duration,
+        max_dispatch_gap: Duration,
+        max_relay_gap: Duration,
     ) -> None:
         if not targets:
-            raise ConfigurationError("pass the clients (or consumers) whose health to report")
+            raise ConfigurationError("pass the clients (or consumers and relays) whose health to report")
         for target in targets:
             if not callable(getattr(target, "health", None)):
                 raise TypeError(
-                    f"expected fanferro clients or consumers, got {type(target).__name__};"
+                    f"expected fanferro clients, consumers or outbox relays, got {type(target).__name__};"
                     " options are keywords (port=8080)"
                 )
         self._targets = targets
         self._max_receive_gap = seconds(max_receive_gap, "max_receive_gap")
         self._max_dispatch_gap = seconds(max_dispatch_gap, "max_dispatch_gap")
+        self._max_relay_gap = seconds(max_relay_gap, "max_relay_gap")
         self._live = True
         self._ready = False
 
+    def _reasons(self, *, live: bool) -> tuple[str, ...]:
+        """Why the targets are not live, or not ready: each once, also when a client and its relay are given."""
+        reasons: list[str] = []
+        for target in self._targets:
+            health: ClientHealth | ConsumerHealth | RelayHealth = target.health()
+            check = health.problems if live else health.not_ready
+            limits: dict[str, float] = {}
+            if not isinstance(health, RelayHealth):
+                limits |= {"max_receive_gap": self._max_receive_gap, "max_dispatch_gap": self._max_dispatch_gap}
+            if not isinstance(health, ConsumerHealth):
+                limits["max_relay_gap"] = self._max_relay_gap
+            reasons.extend(check(**limits))
+        return tuple(dict.fromkeys(reasons))
+
     def not_live(self) -> tuple[str, ...]:
         """Why the process needs a restart (empty while it does not)."""
-        reasons = tuple(
-            reason
-            for target in self._targets
-            for reason in target.health().problems(
-                max_receive_gap=self._max_receive_gap, max_dispatch_gap=self._max_dispatch_gap
-            )
-        )
+        reasons = self._reasons(live=True)
         if self._live and reasons:
             _LOGGER.warning("not live: %s", printable("; ".join(reasons)))
         elif not self._live and not reasons:
@@ -96,14 +118,8 @@ class _Probes:
         return reasons
 
     def not_ready(self) -> tuple[str, ...]:
-        """Why some consumer does no work now (empty while all do)."""
-        reasons = tuple(
-            reason
-            for target in self._targets
-            for reason in target.health().not_ready(
-                max_receive_gap=self._max_receive_gap, max_dispatch_gap=self._max_dispatch_gap
-            )
-        )
+        """Why some consumer or relay does no work now (empty while all do)."""
+        reasons = self._reasons(live=False)
         if self._ready and reasons:
             _LOGGER.info("not ready: %s", printable("; ".join(reasons)))
         elif not self._ready and not reasons:
@@ -371,14 +387,15 @@ class HealthFile:
 
 
 def serve(
-    *targets: Client | Consumer,
+    *targets: Client | Consumer | OutboxRelay,
     port: int = 8080,
     host: str | None = None,
     details: bool = False,
     max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
     max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+    max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
 ) -> HealthServer:
-    """An HTTP server for the liveness and readiness probes of clients and their consumers.
+    """An HTTP server for the liveness and readiness probes of clients, their consumers and outbox relays.
 
     Enter it around the client: it then answers while the client provisions, and until the
     consumers have stopped::
@@ -387,14 +404,14 @@ def serve(
             await client.run()
 
     ``GET /livez`` (or ``/healthz``) answers 200 while no restart is needed and ``GET /readyz`` 200
-    while every consumer works, else 503 (see :mod:`fanferro.health`). ``HEAD`` works too, and other
+    while every consumer and relay works, else 503 (see :mod:`fanferro.health`). ``HEAD`` works too, and other
     paths are 404. Changes are logged with their reasons by the ``fanferro.health`` logger. The
     server reads at most 8 KiB of a request, closes each connection after one answer or 5 seconds,
     and keeps at most 64 open.
 
     Args:
-        targets: The clients to report on, each with every consumer it has when a probe asks (or
-            single consumers). One that fails makes the probe fail.
+        targets: The clients to report on, each with every consumer and outbox relay it has when a
+            probe asks (or single consumers and relays). One that fails makes the probe fail.
         port: The port to listen on; 0 takes any free one, which :attr:`HealthServer.port` tells
             (for tests).
         host: The address to listen on. The default is every interface, IPv4 and IPv6, since probes
@@ -405,17 +422,19 @@ def serve(
             port can read it.
         max_receive_gap: See :meth:`ConsumerHealth.problems() <fanferro.ConsumerHealth.problems>`.
         max_dispatch_gap: See :meth:`ConsumerHealth.problems() <fanferro.ConsumerHealth.problems>`.
+        max_relay_gap: See :meth:`RelayHealth.problems() <fanferro.RelayHealth.problems>`.
     """
-    probes = _Probes(targets, max_receive_gap, max_dispatch_gap)
+    probes = _Probes(targets, max_receive_gap, max_dispatch_gap, max_relay_gap)
     return HealthServer(probes, port=port, host=host, details=details)
 
 
 def touch_file(
-    *targets: Client | Consumer,
+    *targets: Client | Consumer | OutboxRelay,
     path: str | os.PathLike[str],
     interval: Duration = 5.0,
     max_receive_gap: Duration = DEFAULT_MAX_RECEIVE_GAP,
     max_dispatch_gap: Duration = DEFAULT_MAX_DISPATCH_GAP,
+    max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP,
 ) -> HealthFile:
     """A file that is touched while the process is live, for probes that run a command.
 
@@ -426,16 +445,18 @@ def touch_file(
             await client.run()
 
     The file is touched under the conditions of :func:`serve`'s ``/livez``: it grows old when the
-    event loop is blocked, when a consumer needs a restart (logged with the reasons), or when the
+    event loop is blocked, when a consumer or relay needs a restart (logged with the reasons), or when the
     process is gone. It is removed at the end. ``fanferro guide deployment`` has the ECS
     ``healthCheck`` for it.
 
     Args:
-        targets: The clients to report on, each with every consumer it has (or single consumers).
+        targets: The clients to report on, each with every consumer and outbox relay it has (or single
+            consumers and relays).
         path: The file; its directory must exist and be writable.
         interval: How often to touch it (seconds or a ``timedelta``).
         max_receive_gap: See :meth:`ConsumerHealth.problems() <fanferro.ConsumerHealth.problems>`.
         max_dispatch_gap: See :meth:`ConsumerHealth.problems() <fanferro.ConsumerHealth.problems>`.
+        max_relay_gap: See :meth:`RelayHealth.problems() <fanferro.RelayHealth.problems>`.
     """
-    probes = _Probes(targets, max_receive_gap, max_dispatch_gap)
+    probes = _Probes(targets, max_receive_gap, max_dispatch_gap, max_relay_gap)
     return HealthFile(probes, path=path, interval=interval)

@@ -246,9 +246,37 @@ Every other row waits until it is published, however long that takes. Throttling
 errors and rounds spent behind an earlier row of a FIFO group do not count as attempts, and neither
 do errors that would refuse any message: a missing permission, expired credentials, a KMS key, a
 topic or queue that does not exist. The relay logs such a destination once as an error
-(`fanferro.outbox`). Alert on the age of the oldest
-pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
+(`fanferro.outbox`). Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
+
+### Watching a relay
+
+`relay.health()` tells whether the relay works, `client.health()` includes every relay created with the
+client, and so do the probes of [`fanferro.health`](deployment.md#health-checks). The split is that of
+consumers:
+
+* **not live** (`problems()`): a round is stuck, waiting for one answer for more than a minute (two with
+  `SqliteOutbox`, which waits for other writers), which a restart ends. This is mostly a database that hangs while the relay marks what it published: the relay
+  gives up a claim or a publish by itself after `round_timeout`, and tries again.
+* **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every
+  message (`refusing`), or one has accepted nothing for a minute for another reason. A restart does not
+  help, so the relay stays live and goes on trying.
+
+A relay that you drive with `run_once()` yourself is not part of `client.health()`. A relay that ended stays,
+not ready, until another of its `name` (`"outbox"` unless you give one) runs: name them when a client has several.
+
+```python
+health = relay.health()                  # fanferro.RelayHealth
+health.not_ready()                       # e.g. ("outbox relay outbox cannot publish to orders: AccessDeniedError AccessDenied",)
+health.oldest_pending_at                 # when the oldest row that the relay could not publish was prepared, or None
+```
+
+`oldest_pending_at` needs nothing from the store: the message ids that fanferro gives tell when they were
+made (a message with an id of your own counts from the `created_at` that the store puts into
+`OutboxRecord`, or else from its latest claim). It knows the rows that the relay claims, which are the
+oldest ones, but not those another relay holds or that cannot be read. Alert on both: readiness, and
+its age, which also tells of single rows that go nowhere in a relay that is ready.
+To count every row, query the table.
 
 Runnable version: `examples/transactional_outbox.py`.
 

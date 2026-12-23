@@ -117,16 +117,27 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
   gap well above the consumers' `wait_time` (20 s by default): a long poll on an empty queue
   counts only when it ends;
 * a consumer stopped by itself: its start raised an error (a missing queue), or its receives kept
-  failing (`max_receive_failures`, below).
+  failing (`max_receive_failures`, below);
+* an [outbox relay](patterns.md#transactional-outbox) has waited for one answer of its store or AWS for
+  `max_relay_gap` (60 s by default, and at least twice the relay's `round_timeout`, 10 minutes if that is `None`, and four times the `timeout`
+  of a `SqliteOutbox`, 120 s).
 
-**Ready** means that every consumer of the client is running, not paused, and receives. A client
-without consumers is ready once it is connected and provisioned. `/readyz` turns to 503
+**Ready** means that every consumer of the client is running, not paused, and receives, and that every
+outbox relay is running and publishes. A client
+without consumers and relays is ready once it is connected and provisioned. `/readyz` turns to 503
 
-* before the consumers run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
+* before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
   the server goes on answering until handlers have drained;
 * when the first receives fail, so that a rollout with a wrong queue or permission stops there;
 * when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
-  notifications with could not be fetched for that long (see [Network access](#network-access)).
+  notifications with could not be fetched for that long (see [Network access](#network-access));
+* while a call of an outbox relay's store fails, while a destination refuses every message of the
+  relay (a missing permission or topic), and when one has accepted nothing for `max_relay_gap`. Single
+  records that go nowhere do not count: watch `oldest_pending_at` for them.
+
+A web application that takes orders into an outbox can go on doing so while SNS refuses them. If it
+runs the relay itself, don't let its readiness take it out of the load balancer: answer that probe
+from `client.health().connected`, or run the relay in a process of its own.
 
 The server listens on every interface (IPv4 and IPv6), since probes come from outside the
 container; `host="127.0.0.1"` keeps it inside. Answers say only `{"status": "not ready"}`:
@@ -137,9 +148,9 @@ most 8 KiB of a request and keeps at most 64 connections. A port that is taken r
 `ConfigurationError` before the client provisions. In tests, `port=0` takes a free port, which
 `server.port` tells (`async with fanferro.health.serve(client, port=0) as server, client:`).
 
-Several clients or single consumers go into one server: `fanferro.health.serve(orders, billing)`.
-A client counts with all its consumers, those created later included: when the process runs only
-some of them (`client.run(consumer)`), pass these consumers instead of the client. A web application
+Several clients, or single consumers and relays, go into one server: `fanferro.health.serve(orders, billing)`.
+A client counts with all its consumers and relays, those created later included: when the process runs only
+some of them (`client.run(consumer)`), pass these instead of the client. A web application
 can answer from `client.health()` in a route of its own.
 
 ### Kubernetes
@@ -207,20 +218,22 @@ Or mount an empty volume that the container's user can write (`"volumes": [{"nam
 
 ### In code
 
-`consumer.health()` and `client.health()` (the client and every consumer of it) tell the same to
+`consumer.health()`, `relay.health()` and `client.health()` (the client with all of them) tell the same to
 dashboards and your own endpoints, without an AWS call and from any thread:
 
 ```python
 health = client.health()                # fanferro.ClientHealth; consumer.health() is a ConsumerHealth
 health.healthy()                        # live: no restart needed
 health.problems()                       # why not, e.g. ("consumer orders has received nothing from queue orders for 75 s: 9 receives failed (last: ResourceNotFoundError AWS.SimpleQueueService.NonExistentQueue)",)
-health.ready()                          # every consumer is running, not paused, and receives
+health.ready()                          # every consumer is running, not paused, and receives; every relay publishes
 health.not_ready()                      # why not, e.g. ("consumer orders is paused",)
 health.consumers["orders"].last_error   # fanferro.ReceiveFailure: error_type, category, code, message, retryable, at
+health.relays["outbox"].refusing        # destinations that refuse every message, with a fanferro.RelayFailure each
 json.dumps(health.as_dict())            # times as ISO 8601 strings
 ```
 
-`max_receive_gap` and `max_dispatch_gap` are arguments of all four, and of `serve` and `touch_file`.
+`max_receive_gap`, `max_dispatch_gap` and, for relays, `max_relay_gap` are arguments of all four, and of
+`serve` and `touch_file`.
 The certificate of SNS signatures has its own figures: `sns_certificate_failures`, since
 `sns_certificate_failing_since`, and `last_sns_certificate_error`. That run of failures ends when a
 signature is checked again, or when no fetch failed for 6 minutes (the released messages were
