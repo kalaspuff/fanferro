@@ -1166,11 +1166,12 @@ class Client:
         return [relay for relay in known if relay is not None]
 
     def _register_relay(self, relay: OutboxRelay) -> None:
-        """Lists ``relay``, without those of its name that ended."""
+        """Lists ``relay``, which as it runs takes the place of those of its name that stopped."""
+        takes_over = relay.state == "running"  # one only created may be for single rounds: the stopped one is missed
         listed = [
             other
             for other in self.relays
-            if other is relay or not (other.name == relay.name and other.state == "stopped")
+            if other is relay or not (takes_over and other.name == relay.name and other.state == "stopped")
         ]
         if relay not in listed:
             listed.append(relay)
