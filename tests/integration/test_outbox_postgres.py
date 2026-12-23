@@ -118,4 +118,6 @@ async def test_without_the_advisory_lock_two_relays_get_one_group(pool: Any) -> 
 
     with pytest.raises(OutboxContractError) as failure:
         await repeatedly()
-    assert failure.value.rule in ("one relay per FIFO group", "exclusive claims")
+    # Two claims at once may also lock the same rows in different orders: PostgreSQL then ends one of them.
+    if not isinstance(failure.value.__cause__, asyncpg.DeadlockDetectedError):
+        assert failure.value.rule in ("one relay per FIFO group", "exclusive claims")
