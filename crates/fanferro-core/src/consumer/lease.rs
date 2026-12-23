@@ -30,7 +30,8 @@ use super::settle::{Reply, SettleCommand, SettleKind};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
-use crate::types::attributes::{MAX_ATTRIBUTES, make_numbers_sendable};
+use crate::transport::SQS_MAX_MESSAGE_SIZE;
+use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::{AttributeValue, reserved};
 
 /// Lifecycle state of a lease.
@@ -507,11 +508,17 @@ impl Lease {
         }
         let mut attributes = message.attributes.clone();
         make_numbers_sendable(&mut attributes);
+        // Without the metadata when there is no room for it: SQS would refuse the copy each time, and
+        // the message would never leave the queue.
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
-            attributes.insert(
-                reserved::DEAD_LETTER.into(),
-                AttributeValue::string(serde_json::Value::Object(info).to_string()),
-            );
+            let info = AttributeValue::string(serde_json::Value::Object(info).to_string());
+            let received = attributes.insert(reserved::DEAD_LETTER.into(), info);
+            if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
+                match received {
+                    Some(received) => attributes.insert(reserved::DEAD_LETTER.into(), received),
+                    None => attributes.remove(reserved::DEAD_LETTER),
+                };
+            }
         }
         let fifo = self.inner.settings.dead_letter_fifo;
         let request = SendRequest {
