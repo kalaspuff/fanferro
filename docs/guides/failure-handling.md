@@ -237,11 +237,10 @@ should have moved or deleted were left behind, were out of reach on a FIFO queue
 visible again; skipped messages are not a failure.
 
 > **Do not use "Start DLQ redrive" in the SQS console** (`StartMessageMoveTask`) for messages that
-> fanferro dead-lettered: it leaves them where they are and still reports success. On AWS
-> (2026-12-22) the task ended as `COMPLETED` with 0 messages moved, both back to the source and to a
-> queue named as the destination, and the messages stayed in the dead-letter queue. Use
-> `fanferro dlq redrive` or `Queue.redrive()`, and check that the dead-letter queue is empty
-> afterwards.
+> fanferro dead-lettered. On AWS (2026-12-22) the task back to the source ended as `COMPLETED` with 0
+> messages moved, and the messages stayed in the dead-letter queue; after a second task that named the
+> queue as its destination, nothing arrived there either. Use `fanferro dlq redrive` or
+> `Queue.redrive()`.
 
 SQS's redrive is made for messages that SQS moved to the dead-letter queue itself, after
 `max_receive_count` receives. fanferro sends a message there as soon as its retries are used up or its
