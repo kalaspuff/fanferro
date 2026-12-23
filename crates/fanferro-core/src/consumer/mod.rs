@@ -718,11 +718,13 @@ impl EngineInner {
         };
         if sns.is_some() {
             // Attributes added at the SQS level by fanferro (retries, dead-lettering) survive
-            // re-enqueueing of SNS-wrapped messages.
+            // re-enqueueing of SNS-wrapped messages. Those in the notification are its publisher's:
+            // an attempt there would count for every copy, and the message be retried forever.
             for name in [reserved::ATTEMPT, reserved::DEAD_LETTER] {
-                if let Some(value) = message.attributes.get(name) {
-                    attributes.entry(name.to_string()).or_insert_with(|| value.clone());
-                }
+                match message.attributes.get(name) {
+                    Some(value) => attributes.insert(name.to_string(), value.clone()),
+                    None => attributes.remove(name),
+                };
             }
         }
         let decoded = self.client.transport().decode(body, attributes).await;

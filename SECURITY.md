@@ -58,7 +58,9 @@ During 0.x only the latest minor release receives fixes.
   topics**, so one without any signature whose topic's name ends in `.fifo` is unwrapped, and whoever
   can send to the queue, or publish to a topic it subscribes to with raw delivery, can write one.
   `message.topic_verified` is `False` for it: `message.topic_arn` is then what the sender wrote. Use
-  `sns_unwrap=False` on consumers of queues that only get raw deliveries, and see
+  `sns_unwrap=False` on consumers of queues that only get raw deliveries. A signature proves the
+  topic's ARN and the body, not the message attributes, and anyone can have a topic of the same name
+  in another account: compare the whole ARN where it matters. See
   [SNS subscriptions](docs/guides/consuming.md#sns-subscriptions).
   Bodies shaped like SNS notifications are also unwrapped only when they arrive without SQS message
   attributes of their own, as SNS delivers them, so that they cannot replace the attributes SNS

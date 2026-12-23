@@ -546,7 +546,7 @@ class Message[T]:
     def topic_arn(self) -> str | None:
         """The SNS topic the message was published to, for deliveries wrapped in a notification.
 
-        ``None`` with raw delivery. SNS signs the notifications of standard topics but not those of
+        SNS names no topic with raw delivery. It signs the notifications of standard topics but not those of
         FIFO topics, so an ARN that ends in ``.fifo`` is only what the sender of the message says: see
         :attr:`topic_verified`.
         """
@@ -558,8 +558,9 @@ class Message[T]:
         """Whether a signature of SNS proves that :attr:`topic_arn` published the message.
 
         ``False`` for FIFO topics, whose notifications SNS does not sign, and with
-        ``Client(verify_sns_signatures=False)``: whoever may send to the queue can then have written
-        the ARN. ``None`` when there is no :attr:`topic_arn`.
+        ``Client(verify_sns_signatures=False)``: whoever may send to the queue, or publish to a topic
+        it subscribes to with raw delivery, can then have written the ARN. The signature covers the
+        ARN and the body, not the attributes. ``None`` when there is no :attr:`topic_arn`.
         """
         sns = self.delivery.sns if self.delivery is not None else None
         return sns["verified"] if sns else None

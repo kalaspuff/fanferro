@@ -320,14 +320,24 @@ without a signature when its `TopicArn` is that of a FIFO topic (its name ends i
 unsigned confirmation is refused, for FIFO topics too.) So whoever can send to the queue directly, or
 publish to a topic it subscribes to with raw delivery, can write a message that names any FIFO topic,
 also on a standard queue: `message.topic_arn` and `m.topic() == "orders.fifo"` are then only what the
-sender says, like a message's type. A route on the name of a standard topic cannot be reached that
-way. A forged notification also has a body and attributes of its own inside: a filter policy of the
-subscription with raw delivery, on attributes or on the body, saw the document around them. Where that matters:
+sender says, like a message's type. A forged notification also has a body and attributes of its own
+inside, while a filter policy on the body of a subscription with raw delivery saw the document around
+them. (A policy on attributes lets no such document through, unless it asks for attributes to be absent:
+one that arrives with attributes is not unwrapped.) Where that matters:
 
 * let nobody but your topics send to the queue (its queue policy, and the IAM policies of the account);
 * set `sns_unwrap=False` on consumers of queues that only get raw deliveries, the default of fanferro's
-  subscriptions: they unwrap nothing;
+  subscriptions: they unwrap nothing. Nor do they confirm subscriptions then
+  (`auto_confirm_subscriptions`): a confirmation request of another account's topic reaches the handler
+  like any message, so confirm such a subscription before, or by other means;
 * do not decide what a sender may do by the topic of a message with `topic_verified` `False`.
+
+**What a verified topic proves:** that the topic with this ARN published this body, once. Anyone can
+create a topic of the same name in an account of their own and send its signed notifications to a queue
+they can send to, and `m.topic() == "orders"` compares only the name: compare the whole ARN
+(`m.topic() == "arn:aws:sns:eu-west-1:123456789012:orders"`) where it matters. SNS does not sign the
+message attributes, so fanferro's headers, and the type and id of envelopes that keep them in
+attributes, are not proven either.
 
 The rest of a message is always what its sender wrote (types, ids, an `aws.s3.event` type or a
 CloudEvents `source`), with the queue policy (which senders and topics may send to the queue) as the

@@ -2703,6 +2703,37 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_topic_of_a_signed_notification_is_one_arn() {
+    // SNS signs the fields one after another, each on lines of its own. The owner of another topic can
+    // publish a message that reads like the fields after it, and move the ends of the fields in what
+    // SNS signed: the signature still verifies, with the start of `TopicArn` theirs to choose.
+    let victim = "arn:aws:sns:us-east-1:000000000000:orders";
+    let theirs = "arn:aws:sns:us-east-1:999999999999:orders";
+    let time = "2026-12-15T00:00:00.000Z";
+    let document = |message: &str, id: &str, topic: &str| {
+        serde_json::json!({
+            "Type": "Notification", "MessageId": id, "TopicArn": topic, "Message": message, "Timestamp": time,
+        })
+    };
+    let published = document(&format!("hi\nMessageId\nM\nTimestamp\n{time}\nTopicArn\n{victim}"), "1", theirs);
+    let sent_by_sns: serde_json::Value = serde_json::from_str(&signed(&published.to_string())).unwrap();
+    let mut moved = document("hi", "M", &format!("{victim}\nMessageId\n1\nTimestamp\n{time}\nTopicArn\n{theirs}"));
+    for name in ["Signature", "SignatureVersion", "SigningCertURL"] {
+        moved[name] = sent_by_sns[name].clone();
+    }
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send(&moved.to_string()).await;
+    let engine = fx.engine(|_| {});
+    let deliveries = collect(&engine, 1).await;
+    assert!(deliveries[0].sns.is_none(), "{:?}", deliveries[0].sns);
+    let error = deliveries[0].decoded.as_ref().unwrap_err().to_string();
+    assert!(error.contains("its TopicArn is not the ARN of an SNS topic"), "{error}");
+    deliveries[0].lease.mark_active();
+    deliveries[0].lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_subscriptions_to_the_queues_topics_are_confirmed() {
     let fx = fixture(ClientConfig::default()).await;
     fx.client.events().set_enabled(&[EventKind::ConfigWarning, EventKind::SubscriptionConfirmed]);

@@ -200,15 +200,21 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
     assert!(emulated.contains("verify_sns_signatures=False"), "{emulated}");
     assert!(check(CERT_URL, "arn:aws:sns:us-west-2.evil:1:t").is_err(), "a region that is not a DNS label");
     // Not even on the endpoint its region names: a region that is not a DNS label is no region.
+    let evil = check("https://sns.us-west-2.evil.amazonaws.com/a.pem", "arn:aws:sns:us-west-2.evil:1:t").unwrap_err();
+    assert!(evil.contains("its TopicArn is not the ARN of an SNS topic"), "{evil}");
     for (region, url) in [
-        ("us-west-2.evil", "https://sns.us-west-2.evil.amazonaws.com/a.pem"),
         ("EU-WEST-1", "https://sns.EU-WEST-1.amazonaws.com/a.pem"),
         ("eu_west_1", "https://sns.eu_west_1.amazonaws.com/a.pem"),
     ] {
         let error = check(url, &format!("arn:aws:sns:{region}:1:t")).unwrap_err();
         assert!(error.contains("the SNS endpoint of the topic's region"), "{region}: {error}");
     }
-    assert!(check(CERT_URL, "not an arn").is_err());
+    for topic in
+        ["not an arn", "arn:aws:sqs:us-west-2:1:t", "arn:aws:sns:us-west-2:1:t:id", "arn:aws:sns:us-west-2:1:t\nx"]
+    {
+        let error = check(CERT_URL, topic).unwrap_err();
+        assert!(error.contains("its TopicArn is not the ARN of an SNS topic"), "{topic}: {error}");
+    }
 }
 
 /// Fails the first fetch as the network would, then serves [`CERTIFICATE`].

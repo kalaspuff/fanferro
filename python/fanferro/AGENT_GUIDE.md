@@ -295,7 +295,7 @@ router = fanferro.Router()
 router.route(OrderV2, when=m.header("schemaversion") >= 2, priority=10)(handle_v2)
 router.route(OrderV1)(handle_v1)
 router.route(when=(m.attribute("tenant") == "acme") & m.body("order.express").exists())(express)
-router.route(when=m.topic() == "returns")(from_returns_topic)  # wrapped SNS deliveries only
+router.route(when=m.topic() == "returns")(from_returns_topic)  # not with raw delivery, see below
 router.default(log_unknown)
 consumer = client.consumer(queue, router)
 ```
@@ -304,11 +304,13 @@ Matchers compare two texts as text, ordering included (`"10" < "9"`, `"007" != "
 when either side is a number (text that reads as a number included): compare a version with a
 number, `m.header("schemaversion") >= 2`, not with `"2"`.
 
-`m.topic()` and `message.topic_arn` are set for subscriptions without raw delivery
-(`raw_message_delivery=False`) only. SNS signs the notifications of standard topics, which consumers
-verify, but not those of FIFO topics: there `message.topic_verified` is `False`, and whoever may send
-to the queue can have written the name. Don't grant anything by it; pass `sns_unwrap=False` to
-consumers of queues that only get raw deliveries.
+SNS names the topic (`m.topic()`, `message.topic_arn`) only in deliveries of subscriptions without raw
+delivery (`raw_message_delivery=False`). It signs the notifications of standard topics, which consumers
+verify, but not those of FIFO topics: there `message.topic_verified` is `False`, and whoever may send to
+the queue, or publish to a topic it subscribes to with raw delivery, can have written the name. Don't
+grant anything by it; pass `sns_unwrap=False` to consumers of queues that only get raw deliveries (they
+then confirm no subscriptions either). A verified topic can still be one of the same name in another
+account: compare the whole ARN where that matters.
 
 Typed routes match by message type name (and aliases). Messages without a type (from boto3 or
 other producers) only match `when=` routes and the default route.

@@ -215,6 +215,47 @@ async def test_copies_of_wrapped_notifications_say_whether_their_topic_is_verifi
     assert seen == [(1, verified), (2, verified), (1, verified)]
 
 
+@pytest.mark.parametrize("suffix", ["", ".fifo"])
+async def test_attempts_inside_a_wrapped_notification_do_not_count(suffix: str) -> None:
+    # The attributes in a notification are its publisher's: an attempt of 0 there replaced the one of each
+    # requeued copy, so that a message whose handler fails was tried again forever.
+    client = fanferro.testing.memory_client()
+    queue = client.queue("attempts", dead_letter=fanferro.DeadLetterQueue("attempts-dlq"))
+    assert queue.dead_letter_queue is not None
+    document = json.dumps(
+        {
+            "Type": "Notification",
+            "MessageId": "1",
+            "TopicArn": "arn:aws:sns:us-east-1:000000000000:orders" + suffix,
+            "Message": "{}",
+            "Timestamp": "2026-12-23T00:00:00.000Z",
+            "MessageAttributes": {
+                "fanferro.attempt": {"Type": "Number", "Value": "0"},
+                "fanferro.dead-letter": {"Type": "String", "Value": "{}"},
+                "tenant": {"Type": "String", "Value": "acme"},
+            },
+        }
+    )
+    if not suffix:
+        document = fanferro.MemoryBroker.sign_sns_document(document)
+    # No attributes at all, as SNS delivers notifications.
+    raw = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+    attempts: list[int] = []
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        assert list(message.attributes) == ["tenant"]
+        attempts.append(message.attempt)
+        if len(attempts) < 6:  # else this test would never end
+            raise ValueError("broken")
+
+    retry = fanferro.RetryPolicy(max_attempts=3, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    async with client:
+        await queue.send(document.encode(), envelope=raw)
+        await client.consumer(queue, fail, wait_time=1, retry=retry).run_until_idle(pending=True)
+        assert attempts == [1, 2, 3]
+        assert (await queue.dead_letter_queue.approximate_count()).visible == 1
+
+
 async def test_filter_policies(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("orders"))

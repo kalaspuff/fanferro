@@ -120,12 +120,17 @@ impl SignedDocument {
 
 /// Whether `topic_arn` is the ARN of an SNS FIFO topic: their names, and no others, end in `.fifo`.
 pub fn is_fifo_topic(topic_arn: &str) -> bool {
+    parse_topic_arn(topic_arn).is_some_and(|arn| arn.resource.ends_with(".fifo"))
+}
+
+/// Parses the ARN of an SNS topic; `None` for anything else, such as one with a line break: SNS signs
+/// the fields as lines, so a field that holds several could have been others when SNS signed them.
+fn parse_topic_arn(topic_arn: &str) -> Option<Arn> {
     let word = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
-    Arn::parse(topic_arn).is_ok_and(|arn| {
-        arn.service == "sns"
-            && [&arn.partition, &arn.region, &arn.account].into_iter().all(|part| word(part))
-            && arn.resource.strip_suffix(".fifo").is_some_and(word)
-    })
+    let arn = Arn::parse(topic_arn).ok()?;
+    let name = arn.resource.strip_suffix(".fifo").unwrap_or(&arn.resource);
+    let valid = arn.service == "sns" && [arn.partition.as_str(), &arn.region, &arn.account, name].into_iter().all(word);
+    valid.then_some(arn)
 }
 
 /// The public key of a signing certificate, parsed for each `SignatureVersion`.
@@ -214,7 +219,7 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
     let invalid = |reason: &str| {
         Err(Error::Envelope(format!("SNS message has an untrusted SigningCertURL: {reason} ({FOR_EMULATORS})")))
     };
-    let Ok(arn) = Arn::parse(topic_arn) else { return invalid("its TopicArn is not an ARN") };
+    let Some(arn) = parse_topic_arn(topic_arn) else { return invalid("its TopicArn is not the ARN of an SNS topic") };
     let Ok(parsed) = reqwest::Url::parse(url) else { return invalid("not a URL") };
     if parsed.scheme() != "https" {
         return invalid("not HTTPS");
