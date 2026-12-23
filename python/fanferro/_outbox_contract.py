@@ -74,16 +74,21 @@ _RULES: dict[OutboxRule, str] = {
     ),
     "failed attempts are released and counted": (
         "mark_failed() ends the claim at once, keeps the record's place in the order and adds 1 to its attempts,"
-        " which claim_batch() returns"
+        " which claim_batch() returns, however many they are"
     ),
     "given up for good": "mark_abandoned() ends the claim, and the record is never claimed again",
-    "releases are not attempts": "release() ends the claims at once and leaves the attempts as they were",
+    "releases are not attempts": (
+        "release() ends the claims of the records it is given at once and leaves the attempts as they were"
+    ),
     "calls succeed": "the store's methods work while several relays call them at the same time",
 }
 
 
 _now = time.perf_counter
 """Not ``time.monotonic``, whose 16 ms steps on Windows (Python 3.12) hide which of two claims came first."""
+
+_FAILURES = 25
+"""How often a record fails and must come back: more often than a query with a cap on the attempts would allow."""
 
 _CALL_TIMEOUT = 10.0
 """Seconds, besides twice the lease, after which a call of the store counts as hanging."""
@@ -166,6 +171,8 @@ class _Check:
     entries: dict[str, _Entry] = field(default_factory=dict)
     """By message id, in the order they were added."""
     longest_hold: float = 0.0
+    before: str = ""
+    """What came just before, where that may be the cause of a failure."""
     broken: BaseException | None = None
     """The first error found: a relay only logs errors raised by the marks."""
 
@@ -182,7 +189,7 @@ class _Check:
                     " both for the store under test and for check_outbox_store(lease=...)"
                 )
             else:
-                self.broken = OutboxContractError(rule, what)
+                self.broken = OutboxContractError(rule, what + self.before)
         raise self.broken
 
     def claimed(self, relay: _Relay, records: Sequence[OutboxRecord], limit: int, started: float) -> None:
@@ -560,6 +567,24 @@ async def _one_by_one(
     await second.mark_failed(others[1], error)
     mine = await _expect(first, 10, [a3], "given up for good")
     await published(first, mine)
+
+    # A record fails as often as it takes, and a release ends no other relay's claims.
+    e1 = await added("e")
+    mine = await _expect(first, 10, [e1], "oldest first")
+    for failures in range(1, _FAILURES + 1):
+        await first.mark_failed(mine[0], error)
+        check.before = f" (it was marked failed {failures} times)"
+        mine = await _expect(first, 10, [e1], "failed attempts are released and counted")
+    check.before = ""
+    f1 = await added("f")
+    others = await _expect(second, 10, [f1], "exclusive claims")
+    if second._store_release is not None:
+        await second._release(others)
+        check.before = f" ({second.name} had released {f1.name}, and must release nothing else)"
+        others = await _expect(second, 10, [f1], "releases are not attempts")
+        check.before = ""
+    await published(first, mine)
+    await published(second, others)
 
     # Records that cannot be read, as many as a claim takes: the others go out, but none behind them in a group.
     unreadable = [await added(version=version) for _ in range(3)]
