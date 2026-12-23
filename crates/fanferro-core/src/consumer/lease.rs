@@ -510,7 +510,9 @@ impl Lease {
         make_numbers_sendable(&mut attributes);
         // Without the metadata when there is no room for it: SQS would refuse the copy each time, and
         // the message would never leave the queue.
-        let plain = attributes.clone();
+        // Nor with that of an earlier time: it would name another queue and reason.
+        let mut plain = attributes.clone();
+        plain.remove(reserved::DEAD_LETTER);
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(serde_json::Value::Object(info).to_string());
             attributes.insert(reserved::DEAD_LETTER.into(), info);

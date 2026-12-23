@@ -19,6 +19,7 @@ use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
 use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
+use crate::types::attributes::attributes_encoded_len;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage};
 
 struct Fixture {
@@ -2873,7 +2874,17 @@ async fn messages_near_the_size_limit_are_dead_lettered() {
             let last = &dead.last().unwrap().attributes;
             assert_eq!(last.contains_key("fanferro.dead-letter"), metadata, "{room} bytes left of {limit}");
         }
-        assert_eq!(fx.broker.queue_messages(&dlq).unwrap().len(), 3);
+        // One dead-lettered before (it was in another dead-letter queue): what that recorded is out of date.
+        let before = AttributeValue::string(r#"{"reason":"an earlier one"}"#);
+        let attributes = MessageAttributes::from([("fanferro.dead-letter".to_string(), before)]);
+        let room = limit - attributes_encoded_len(&attributes);
+        let request = SendRequest { body: "x".repeat(room), attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.url, request).await.unwrap();
+        let delivery = collect(&engine, 1).await.remove(0);
+        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        assert_eq!(dead.len(), 4);
+        assert!(dead.last().unwrap().attributes.is_empty(), "of {limit}");
         assert!(fx.stored().is_empty());
         engine.close(true).await;
     }
