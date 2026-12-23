@@ -587,7 +587,8 @@ class SqliteOutbox:
             db.execute("ROLLBACK")  # free after others had it: those that look every 100 ms go first
             busy, turns = False, turns - 1
             time.sleep(pause)
-        db.execute(f"PRAGMA busy_timeout = {round(self.timeout * 1000)}")  # the commit may wait for readers
+        milliseconds = int(min(self.timeout * 1000, 2**31 - 1))  # SQLite takes no more, and more means 0 to it
+        db.execute(f"PRAGMA busy_timeout = {milliseconds}")  # the commit may wait for readers
 
     async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
         """Runs ``work`` in a write transaction of its own, in a thread, and waits for its end.

@@ -609,6 +609,24 @@ async def test_a_cancelled_sqlite_claim_stays_cancelled_when_its_release_fails(
     assert "outbox store failed to release 2 claimed records" in caplog.text
 
 
+@pytest.mark.parametrize("timeout", [float("inf"), 1e10])
+async def test_sqlite_commits_wait_for_readers_with_the_longest_timeouts(database: Path, timeout: float) -> None:
+    """SQLite takes milliseconds in 32 bits, and waits for nobody when given more."""
+    outbox = SqliteOutbox(database, timeout=timeout)
+    await outbox.create_table()
+    (message,) = await _prepared(1)
+    with contextlib.closing(sqlite3.connect(database, isolation_level=None)) as reader:
+        with reader:
+            outbox.add(reader, message)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM outbox").fetchall()  # a commit has to wait until this one ends
+        claim = asyncio.ensure_future(outbox.claim_batch(1))
+        await asyncio.sleep(0.3)
+        assert not claim.done()
+        reader.execute("ROLLBACK")
+        assert len(await claim) == 1
+
+
 def test_sqlite_arguments_are_checked(database: Path) -> None:
     for path in (":memory:", ""):
         with pytest.raises(ValueError, match="needs a database file"):
