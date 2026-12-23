@@ -90,7 +90,7 @@ def stub_matches_native_module() -> Iterator[str]:
     names |= {
         node.target.id for node in tree.body if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
     }
-    names -= {"AttributeInput", "HeaderValue"}
+    names -= {"AttributeInput", "AwsErrorKind", "HeaderValue"}
     runtime = {name for name in dir(_core) if not name.startswith("__") or name == "__version__"}
     for name in sorted(runtime - names):
         yield f"python/fanferro/_core.pyi is missing `{name}` (exported by crates/fanferro-py)"

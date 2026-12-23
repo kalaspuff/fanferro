@@ -23,6 +23,14 @@ registry), use `fanferro.Handler[T]` (`Callable[[T], Awaitable[None]]`) and
 body type or `fanferro.Message` of it: routes accept them and every checker rejects one of another
 type, as with a decorated handler.
 
+Options in seconds take `fanferro.Duration` (a number or a `timedelta`): annotate settings of your own
+that you pass on with it. `AwsError.kind` is a `Literal` of its values, so checkers with strict
+comparisons report a misspelt one.
+
+A project with its code in `src/` and helpers in `tests/` needs `search-path = ["src", "."]` in
+`[tool.pyrefly]` (and `extraPaths` or an installed package for pyright): pyrefly takes `src` alone for the
+import root and does not find `tests.helpers`.
+
 ## Differences to know about
 
 * **Typed routes return a positional callable.** `@consumer.route(OrderPlaced)` takes a handler of
