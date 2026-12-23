@@ -31,7 +31,7 @@ mod heartbeat;
 mod lease;
 mod poller;
 pub mod records;
-mod settle;
+pub(crate) mod settle;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;

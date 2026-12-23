@@ -23,7 +23,7 @@ anything non-trivial; update it in the same change when you move a responsibilit
                             publish.rs     send/publish, batches, FIFO dedup, MD5 checks
                             consumer/      pollers · leases · heartbeats · settlement · shutdown
                             provision/     lookup → verify → update/create, drift, policies
-                            redrive.rs     peek and redrive of dead-letter queues
+                            redrive/       peek, redrive and filtered delete of dead-letter queues
                             events.rs      typed events (filtered, bounded buffer)
                             metrics.rs     lock-free counters, on-demand snapshots
                             backend/       ports: SqsApi · SnsApi · ObjectStoreApi · HttpFetch
@@ -137,6 +137,9 @@ These are relied upon across layers; tests cover each of them.
    messages it releases invisible until SQS ended that poll (or waits for the poll, see
    [ADR 0007](adr/0007-shutdown-and-orphaned-long-polls.md) and [ADR 0008](adr/0008-lean-defaults.md)),
    drains handlers within the policy, releases or abandons what is left, flushes settlements.
+   A redrive or filtered delete whose caller is cancelled finishes its batch and releases the messages it
+   holds in a task of its own, which `client.close()` waits for
+   ([ADR 0019](adr/0019-filtered-redrives-hold-what-they-skip.md)).
 9. **Events are cheap when unused.** Rust only builds events of kinds that logging or a hook
    wants (atomic flag check); the buffer is bounded and overflow is reported (`events.dropped`).
 10. **Fork safety.** The Tokio runtime is per process; clients, consumers and in-memory brokers

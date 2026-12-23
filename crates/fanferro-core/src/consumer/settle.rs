@@ -200,7 +200,7 @@ fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
 /// visibility runs out (heartbeats do not extend retried and released leases). Deletes and
 /// extensions ([`SettleKind::Extend`]) are sent again: deleting twice changes nothing, and nobody
 /// else can hold a message whose visibility is being extended.
-fn may_have_applied(error: &Error) -> bool {
+pub(crate) fn may_have_applied(error: &Error) -> bool {
     error.aws().is_none_or(|aws| aws.kind != crate::error::AwsErrorKind::Throttling)
 }
 

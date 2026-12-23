@@ -14,8 +14,9 @@ uv run fanferro guide        # or: python -m fanferro guide
 It is authoritative for the installed version (this skill only summarizes it), and every option is
 described in the installed docstrings (`help(fanferro.Consumer)`, `help(fanferro.RetryPolicy)`...). Also useful:
 `fanferro events` (event kinds), `fanferro attributes` (reserved message attributes),
-`fanferro dlq stats|peek|redrive --queue-url URL` (inspect a dead-letter queue, move its messages back;
-in code: `await dlq.peek()`, `await dlq.redrive()`).
+`fanferro dlq stats|peek|redrive|delete --queue-url URL` (inspect a dead-letter queue, move its messages back
+or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `await dlq.redrive(types=[...])`,
+`await dlq.delete_messages(types=[...], dry_run=True)`).
 
 ## Non-negotiables
 

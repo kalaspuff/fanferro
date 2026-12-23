@@ -272,6 +272,14 @@ async def test_testing_helpers_are_typed() -> None:
         assert dead_letter_queue is not None
         drained = await drain(dead_letter_queue)
         assert_type(drained, list[fanferro.Message[bytes]])
+        redriven = await dead_letter_queue.redrive(types=[OrderPlaced, "billing.invoice_paid.v1"], reason="unroutable")
+        assert_type(redriven, fanferro.RedriveResult)
+        assert_type(redriven.skipped, int)
+        assert_type(redriven.unreached, int | None)
+        deleted = await dead_letter_queue.delete_messages(types=(OrderPlaced,), dry_run=True)
+        assert_type(deleted, fanferro.DeleteMessagesResult)
+        assert_type(deleted.matched, dict[str, int])
+        assert_type(deleted.not_deleted, list[fanferro.RedriveFailure])
     assert [order.order_id for order in kept] == ["1", "2", "3", "4"]
     assert drained == []
 

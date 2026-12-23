@@ -17,7 +17,8 @@ from fanferro._utils import printable
 if TYPE_CHECKING:
     from fanferro._core import AttributeValue
     from fanferro.client import Client
-    from fanferro.redrive import PeekedMessage, RedriveFailure
+    from fanferro.redrive import DeleteMessagesResult, PeekedMessage, RedriveFailure, RedriveResult
+    from fanferro.resources import Queue
 
 _PREVIEW = 200
 
@@ -29,8 +30,9 @@ def _guide() -> str:
 def _add_dlq_commands(commands: Any) -> None:
     dlq = commands.add_parser(
         "dlq",
-        help="inspect or redrive a dead-letter queue",
-        description="Inspect a dead-letter queue, or move its messages back to the queues they came from.",
+        help="inspect, redrive or clean up a dead-letter queue",
+        description="Inspect a dead-letter queue, move its messages back to the queues they came from, or "
+        "delete messages of some types.",
     )
     actions = dlq.add_subparsers(dest="action", required=True)
     connection = argparse.ArgumentParser(add_help=False)
@@ -39,6 +41,15 @@ def _add_dlq_commands(commands: Any) -> None:
     connection.add_argument("--endpoint-url", help="endpoint of an AWS-compatible service (e.g. an emulator)")
     connection.add_argument("--profile", help="AWS profile")
     connection.add_argument("--json", action="store_true", help="print JSON")
+    filters = argparse.ArgumentParser(add_help=False)
+    filters.add_argument(
+        "--type",
+        action="append",
+        dest="types",
+        metavar="TYPE",
+        help="only messages of this type, matched exactly (repeat it for several types)",
+    )
+    filters.add_argument("--reason", help='only messages dead-lettered for this reason, e.g. "retries exhausted"')
     actions.add_parser(
         "stats", parents=[connection], help="approximate numbers of visible, in-flight and delayed messages"
     )
@@ -52,10 +63,11 @@ def _add_dlq_commands(commands: Any) -> None:
     peek.add_argument("--limit", type=int, default=10, help="most messages to show (default: 10)")
     redrive = actions.add_parser(
         "redrive",
-        parents=[connection],
+        parents=[connection, filters],
         help="move messages back to the queue they came from (or to --to-url)",
         description="Move messages back to the queue they were dead-lettered from (or to --to-url), without "
-        "fanferro's dead-letter metadata and, unless --keep-attempts, with a fresh retry budget.",
+        "fanferro's dead-letter metadata and, unless --keep-attempts, with a fresh retry budget. With --type or "
+        "--reason, only the messages they match: the others stay, hidden until the redrive ends.",
     )
     redrive.add_argument("--to-url", help="move every message to this queue instead of its source")
     redrive.add_argument("--limit", type=int, help="most messages to move (default: all)")
@@ -65,6 +77,16 @@ def _add_dlq_commands(commands: Any) -> None:
         action="store_true",
         help="keep fanferro.attempt (requeue retries) so the moved messages do not get a fresh retry budget",
     )
+    delete = actions.add_parser(
+        "delete",
+        parents=[connection, filters],
+        help="delete the messages of some types (shows what it would delete without --yes)",
+        description="Delete the messages that --type and --reason match (at least one is needed; with both, a "
+        "message must match both). Without --yes it deletes nothing and shows how many messages match, by type. "
+        "The others stay, hidden until it ends.",
+    )
+    delete.add_argument("--limit", type=int, help="most messages to delete (default: all that match)")
+    delete.add_argument("--yes", action="store_true", help="delete them (they cannot be recovered)")
 
 
 def _client(args: argparse.Namespace) -> Client:
@@ -126,6 +148,61 @@ def _failure_json(failure: RedriveFailure) -> dict[str, Any]:
     }
 
 
+def _print_left(result: RedriveResult | DeleteMessagesResult) -> None:
+    from fanferro.redrive import DeleteMessagesResult
+
+    if result.skipped:
+        print(f"skipped {result.skipped} message(s) that did not match (still in the queue)")
+    if result.unreached != 0:
+        count = "an unknown number of" if result.unreached is None else f"about {result.unreached}"
+        print(f"did not reach {count} message(s) behind others of their FIFO message group")
+        if isinstance(result, DeleteMessagesResult) and result.dry_run:
+            print("  deleting the messages in front of them may bring up more to delete")
+    if result.unreleased:
+        print(f"could not make {result.unreleased} message(s) visible again: they reappear within minutes")
+
+
+def _failure_line(failure: RedriveFailure) -> str:
+    return f"{failure.sqs_message_id}: {type(failure.error).__name__}: {failure.error}"
+
+
+async def _delete(queue: Queue, args: argparse.Namespace) -> int:
+    from fanferro.errors import DeleteMessagesError
+
+    stopped: DeleteMessagesError | None = None
+    try:
+        result = await queue.delete_messages(
+            types=args.types, reason=args.reason, limit=args.limit, dry_run=not args.yes
+        )
+    except DeleteMessagesError as error:
+        stopped, result = error, error.result
+    if args.json:
+        document = {
+            "dry_run": result.dry_run,
+            "deleted": result.deleted,
+            "matched": result.matched,
+            "skipped": result.skipped,
+            "unreached": result.unreached,
+            "unreleased": result.unreleased,
+            "not_deleted": [_failure_json(failure) for failure in result.not_deleted],
+        }
+        print(json.dumps(document, indent=2))
+    else:
+        total = sum(result.matched.values())
+        print(f"would delete {total} message(s)" if result.dry_run else f"deleted {result.deleted} message(s)")
+        for name, count in result.matched.items():
+            print(f"  {count:>6} of type {printable(name)}" if name else f"  {count:>6} without a type")
+        for failure in result.not_deleted:
+            print(printable(f"not deleted: {_failure_line(failure)}"))
+        _print_left(result)
+        if result.dry_run and total:
+            print("nothing was deleted: add --yes to delete them")
+    if stopped is not None:
+        print(printable(f"fanferro: delete stopped: {stopped.__cause__ or stopped}"), file=sys.stderr)
+        return 1
+    return 0 if result.ok else 1
+
+
 async def _dlq(args: argparse.Namespace) -> int:
     from fanferro.errors import RedriveError
     from fanferro.provisioning import Provisioning
@@ -151,11 +228,15 @@ async def _dlq(args: argparse.Namespace) -> int:
                 for message in messages:
                     _print_peeked(message)
             return 0
+        if args.action == "delete":
+            return await _delete(queue, args)
         target = client.queue(url=args.to_url, provisioning=Provisioning.existing()) if args.to_url else None
         stopped: RedriveError | None = None
         try:
             result = await queue.redrive(
                 target,
+                types=args.types,
+                reason=args.reason,
                 limit=args.limit,
                 max_per_second=args.max_per_second,
                 reset_attempts=not args.keep_attempts,
@@ -169,6 +250,9 @@ async def _dlq(args: argparse.Namespace) -> int:
                     {
                         "moved": result.moved,
                         "destinations": result.destinations,
+                        "skipped": result.skipped,
+                        "unreached": result.unreached,
+                        "unreleased": result.unreleased,
                         "not_moved": [_failure_json(failure) for failure in result.not_moved],
                         "not_deleted": [_failure_json(failure) for failure in result.not_deleted],
                     },
@@ -180,16 +264,10 @@ async def _dlq(args: argparse.Namespace) -> int:
             for url, count in result.destinations.items():
                 print(f"  {count:>6} to {printable(url)}")
             for failure in result.not_moved:
-                print(
-                    printable(f"not moved: {failure.sqs_message_id}: {type(failure.error).__name__}: {failure.error}")
-                )
+                print(printable(f"not moved: {_failure_line(failure)}"))
             for failure in result.not_deleted:
-                print(
-                    printable(
-                        f"moved but not deleted (now in both queues): {failure.sqs_message_id}: "
-                        f"{type(failure.error).__name__}: {failure.error}"
-                    )
-                )
+                print(printable(f"moved but not deleted (now in both queues): {_failure_line(failure)}"))
+            _print_left(result)
         if stopped is not None:
             print(printable(f"fanferro: redrive stopped: {stopped.__cause__ or stopped}"), file=sys.stderr)
             return 1
