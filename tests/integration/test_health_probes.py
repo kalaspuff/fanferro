@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -395,7 +396,10 @@ async def test_addresses() -> None:
             else:
                 assert answer.startswith(b"HTTP/1.1 200")
         entered = False
-        for taken in (health.serve(client, port=server.port), health.serve(client, port=server.port, host="0.0.0.0")):
+        others = [health.serve(client, port=server.port)]
+        if sys.platform != "win32":  # Windows lets an IPv4 address share the port of a dual-stack socket
+            others.append(health.serve(client, port=server.port, host="0.0.0.0"))
+        for taken in others:
             with pytest.raises(fanferro.ConfigurationError, match=rf"port {server.port}: .*pass another port="):
                 async with taken:
                     entered = True
@@ -406,6 +410,21 @@ async def test_addresses() -> None:
         assert [s.getsockname()[0] for s in local._server.sockets] == ["127.0.0.1"]
     with pytest.raises(fanferro.ConfigurationError, match=r"cannot listen on 203\.0\.113\.7 port"):
         await health.serve(client, port=0, host="203.0.113.7").start()
+
+
+async def test_a_taken_port_is_not_tried_again_for_ipv4_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows: IPv4 alone may still get the port, and probes would reach either process.
+    families: list[int] = []
+
+    def create_server(address: tuple[str, int], *, family: int = socket.AF_INET, **_: object) -> socket.socket:
+        families.append(family)
+        raise OSError(errno.EADDRINUSE, "Address already in use")
+
+    monkeypatch.setattr(socket, "has_dualstack_ipv6", lambda: True)
+    monkeypatch.setattr(socket, "create_server", create_server)
+    with pytest.raises(fanferro.ConfigurationError, match="pass another port="):
+        await health.serve(testing.memory_client(), port=8080).start()
+    assert families == [socket.AF_INET6]
 
 
 def test_arguments_are_checked() -> None:

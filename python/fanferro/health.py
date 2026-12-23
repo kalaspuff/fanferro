@@ -221,8 +221,10 @@ def _listen_everywhere(port: int) -> socket.socket:
     if socket.has_dualstack_ipv6():
         try:
             return socket.create_server(("", port), family=socket.AF_INET6, dualstack_ipv6=True)
-        except OSError:
-            pass  # IPv6 without an address to bind; a port that is taken fails for IPv4 too
+        except OSError as error:
+            if error.errno in (errno.EADDRINUSE, errno.EACCES):
+                raise  # Windows would still give out the port for IPv4, to a second server
+            # else IPv6 without an address to bind
     return socket.create_server(("", port))
 
 
