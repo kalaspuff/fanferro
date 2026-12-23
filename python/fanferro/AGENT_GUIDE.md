@@ -390,7 +390,7 @@ async with db.transaction():
         prepared.fifo_group,  # None for standard topics and queues
     )
 
-relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implements OutboxStore
+fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # any OutboxStore; belongs to the client from now on
 async with fanferro.health.serve(client, port=8080), client:
     await client.run()  # runs the relay beside the consumers, or alone; SIGTERM ends both in order
 ```

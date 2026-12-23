@@ -135,8 +135,7 @@ without consumers and relays is ready once it is connected and provisioned. `/re
 * when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
   notifications with could not be fetched for that long (see [Network access](#network-access));
 * while a call of an outbox relay's store fails, while a destination refuses every message of the
-  relay (a missing permission or topic), and when records waited for `max_relay_gap` without one
-  going out.
+  relay (a missing permission or topic), and when one has accepted nothing for `max_relay_gap`.
 
 A web application that takes orders into an outbox can go on doing so while SNS refuses them. If it
 runs the relay itself, don't let its readiness take it out of the load balancer: answer that probe
