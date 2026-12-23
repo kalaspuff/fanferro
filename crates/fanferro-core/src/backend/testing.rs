@@ -1568,12 +1568,12 @@ impl SqsApi for LostVisibilityAnswers {
 pub(crate) struct OddSends {
     inner: Arc<dyn SqsApi>,
     behind: ::time::Duration,
-    lost: AtomicUsize,
+    lost: parking_lot::Mutex<usize>,
 }
 
 impl OddSends {
     pub(crate) fn new(inner: Arc<dyn SqsApi>, behind: ::time::Duration, lost: usize) -> Self {
-        Self { inner, behind, lost: AtomicUsize::new(lost) }
+        Self { inner, behind, lost: parking_lot::Mutex::new(lost) }
     }
 }
 
@@ -1584,7 +1584,9 @@ impl SqsApi for OddSends {
     }
     async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
         let answer = self.inner.send_message_batch(queue_url, entries).await;
-        if self.lost.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |lost| lost.checked_sub(1)).is_ok() {
+        let mut lost = self.lost.lock();
+        if *lost > 0 {
+            *lost -= 1;
             return Err(AwsError::new("sqs", "SendMessageBatch", AwsErrorKind::Network, "connection reset").into());
         }
         answer
