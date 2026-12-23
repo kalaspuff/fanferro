@@ -211,7 +211,7 @@ def _body(status: str, reasons: tuple[str, ...] = ()) -> bytes:
 
 def _reason(error: OSError) -> str:
     """What the system says, without what asyncio adds to ``strerror``."""
-    if error.errno is not None and error.errno > 0:
+    if error.errno is not None and 0 < error.errno < 10_000:  # strerror() lacks Windows' socket errors
         return os.strerror(error.errno)
     return error.strerror or str(error)
 

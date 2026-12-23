@@ -427,6 +427,15 @@ async def test_a_taken_port_is_not_tried_again_for_ipv4_only(monkeypatch: pytest
     assert families == [socket.AF_INET6]
 
 
+async def test_socket_errors_of_windows_keep_their_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    def create_server(*_: object, **__: object) -> socket.socket:
+        raise OSError(10013, "An attempt was made to access a socket in a way forbidden by its access permissions")
+
+    monkeypatch.setattr(socket, "create_server", create_server)
+    with pytest.raises(fanferro.ConfigurationError, match="port 8080: An attempt was made to access a socket"):
+        await health.serve(testing.memory_client(), port=8080).start()
+
+
 def test_arguments_are_checked() -> None:
     client = testing.memory_client()
     for port in (-1, 65536, True, "8080", None):
