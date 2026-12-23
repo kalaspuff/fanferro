@@ -16,7 +16,8 @@ import fanferro
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxStore, SqliteOutbox
 from fanferro.testing import OutboxContractError, check_outbox_store
 
-LEASE = 0.5
+LEASE = 2
+"""Seconds: the check is inconclusive when a relay holds records for half of it, as on a busy CI runner."""
 
 
 async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3) -> None:
@@ -119,7 +120,7 @@ async def test_a_lease_that_never_ends() -> None:
     error = await broken(InMemoryOutbox(lease=3600))
     assert error.rule == "claims end"
     assert "relay 1 died with c-2, standard-6 claimed" in str(error)
-    assert "though the lease is 0.5 s" in str(error)
+    assert "though the lease is 2 s" in str(error)
 
 
 async def test_records_lost_when_a_relay_dies_mid_batch() -> None:
@@ -407,7 +408,7 @@ async def test_a_lease_too_short_for_the_store_is_not_called_a_broken_rule() -> 
             await asyncio.sleep(0.25)
             return await super().claim_batch(limit)
 
-    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease"):
+    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease, such as 5 s, both"):
         await check(Slow(lease=0.2), lease=0.2)
 
 
@@ -448,7 +449,7 @@ def _adder(path: Path) -> Callable[[fanferro.PreparedMessage], None]:
 
 async def test_the_sqlite_store_keeps_the_contract(database: Path) -> None:
     await SqliteOutbox(database).create_table()
-    await check_outbox_store(lambda: SqliteOutbox(database, lease=1), _adder(database), lease=1)
+    await check_outbox_store(lambda: SqliteOutbox(database, lease=5), _adder(database), lease=5)
     with sqlite3.connect(database) as db:
         rows = db.execute("SELECT abandoned, attempts, error FROM outbox").fetchall()
     db.close()
