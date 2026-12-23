@@ -359,7 +359,7 @@ async def test_messages_a_run_holds_are_not_out_of_reach_when_counts_lag(name: A
         for number in range(12):  # one receive returns ten of them, and none while those are held
             message = OrderCreated(order_id=number) if number == 0 else OrderCancelled(order_id=number)
             await dlq.send(message, group_id="a", deduplication_id=str(number))
-        broker.lag_message_counts(1)
+        broker.lag_message_counts(3)  # longer than the last receive waits
         assert (await dlq.approximate_count()).visible == 12
         result = await dlq.redrive(target, types=[OrderCreated])
         assert (result.moved, result.skipped, result.unreached) == (1, 9, 2)

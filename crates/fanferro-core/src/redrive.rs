@@ -61,7 +61,7 @@ use crate::consumer::settle::may_have_applied;
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
-use crate::retry::{Backoff, sleep_or_cancel};
+use crate::retry::Backoff;
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
@@ -200,8 +200,8 @@ pub struct RedriveReport {
     /// About how many messages could not be received because an earlier message of their FIFO group
     /// stayed, or because the queue had as many messages in flight as SQS allows (`None` when SQS
     /// did not say). Whether the filter takes them is not known. An estimate from the queue's
-    /// approximate counts, which can lag: those the run holds are not in it, but messages it has just
-    /// moved or deleted may be.
+    /// approximate counts, which can lag: messages the run has just moved, deleted or received may be in
+    /// it. `None` too when the counts are out of date and would say that there are none.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
@@ -503,34 +503,46 @@ impl<'a> Scan<'a> {
         {
             return Err(error);
         }
-        if self.fifo() && (self.hold.len() > 0 || counts.is_some_and(|counts| counts.near_limit())) {
-            self.unreached = match counts {
-                Some(counts) => Some(self.out_of_reach(counts).await),
-                None => None,
-            };
+        if !self.fifo() {
+            return Ok(());
+        }
+        let held = self.hold.len();
+        if held > 0 {
+            self.unreached = None;
+            if let Some(counts) = counts {
+                let counts = self.settled(counts, held).await;
+                if counts.at_limit() {
+                    self.unreached = Some(counts.visible);
+                    return Err(counts.error());
+                }
+                self.unreached = out_of_reach(&counts, held);
+            }
+        } else if let Some(counts) = counts.filter(QueueCounts::near_limit) {
+            self.unreached = Some(counts.visible);
         }
         Ok(())
     }
 
-    /// About how many messages of a FIFO queue are behind others, by its `counts`.
+    /// The queue's counts once they show the `held` messages in flight, or the last ones read after
+    /// [`COUNTS_PATIENCE`], or when the run is cancelled.
     ///
-    /// SQS's counts lag. While they show fewer messages in flight than the run holds, they are from
-    /// before it received those, and count them as visible (docs/parity M17): they are read again until
-    /// they have caught up, for up to [`COUNTS_PATIENCE`]. What is missing then is taken off. Messages
-    /// the run moved or deleted may still be counted: too many is the safe side, as nothing out of reach
-    /// means that the run saw the whole queue.
-    async fn out_of_reach(&self, mut counts: QueueCounts) -> usize {
-        let deadline = Instant::now() + COUNTS_PATIENCE;
-        loop {
-            let uncounted = self.hold.len().saturating_sub(counts.in_flight);
-            if uncounted == 0 || Instant::now() >= deadline || !sleep_or_cancel(COUNTS_INTERVAL, &self.cancelled).await
-            {
-                return counts.visible.saturating_sub(uncounted);
+    /// SQS's counts lag (docs/parity M17). With fewer in flight than the run holds they are from before
+    /// it received those; with more, they may be from before it moved others, unless consumers hold
+    /// messages too, for which the wait is in vain.
+    async fn settled(&self, mut counts: QueueCounts, held: usize) -> QueueCounts {
+        let settle = async {
+            while counts.in_flight != held {
+                tokio::time::sleep(COUNTS_INTERVAL).await;
+                if let Ok(Some(newer)) = self.client.queue_counts(self.queue_url).await {
+                    counts = newer;
+                }
             }
-            if let Ok(Some(newer)) = self.client.queue_counts(self.queue_url).await {
-                counts = newer;
-            }
+        };
+        tokio::select! {
+            () = self.cancelled.cancelled() => {}
+            _ = tokio::time::timeout(COUNTS_PATIENCE, settle) => {}
         }
+        counts
     }
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
@@ -567,6 +579,16 @@ impl<'a> Scan<'a> {
         }
         results
     }
+}
+
+/// About how many messages of a FIFO queue are behind the `held` ones, by its `counts`. Held messages the
+/// counts do not show in flight are among the visible ones. `None` when that leaves nothing: such
+/// counts are out of date, and no proof that the run saw the whole queue. Messages the run moved or
+/// deleted may still be counted, which is the safe side.
+fn out_of_reach(counts: &QueueCounts, held: usize) -> Option<usize> {
+    let uncounted = held.saturating_sub(counts.in_flight);
+    let behind = counts.visible.saturating_sub(uncounted);
+    (uncounted == 0 || behind > 0).then_some(behind)
 }
 
 /// Why SQS refuses a call whatever the messages are, if that is why each of them failed: a permission, a

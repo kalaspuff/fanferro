@@ -628,6 +628,40 @@ async fn counts_that_lag_for_long_do_not_count_what_the_run_holds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn counts_that_lag_do_not_pass_for_a_queue_seen_whole() {
+    // The counts are from before the last messages arrived: those the run holds are all they show.
+    let (broker, client) = client();
+    let requests = |range: std::ops::Range<i32>| range.map(|i| grouped(&format!("m{i:02}"), "y", "g"));
+    let (dlq, _) = filled(&client, ".fifo", requests(0..10)).await;
+    broker.lag_message_counts(Duration::from_secs(60));
+    for request in requests(10..13) {
+        client.backend().sqs.send_message(&dlq, request).await.unwrap();
+    }
+    let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+    assert_eq!((report.skipped, report.unreached), (10, None), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_moved_earlier_do_not_pass_for_those_the_run_holds() {
+    // The counts still show the first ten messages in flight, which were moved, and the three the run
+    // holds as visible: as many in flight as it holds, and more.
+    let (broker, client) = client();
+    let requests = (0..13).map(|i| grouped(&format!("m{i:02}"), if i < 10 { "x" } else { "y" }, &format!("g{i}")));
+    let (dlq, target) = filled(&client, ".fifo", requests).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    broker.lag_message_counts(Duration::from_secs(2));
+    let options = RedriveOptions {
+        to: Some(target),
+        filter: only("x"),
+        max_per_second: Some(10.0),
+        wait_time: Duration::from_secs(1),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.skipped, report.unreached), (10, 3, Some(0)), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_the_client_ends_the_wait_for_the_counts() {
     let (broker, client) = client();
     broker.lag_message_counts(Duration::from_secs(60));
