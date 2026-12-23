@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "fanferro-core"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -884,7 +884,7 @@ dependencies = [
 
 [[package]]
 name = "fanferro-py"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "fanferro-core",

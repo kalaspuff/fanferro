@@ -879,3 +879,162 @@ async fn only_a_throttled_release_is_tried_again() {
         assert_eq!(visibility.calls.load(std::sync::atomic::Ordering::SeqCst), calls, "{kind:?}");
     }
 }
+
+/// A client of a broker that allows `limit` messages in flight, and one that holds messages of its
+/// queues as another consumer does.
+fn limited(limit: usize) -> (MemoryBroker, Client) {
+    use crate::backend::memory::MemoryOptions;
+    let options = MemoryOptions { in_flight_limit: limit, ..MemoryOptions::default() };
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", options);
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    (broker, client)
+}
+
+/// Receives `count` messages, as another consumer of the queue does, and keeps them for an hour.
+async fn hold_elsewhere(client: &Client, url: &str, count: usize) {
+    for _ in 0..count {
+        let request = ReceiveRequest {
+            queue_url: url.to_owned(),
+            max_messages: 1,
+            wait_time: Duration::ZERO,
+            visibility_timeout: Some(Duration::from_secs(3600)),
+            attempt_id: None,
+        };
+        assert_eq!(client.backend().sqs.receive_messages(request).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_at_the_in_flight_limit_does_not_pass_for_finished() {
+    // 60 messages, 20 of them of type x: 15 held by another consumer, and room for 30 more (#427).
+    for (suffix, wait_time) in [("", 1), ("", 0), (".fifo", 1), (".fifo", 0)] {
+        let wait_time = Duration::from_secs(wait_time);
+        let (broker, client) = limited(45);
+        let requests = (0..60).map(|i| {
+            let (body, kind) = (format!("m{i}"), if i % 3 == 0 { "x" } else { "y" });
+            if suffix.is_empty() { typed(&body, kind) } else { grouped(&body, kind, &body) }
+        });
+        let (dlq, target) = filled(&client, suffix, requests).await;
+        hold_elsewhere(&client, &dlq, 15).await;
+
+        let preview =
+            client.delete_messages(&dlq, &DeleteOptions { dry_run: true, wait_time, ..delete("x") }).await.unwrap();
+        assert_eq!((preview.matched.get("x"), preview.skipped), (Some(&10), 20), "{suffix} {preview:?}");
+        let error = preview.error.as_ref().expect("the run did not see the whole queue");
+        assert!(error.is_retryable(), "{error}");
+        assert_eq!(error.aws().map(|aws| aws.kind), Some(crate::error::AwsErrorKind::Throttling));
+        assert!(error.to_string().contains("45 messages in flight"), "{error}");
+        assert_eq!(preview.unreached, Some(15), "{suffix} {preview:?}");
+        assert_eq!(in_flight(&broker, &dlq), 15, "what the run held is visible again");
+
+        // Moving messages makes room, so a redrive gets further, until those that stay fill it.
+        let options = RedriveOptions { to: Some(target.clone()), filter: only("x"), wait_time, ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.skipped), (15, 30), "{suffix} {report:?}");
+        assert!(report.error.is_none(), "every message was seen: {report:?}");
+        assert_eq!(in_flight(&broker, &dlq), 15);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redrive_of_everything_says_when_the_limit_stopped_it() {
+    // Other consumers hold as many messages as SQS allows: nothing could be received.
+    let (_, client) = limited(20);
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    hold_elsewhere(&client, &dlq, 20).await;
+    let wait_time = Duration::from_secs(1);
+    let options = RedriveOptions { to: Some(target), wait_time, ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.unreached), (0, Some(40)), "{report:?}");
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("20 messages in flight") && error.contains("about 40"), "{error}");
+    let peek = PeekOptions { wait_time, ..PeekOptions::default() };
+    let error = client.peek(&dlq, &peek).await.unwrap_err();
+    assert!(error.to_string().contains("20 messages in flight"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_run_is_not_blamed_on_the_limit() {
+    // As many messages in flight as SQS allows, and nothing else in the queue: a short poll fails
+    // with OverLimit all the same.
+    let (_, client) = limited(20);
+    let (dlq, target) = filled(&client, "", mixed().into_iter().take(20)).await;
+    hold_elsewhere(&client, &dlq, 20).await;
+    for wait_time in [Duration::from_secs(1), Duration::ZERO] {
+        let options = RedriveOptions { to: Some(target.clone()), wait_time, ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert!(report.error.is_none() && report.unreached == Some(0), "{report:?}");
+        assert!(client.peek(&dlq, &PeekOptions { wait_time, ..PeekOptions::default() }).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_over_limit_error_is_reported_when_the_counts_do_not_explain_it() {
+    // An account with a lower limit, or counts that cannot be read.
+    for counts in [true, false] {
+        let (broker, client) = client();
+        let (dlq, target) = filled(&client, "", mixed()).await;
+        let fault = |action: &str, code: &str| crate::backend::memory::faults::Fault::new(action, code);
+        broker.fail(fault("sqs:ReceiveMessage", "OverLimit")).unwrap();
+        if !counts {
+            broker.fail(fault("sqs:GetQueueAttributes", "AccessDenied")).unwrap();
+        }
+        let report = client.redrive(&dlq, &RedriveOptions { to: Some(target), ..options() }).await.unwrap();
+        let error = client.peek(&dlq, &PeekOptions::default()).await.unwrap_err();
+        for error in [report.error.unwrap(), error] {
+            assert_eq!(error.aws().unwrap().code.as_deref(), Some("OverLimit"), "{error}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_cannot_read_the_counts_ends_as_before() {
+    let (broker, client) = client();
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    broker.fail(crate::backend::memory::faults::Fault::new("sqs:GetQueueAttributes", "AccessDenied")).unwrap();
+    let report = client.redrive(&dlq, &RedriveOptions { to: Some(target), ..options() }).await.unwrap();
+    assert_eq!(report.moved, 60, "{report:?}");
+    assert!(report.error.is_none(), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peek_the_in_flight_limit_cuts_short_returns_what_it_got() {
+    // The peek's own messages reach the limit: a further short poll fails, a long one returns nothing.
+    for (messages, wait_time) in [(3, 0), (5, 0), (3, 1), (5, 1)] {
+        let (broker, client) = limited(3);
+        let (dlq, _) = filled(&client, "", (0..messages).map(|i| typed(&format!("m{i}"), "x"))).await;
+        let options = PeekOptions { limit: 10, wait_time: Duration::from_secs(wait_time), ..PeekOptions::default() };
+        assert_eq!(client.peek(&dlq, &options).await.unwrap().len(), 3);
+        assert_eq!(in_flight(&broker, &dlq), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fifo_queue_just_below_the_in_flight_limit_does_not_pass_for_empty() {
+    // Consumers hold 19 of the 20 messages it may have in flight, and one of them was deleted since
+    // the receive that returned nothing: whether the limit or the groups hid the rest is not known.
+    let (_, client) = limited(20);
+    let messages = (0..38).map(|i| grouped(&format!("m{i}"), "x", &format!("g{}", i % 19)));
+    let (dlq, target) = filled(&client, ".fifo", messages).await;
+    hold_elsewhere(&client, &dlq, 19).await;
+    let options = RedriveOptions { to: Some(target), wait_time: Duration::ZERO, ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!((report.moved, report.unreached), (0, Some(19)), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
+    // 95 groups of two, of which the filter leaves the first: the rest is out of reach, with room
+    // for five more in flight.
+    let (_, client) = limited(100);
+    let messages = (0..190).map(|i| {
+        let (kind, group) = (if i < 95 { "y" } else { "x" }, format!("g{}", i % 95));
+        grouped(&format!("m{i}"), kind, &group)
+    });
+    let (dlq, _) = filled(&client, ".fifo", messages).await;
+    let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    // The last receive had room for both messages of five groups.
+    assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
+}

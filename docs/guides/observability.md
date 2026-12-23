@@ -143,6 +143,11 @@ all. The ones to alert on:
 - `unroutable` and `message_decode_failures`: messages the application cannot handle (a producer
   sends a type no route takes, or a body that does not decode), which `DeadLetterPolicy` settles.
 
+One event has no counter and is worth an alert too: `receive.in_flight_limit` says that a consumer gets
+nothing although the queue has messages, because [too many are in
+flight](failure-handling.md#too-many-messages-in-flight). (A consumer that polls a standard queue with
+`wait_time=0` gets `receive.failed` with `OverLimit` instead.)
+
 `messages_released` counts the releases SQS confirmed (messages handed back unprocessed), not the
 ones attempted.
 

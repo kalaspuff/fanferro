@@ -82,6 +82,7 @@ class EventKind(StrEnum):
     RECEIVE_SUCCEEDED = "receive.succeeded"
     RECEIVE_EMPTY = "receive.empty"
     RECEIVE_FAILED = "receive.failed"
+    RECEIVE_IN_FLIGHT_LIMIT = "receive.in_flight_limit"
     MESSAGE_RECEIVED = "message.received"
     MESSAGE_DECODE_FAILED = "message.decode_failed"
     MESSAGE_UNROUTABLE = "message.unroutable"
@@ -148,6 +149,7 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.RECEIVE_SUCCEEDED: logging.DEBUG,
     EventKind.RECEIVE_EMPTY: logging.DEBUG,
     EventKind.RECEIVE_FAILED: logging.WARNING,
+    EventKind.RECEIVE_IN_FLIGHT_LIMIT: logging.WARNING,
     EventKind.MESSAGE_RECEIVED: logging.DEBUG,
     EventKind.MESSAGE_DECODE_FAILED: logging.ERROR,
     EventKind.MESSAGE_UNROUTABLE: logging.WARNING,
