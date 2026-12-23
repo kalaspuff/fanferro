@@ -186,6 +186,97 @@ async def test_the_relay_does_not_pause_after_a_round_that_published(memory_clie
             await asyncio.wait_for(task, 5)
 
 
+async def test_the_relay_pauses_when_published_records_cannot_be_marked(memory_client: fanferro.Client) -> None:
+    # It used to publish the same records again at once: three became 1,146 messages in five seconds.
+    class Store(_CountingStore):
+        marks = 0
+        works = False
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if not self.works:
+                raise PermissionError("DELETE is not allowed")
+            await super().mark_published(ids)
+
+    store = Store()
+    queue = memory_client.queue("outbox-unmarked")
+    async with memory_client:
+        records = [store.add(await queue.prepare({"n": n})) for n in range(3)]
+        relay = OutboxRelay(memory_client, store, poll_interval=0.02)
+        task = asyncio.create_task(relay.run())
+        try:
+            await wait_for(lambda: store.claims >= 5, timeout=5, interval=0.001)
+            assert store.marks == 2, "once more before the next round, then the claims run out"
+            assert store.claimed == records
+            assert len(await drain(queue)) == 3
+            store._claimed.clear()  # they do, and marking works for the later ones
+            store.works = True
+            await wait_for(lambda: store.published == records, timeout=5)
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+        assert len(await drain(queue)) == 3, "published again once per lease"
+
+
+@pytest.mark.parametrize("end", ["stop", "cancel", "cancel while marking again"])
+async def test_a_relay_that_ends_marks_again(end: str, memory_client: fanferro.Client) -> None:
+    # Else what it published goes out again once the lease ends.
+    class Store(_CountingStore):
+        marks = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.again = asyncio.Event()
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            self.again.set()
+            await _turns()
+            await super().mark_published(ids)
+
+    store = Store()
+    queue = memory_client.queue("outbox-ends")
+    async with memory_client:
+        record = store.add(await queue.prepare({"n": 1}))
+        while_marking = end == "cancel while marking again"
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01 if while_marking else 60)
+        task = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay._unmarked == [record], timeout=5, interval=0.001)
+        if end == "stop":
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+        else:
+            if while_marking:
+                await asyncio.wait_for(store.again.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        assert (store.published, store.marks) == ([record], 2)
+
+
+async def test_the_relay_pauses_before_it_marks_again(memory_client: fanferro.Client) -> None:
+    class Store(_CountingStore):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            raise PermissionError("DELETE is not allowed")
+
+    store = Store()
+    queue = memory_client.queue("outbox-unmarked-pause")
+    async with memory_client:
+        for n in range(3):
+            store.add(await queue.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, store, batch_size=1, poll_interval=60)
+        task = asyncio.create_task(relay.run())
+        try:
+            await wait_for(lambda: len(relay._unmarked) == 1, timeout=5, interval=0.001)
+            await _turns()
+            assert store.claims == 1
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+
+
 @pytest.mark.parametrize("code", ["AuthorizationError", "ExpiredToken", "RequestExpired", "KMSDisabled", "NotFound"])
 async def test_a_mistake_that_refuses_every_message_gives_no_record_up(
     code: str, caplog: pytest.LogCaptureFixture
