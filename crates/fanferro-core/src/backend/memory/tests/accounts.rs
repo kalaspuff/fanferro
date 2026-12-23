@@ -101,7 +101,7 @@ async fn a_queues_owner_subscribes_it_to_a_topic_that_lets_them() {
         (
             "AuthorizationError".to_string(),
             format!(
-                "User: arn:aws:iam::{OWN}:root is not authorized to perform: SNS:Subscribe on resource: {TOPIC} because no resource-based policy allows the SNS:Subscribe action"
+                "User: arn:aws:iam::{OWN}:user/any is not authorized to perform: SNS:Subscribe on resource: {TOPIC} because no resource-based policy allows the SNS:Subscribe action"
             )
         )
     );
@@ -345,7 +345,7 @@ async fn accounts_use_each_others_queues_as_their_policies_allow() {
     assert_eq!(
         text,
         format!(
-            "User: arn:aws:iam::{PARTNER}:root is not authorized to perform: sqs:sendmessage on resource: {QUEUE} because no resource-based policy allows the sqs:sendmessage action"
+            "User: arn:aws:iam::{PARTNER}:user/any is not authorized to perform: sqs:sendmessage on resource: {QUEUE} because no resource-based policy allows the sqs:sendmessage action"
         )
     );
     refusal(sqs.get_queue_url("work", Some(OWN)).await);
