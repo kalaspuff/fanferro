@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import Any
+
+import pytest
 
 import fanferro
 from fanferro.testing import memory_client
@@ -67,3 +70,53 @@ def test_an_invocation_returns_with_no_task_left_running_on_its_loop() -> None:
         assert [task.get_name() for task in asyncio.all_tasks(loop)] == []
     loop.run_until_complete(client.close())
     loop.close()
+
+
+@pytest.mark.parametrize("entered", [False, True], ids=["handler alone", "entered client"])
+async def test_an_invocation_returns_once_its_events_were_dispatched(entered: bool) -> None:
+    # Lambda freezes the environment then, so later events are logged with the next invocation, or
+    # never. While `async with client` kept the event pump running too, nobody waited for it; and of a
+    # large batch, whose last events come at once, only the first 1024 left in the buffer were taken.
+    client = memory_client()
+    queue = client.queue("orders")
+    acked: list[object] = []
+    client.on("message.acked", lambda event: acked.append(event.fields["sqs_message_id"]))
+
+    async def handle(_body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
+    arn = "arn:aws:sqs:us-east-1:000000000000:orders"
+    async with client if entered else contextlib.nullcontext():
+        for size in (1, 5000, 1):
+            records = [_record(f"m-{n}", arn) for n in range(size)]
+            acked.clear()
+            assert await handler.handle({"Records": records}) == {"batchItemFailures": []}
+            assert len(acked) == size
+    await client.close()
+
+
+async def test_a_cancelled_invocation_leaves_the_events_of_the_client_running() -> None:
+    client = memory_client()
+    queue = client.queue("orders")
+    never = asyncio.Event()
+
+    async def handle(_body: Any) -> None:
+        await never.wait()
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
+    async with client:
+        for steps in range(12):
+            invocation = asyncio.ensure_future(
+                handler.handle({"Records": [_record("m", "arn:aws:sqs:us-east-1:000000000000:orders")]})
+            )
+            await asyncio.sleep(0.01)
+            invocation.cancel()
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            invocation.cancel()  # while it waits for the last events
+            with contextlib.suppress(asyncio.CancelledError):
+                await invocation
+            pump = client._pump_task
+            assert pump is not None
+            assert not pump.done()
