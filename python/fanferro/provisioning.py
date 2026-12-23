@@ -379,7 +379,7 @@ class TopicAttributes:
         content_based_deduplication: FIFO: deduplicate on a SHA-256 of the message.
         tracing: AWS X-Ray active tracing (``"Active"``) or ``"PassThrough"``.
         signature_version: ``1`` (SHA1) or ``2`` (SHA256) for notification signatures.
-        max_message_size: Maximum message size in bytes (up to 1 MiB where supported).
+        max_message_size: Maximum message size in bytes (1 KiB - 1 MiB).
         fifo_throughput_scope: FIFO: ``"Topic"`` or ``"MessageGroup"``.
         policy: Access policy document.
         delivery_policy: Delivery retry policy document.

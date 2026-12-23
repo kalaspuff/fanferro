@@ -392,7 +392,7 @@ async fn dead_letter_queues_let_only_the_source_queues_their_redrive_allow_polic
 
 #[tokio::test]
 async fn redrive_allow_policies_are_refused_as_by_sqs() {
-    // What SQS answered on 2026-12-23 (docs/parity Q11).
+    // What SQS answered on 2026-12-23 (docs/parity Q11), and other policies of the same kinds.
     let (_, backend) = broker();
     let sqs = &backend.sqs;
     let arns = |count: usize| (0..count).map(|i| format!("arn:aws:sqs:us-east-1:000000000000:q{i}")).collect();
@@ -414,6 +414,7 @@ async fn redrive_allow_policies_are_refused_as_by_sqs() {
         "{}",
         r#"{"redrivePermission":"denyALL"}"#,
         r#"{"redrivePermission":true}"#,
+        r#"{"redrivePermission":"allowAll","sourceQueueArns":null}"#,
         r#"{"redrivePermission":"denyAll","reason":"x"}"#,
         r#"{"redrivePermission":"byQueue","sourceQueueArns":"arn:aws:sqs:us-east-1:000000000000:q"}"#,
         r#"{"sourceQueueArns":["arn:aws:sqs:us-east-1:000000000000:q"]}"#,

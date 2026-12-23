@@ -105,21 +105,23 @@ pub(super) enum Decision {
     Denied,
 }
 
-/// SNS's answer to a topic policy with two statements of one `Sid`, or two without one.
+/// The answer to a topic policy with two statements of one `Sid`, or two without one. No recorded run
+/// shows SNS's.
 pub(super) const UNIQUE_IDS: &str = "Every policy statement must have a unique ID";
 
 /// Why a policy is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Refusal {
-    /// It is not a policy document. AWS does not say what is wrong with it.
+    /// It is not a policy document. AWS does not say what is wrong with it, nor does the broker's
+    /// answer: the reason is for tests and debugging.
     Malformed(String),
-    /// A statement has no `Resource`, the one missing part SQS names.
+    /// A statement has no `Resource`, the only missing part that a run has shown SQS to name.
     NoResource,
     /// It has this many statements, more than the quota.
     Statements { count: usize, quota: usize },
     /// A statement of a topic's policy is about an action of another service.
     OtherService,
-    /// It breaks another rule: which, in the broker's words or SNS's own.
+    /// It breaks another rule: which, in the broker's words.
     Rule(String),
 }
 
@@ -203,7 +205,7 @@ impl Policy {
     /// The error says what is wrong with it.
     pub(super) fn of_topic(document: &str, topic_arn: &str) -> Result<Self, Refusal> {
         let policy = Self::parse(document)?;
-        // docs/parity X7
+        // docs/parity X7: probed with an action of SQS. `*` and all of SNS's pass, which no run has tried.
         let of_sns = |action: &String| action == "*" || action.starts_with("sns:");
         if !policy.statements.iter().all(|statement| statement.actions.listed.iter().all(of_sns)) {
             return Err(Refusal::OtherService);
@@ -283,19 +285,19 @@ impl Policy {
 impl Statement {
     fn parse(statement: &Value) -> Result<Self, Refusal> {
         let statement = statement.as_object().ok_or("a statement is not a JSON object")?;
-        if !statement.contains_key("Resource") && !statement.contains_key("NotResource") {
-            return Err(Refusal::NoResource);
-        }
-        let allow = match statement.get("Effect").and_then(Value::as_str) {
-            Some("Allow") => true,
-            Some("Deny") => false,
-            _ => return Err("the Effect of a statement must be Allow or Deny".into()),
-        };
         let either = |name: &str, not: &str| match (statement.get(name), statement.get(not)) {
             (Some(value), None) => Ok(Some((value.clone(), false))),
             (None, Some(value)) => Ok(Some((value.clone(), true))),
             (None, None) => Ok(None),
             (Some(_), Some(_)) => Err(format!("a statement has both {name} and {not}")),
+        };
+        // SQS names this one also when more is missing.
+        let (resources, except) = either("Resource", "NotResource")?.ok_or(Refusal::NoResource)?;
+        let resources = Except { listed: strings(&resources).ok_or("a Resource is not a string")?, except };
+        let allow = match statement.get("Effect").and_then(Value::as_str) {
+            Some("Allow") => true,
+            Some("Deny") => false,
+            _ => return Err("the Effect of a statement must be Allow or Deny".into()),
         };
         let (principals, except) =
             either("Principal", "NotPrincipal")?.ok_or("a statement of a resource's policy needs a Principal")?;
@@ -307,8 +309,6 @@ impl Statement {
         let actions = strings(&actions).ok_or("an Action is not a string")?;
         let actions: Except<Vec<String>> =
             Except { listed: actions.iter().map(|action| action.to_ascii_lowercase()).collect(), except };
-        let (resources, except) = either("Resource", "NotResource")?.ok_or(Refusal::NoResource)?;
-        let resources = Except { listed: strings(&resources).ok_or("a Resource is not a string")?, except };
         if actions.listed.is_empty() || resources.listed.is_empty() {
             return Err("the Action or Resource of a statement is an empty list".into());
         }

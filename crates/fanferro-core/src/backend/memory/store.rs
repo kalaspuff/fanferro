@@ -62,15 +62,71 @@ pub(super) struct Messages {
     /// In-flight messages per message group.
     groups_in_flight: HashMap<String, usize>,
     in_flight: usize,
+    /// How far [`Self::reported_counts`] lags behind.
+    count_lag: Duration,
+    /// With a lag: when each recent change was made, with the counts from before it, oldest first.
+    count_history: VecDeque<(Instant, Counts)>,
 }
 
+/// `(visible, in flight, delayed)` message counts.
+type Counts = (usize, usize, usize);
+
 impl Messages {
+    /// An empty queue whose reported counts lag by `count_lag`.
+    pub fn new(count_lag: Duration) -> Self {
+        Self { count_lag, ..Self::default() }
+    }
+
+    /// Makes [`Self::reported_counts`] say what the counts were `lag` ago (changes made before this
+    /// call are not delayed).
+    pub fn set_count_lag(&mut self, lag: Duration, now: Instant) {
+        // What became visible until now did so before the lag.
+        self.promote(now);
+        self.count_history.clear();
+        self.count_lag = lag;
+    }
+
+    /// Keeps the counts from before a change made `now`, if reads of them lag. What became visible until
+    /// then is a change of its own.
+    fn remember_counts(&mut self, now: Instant) {
+        if !self.count_lag.is_zero() {
+            self.promote(now);
+            self.record_counts(now);
+        }
+    }
+
+    /// Records that the counts change `at` that time, which is no earlier than the last one recorded.
+    fn record_counts(&mut self, at: Instant) {
+        if self.count_lag.is_zero() {
+            return;
+        }
+        while self.count_history.front().is_some_and(|(earlier, _)| !self.lags(*earlier, at)) {
+            self.count_history.pop_front();
+        }
+        self.count_history.push_back((at, self.counts()));
+    }
+
+    /// Whether the counts reported `now` do not show a change made `at` yet.
+    fn lags(&self, at: Instant, now: Instant) -> bool {
+        now.duration_since(at) < self.count_lag
+    }
+
+    /// The counts `GetQueueAttributes` reports: those from before the oldest change made less than
+    /// the lag ago.
+    pub fn reported_counts(&self, now: Instant) -> Counts {
+        self.count_history
+            .iter()
+            .find(|(at, _)| self.lags(*at, now))
+            .map_or_else(|| self.counts(), |(_, before)| *before)
+    }
+
     /// Makes hidden messages whose time has come visible (in-flight ones are released).
     pub fn promote(&mut self, now: Instant) {
         while let Some(&(at, sequence)) = self.hidden.first() {
             if at > now {
                 break;
             }
+            self.record_counts(at);
             self.hidden.pop_first();
             if let Some(message) = self.by_sequence.get_mut(&sequence) {
                 if message.in_flight {
@@ -87,6 +143,7 @@ impl Messages {
 
     /// Adds a message (hidden until its `available_at` if that is later than `now`).
     pub fn push(&mut self, message: StoredMessage, now: Instant) {
+        self.remember_counts(now);
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         self.ids.insert(message.message_id.clone(), sequence);
@@ -104,6 +161,7 @@ impl Messages {
 
     /// Removes a message.
     pub fn remove(&mut self, sequence: u64) -> Option<StoredMessage> {
+        self.remember_counts(Instant::now());
         let message = self.by_sequence.remove(&sequence)?;
         self.visible.remove(&sequence);
         self.redelivered.remove(&sequence);
@@ -122,8 +180,13 @@ impl Messages {
 
     /// Removes every message.
     pub fn clear(&mut self) {
-        let next_sequence = self.next_sequence;
-        *self = Self { next_sequence, ..Self::default() };
+        self.remember_counts(Instant::now());
+        *self = Self {
+            next_sequence: self.next_sequence,
+            count_lag: self.count_lag,
+            count_history: std::mem::take(&mut self.count_history),
+            ..Self::default()
+        };
     }
 
     /// Every message, in send order.
@@ -151,6 +214,7 @@ impl Messages {
     /// Receives a visible message at `now`: counts the receive and hides it, in flight until
     /// `until`, with a new receipt handle; the handle it replaces joins `earlier_receipts`.
     pub fn receive(&mut self, sequence: u64, now: Instant, until: Instant) -> Option<&StoredMessage> {
+        self.remember_counts(now);
         let message = self.by_sequence.get_mut(&sequence)?;
         self.visible.remove(&sequence);
         self.redelivered.remove(&sequence);
@@ -194,6 +258,7 @@ impl Messages {
     /// Changes the visibility of a received message: visible again at `now + timeout` (released
     /// right away when `timeout` is zero). A visible message is hidden (in flight) again.
     pub fn change_visibility(&mut self, sequence: u64, now: Instant, timeout: Duration) {
+        self.remember_counts(now);
         let Some(message) = self.by_sequence.get_mut(&sequence) else { return };
         self.hidden.remove(&(message.available_at, sequence));
         self.visible.remove(&sequence);
@@ -225,8 +290,8 @@ impl Messages {
         self.hidden.first().map(|(at, _)| *at)
     }
 
-    /// `(visible, in flight, delayed)` message counts.
-    pub fn counts(&self) -> (usize, usize, usize) {
+    /// The message counts as they are.
+    pub fn counts(&self) -> Counts {
         (self.visible.len(), self.in_flight, self.hidden.len() - self.in_flight)
     }
 }
@@ -362,6 +427,38 @@ mod tests {
         assert_eq!(messages.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
         messages.clear();
         assert_eq!(messages.counts(), (0, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reported_counts_are_those_of_a_lag_ago() {
+        let second = Duration::from_secs(1);
+        let mut messages = Messages::new(second * 10);
+        let start = Instant::now();
+        messages.push(message("delayed", start + second * 5, None), start);
+        messages.push(message("visible", start, None), start);
+        assert_eq!(messages.reported_counts(start), (0, 0, 0));
+        // Nothing looks at the queue for a minute: the delay ended at 5 s all the same, not now.
+        for (at, counts) in [(9, (0, 0, 0)), (10, (1, 0, 1)), (14, (1, 0, 1)), (15, (2, 0, 0)), (60, (2, 0, 0))] {
+            let mut messages = Messages::new(second * 10);
+            messages.push(message("delayed", start + second * 5, None), start);
+            messages.push(message("visible", start, None), start);
+            messages.promote(start + second * at);
+            assert_eq!(messages.reported_counts(start + second * at), counts, "after {at} s");
+        }
+        // A purge shows later too, and changes are in order whichever operation notices them.
+        tokio::time::advance(second * 60).await;
+        messages.clear();
+        let now = Instant::now();
+        assert_eq!((messages.counts(), messages.reported_counts(now)), ((0, 0, 0), (2, 0, 0)));
+        assert_eq!(messages.reported_counts(now + second * 10), (0, 0, 0));
+        messages.push(message("new", now, None), now);
+        messages.set_count_lag(Duration::ZERO, now);
+        assert_eq!(messages.reported_counts(now), (1, 0, 0));
+        assert!(messages.count_history.is_empty());
+        // Turning the lag on delays no earlier change, nor one that nothing had noticed yet.
+        messages.push(message("due", now + second, None), now);
+        messages.set_count_lag(second * 60, now + second * 5);
+        assert_eq!(messages.reported_counts(now + second * 5), (2, 0, 0));
     }
 
     #[tokio::test(start_paused = true)]
