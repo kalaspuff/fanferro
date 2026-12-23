@@ -10,6 +10,7 @@ import pickle
 import sqlite3
 import threading
 import time
+import types
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -715,12 +716,23 @@ def _damage(database: Path, ids: Sequence[str]) -> None:
 
 
 async def test_a_sqlite_claim_looks_behind_the_rows_it_cannot_read(
-    database: Path, memory_client: fanferro.Client
+    database: Path, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The relay pauses after an empty claim: with enough such rows, the others were not reached before
     # the claims of the first ones ended.
     queue = memory_client.queue("behind")
-    outbox = SqliteOutbox(database)
+    now, seconds = 0.0, 0.0
+    # The store's clock, except for leases: how long a transaction takes does not depend on the disk.
+    clock = types.SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr("fanferro.outbox.time", clock)
+
+    class Clocked(SqliteOutbox):
+        async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
+            nonlocal now
+            await super()._run(work)
+            now += seconds
+
+    outbox = Clocked(database)
     await outbox.create_table()
     add = _adder(database)
     async with memory_client:
@@ -728,6 +740,11 @@ async def test_a_sqlite_claim_looks_behind_the_rows_it_cannot_read(
         for message in prepared:
             add(message)
         _damage(database, [message.message_id for message in prepared[:-1]])
+        seconds = 2.0
+        assert await outbox.claim_batch(2) == [], "it looks for 5 s: a relay has more to do"
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT count(*) FROM outbox WHERE claimed_until > 0").fetchone() == (6,)
+        seconds = 0.0
         assert [record.id for record in await outbox.claim_batch(2)] == [prepared[-1].message_id]
         assert await outbox.claim_batch(2) == []
 
