@@ -200,7 +200,7 @@ lease ends, not before. A relay that is stopped or cancelled marks them once mor
 be marked published more than once.
 
 `client.run()` runs the relays created with the client beside its consumers, or a relay alone. On SIGTERM the
-consumers drain first, so that what their handlers add may still go out; then each relay ends its round and
+consumers drain first; then each relay ends its round, makes one more for what their last handlers added, and
 marks what it published. `client.close()` waits for a relay that runs in a task of your own in the same way.
 Cancelling a relay, as `asyncio.run` does with every task that is left, releases its claims too, but a store may not know whether a claim
 that was cancelled as it committed went through: then up to a batch of rows, and their FIFO groups,

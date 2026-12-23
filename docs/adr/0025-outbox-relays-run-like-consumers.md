@@ -13,8 +13,8 @@ publish. Applications wrote supervisors around it: restarts, timeouts, back-off 
 ## Decision
 
 * `client.run()` runs the relays of the client beside its consumers, or alone. They stop after the
-  consumers have drained, since handlers add to the outbox, and each marks its last round before `run()`
-  returns. A second signal cuts the rounds off. `client.close()` waits for relays as it does for consumers.
+  consumers have drained, with one more round, since handlers add to the outbox, and each marks what it
+  published before `run()` returns. A second signal cuts the rounds off. `client.close()` waits for relays as it does for consumers.
 * A round ends within `round_timeout`, below the lease. What was published is marked, the rest released
   without counting an attempt. Marking has no limit: giving up a mark would publish the records again.
 * Nothing but a stop ends a relay. While nothing works it tries again, at most 10 seconds apart. With
@@ -30,7 +30,10 @@ publish. Applications wrote supervisors around it: restarts, timeouts, back-off 
 
 * A process needs `async with client: await client.run()` and no code of its own for a relay.
 * `client.run()` without arguments runs relays that an application used to run itself, in a task of its own.
-  Such a relay is refused with an error that says so. A relay used only through `run_once()` is not run.
+  Such a relay is refused with an error that says so. A relay used only through `run_once()` is not run, and
+  `run_once()` is refused while the relay runs: its store gets one call at a time.
+* Relays with different stores need names of their own to run in one client: a relay with the name of one that
+  runs hides it in health and metrics. A relay that ended is not run again beside a later one in its place.
 * A record that by itself needs longer than `round_timeout` is not published until that is raised.
 * A database that hangs while the relay marks records holds it up until the driver gives up; its liveness
   fails after a minute. Set a timeout in the driver.
