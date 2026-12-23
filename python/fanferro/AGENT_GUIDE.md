@@ -557,7 +557,8 @@ async def test_flow() -> None:
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
 * A queue at SQS's limit of messages in flight (about 120,000): `MemoryBroker(in_flight_limit=5)` lowers
   it. The queue then hands out nothing until messages are settled: consumers emit
-  `receive.in_flight_limit`, and a redrive, `delete_messages()` or peek raises a retryable error.
+  `receive.in_flight_limit` (`receive.failed` with `OverLimit` when they poll a standard queue with
+  `wait_time=0`), and a redrive, `delete_messages()` or peek raises a retryable error.
 * AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
   memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
   of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",

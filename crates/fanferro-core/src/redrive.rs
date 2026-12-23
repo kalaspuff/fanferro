@@ -226,8 +226,9 @@ impl Client {
     ///
     /// The messages are received (which counts as a receive in their `ApproximateReceiveCount`,
     /// and so towards the `maxReceiveCount` of a redrive policy the queue may have), held hidden
-    /// until enough are collected or a receive returns none, then made visible again. When none was
-    /// received because the queue has as many messages in flight as SQS allows, that is an `Err`.
+    /// until enough are collected or a receive returns none, then made visible again. When the queue
+    /// has as many messages in flight as SQS allows, those received until then are returned; that
+    /// none was is an `Err`.
     pub async fn peek(&self, queue_url: &str, options: &PeekOptions) -> Result<Vec<ReceivedMessage>> {
         validate_receive(options.visibility_timeout, options.wait_time)?;
         let sqs = &self.backend().sqs;
@@ -251,6 +252,9 @@ impl Client {
             }
         }
         release(self, queue_url, messages.iter().map(|message| message.receipt_handle.clone()).collect()).await;
+        if !messages.is_empty() && received.as_ref().err().is_some_and(is_over_limit) {
+            return Ok(messages);
+        }
         if messages.is_empty() && options.limit > 0 && received.as_ref().err().is_none_or(is_over_limit) {
             match self.queue_counts(queue_url).await {
                 Ok(Some(counts)) if counts.at_limit() => return Err(counts.error()),

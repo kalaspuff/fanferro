@@ -106,7 +106,7 @@ event_kinds! {
     ReceiveSucceeded => ("receive.succeeded", Debug, "A receive call returned messages."),
     ReceiveEmpty => ("receive.empty", Debug, "A receive call returned no messages."),
     ReceiveFailed => ("receive.failed", Warning, "A receive call failed; the consumer backs off and retries."),
-    ReceiveInFlightLimit => ("receive.in_flight_limit", Warning, "The queue has messages but hands out none: about as many as SQS allows are in flight. Looked for at most every five minutes, when a long poll returns nothing."),
+    ReceiveInFlightLimit => ("receive.in_flight_limit", Warning, "The queue has messages but hands out none: about as many as SQS allows are in flight. Looked for at most every five minutes, when a receive returns nothing; a short poll of a standard queue fails instead (receive.failed, OverLimit)."),
     MessageReceived => ("message.received", Debug, "A message was received and leased."),
     MessageDecodeFailed => ("message.decode_failed", Error, "A message could not be decoded (transport, envelope or codec)."),
     MessageUnroutable => ("message.unroutable", Warning, "No route matched a message."),

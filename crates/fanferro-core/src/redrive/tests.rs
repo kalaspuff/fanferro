@@ -996,3 +996,31 @@ async fn a_run_that_cannot_read_the_counts_ends_as_before() {
     assert_eq!(report.moved, 60, "{report:?}");
     assert!(report.error.is_none(), "{report:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_peek_the_in_flight_limit_cuts_short_returns_what_it_got() {
+    // The peek's own messages reach the limit: a further short poll fails, a long one returns nothing.
+    for (messages, wait_time) in [(3, 0), (5, 0), (3, 1), (5, 1)] {
+        let (broker, client) = limited(3);
+        let (dlq, _) = filled(&client, "", (0..messages).map(|i| typed(&format!("m{i}"), "x"))).await;
+        let options = PeekOptions { limit: 10, wait_time: Duration::from_secs(wait_time), ..PeekOptions::default() };
+        assert_eq!(client.peek(&dlq, &options).await.unwrap().len(), 3);
+        assert_eq!(in_flight(&broker, &dlq), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
+    // 95 groups of two, of which the filter leaves the first: the rest is out of reach, with room
+    // for five more in flight.
+    let (_, client) = limited(100);
+    let messages = (0..190).map(|i| {
+        let (kind, group) = (if i < 95 { "y" } else { "x" }, format!("g{}", i % 95));
+        grouped(&format!("m{i}"), kind, &group)
+    });
+    let (dlq, _) = filled(&client, ".fifo", messages).await;
+    let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    // The last receive had room for both messages of five groups.
+    assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
+}

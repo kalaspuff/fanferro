@@ -69,8 +69,8 @@ use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
 /// How often a consumer whose receives return nothing looks at the queue's counts at most (see
 /// [`EngineInner::explain_empty_receive`]).
 const COUNTS_INTERVAL: Duration = Duration::from_secs(300);
-/// How long it waits for them.
-const COUNTS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long it waits for them: the receive loop that asks does not receive meanwhile.
+const COUNTS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A received message handed to the application.
 #[derive(Debug)]

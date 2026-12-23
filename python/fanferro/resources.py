@@ -999,7 +999,8 @@ class Queue(_Destination):
 
         Raises:
             ThrottledError: When the queue has messages but hands out none, because it has as many in
-                flight as SQS allows (about 120,000).
+                flight as SQS allows (about 120,000). A peek that reaches the limit midway returns the
+                messages it got until then.
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValidationError(f"limit must be a positive integer, got {limit!r}")
