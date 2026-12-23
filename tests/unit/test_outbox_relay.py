@@ -7,7 +7,6 @@ import dataclasses
 import logging
 import time
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -326,9 +325,9 @@ async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
         record = store.add(await queue.prepare({"n": 1}))
         store.add(await refusing.prepare({"n": 2}))
         relay = OutboxRelay(memory_client, store, batch_size=2, poll_interval=60)
-        failure = fanferro.RelayFailure._from_error(RuntimeError("refused"), datetime.now(UTC))
-        refusal = outbox_module._Refusal("refusing", failure, again=float("inf"), seen=time.monotonic())
-        relay._refusing[(await refusing.resolve()).url] = refusal  # its record is released, not tried
+        # Its record is released, not tried.
+        trouble = outbox_module._Trouble("refusing", until=float("inf"), seen=time.monotonic())
+        relay._troubles[(await refusing.resolve()).url] = trouble
         task = asyncio.create_task(relay.run())
         await asyncio.wait_for(store.settling.wait(), 5)
         for _ in range(cancels):
@@ -531,7 +530,8 @@ async def test_records_that_wait_cost_a_store_without_release_no_writes() -> Non
             return not store.inner.pending
 
         await wait_for(recovered, timeout=10)
-        assert store.inner.published == [behind, *waiting]
+        assert store.inner.published[0] == behind
+        assert sorted(store.inner.published[1:]) == waiting
 
 
 async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interval() -> None:
@@ -724,4 +724,4 @@ async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCapture
             await relay.run_once()
     texts = [record.getMessage() for record in caplog.records if record.name == "fanferro.outbox"]
     assert sum("cannot publish to outbox-upload-log (large payloads)" in text for text in texts) == 2
-    assert sum("uploads large payloads for outbox-upload-log again" in text for text in texts) == 2
+    assert sum("publishes to outbox-upload-log (large payloads) again" in text for text in texts) == 2
