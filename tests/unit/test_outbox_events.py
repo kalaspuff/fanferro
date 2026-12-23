@@ -79,7 +79,7 @@ async def test_a_refusal_that_nothing_waits_for_any_more_is_over(monkeypatch: py
         with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
             await relay.run_once()
         outbox._pending.clear()  # an operator gave it up
-        monkeypatch.setattr(outbox_module, "_FORGOTTEN_AFTER", 0.0)
+        monkeypatch.setattr(relay, "_forgotten_after", lambda: -1.0)
         await relay.run_once()
     assert [event.fields.get("reason") for event in seen] == [None, "nothing waits"]
 
