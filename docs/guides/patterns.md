@@ -131,7 +131,11 @@ with contextlib.closing(sqlite3.connect("shop.db")) as connection, connection:  
 ```
 
 Prepare before the transaction, not inside it: another writer would wait for the topic lookup.
-Published rows are deleted; rows given up stay with `abandoned = 1` and their last `error`.
+Published rows are deleted; rows given up stay with `abandoned = 1` and their last `error`. The rows that a relay
+held when it was killed wait until their claims end, `SqliteOutbox(lease=60)` seconds later. A call waits up to
+`timeout=30` seconds for another writer, also at shutdown: keep that, like `round_timeout`, below the grace period
+of the process. WAL mode (`PRAGMA journal_mode=WAL`, once per database) lets readers and the writer go on beside
+each other.
 
 ### Running the relay
 
@@ -148,7 +152,6 @@ import fanferro
 async def main() -> None:
     client = fanferro.Client()
     outbox = fanferro.outbox.SqliteOutbox("shop.db")   # or MyPostgresOutbox(pool)
-    await outbox.create_table()                        # this process may be the first one up
     fanferro.outbox.OutboxRelay(client, outbox)        # belongs to the client from now on
     async with fanferro.health.serve(client, port=8080), client:
         await client.run()
@@ -158,15 +161,22 @@ logging.basicConfig(level=logging.INFO)
 asyncio.run(main())
 ```
 
+Leave the table to your migrations or to the application. A relay that is up first is not ready until the table
+exists, and one that starts while the database is locked waits for it; `create_table()` here would end it.
+
 The relay needs no topics or queues declared: a row holds the ARN or URL of its destination. It needs the
 region, credentials that may publish there, and `large_payloads=` like the application that prepares the
-messages, since the payload is uploaded when the row is published.
+messages, since the payload is uploaded when the row is published. That is also when AWS checks the size: without
+`large_payloads=`, a message that is too large is stored, refused and given up. Check the size of what your users
+send before the transaction, or give both processes a bucket.
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
 both. On SIGTERM the consumers drain first, so that what their handlers add may still go out; then the relay
 ends its round and marks what it published.
 
-A web application may run the relay itself, in a task, since the web server has the signals:
+A web application that has to start while AWS is out takes `Provisioning.assume()` and `account_id=` (see
+[provisioning](provisioning.md)): then `prepare` needs no call. It may run the relay itself, in a task, since the
+web server has the signals:
 
 ```python
 @contextlib.asynccontextmanager
@@ -247,7 +257,8 @@ consumers:
   `SqliteOutbox`, which waits for other writers), which a restart ends. This is mostly a database that hangs while
   the relay marks what it published: it gives up a claim or a publish by itself after `round_timeout`.
 * **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every message
-  (`refusing`), or one has accepted nothing for a minute for another reason (`failing`). A restart does not
+  (`refusing`), or one has accepted nothing for a minute for another reason (`failing`; it takes up to two to
+  tell when there is no answer). A restart does not
   help, so the relay stays live and goes on trying.
 
 ```python
@@ -258,7 +269,8 @@ health.oldest_pending_at                 # when the oldest row that the relay co
 
 What needs you is also an event, with an entry in the log (`fanferro.outbox`): a destination that refuses every message
 and its recovery, a store that fails, and a row given up. [Observability](observability.md#outbox-relays) has
-their fields and the OpenTelemetry metrics:
+their fields and the OpenTelemetry metrics. An outage that passes by itself is none: the relay is not ready while
+it lasts.
 
 ```python
 @client.on("outbox.*")
@@ -327,7 +339,7 @@ seconds, the relay's `round_timeout`, and then marks what it published). When th
 record, the PostgreSQL store above ends the claim of the second as well, and a third may send a FIFO group
 at the same time, so give that lease room. `SqliteOutbox` leaves a claim that another relay took over alone.
 
-Runnable version: `examples/transactional_outbox.py`.
+Runnable version: [`examples/transactional_outbox.py`](https://github.com/kalaspuff/fanferro/blob/main/examples/transactional_outbox.py).
 
 ## Idempotent consumer (inbox)
 

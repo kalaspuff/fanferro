@@ -685,7 +685,8 @@ class Topic(_Destination):
 
         Accepts the same options as :meth:`publish`. Send it later with ``client.publish_prepared``.
         Its attributes are checked as a publish checks them before sending (count, names, values),
-        so that a message that could never be sent fails here, before it is stored.
+        so that a message that could never be sent fails here, before it is stored. Its size is checked
+        as it is published, since that depends on the ``large_payloads`` of the client that does it.
 
         Raises:
             ValidationError: The message could not be published as it is.
@@ -932,7 +933,8 @@ class Queue(_Destination):
 
         Accepts the same options as :meth:`publish`. Send it later with ``client.publish_prepared``.
         Its attributes are checked as a publish checks them before sending (count, names, values),
-        so that a message that could never be sent fails here, before it is stored.
+        so that a message that could never be sent fails here, before it is stored. Its size is checked
+        as it is published, since that depends on the ``large_payloads`` of the client that does it.
 
         Raises:
             ValidationError: The message could not be published as it is.
