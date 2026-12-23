@@ -111,6 +111,16 @@ def stub_matches_native_module() -> Iterator[str]:
             yield f"python/fanferro/_core.pyi: `{class_name}.{member}` does not exist at runtime"
 
 
+@check
+def error_kinds_match() -> Iterator[str]:
+    rust = read("crates/fanferro-core/src/error.rs").split("impl AwsErrorKind {", 1)[1].split("\n}\n", 1)[0]
+    names = re.findall(r'Self::\w+ => "(\w+)"', rust.split("fn as_str", 1)[1].split("\n    }\n", 1)[0])
+    stub = re.search(r"type AwsErrorKind = Literal\[(.*?)\]", read("python/fanferro/_core.pyi"), re.DOTALL)
+    typed = re.findall(r'"(\w+)"', stub.group(1)) if stub else []
+    if not names or sorted(names) != sorted(typed):
+        yield f"AwsErrorKind of _core.pyi ({typed}) differs from AwsErrorKind::as_str in error.rs ({names})"
+
+
 def rust_metric_sets() -> dict[str, list[str]]:
     """The fields of each ``metric_set!`` in crates/fanferro-core/src/metrics.rs, in order."""
     source = read("crates/fanferro-core/src/metrics.rs")

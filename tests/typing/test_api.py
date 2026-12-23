@@ -434,6 +434,21 @@ def test_an_application_types_its_own_options_and_error_kinds() -> None:
     pause(datetime.timedelta(minutes=1))
 
     def is_permission(error: fanferro.AwsError) -> bool:
+        assert_type(
+            error.kind,
+            Literal[
+                "throttling",
+                "transient",
+                "timeout",
+                "network",
+                "not_found",
+                "access_denied",
+                "invalid_request",
+                "kms",
+                "receipt_handle_invalid",
+                "service",
+            ],
+        )
         return error.kind == "access_denied" or error.kind == "kms"
 
     assert not is_permission(fanferro.ThrottledError("slow down"))
