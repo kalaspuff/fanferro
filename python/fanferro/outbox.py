@@ -29,6 +29,7 @@ import contextlib
 import contextvars
 import itertools
 import logging
+import math
 import os
 import time
 import uuid
@@ -1117,8 +1118,8 @@ class OutboxRelay:
         self._store_failures = 0
         self._calling = "claim_batch"
         """The method of the store that was called last."""
-        self._cut_off: dict[str, None] = {}
-        """Records reported as given up, although the call that told the store was cut off."""
+        self._cut_off: dict[str, float] = {}
+        """When records were reported as given up, although the call that told the store was cut off (monotonic)."""
         self._store_reported: dict[str, float] = {}
         """When a failure of each method of the store was last reported (monotonic)."""
         self._marks_fail: float | None = None
@@ -1513,10 +1514,11 @@ class OutboxRelay:
         return True
 
     def _abandoned(self, record: OutboxRecord, error: BaseException, attempts: int) -> None:
-        """Reports a record as given up, once, also when the store has to be told again."""
-        if record.id in self._cut_off:
+        """Reports a record as given up, not again within two minutes when the store has to be told again."""
+        now = time.monotonic()
+        if now - self._cut_off.get(record.id, -math.inf) < _FORGOTTEN_AFTER:
             return
-        self._cut_off[record.id] = None
+        self._cut_off[record.id] = now
         if len(self._cut_off) > _MAX_FAILING_RECORDS:
             del self._cut_off[next(iter(self._cut_off))]
         message = record.message

@@ -239,7 +239,7 @@ async def test_a_store_that_raises_when_called_does_not_end_the_round() -> None:
     assert [event.fields["method"] for event in seen] == ["mark_failed"]
 
 
-async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported() -> None:
+async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     class Outbox(InMemoryOutbox):
         async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
             await super().mark_abandoned(record, error)
@@ -255,8 +255,13 @@ async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported() -> Non
         relay = OutboxRelay(client, outbox, max_attempts=1, round_timeout=0.2)
         with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
             await relay.run_once()
-        assert await relay.run_once() == 0
-    assert [event.fields["record_id"] for event in seen if event.kind.value == "outbox.record_abandoned"] == [record]
+            assert await relay.run_once() == 0
+            assert [event.fields["record_id"] for event in seen] == [record]
+            # Somebody relays it again later: that it fails again is news.
+            outbox.add(outbox.abandoned.pop().message, record)
+            monkeypatch.setattr(outbox_module, "_FORGOTTEN_AFTER", 0.0)
+            await relay.run_once()
+        assert len(seen) == 2
 
 
 async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
@@ -339,5 +344,5 @@ async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
                 await relay.run_once()
             hanging = False
             await relay.run_once()
-    assert len(outbox.abandoned) == 1
-    assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]
+            assert len(outbox.abandoned) == 1
+            assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]
