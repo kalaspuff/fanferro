@@ -119,11 +119,11 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
 * a consumer stopped by itself: its start raised an error (a missing queue), or its receives kept
   failing (`max_receive_failures`, below);
 * an [outbox relay](patterns.md#transactional-outbox) has waited for one answer of its store or AWS for
-  `max_relay_gap` (60 s by default, and at least twice the relay's `round_timeout` and four times the `timeout`
+  `max_relay_gap` (60 s by default, and at least twice the relay's `round_timeout`, 10 minutes if that is `None`, and four times the `timeout`
   of a `SqliteOutbox`, 120 s).
 
 **Ready** means that every consumer of the client is running, not paused, and receives, and that every
-outbox relay is running and publishes what there is. A client
+outbox relay is running and publishes. A client
 without consumers and relays is ready once it is connected and provisioned. `/readyz` turns to 503
 
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
@@ -132,8 +132,8 @@ without consumers and relays is ready once it is connected and provisioned. `/re
 * when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
   notifications with could not be fetched for that long (see [Network access](#network-access));
 * while a call of an outbox relay's store fails, while a destination refuses every message of the
-  relay (a missing permission or topic), and when records waited for `max_relay_gap` without one
-  going out.
+  relay (a missing permission or topic), and when one has accepted nothing for `max_relay_gap`. Single
+  records that go nowhere do not count: watch `oldest_pending_at` for them.
 
 A web application that takes orders into an outbox can go on doing so while SNS refuses them. If it
 runs the relay itself, don't let its readiness take it out of the load balancer: answer that probe

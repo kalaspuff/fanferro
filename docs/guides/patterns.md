@@ -271,7 +271,8 @@ health.oldest_pending_at                 # when the oldest row that the relay co
 `oldest_pending_at` needs nothing from the store: the message ids that fanferro gives tell when they were
 made (a message with an id of your own counts from the `created_at` that the store puts into
 `OutboxRecord`, or else from its latest claim). It knows the rows that the relay claims, which are the
-oldest ones, but not those another relay holds or that cannot be read. Alert on readiness, or on its age.
+oldest ones, but not those another relay holds or that cannot be read. Alert on both: readiness, and
+its age, which also tells of single rows that go nowhere in a relay that is ready.
 To count every row, query the table.
 
 Runnable version: `examples/transactional_outbox.py`.
