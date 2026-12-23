@@ -424,7 +424,11 @@ class _Round:
             self._publish_standard(records, limit(records[0], _MAX_CONCURRENT_BATCHES)) for records in standard.values()
         ]
         work.extend(in_turn(limit(group[0], _MAX_CONCURRENT_GROUPS), group) for group in groups.values())
-        await _together(work)
+        try:
+            await _together(work)
+        finally:  # before the store marks what was published, which may take long
+            now = time.monotonic()
+            self._took.update({identifier: now - sent for identifier, sent in self._sending.items()})
 
     async def _publish_standard(self, records: list[OutboxRecord], limit: asyncio.Semaphore) -> None:
         """Publishes the records of a standard destination in batches, then marks them."""
@@ -549,7 +553,6 @@ class _Round:
         relay = self.relay
         relay._forget_troubles()  # one of long ago is not the same
         now = time.monotonic()
-        self._took.update({identifier: now - sent for identifier, sent in self._sending.items()})
         published = set(self.published)
         accepted = {_turn(record) for record in self._tried if record.id in published}
         # Had half of the round to be answered, and nothing else of its FIFO group was.
