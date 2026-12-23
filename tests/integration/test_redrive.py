@@ -275,6 +275,37 @@ async def test_a_redrive_ends_while_its_messages_fail_again(
         assert len(handled) == (6 if strategy == "sqs" else 12)
 
 
+class VersionedEnvelope:
+    """An application's envelope: a raw message whose type carries the version in an attribute."""
+
+    name = "versioned"
+
+    def wrap(self, payload: fanferro.Payload) -> fanferro.WireMessage:
+        return Raw().wrap(payload)
+
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        version = wire.attributes.get("schema-version")
+        payload = Raw().unwrap(wire)
+        if version is None or payload is None:
+            return None
+        return fanferro.Payload(payload.data, message_type=f"{payload.message_type}.v{version.value}", id=payload.id)
+
+
+async def test_a_message_a_custom_envelope_may_claim_is_not_deleted_by_guess(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # SQS's redrive policy moved these: no type was recorded. The consumer reads "order.v2" where the
+    # built-in Raw after the custom envelope reads "order", and deleted the message.
+    client = client_factory(accept_envelopes=[CloudEvents(), VersionedEnvelope(), Raw()])
+    dlq = client.queue(name("custom-dlq"))
+    async with client:
+        await dlq.send({"n": 1}, type="order", attributes={"schema-version": "2"})
+        await dlq.send({"n": 2}, type="order", envelope=CloudEvents())  # claimed before the custom one is asked
+        result = await dlq.delete_messages(types=["order"], wait_time=0)
+        assert (result.matched, result.skipped) == ({"order": 1}, 1)
+        assert [message.json()["n"] for message in await dlq.peek(wait_time=0)] == [1]
+
+
 async def test_a_type_alias_matches_its_class(name: Any) -> None:
     client = memory_client()
     client.types.register(OrderCreated, "test.order_created.v2", "test.order_created.v1")

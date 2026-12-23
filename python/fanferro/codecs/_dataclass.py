@@ -25,7 +25,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from typing import Any
 
-from fanferro._utils import printable
+from fanferro._utils import printable, substitute
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -134,21 +134,6 @@ def _type_parameters(cls: Any) -> tuple[Any, ...]:
     return getattr(cls, "__type_params__", ()) or getattr(cls, "__parameters__", ())
 
 
-def _substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
-    """``hint`` with the type variables of a generic type replaced by its arguments."""
-    if not types_by_parameter:
-        return hint
-    if isinstance(hint, typing.TypeVar):
-        return types_by_parameter.get(hint, hint)
-    parameters = getattr(hint, "__parameters__", ())
-    if parameters:
-        try:
-            return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
-        except TypeError:
-            return hint
-    return hint
-
-
 def _lazy(resolve: Callable[[], Any]) -> _Converter:
     """The converter of the type ``resolve()`` returns, compiled on first use.
 
@@ -177,7 +162,7 @@ def _type_converter(target: Any) -> _Converter:
     args = typing.get_args(target)
     if isinstance(origin, typing.TypeAliasType):  # a generic alias: `type Pair[T] = ...` as `Pair[int]`
         parameters = dict(zip(origin.__type_params__, args, strict=False))
-        return _lazy(lambda: _substitute(origin.__value__, parameters))
+        return _lazy(lambda: substitute(origin.__value__, parameters))
     if origin is typing.Annotated:
         return _converter(args[0])
     if origin in (typing.Union, types.UnionType):
@@ -350,7 +335,7 @@ def _dataclass_converter(target: type, types_by_parameter: Mapping[Any, Any] | N
         for f in dataclasses.fields(target):
             if f.init:
                 required = f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
-                hint = _substitute(hints.get(f.name, Any), types_by_parameter or {})
+                hint = substitute(hints.get(f.name, Any), types_by_parameter or {})
                 result.append((f.name, f".{f.name}", _converter(hint), required))
         compiled = result
         return result
@@ -381,7 +366,7 @@ def _named_tuple_converter(target: type, types_by_parameter: Mapping[Any, Any] |
             (
                 name,
                 f".{name}",
-                _converter(_substitute(hints.get(name, Any), types_by_parameter or {})),
+                _converter(substitute(hints.get(name, Any), types_by_parameter or {})),
                 name not in defaults,
             )
             for name in getattr(target, "_fields", ())
@@ -437,7 +422,7 @@ def _typed_dict_converter(target: type, types_by_parameter: Mapping[Any, Any] | 
                 elif origin is typing.NotRequired:
                     required.discard(name)
                 hint = typing.get_args(hint)[0]
-            converters[name] = _converter(_substitute(hint, types_by_parameter or {}))
+            converters[name] = _converter(substitute(hint, types_by_parameter or {}))
         compiled = (converters, frozenset(required))
         return compiled
 

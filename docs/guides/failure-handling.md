@@ -146,7 +146,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   default `strategy="visibility"`, the receive count starts over anyway, since the redriven message
   is a new SQS message.)
 * It is deleted from the dead-letter queue once it was sent (one whose delete fails is then in
-  both queues, counted in `result.moved` and listed in `result.not_deleted`). FIFO messages keep
+  both queues, counted in `result.moved` and listed in `result.not_deleted`; a delete that fails for a
+  moment is tried again first). FIFO messages keep
   their message group and their order within it: each call to a FIFO queue carries one message of a
   group, so a queue whose messages share one group is moved more slowly.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
@@ -177,8 +178,11 @@ deleted = await dlq.delete_messages(types=["inventory.reserved.v1"], reason="ret
 * `types` takes message classes (their type name and aliases) and type names, compared exactly. A
   message's type is the one fanferro recorded when it dead-lettered it, else the one its envelope
   has: `fanferro.type`, a CloudEvents `type`, `aws.s3.event` and the like, inside an SNS notification
-  too, read with the client's built-in `accept_envelopes`. A custom envelope's messages match by the
-  type recorded when they were dead-lettered. A message without a type, or one no envelope can read,
+  too, read with the client's `accept_envelopes`. A custom envelope is not called, and might read
+  another type than a built-in one after it: a message that none of the built-in envelopes before it
+  reads matches only by the type recorded when fanferro dead-lettered it, and is skipped when SQS's
+  redrive policy moved it. The command line and other clients do not know your custom envelopes, nor
+  those of a consumer's own `envelopes`: check with `peek` or a dry run first. A message without a type, or one no envelope can read,
   matches no `types`; one without a type that fanferro dead-lettered can be matched by `reason`.
 * `reason` is the reason fanferro recorded (`message.dead_letter_info.reason`), compared exactly;
   messages SQS's redrive policy moved have none. With both, a message must match both.

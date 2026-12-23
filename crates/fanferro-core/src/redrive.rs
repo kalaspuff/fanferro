@@ -60,6 +60,7 @@ use crate::client::Client;
 use crate::error::{Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
+use crate::retry::Backoff;
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
@@ -71,6 +72,9 @@ const BATCH: usize = 10;
 /// The most messages a run holds hidden: below the 120,000 SQS allows in flight on standard and
 /// FIFO queues, which consumers of the queue share.
 pub const MAX_HELD: usize = 100_000;
+
+/// Times a delete that failed with an error that may pass is tried.
+const DELETE_ATTEMPTS: u32 = 5;
 
 /// Options of [`Client::peek`].
 #[derive(Clone, Debug)]
@@ -493,16 +497,32 @@ impl<'a> Scan<'a> {
     }
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
+    ///
+    /// Failures that may pass are tried again, [`DELETE_ATTEMPTS`] times in all: a message that was
+    /// moved is in both queues until it is deleted, and the next run would move it a second time.
+    /// Deleting twice changes nothing.
     async fn delete(&self, messages: &[ReceivedMessage]) -> Vec<Result<()>> {
-        let handles = messages.iter().map(|message| self.hold.receipt_handle(message)).collect();
-        let results: Vec<Result<()>> =
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        let mut results: Vec<Result<()>> = vec![Ok(()); messages.len()];
+        let mut waiting: Vec<usize> = (0..messages.len()).collect();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let handles = waiting.iter().map(|&index| self.hold.receipt_handle(&messages[index])).collect();
             match self.client.backend().sqs.delete_message_batch(self.queue_url, handles).await {
-                Ok(results) => results
-                    .into_iter()
-                    .map(|result| result.map_err(|e| entry_error("sqs", "DeleteMessageBatch", &e)))
-                    .collect(),
-                Err(error) => vec![Err(error); messages.len()],
-            };
+                Ok(outcomes) => {
+                    for (&index, outcome) in waiting.iter().zip(outcomes) {
+                        results[index] = outcome.map_err(|e| entry_error("sqs", "DeleteMessageBatch", &e));
+                    }
+                }
+                Err(error) => waiting.iter().for_each(|&index| results[index] = Err(error.clone())),
+            }
+            waiting.retain(|&index| results[index].as_ref().is_err_and(Error::is_retryable));
+            if waiting.is_empty() || attempt >= DELETE_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(backoff.delay(attempt)).await;
+        }
         for (message, result) in messages.iter().zip(&results) {
             if result.is_ok() {
                 self.hold.forget(&message.message_id);
