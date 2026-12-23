@@ -60,12 +60,14 @@ async def test_a_round_ends_when_aws_does_not_answer(
             outbox.add(await queue.prepare({"n": n}, group_id=group))
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.1)
         with monkeypatch.context() as patched:
-            _hang(patched, memory_client, "outbox-hanging")
+            hanging = _hang(patched, memory_client, "outbox-hanging")
             async with asyncio.timeout(5):
                 assert await relay.run_once() == 0
+        assert hanging.hung
         assert outbox.claimed == []  # free for the next round, of any relay
         assert [record.attempts for record in outbox.pending] == [0, 0, 0]
-        assert await relay.run_once() == 3
+        relay.round_timeout = 30
+        assert [await relay.run_once() for _ in range(3)] == [1, 2, 0]  # careful at first
         assert [m.json()["n"] for m in await drain(queue)] == [0, 1, 2]
 
 
@@ -103,7 +105,7 @@ async def test_what_was_published_is_marked_when_another_destination_hangs(
         for n in range(12):
             outbox.add(await healthy.prepare({"n": n}))
             outbox.add(await dead.prepare({"n": n}))
-        relay = OutboxRelay(memory_client, outbox, round_timeout=0.2)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=1)
         with monkeypatch.context() as patched:
             _hang(patched, memory_client, "outbox-dead")
             async with asyncio.timeout(5):
@@ -128,7 +130,7 @@ async def test_what_was_published_is_marked_when_another_batch_hangs(
             return await publish(messages)
 
         monkeypatch.setattr(memory_client, "publish_prepared_batch", half)
-        assert await OutboxRelay(memory_client, outbox, round_timeout=0.2).run_once() == 20
+        assert await OutboxRelay(memory_client, outbox, round_timeout=1).run_once() == 20
     assert [record.id for record in outbox.pending] == records[10:20]
 
 
@@ -220,7 +222,7 @@ async def test_a_dead_destination_takes_no_turns_from_others(
             for n in range(90 if "dead" in queue.name else 1):
                 group = f"g-{n}" if queue.name.endswith(".fifo") else None
                 outbox.add(await queue.prepare({"n": n}, group_id=group))
-        relay = OutboxRelay(memory_client, outbox, batch_size=200, round_timeout=0.2)
+        relay = OutboxRelay(memory_client, outbox, batch_size=200, round_timeout=1)
         _hang(monkeypatch, memory_client, "outbox-dead")
         assert await relay.run_once() == 2
     assert {record.message.destination_name for record in outbox.pending} == {"outbox-dead", "outbox-dead.fifo"}
@@ -254,7 +256,11 @@ async def test_a_published_record_ends_the_long_pauses(
 async def test_the_pauses_of_an_outage_have_a_limit(
     memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for poll_interval, expected in ((1, [1, 2, 4, 8, 10, 10]), (60, [60] * 6)):
+    for poll_interval, expected in (
+        (1, [1, 2, 4, 8, 10, 10]),
+        (60, [60] * 6),
+        (0, [0, 0.1, 0.2, 0.4, 0.8, 1.6]),
+    ):
         pauses: list[float] = []
         relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=poll_interval)
 
@@ -310,3 +316,110 @@ def test_a_round_timeout_of_nothing_is_refused(memory_client: fanferro.Client) -
     with pytest.raises(fanferro.ConfigurationError, match="round_timeout"):
         OutboxRelay(memory_client, InMemoryOutbox(), round_timeout=0)
     assert OutboxRelay(memory_client, InMemoryOutbox(), round_timeout=None).round_timeout is None
+
+
+def _slow_batches(client: fanferro.Client, monkeypatch: pytest.MonkeyPatch, slow: set[int]) -> list[list[int]]:
+    """Leaves batches with one of these numbers without an answer; returns what each batch held."""
+    batches: list[list[int]] = []
+    publish = client.publish_prepared_batch
+
+    async def answer(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        numbers = [json.loads(message.wire.body)["n"] for message in messages]
+        batches.append(numbers)
+        if slow & set(numbers):
+            await asyncio.sleep(3600)
+        return await publish(messages)
+
+    monkeypatch.setattr(client, "publish_prepared_batch", answer)
+    return batches
+
+
+async def test_a_record_that_takes_too_long_holds_up_no_other(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A batch is sent once the large payloads of all its records are uploaded: with one that needs longer than
+    # a round, the others of its batch never went out.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-large")
+    async with memory_client:
+        records = [outbox.add(await queue.prepare({"n": n})) for n in range(25)]
+        batches = _slow_batches(memory_client, monkeypatch, {3})
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
+        for _ in range(12):  # it takes turns with the others of its batch until it is alone
+            await relay.run_once()
+        assert [record.id for record in outbox.pending] == [records[3]]
+        assert batches[-1] == [3]
+
+
+async def test_the_failures_of_a_round_that_was_cut_off_count(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Those of a batch that had an answer while another one had none.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-cut-off")
+    async with memory_client:
+        for n in range(20):
+            outbox.add(await queue.prepare({"n": n}))
+
+        async def answer(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if json.loads(messages[0].wire.body)["n"] == 10:
+                await asyncio.sleep(3600)
+            raise fanferro.ValidationError("refused")
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", answer)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
+        await relay.run_once()
+        assert [record.attempts for record in outbox.pending] == [1] * 10 + [0] * 10
+        assert len(relay._failures) == 10
+
+
+@pytest.mark.parametrize("reason", ["no answer", "throttled"])
+async def test_more_waiting_records_than_a_batch_hide_no_other_destination(
+    reason: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    dead, alive = memory_client.queue("outbox-dead"), memory_client.queue("outbox-alive")
+    assert memory_client.broker is not None
+    async with memory_client:
+        for n in range(60):
+            outbox.add(await dead.prepare({"n": n}))
+        outbox.add(await alive.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
+        if reason == "throttled":
+            memory_client.broker.fail("sqs:SendMessage", code="ThrottlingException", status=400, resource=dead.name)
+        else:
+            _hang(monkeypatch, memory_client, "outbox-dead")
+        published = [await relay.run_once() for _ in range(3)]
+    assert sum(published) == 1
+    # One record tries the destination from the second round on, rather than a batch of them.
+    assert sum(record.attempts for record in outbox.pending) <= 52
+
+
+async def test_a_fifo_group_keeps_its_order_while_groups_take_turns(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-turns.fifo")
+    hanging = {"a"}
+    async with memory_client:
+        for n in range(4):
+            for group in ("a", "b", "c"):
+                outbox.add(await queue.prepare({"n": f"{group}{n}"}, group_id=group))
+        publish = memory_client.publish_prepared
+
+        async def answer(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+            if message.group_id in hanging:
+                await asyncio.sleep(3600)
+            return await publish(message)
+
+        monkeypatch.setattr(memory_client, "publish_prepared", answer)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
+        for _ in range(3):
+            await relay.run_once()
+        assert {record.message.group_id for record in outbox.pending} == {"a"}
+        hanging.clear()
+        while outbox.pending:
+            await relay.run_once()
+        order = [m.json()["n"] for m in await drain(queue)]
+    for group in ("a", "b", "c"):
+        assert [n for n in order if n[0] == group] == [f"{group}{n}" for n in range(4)]

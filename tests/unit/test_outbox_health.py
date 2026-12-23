@@ -252,7 +252,9 @@ async def test_the_oldest_pending_record_is_known_without_the_store(memory_clien
             oldest = relay.health().oldest_pending_at
             assert oldest is not None
             assert before - timedelta(milliseconds=1) <= oldest <= after
-        await relay.run_once()
+        for _ in range(2):  # one record first, then the other
+            await relay.run_once()
+        assert store.pending == []
         assert relay.health().oldest_pending_at is None
 
 
