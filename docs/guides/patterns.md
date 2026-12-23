@@ -215,19 +215,22 @@ A round ends after at most `OutboxRelay(round_timeout=30)` seconds, also when AW
 does not answer. It marks what was published and releases the rest without counting an attempt; a
 message that AWS accepted without an answer is sent again, as after any timeout. Make `round_timeout`
 longer than the upload of your largest payload takes, since a row that needs more is never published
-(it is tried alone, and only every ten rounds' time while others wait; the log names it), and keep it below the lease of the store: a relay that went on after its lease would
-send rows that another one has claimed. The limit does not cover marking, nor a store that does not
+(it is tried alone, and only every ten rounds' time while others wait; the log names it), and keep it
+below the lease of the store: a relay that went on after its lease would send rows that another one has
+claimed. The limit does not cover marking, nor a store that does not
 give up a call when it is cancelled (`SqliteOutbox` waits for its `timeout`): a database that hangs then
 holds the relay up until its driver gives up, so set a timeout there too (asyncpg: `command_timeout=30`).
 
 A destination that accepted nothing in a round is tried with one row in the next one, and with twice
-as many after each that works. Meanwhile the relay looks past its other rows (up to 1,000, and only with a
+as many after each in which it accepts at least half. One that gave no answer at all is left alone for
+`round_timeout` while there are rows for others, which then get half of the time or more. Meanwhile the relay looks past its other rows (up to 1,000, and only with a
 store that has `release`), so that they do not hide those of other destinations for long. Rows that
 failed go behind the others of their destination, but not behind those of their FIFO group.
 
 While nothing works, because AWS throttles, fails or does not answer, or because every call of the store
 fails, the relay pauses for longer after each round, from `poll_interval` up to 10 seconds. The first
-row that goes out ends that. An outage therefore ends for your rows up to 10 seconds late. Until then
+row that goes out ends that. An outage therefore ends for your rows up to 10 seconds late (`round_timeout`,
+if AWS does not answer for one destination while others work). Until then
 a row for a destination that does work waits for the round in progress (up to `round_timeout`, when AWS does
 not answer for another one) and the pause after it, and for more rounds the more older rows wait for the
 other one. Behind over 1,000 of them, or with a store without `release` behind a batch of them, it waits

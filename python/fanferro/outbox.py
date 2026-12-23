@@ -31,6 +31,7 @@ import itertools
 import logging
 import os
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -319,6 +320,9 @@ class _Round:
         held: set[str] = set()
         postponed: set[str] = set()
         # Those that failed come last, in turn (a FIFO group keeps its order), so that none keeps the others back.
+        silent = {name for name, until in self.relay._silent_until.items() if until > now}
+        if not {self.relay._destination(record) for record in self.records} - silent - refusing.keys():
+            silent = set()  # it holds up nobody
         failed = self.relay._failed_last
         turns = {key: position for position, key in enumerate(failed)}
         records = sorted(self.records, key=lambda record: turns.get(_turn(record), -1)) if turns else self.records
@@ -337,7 +341,8 @@ class _Round:
                     held.add(group)
                     postponed.add(group)
                 continue
-            if attempted := record.id in probes or (not waits and room > 0 and room_of.get(destination, 1) > 0):
+            free = not waits and destination not in silent and room > 0 and room_of.get(destination, 1) > 0
+            if attempted := record.id in probes or free:
                 chosen.append(record)
                 room -= not waits
                 if destination in room_of:
@@ -532,9 +537,11 @@ class _Round:
         self.relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
 
     def _note_room(self) -> None:
-        """Lets a destination that accepted nothing try one record at a time, and twice as many after each success.
+        """Lets a destination that accepted nothing try one record, then twice as many each time it accepts half.
 
-        The records left out are looked past, as those of a refusing destination. Records that failed go behind
+        The records left out are looked past, as those of a refusing destination. One that gave no answer at all is
+        left alone for ``round_timeout`` while there are records of others, whose rounds would last as long:
+        half of the time is theirs. Records that failed go behind
         the others, and one without an answer is tried alone. If others of its destination were answered in two
         rounds in a row and it was not, it is left out for ten rounds' time while there are others: a round that
         tries it takes ``round_timeout``. (In an outage none is answered: its records go out as it ends.)
@@ -544,15 +551,18 @@ class _Round:
         limited = set(relay._room_of)
         now = time.monotonic()
         published = set(self.published)
-        worked: set[str] = set()
+        tries = Counter(relay._destination(record) for record in self._tried)
+        worked: Counter[str] = Counter()
         failed: set[str] = set()
+        silent: set[str] = set()
         for record in self._tried:
             destination = relay._destination(record)
             if record.id in published:
-                worked.add(destination)
+                worked[destination] += 1
                 last.pop(_turn(record), None)
             elif self.timed_out and record.id in self._sending:
                 failed.add(destination)
+                silent.add(destination)
                 before = last.pop(_turn(record), None)
                 pause = 10 * (relay.round_timeout or 0.0) if before else 0.0
                 last[_turn(record)] = now + pause if self._slow(record) else 0.0
@@ -563,11 +573,16 @@ class _Round:
         failed.update(relay._destination(record) for record, error in self.failed if _may_pass(error))
         while len(last) > _MAX_FAILING_RECORDS:
             del last[next(iter(last))]
-        for destination in worked | failed:
+        for destination in tries:
+            relay._silent_until.pop(destination, None)
+        answered = worked.keys() | {relay._destination(record) for record, _error in self.failed}
+        for destination in silent - answered:
+            relay._silent_until[destination] = now + (relay.round_timeout or 0.0)
+        for destination in worked.keys() | failed:
             if destination not in worked:
                 relay._room_of[destination] = 1
             elif destination in relay._room_of:
-                room = 1 if destination in failed else relay._room_of[destination] * 2
+                room = relay._room_of[destination] * (2 if worked[destination] * 2 >= tries[destination] else 1)
                 if room < relay.batch_size:
                     relay._room_of[destination] = room
                 else:
@@ -1061,6 +1076,8 @@ class OutboxRelay:
         """Whether the last round could publish nothing for a reason that may pass."""
         self._room_of: dict[str, int] = {}
         """How many records a round tries for a destination that accepted nothing lately (the others: no limit)."""
+        self._silent_until: dict[str, float] = {}
+        """Destinations that gave no answer when last tried, and until when others go first (monotonic)."""
         self._left_out = 0
         """Records that the last round left out for that: the next one claims as many more."""
         self._failed_last: dict[str, float | None] = {}
