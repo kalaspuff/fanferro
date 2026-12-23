@@ -209,8 +209,8 @@ client.topic(
 )
 ```
 
-The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning adds the
-statement to the queue's policy and subscribes, and nothing has to be confirmed:
+The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning allows
+the topic in the queue's policy and subscribes, and nothing has to be confirmed:
 
 ```python
 orders = client.topic(arn="arn:aws:sns:eu-north-1:222222222222:orders")
