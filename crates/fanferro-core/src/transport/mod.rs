@@ -31,6 +31,9 @@ pub use claim_check::{FetchSettings, OffloadSettings, PayloadPointer, PointerFor
 
 /// Maximum SQS message size (body plus attributes).
 pub const SQS_MAX_MESSAGE_SIZE: usize = 1_048_576;
+/// Most bytes (bodies and attributes) one `SendMessageBatch` call takes, whatever the queue's
+/// `MaximumMessageSize` (docs/parity M14).
+pub const SQS_MAX_BATCH_SIZE: usize = 1_048_576;
 /// Default maximum SNS message size (topics may raise it with `MaximumMessageSize`).
 pub const SNS_DEFAULT_MAX_MESSAGE_SIZE: usize = 262_144;
 
