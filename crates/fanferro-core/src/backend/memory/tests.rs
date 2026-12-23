@@ -1,7 +1,11 @@
 use std::time::Duration;
 
 use super::*;
+use crate::backend::testing::allow_topics;
 use crate::types::AttributeValue;
+
+mod accounts;
+mod in_flight_limit;
 
 fn broker() -> (MemoryBroker, Backend) {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
@@ -656,6 +660,9 @@ async fn sns_fanout_raw_and_notification_with_filters() {
     let json_url = backend.sqs.create_queue("json", &StringMap::new(), &StringMap::new()).await.unwrap();
     let filtered_url = backend.sqs.create_queue("filtered", &StringMap::new(), &StringMap::new()).await.unwrap();
     let arn_of = |url: &str| format!("arn:aws:sqs:us-east-1:000000000000:{}", url.rsplit('/').next().unwrap());
+    for url in [&raw_url, &json_url, &filtered_url] {
+        allow_topics(&backend, url).await;
+    }
     let raw_sub = backend
         .sns
         .subscribe(
@@ -761,6 +768,7 @@ async fn invalid_filter_policies_are_refused() {
     let (broker, backend) = broker();
     let topic = backend.sns.create_topic("events", &StringMap::new(), &StringMap::new()).await.unwrap();
     let url = backend.sqs.create_queue("events", &StringMap::new(), &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &url).await;
     let queue_arn = "arn:aws:sqs:us-east-1:000000000000:events";
     let attributes = |pairs: &[(&str, &str)]| -> StringMap {
         pairs.iter().map(|(name, value)| ((*name).to_string(), (*value).to_string())).collect()
@@ -1181,6 +1189,7 @@ async fn sns_keeps_numbers_as_published_and_sqs_normalises_raw_deliveries() {
     let raw_delivery = StringMap::from([("RawMessageDelivery".to_string(), "true".to_string())]);
     for (url, attributes) in [(&raw, &raw_delivery), (&wrapped, &StringMap::new())] {
         let arn = backend.sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, attributes).await.unwrap();
     }
     let mut attributes = MessageAttributes::new();
@@ -1418,6 +1427,7 @@ async fn sns_does_not_deliver_to_queues_encrypted_with_the_aws_managed_key() {
     ] {
         let url = backend.sqs.create_queue(name, &attributes, &StringMap::new()).await.unwrap();
         let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
         urls.push(url);
     }
@@ -1439,6 +1449,7 @@ async fn active_tracing_gives_deliveries_a_parent_of_sns() {
             .unwrap();
         let url = backend.sqs.create_queue(tracing, &StringMap::new(), &StringMap::new()).await.unwrap();
         let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
         let request =
             PublishRequest { message: "m".into(), trace_header: Some(header.into()), ..PublishRequest::default() };
@@ -1463,7 +1474,11 @@ async fn abort_a_long_poll(backend: &Backend, url: &str) {
 async fn aborted_long_polls_take_messages_until_their_wait_time_ends() {
     // docs/parity M10: SQS goes on serving a long poll whose client went away; a message sent
     // meanwhile is received by nobody and comes back after its visibility timeout.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     assert!(backend.orphaned_polls);
     let url =
@@ -1498,7 +1513,11 @@ async fn aborted_long_polls_end_with_the_connection_by_default() {
 async fn aborted_long_polls_take_messages_that_become_visible_while_nobody_calls() {
     // A message whose visibility timeout ended while an aborted poll waited went to the next live
     // poll when nothing called the broker before the aborted poll's wait time was over.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q", &attributes(&[("VisibilityTimeout", "30")]), &StringMap::new()).await.unwrap();
@@ -1518,7 +1537,11 @@ async fn aborted_long_polls_take_messages_that_become_visible_while_nobody_calls
 async fn a_blocked_message_does_not_keep_an_aborted_poll_from_newer_ones() {
     // Group a has a message in flight and one waiting behind it: the aborted poll looked only at the
     // oldest stored message, could not take it, and missed a message of group b sent meanwhile.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
@@ -1549,7 +1572,11 @@ async fn an_aborted_poll_takes_a_message_a_delete_unblocks_when_it_is_deleted() 
     // Deleting the message in flight of a FIFO group let an aborted poll take the next one as of
     // the moment the poll was aborted, so its visibility timeout ran from then and it was visible
     // again right after the delete, rather than a visibility timeout later.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url = backend
         .sqs
@@ -1577,7 +1604,11 @@ async fn aborted_polls_keep_the_order_of_a_fifo_group() {
     // Two aborted polls waited while b1 and a1 were in flight. Catching up, the first took b1 when
     // it became visible again, which released a1 too; the second then looked at the moment it was
     // aborted, when a1 was still in flight, saw group a free and took a2 ahead of a1.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
@@ -1607,7 +1638,11 @@ async fn aborted_polls_keep_the_order_of_a_fifo_group() {
 async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
     // A message sent the moment a delayed one became visible went to the aborted poll with it,
     // though a poll waiting then would have answered with the delayed message alone.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
     let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, 10, Some(60)) };
@@ -1690,6 +1725,7 @@ async fn messages_carry_at_most_a_hundred_attributes() {
     let wrapped = backend.sqs.create_queue("wrapped", &StringMap::new(), &StringMap::new()).await.unwrap();
     for (url, delivery) in [(&raw, "true"), (&wrapped, "false")] {
         let arn = backend.sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+        allow_topics(&backend, url).await;
         backend.sns.subscribe(&topic, "sqs", &arn, &attributes(&[("RawMessageDelivery", delivery)])).await.unwrap();
     }
     let with = |count: usize| -> MessageAttributes {
@@ -1792,6 +1828,7 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
     let mut queues = Vec::new();
     for name in ["first", "second"] {
         let url = backend.sqs.create_queue(name, &StringMap::new(), &StringMap::new()).await.unwrap();
+        allow_topics(&backend, &url).await;
         backend.sns.subscribe(&topic, "sqs", &arn_of(&url), &StringMap::new()).await.unwrap();
         queues.push(url);
     }

@@ -285,6 +285,7 @@ impl SnsApi for AwsSns {
                 .map_err(|err| map_sdk_error("sns", "ListSubscriptionsByTopic", err))?;
             subscriptions.extend(output.subscriptions().iter().map(|sub| SubscriptionInfo {
                 subscription_arn: sub.subscription_arn().unwrap_or_default().to_string(),
+                owner: sub.owner().unwrap_or_default().to_string(),
                 protocol: sub.protocol().unwrap_or_default().to_string(),
                 endpoint: sub.endpoint().unwrap_or_default().to_string(),
                 topic_arn: sub.topic_arn().unwrap_or(topic_arn).to_string(),
