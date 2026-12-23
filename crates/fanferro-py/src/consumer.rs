@@ -351,6 +351,7 @@ impl PyDelivery {
         let dict = PyDict::new(py);
         dict.set_item("message_id", &info.message_id)?;
         dict.set_item("topic_arn", &info.topic_arn)?;
+        dict.set_item("verified", info.verified)?;
         dict.set_item("subject", info.subject.clone())?;
         dict.set_item("timestamp", message_time_to_py(py, info.timestamp)?)?;
         dict.set_item("sequence_number", info.sequence_number.clone())?;

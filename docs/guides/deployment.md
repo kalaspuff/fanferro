@@ -9,7 +9,8 @@ Create clients **after** forking (gunicorn/uvicorn workers, multiprocessing): a 
 before `fork()` raises `ShutdownError` in the child instead of sharing connections with the parent.
 Fork before other threads create their first client, or import what they need first
 (`opentelemetry`, `pydantic`...): a module that another thread is importing at that moment can never be
-imported in the child, which is CPython's doing.
+imported in the child, which is CPython's doing. So is a child that hangs in its first `asyncio.run()`
+because another thread was making its own first one: run one before you start the threads.
 fanferro's errors pickle, so one raised in a process pool worker or a multiprocessing child reaches
 the parent as itself, with its attributes (see the [error reference](../reference/errors.md)).
 
@@ -293,7 +294,8 @@ cross-account queues pass `owner_account_id=` to `client.queue`.
 
 fanferro calls the SQS, SNS, S3 (large payloads) and STS endpoints of the region. Consumers also
 fetch, over HTTPS, the certificate SNS signs notifications and subscription confirmations with, to
-verify their signatures (`verify_sns_signatures`, on by default): from
+verify their signatures (`verify_sns_signatures`, on by default; SNS does not sign the notifications of
+FIFO topics, see [consuming](consuming.md#sns-subscriptions)): from
 `https://sns.<region>.amazonaws.com/SimpleNotificationService-<id>.pem`, once per certificate,
 which they then cache. In a private subnet without internet access, give the subnet a NAT gateway or
 an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), as for SNS API calls.

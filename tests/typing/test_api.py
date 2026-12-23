@@ -196,6 +196,8 @@ async def test_handlers_and_messages_are_typed() -> None:
         assert_type(message.id, str)
         assert_type(message.type, str | None)
         assert_type(message.attempt, int)
+        assert_type(message.topic_arn, str | None)
+        assert_type(message.topic_verified, bool | None)
         assert_type(message.headers, dict[str, fanferro.messages.HeaderValue])
         assert_type(message.attribute("tenant"), fanferro.messages.AttributeScalar | None)
         assert_type(message.attribute("tenant", "none"), fanferro.messages.AttributeScalar)

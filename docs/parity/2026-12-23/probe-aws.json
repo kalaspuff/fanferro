@@ -1,0 +1,2115 @@
+{
+  "probe_version": 1,
+  "target": "aws",
+  "fanferro": "0.11.0",
+  "python": "3.15.0",
+  "endpoint_version": null,
+  "region": "eu-north-1",
+  "started": "2026-12-23T09:24:01Z",
+  "scenarios": {
+    "limits.attributes": {
+      "status": "ok",
+      "doc": "100 and 101 message attributes: to SQS, and through SNS to a raw and a wrapped subscription.",
+      "seconds": 28.5,
+      "error": null,
+      "facts": {
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "send.100": "ok",
+        "publish.100": "ok",
+        "send.101": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Number of message attributes [101] exceeds the allowed maximum [100]."
+        },
+        "publish.101": "ok",
+        "send_batch": "ok",
+        "send_batch.entries": {
+          "good": "ok",
+          "bad": {
+            "code": "InvalidParameterValue",
+            "message": "Number of message attributes [101] exceeds the allowed maximum [100]."
+          }
+        },
+        "publish_batch": "ok",
+        "publish_batch.entries": {
+          "good": "ok",
+          "bad": "ok"
+        },
+        "raw.received": {
+          "publish-100": 100,
+          "publish-batch-100": 100,
+          "send-100": 100,
+          "send-batch-100": 100
+        },
+        "wrapped.received": {
+          "publish-100": 100,
+          "publish-101": 101,
+          "publish-batch-100": 100,
+          "publish-batch-101": 101
+        }
+      }
+    },
+    "limits.batches": {
+      "status": "ok",
+      "doc": "Batches at and one byte over their total: 1 MiB to a queue, the topic's ``MaximumMessageSize`` to topics with the default, the smallest and the largest one.",
+      "seconds": 26.4,
+      "error": null,
+      "facts": {
+        "topic.default.maximum": null,
+        "topic.small.maximum": "1024",
+        "topic.large.maximum": "1048576",
+        "topic.under_1kib": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-limbatch-1023 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: MaximumMessageSize: 1023 is not an integer between 1024 and 1048576 bytes",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: MaximumMessageSize: 1023 is not an integer between 1024 and 1048576 bytes",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: MaximumMessageSize: 1023 is not an integer between 1024 and 1048576 bytes",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic.over_1mib": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-limbatch-1048577 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: MaximumMessageSize: 1048577 is not an integer between 1024 and 1048576 bytes",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: MaximumMessageSize: 1048577 is not an integer between 1024 and 1048576 bytes",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: MaximumMessageSize: 1048577 is not an integer between 1024 and 1048576 bytes",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "queue.at_total": "ok",
+        "queue.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok",
+          "e2": "ok",
+          "e3": "ok"
+        },
+        "queue.over_total": {
+          "type": "BatchRequestTooLong",
+          "code": "AWS.SimpleQueueService.BatchRequestTooLong",
+          "status": 400,
+          "message": "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes."
+        },
+        "queue.two_over_total": {
+          "type": "BatchRequestTooLong",
+          "code": "AWS.SimpleQueueService.BatchRequestTooLong",
+          "status": 400,
+          "message": "Batch requests cannot be longer than 1048576 bytes. You have sent 1048577 bytes."
+        },
+        "default.at_total": "ok",
+        "default.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "default.over_total": {
+          "type": "BatchRequestTooLongException",
+          "code": "BatchRequestTooLong",
+          "status": 400,
+          "message": "The length of all the messages put together is more than the limit."
+        },
+        "default.entry_too_large": {
+          "type": "BatchRequestTooLongException",
+          "code": "BatchRequestTooLong",
+          "status": 400,
+          "message": "The length of all the messages put together is more than the limit."
+        },
+        "small.at_total": "ok",
+        "small.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok"
+        },
+        "small.over_total": {
+          "type": "BatchRequestTooLongException",
+          "code": "BatchRequestTooLong",
+          "status": 400,
+          "message": "The length of all the messages put together is more than the limit."
+        },
+        "small.entry_too_large": {
+          "type": "BatchRequestTooLongException",
+          "code": "BatchRequestTooLong",
+          "status": 400,
+          "message": "The length of all the messages put together is more than the limit."
+        },
+        "small.message_too_large": {
+          "type": "InvalidParameterException",
+          "code": "InvalidParameter",
+          "status": 400,
+          "message": "Invalid parameter: Message too long"
+        },
+        "large.message_too_large": {
+          "type": "InvalidParameterException",
+          "code": "InvalidParameter",
+          "status": 400,
+          "message": "Invalid parameter: Message too long"
+        },
+        "large.at_total": "ok",
+        "large.at_total.entries": {
+          "e0": "ok",
+          "e1": "ok",
+          "e2": "ok",
+          "e3": "ok"
+        },
+        "large.over_total": {
+          "type": "BatchRequestTooLongException",
+          "code": "BatchRequestTooLong",
+          "status": 400,
+          "message": "The length of all the messages put together is more than the limit."
+        },
+        "large.message_300kib": "ok",
+        "large.message_1mib": "ok",
+        "queue.received": [
+          "default.at_total-0",
+          "default.at_total-1",
+          "large.at_total-0",
+          "large.at_total-1",
+          "large.at_total-2",
+          "large.at_total-3",
+          "large.message_1mib",
+          "large.message_300kib",
+          "queue.at_total-0",
+          "queue.at_total-1",
+          "queue.at_total-2",
+          "queue.at_total-3",
+          "small.at_total-0",
+          "small.at_total-1"
+        ],
+        "wrapped.received": [
+          "large.at_total-0",
+          "large.at_total-1",
+          "large.at_total-2",
+          "large.at_total-3",
+          "large.message_1mib",
+          "large.message_300kib"
+        ]
+      }
+    },
+    "limits.numbers": {
+      "status": "ok",
+      "doc": "Numbers whose zeros or exponents decide whether they fit SQS's and SNS's precision and range, and a batch with one number out of range.",
+      "seconds": 11.9,
+      "error": null,
+      "facts": {
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "send.10{37}": "ok",
+        "publish.10{37}": "ok",
+        "send.10{38}": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [<hex>] must contain fewer than 38 precision digits."
+        },
+        "publish.10{38}": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [<hex>] must have less than 38 precision digits."
+        },
+        "send.10{39}": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [<hex>] must contain fewer than 38 precision digits."
+        },
+        "publish.10{39}": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [<hex>] must have less than 38 precision digits."
+        },
+        "send.9{38}0": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [<hex>] must contain fewer than 38 precision digits."
+        },
+        "publish.9{38}0": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [<hex>] must have less than 38 precision digits."
+        },
+        "send.10{125}": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [<hex>] must contain fewer than 38 precision digits."
+        },
+        "publish.10{125}": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [<hex>] must have less than 38 precision digits."
+        },
+        "send.1.0{37}": "ok",
+        "publish.1.0{37}": "ok",
+        "send.1.0{38}": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [1.<hex>] must contain fewer than 38 precision digits."
+        },
+        "publish.1.0{38}": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [1.<hex>] must have less than 38 precision digits."
+        },
+        "send.1E+40": "ok",
+        "publish.1E+40": "ok",
+        "send.1E+125": "ok",
+        "publish.1E+125": "ok",
+        "send.9.9E+125": "ok",
+        "publish.9.9E+125": "ok",
+        "send.9.9{37}E+125": "ok",
+        "publish.9.9{37}E+125": "ok",
+        "send.0.0{36}1": "ok",
+        "publish.0.0{36}1": "ok",
+        "send.0.0{38}1": "ok",
+        "publish.0.0{38}1": "ok",
+        "send.0.0{127}1": "ok",
+        "publish.0.0{127}1": "ok",
+        "send.0{40}1": "ok",
+        "publish.0{40}1": "ok",
+        "send.1.5E-127": "ok",
+        "publish.1.5E-127": "ok",
+        "send.1.5E-128": "ok",
+        "publish.1.5E-128": "ok",
+        "send.0.0{40}": "ok",
+        "publish.0.0{40}": "ok",
+        "send.0E+40": "ok",
+        "publish.0E+40": "ok",
+        "send.0E+126": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [0E+126] must be between 10^-128 and 10^126."
+        },
+        "publish.0E+126": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [0E+126] scale must be 10^-128 and 10^126."
+        },
+        "send.0E+127": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [0E+127] must be between 10^-128 and 10^126."
+        },
+        "publish.0E+127": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [0E+127] scale must be 10^-128 and 10^126."
+        },
+        "send.0E+200": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [0E+200] must be between 10^-128 and 10^126."
+        },
+        "publish.0E+200": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [0E+200] scale must be 10^-128 and 10^126."
+        },
+        "send.0E-128": "ok",
+        "publish.0E-128": "ok",
+        "send.0E-129": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Message (user) attribute 'n' number value [0E-129] must be between 10^-128 and 10^126."
+        },
+        "publish.0E-129": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [0E-129] scale must be 10^-128 and 10^126."
+        },
+        "send_batch": "ok",
+        "send_batch.entries": {
+          "good": "ok",
+          "bad": {
+            "code": "InvalidParameterValue",
+            "message": "Message (user) attribute 'n' number value [1E+127] must be between 10^-128 and 10^126."
+          }
+        },
+        "publish_batch": {
+          "type": "InvalidParameterValueException",
+          "code": "ParameterValueInvalid",
+          "status": 400,
+          "message": "Message attribute 'n' number value [1E+127] scale must be 10^-128 and 10^126."
+        },
+        "received": {
+          "sns 0.0{127}1": "0.0{127}1",
+          "sns 0.0{36}1": "0.0{36}1",
+          "sns 0.0{38}1": "0.0{38}1",
+          "sns 0.0{40}": "0",
+          "sns 0E+40": "0",
+          "sns 0E-128": "0",
+          "sns 0{40}1": "1",
+          "sns 1.0{37}": "1",
+          "sns 1.5E-127": "0.0{126}15",
+          "sns 1.5E-128": "0.0{127}15",
+          "sns 10{37}": "10{37}",
+          "sns 1E+125": "10{125}",
+          "sns 1E+40": "10{40}",
+          "sns 9.9E+125": "990{124}",
+          "sns 9.9{37}E+125": "9{38}0{88}",
+          "sqs 0.0{127}1": "0.0{127}1",
+          "sqs 0.0{36}1": "0.0{36}1",
+          "sqs 0.0{38}1": "0.0{38}1",
+          "sqs 0.0{40}": "0",
+          "sqs 0E+40": "0",
+          "sqs 0E-128": "0",
+          "sqs 0{40}1": "1",
+          "sqs 1.0{37}": "1",
+          "sqs 1.5E-127": "0.0{126}15",
+          "sqs 1.5E-128": "0.0{127}15",
+          "sqs 10{37}": "10{37}",
+          "sqs 1E+125": "10{125}",
+          "sqs 1E+40": "10{40}",
+          "sqs 9.9E+125": "990{124}",
+          "sqs 9.9{37}E+125": "9{38}0{88}",
+          "sqs batch good": "1"
+        }
+      }
+    },
+    "redrive.allow_policy": {
+      "status": "ok",
+      "doc": "Which queues may name a dead-letter queue, by its ``RedriveAllowPolicy``: when the source is created, and when an existing queue gets the redrive policy.",
+      "seconds": 68.1,
+      "error": null,
+      "facts": {
+        "allow_all.dead_letter_queue": "ok",
+        "deny_all.dead_letter_queue": "ok",
+        "by_queue_listed.dead_letter_queue": "ok",
+        "by_queue_other.dead_letter_queue": "ok",
+        "by_queue_empty.dead_letter_queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueempty-dlq failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": []} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": []} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": []} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_without_arns.dead_letter_queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueuewithoutarns-dlq failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\"} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\"} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\"} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "allow_all.source_created": "ok",
+        "allow_all.source_set": "ok",
+        "deny_all.source_created": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-denyall-created failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "deny_all.source_set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-denyall-set failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedrivePolicy",
+                "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq\", \"maxReceiveCount\": 3}",
+                null,
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-denyall-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_listed.source_created": "ok",
+        "by_queue_listed.source_set": "ok",
+        "by_queue_other.source_created": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueother-created failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "by_queue_other.source_set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-allow-byqueueother-set failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedrivePolicy",
+                "{\"deadLetterTargetArn\": \"arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq\", \"maxReceiveCount\": 3}",
+                null,
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-allow-byqueueother-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "redrive.allow_policy_malformed": {
+      "status": "ok",
+      "doc": "``RedriveAllowPolicy`` values that AWS's reference rules out, or says nothing about: at ``CreateQueue`` and at ``SetQueueAttributes``.",
+      "seconds": 4.9,
+      "error": null,
+      "facts": {
+        "no_json.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-nojson failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "no_json.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-nojson failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "allowAll",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "json_string.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-jsonstring failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "json_string.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-jsonstring failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "\"allowAll\"",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "empty_object.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-emptyobject failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "empty_object.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-emptyobject failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "unknown_permission.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-unknownpermission failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "unknown_permission.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-unknownpermission failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"allowSome\"}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "unknown_key.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-unknownkey failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "unknown_key.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-unknownkey failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"allowAll\", \"note\": \"x\"}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_with_allow_all.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-arnswithallowall failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_with_allow_all.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-arnswithallowall failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"allowAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_with_deny_all.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-arnswithdenyall failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_with_deny_all.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-arnswithdenyall failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"denyAll\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_not_a_list.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-arnsnotalist failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "arns_not_a_list.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-arnsnotalist failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": \"arn:aws:sqs:<region>:<account>:<run>-source\"}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "ten_arns.create": "ok",
+        "ten_arns.set": "ok",
+        "ten_arns.set_report": {
+          "status": "updated",
+          "actions": [
+            "updated attributes: RedriveAllowPolicy"
+          ],
+          "drift": [],
+          "error": null,
+          "dead_letter": null
+        },
+        "eleven_arns.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-elevenarns failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "eleven_arns.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-elevenarns failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source-0\", \"arn:aws:sqs:<region>:<account>:<run>-source-1\", \"arn:aws:sqs:<region>:<account>:<run>-source-2\", \"arn:aws:sqs:<region>:<account>:<run>-source-3\", \"arn:aws:sqs:<region>:<account>:<run>-source-4\", \"arn:aws:sqs:<region>:<account>:<run>-source-5\", \"arn:aws:sqs:<region>:<account>:<run>-source-6\", \"arn:aws:sqs:<region>:<account>:<run>-source-7\", \"arn:aws:sqs:<region>:<account>:<run>-source-8\", \"arn:aws:sqs:<region>:<account>:<run>-source-9\", \"arn:aws:sqs:<region>:<account>:<run>-source-10\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The maximum number of source queue ARNs you can specify is 10.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "not_an_arn.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-notanarn failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "not_an_arn.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-notanarn failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. One or more of the specified source queue ARNs are not valid ARNs.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "other_account.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-otheraccount failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "other_account.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-otheraccount failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:<region>:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. The source queue ARNs and the current SQS queue must in the same AWS account.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "other_region.create": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformed-otherregion failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "other_region.set": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-malformedset-otherregion failed: sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [
+              [
+                "RedriveAllowPolicy",
+                "{\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]}",
+                "{\"redrivePermission\":\"denyAll\"}",
+                true
+              ]
+            ],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:SetQueueAttributes failed (invalid_request) [InvalidParameterValue]: Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "SetQueueAttributes",
+              "retryable": false,
+              "aws_message": "Value {\"redrivePermission\": \"byQueue\", \"sourceQueueArns\": [\"arn:aws:sqs:us-west-2:<account>:<run>-source\"]} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. All source queue ARNs must be in the same region as the current SQS queue.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "redrive.allow_policy_subscription": {
+      "status": "ok",
+      "doc": "A subscription's dead-letter queue under ``denyAll``, next to one without a policy: whether SNS accepts it, and whether it gets a message whose queue is gone.",
+      "seconds": 81.2,
+      "error": null,
+      "facts": {
+        "without_policy.subscribe": "ok",
+        "deny_all.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 0,
+          "seconds": "<1s",
+          "live": true
+        },
+        "without_policy.dead_lettered": true,
+        "deny_all.dead_lettered": true
+      }
+    },
+    "redrive.allow_policy_tightened": {
+      "status": "ok",
+      "doc": "A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive policy, creating the source again, SQS's moves in both directions.",
+      "seconds": 163.4,
+      "error": null,
+      "facts": {
+        "tighten": "ok",
+        "source_keeps_policy": true,
+        "list_sources": "ok",
+        "listed_sources": 1,
+        "dead_letter_queue_count": 1,
+        "move_task.count_before": 1,
+        "move_task.start": "ok",
+        "move_task.task": {
+          "status": "COMPLETED",
+          "moved": 0,
+          "to_move": 1,
+          "failure_reason": null
+        },
+        "move_task.received": [
+          {
+            "label": "before",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id"
+            ]
+          }
+        ],
+        "move_task.dead_letter_queue_counts": {
+          "visible": 1,
+          "in_flight": 0,
+          "delayed": 0
+        },
+        "create_source_again": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Value RedrivePolicy(maxReceiveCount=1, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-tight-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request."
+        },
+        "set_same_policy_again": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Value RedrivePolicy(maxReceiveCount=1, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-tight-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request."
+        },
+        "set_other_policy_again": {
+          "type": "ClientError",
+          "code": "InvalidParameterValue",
+          "status": 400,
+          "message": "Value RedrivePolicy(maxReceiveCount=2, deadLetterTargetArn=arn:aws:sqs:<region>:<account>:<run>-tight-dlq) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request."
+        }
+      }
+    },
+    "redrive.filtered": {
+      "status": "ok",
+      "doc": "``queue.redrive()`` and ``queue.delete_messages()`` by type and reason, on a standard and a FIFO dead-letter queue: what moved, what was skipped, and that skipped messages are visible at once.",
+      "seconds": 28.0,
+      "error": null,
+      "facts": {
+        "standard.dead_lettered": 12,
+        "standard.redrive_a": "ok",
+        "standard.redrive_a.result": {
+          "skipped": 8,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 4,
+          "not_moved": []
+        },
+        "info.standard.redrive_a.seconds": "<2s",
+        "standard.preview_b": "ok",
+        "standard.preview_b.result": {
+          "skipped": 4,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 0,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.standard.preview_b.seconds": "<2s",
+        "standard.delete_b": "ok",
+        "standard.delete_b.result": {
+          "skipped": 4,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 4,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.standard.delete_b.seconds": "<2s",
+        "standard.redrive_late": "ok",
+        "standard.redrive_late.result": {
+          "skipped": 3,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 1,
+          "not_moved": []
+        },
+        "info.standard.redrive_late.seconds": "<2s",
+        "standard.left": [
+          "c11",
+          "c5",
+          "c8"
+        ],
+        "standard.back": [
+          "a0",
+          "a3",
+          "a6",
+          "a9",
+          "c2"
+        ],
+        "fifo.dead_lettered": 12,
+        "fifo.redrive_a": "ok",
+        "fifo.redrive_a.result": {
+          "skipped": 6,
+          "unreached": 12,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 2,
+          "not_moved": [
+            {
+              "type": "ValidationError",
+              "message": "validation failed: an earlier message of its FIFO message group stays in the queue: moving this one would change the group's order",
+              "category": "validation",
+              "retryable": false,
+              "info.request_id": false
+            },
+            {
+              "type": "ValidationError",
+              "message": "validation failed: an earlier message of its FIFO message group stays in the queue: moving this one would change the group's order",
+              "category": "validation",
+              "retryable": false,
+              "info.request_id": false
+            }
+          ]
+        },
+        "info.fifo.redrive_a.seconds": "<2s",
+        "fifo.preview_b": "ok",
+        "fifo.preview_b.result": {
+          "skipped": 6,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 0,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.fifo.preview_b.seconds": "<2s",
+        "fifo.delete_b": "ok",
+        "fifo.delete_b.result": {
+          "skipped": 6,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "deleted": 4,
+          "matched": {
+            "probe.b": 4
+          }
+        },
+        "info.fifo.delete_b.seconds": "<2s",
+        "fifo.redrive_late": "ok",
+        "fifo.redrive_late.result": {
+          "skipped": 5,
+          "unreached": 0,
+          "unreleased": 0,
+          "not_deleted": [],
+          "moved": 1,
+          "not_moved": []
+        },
+        "info.fifo.redrive_late.seconds": "<2s",
+        "fifo.left": [
+          "a3",
+          "a9",
+          "c11",
+          "c5",
+          "c8"
+        ],
+        "fifo.left_by_group": {
+          "g": [
+            "a3",
+            "c5"
+          ],
+          "h": [
+            "c8",
+            "a9",
+            "c11"
+          ]
+        },
+        "fifo.back": [
+          "a0",
+          "a6",
+          "c2"
+        ],
+        "fifo.back_by_group": {
+          "g": [
+            "a0",
+            "c2"
+          ],
+          "h": [
+            "a6"
+          ]
+        }
+      }
+    },
+    "sns.pending_subscription": {
+      "status": "ok",
+      "doc": "A topic's owner subscribes the queue of another account (SNS does not look whether it exists): how the subscription is listed and read, subscribing again, and removing it before it is confirmed.",
+      "seconds": 1.0,
+      "error": null,
+      "facts": {
+        "first.subscribe": "ok",
+        "first.report": {
+          "status": "created",
+          "actions": [
+            "created subscription"
+          ],
+          "drift": [
+            [
+              "PendingConfirmation",
+              "false",
+              "true",
+              false
+            ]
+          ],
+          "error": null,
+          "dead_letter": null
+        },
+        "first.attributes": {
+          "PendingConfirmation": "true",
+          "ConfirmationWasAuthenticated": "false",
+          "Owner": "<account>"
+        },
+        "again.subscribe": "ok",
+        "again.report": {
+          "status": "found",
+          "actions": [
+            "requested the confirmation of the subscription again"
+          ],
+          "drift": [
+            [
+              "PendingConfirmation",
+              "false",
+              "true",
+              false
+            ]
+          ],
+          "error": null,
+          "dead_letter": null
+        },
+        "again.attributes": {
+          "PendingConfirmation": "true",
+          "ConfirmationWasAuthenticated": "false",
+          "Owner": "<account>"
+        },
+        "lookup.subscribe": "ok",
+        "lookup.report": {
+          "status": "found",
+          "actions": [],
+          "drift": [
+            [
+              "PendingConfirmation",
+              "false",
+              "true",
+              false
+            ]
+          ],
+          "error": null,
+          "dead_letter": null
+        },
+        "unsubscribe": {
+          "type": "AwsError",
+          "message": "sns:Unsubscribe failed (invalid_request) [InvalidParameter]: Invalid parameter: SubscriptionArn Reason: Cannot unsubscribe a subscription that is pending confirmation",
+          "kind": "invalid_request",
+          "code": "InvalidParameter",
+          "status": 400,
+          "category": "invalid_request",
+          "service": "sns",
+          "operation": "Unsubscribe",
+          "retryable": false,
+          "aws_message": "Invalid parameter: SubscriptionArn Reason: Cannot unsubscribe a subscription that is pending confirmation",
+          "info.request_id": true
+        },
+        "foreign_dead_letter_queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning subscription arn:aws:sns:<region>:<account>:<run>-pending-topic -> arn:aws:sqs:<region>:<account>:<run>-pending-own failed: sns:Subscribe failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: RedrivePolicy: deadLetterTargetArn must belong to the same account as the subscription",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:Subscribe failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: RedrivePolicy: deadLetterTargetArn must belong to the same account as the subscription",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "Subscribe",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: RedrivePolicy: deadLetterTargetArn must belong to the same account as the subscription",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "sns.queue_policies": {
+      "status": "ok",
+      "doc": "Which queue policies let SNS deliver for a topic of the same account, and what a subscription's dead-letter queue gets of the messages a policy refuses.",
+      "seconds": 14.1,
+      "error": null,
+      "facts": {
+        "documented.subscribe": "ok",
+        "none.subscribe": "ok",
+        "denied.subscribe": "ok",
+        "arn_equals_wildcard.subscribe": "ok",
+        "arn_like_short.subscribe": "ok",
+        "string_like_short.subscribe": "ok",
+        "source_account.subscribe": "ok",
+        "source_owner.subscribe": "ok",
+        "topic_account.subscribe": "ok",
+        "anyone.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "documented.delivered": true,
+        "none.delivered": false,
+        "denied.delivered": false,
+        "arn_equals_wildcard.delivered": true,
+        "arn_like_short.delivered": false,
+        "string_like_short.delivered": true,
+        "source_account.delivered": true,
+        "source_owner.delivered": false,
+        "topic_account.delivered": false,
+        "anyone.delivered": true,
+        "none.dead_lettered": 0,
+        "denied.dead_lettered": 0,
+        "malformed.no_json.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-nojson failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_json.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-nojson failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_statements.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-nostatements failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_statements.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-nostatements failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_principal.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-noprincipal failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_principal.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-noprincipal failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.conditions_11.queue": "ok",
+        "malformed.conditions_11.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-conditions11 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.statements_21.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-statements21 failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: 21 statements were found in the submitted policy, max allowed is 20",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: 21 statements were found in the submitted policy, max allowed is 20",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "21 statements were found in the submitted policy, max allowed is 20",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.statements_21.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-statements21 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "sns.signatures": {
+      "status": "ok",
+      "doc": "Wrapped notifications of standard and FIFO topics with both signature versions, received by a client that verifies their signatures (on AWS and memory: emulators do not sign).",
+      "seconds": 5.8,
+      "error": null,
+      "facts": {
+        "standard_v1.received": true,
+        "standard_v1.failures": [],
+        "standard_v2.received": true,
+        "standard_v2.failures": [],
+        "fifo_v1.received": false,
+        "fifo_v1.failures": [
+          "envelope error: SNS message is not signed (no Signature or SigningCertURL; a client of an emulator, and no other, sets verify_sns_signatures=False)"
+        ],
+        "fifo_v2.received": false,
+        "fifo_v2.failures": [
+          "envelope error: SNS message is not signed (no Signature or SigningCertURL; a client of an emulator, and no other, sets verify_sns_signatures=False)"
+        ],
+        "standard_v1.fields": [
+          "Message",
+          "MessageAttributes",
+          "MessageId",
+          "Signature",
+          "SignatureVersion",
+          "SigningCertURL",
+          "Subject",
+          "Timestamp",
+          "TopicArn",
+          "Type",
+          "UnsubscribeURL"
+        ],
+        "standard_v1.signature_version": "1",
+        "info.standard_v1.certificate": "https://sns.<region>.amazonaws.com/SimpleNotificationService-<hex>.pem",
+        "standard_v2.fields": [
+          "Message",
+          "MessageAttributes",
+          "MessageId",
+          "Signature",
+          "SignatureVersion",
+          "SigningCertURL",
+          "Subject",
+          "Timestamp",
+          "TopicArn",
+          "Type",
+          "UnsubscribeURL"
+        ],
+        "standard_v2.signature_version": "2",
+        "info.standard_v2.certificate": "https://sns.<region>.amazonaws.com/SimpleNotificationService-<hex>.pem",
+        "fifo_v1.fields": [
+          "Message",
+          "MessageAttributes",
+          "MessageId",
+          "SequenceNumber",
+          "Subject",
+          "Timestamp",
+          "TopicArn",
+          "Type",
+          "UnsubscribeURL"
+        ],
+        "fifo_v1.signature_version": null,
+        "info.fifo_v1.certificate": null,
+        "fifo_v2.fields": [
+          "Message",
+          "MessageAttributes",
+          "MessageId",
+          "SequenceNumber",
+          "Subject",
+          "Timestamp",
+          "TopicArn",
+          "Type",
+          "UnsubscribeURL"
+        ],
+        "fifo_v2.signature_version": null,
+        "info.fifo_v2.certificate": null
+      }
+    },
+    "sqs.message_move_task": {
+      "status": "ok",
+      "doc": "SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter queue, which SQS's redrive policy did not move there: to their source, and to a named queue.",
+      "seconds": 56.5,
+      "error": null,
+      "facts": {
+        "to_source.count_before": 2,
+        "to_source.start": "ok",
+        "to_source.task": {
+          "status": "FAILED",
+          "moved": 0,
+          "to_move": 2,
+          "failure_reason": "CouldNotDetermineMessageSource"
+        },
+        "to_source.received": [],
+        "to_source.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        },
+        "to_queue.count_before": 2,
+        "to_queue.start": "ok",
+        "to_queue.task": {
+          "status": "COMPLETED",
+          "moved": 0,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "to_queue.received": [
+          {
+            "label": "rejected",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.dead-letter",
+              "fanferro.id",
+              "tenant"
+            ]
+          },
+          {
+            "label": "requeued",
+            "attempt": 2,
+            "raw_attribute_names": [
+              "fanferro.attempt",
+              "fanferro.dead-letter",
+              "fanferro.id",
+              "tenant"
+            ]
+          }
+        ],
+        "to_queue.dead_letter_queue_counts": {
+          "visible": 2,
+          "in_flight": 0,
+          "delayed": 0
+        }
+      }
+    },
+    "sqs.message_move_task_native": {
+      "status": "ok",
+      "doc": "The control of ``sqs.message_move_task``: messages SQS's own redrive policy moved to the dead-letter queue, then moved back to their source with ``StartMessageMoveTask``.",
+      "seconds": 9.2,
+      "error": null,
+      "facts": {
+        "to_source.count_before": 2,
+        "to_source.start": "ok",
+        "to_source.task": {
+          "status": "COMPLETED",
+          "moved": 0,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "to_source.received": [
+          {
+            "label": "one",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id",
+              "tenant"
+            ]
+          },
+          {
+            "label": "two",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id",
+              "tenant"
+            ]
+          }
+        ],
+        "to_source.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        }
+      }
+    }
+  }
+}

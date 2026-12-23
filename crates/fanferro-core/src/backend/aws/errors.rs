@@ -108,6 +108,7 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "SignatureDoesNotMatch"
         | "ExpiredToken"
         | "ExpiredTokenException"
+        | "RequestExpired"
         | "InvalidSecurity"
         | "MissingAuthenticationToken"
         | "IncompleteSignature"
@@ -115,6 +116,10 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "AuthFailure" => AwsErrorKind::AccessDenied,
         c if (c.starts_with("Kms") || c.starts_with("KMS")) && c.contains("Throttl") => AwsErrorKind::Throttling,
         c if c.starts_with("Kms") || c.starts_with("KMS") => AwsErrorKind::Kms,
+        // SQS's codes for the queue's key; its "KMS.AccessDeniedException" is an access error, above.
+        "DisabledException" | "InvalidStateException" | "InvalidKeyUsageException" if full.starts_with("KMS.") => {
+            AwsErrorKind::Kms
+        }
         "Throttling"
         | "ThrottlingException"
         | "ThrottledException"
@@ -318,8 +323,19 @@ mod tests {
         assert_eq!(classify(Some("NotFound"), None, Some(404)), AwsErrorKind::NotFound);
         assert_eq!(classify(Some("ThrottlingException"), None, Some(400)), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("KMSThrottlingException"), None, None), AwsErrorKind::Throttling);
-        assert_eq!(classify(Some("KmsDisabled"), None, None), AwsErrorKind::Kms);
+        for code in
+            ["KmsDisabled", "KMS.DisabledException", "KMS.InvalidStateException", "KMS.InvalidKeyUsageException"]
+        {
+            assert_eq!(classify(Some(code), None, Some(400)), AwsErrorKind::Kms, "{code}");
+        }
+        // Applications catch AccessDeniedError and ResourceNotFoundError for these.
+        assert_eq!(classify(Some("KMS.AccessDeniedException"), None, Some(400)), AwsErrorKind::AccessDenied);
+        assert_eq!(classify(Some("KMS.OptInRequired"), None, Some(403)), AwsErrorKind::AccessDenied);
+        assert_eq!(classify(Some("KMS.NotFoundException"), None, Some(400)), AwsErrorKind::NotFound);
+        assert_eq!(classify(Some("KMS.ThrottlingException"), None, None), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("AuthorizationError"), None, Some(403)), AwsErrorKind::AccessDenied);
+        // A clock that is wrong: nothing about the message, although AWS answers 400.
+        assert_eq!(classify(Some("RequestExpired"), None, Some(400)), AwsErrorKind::AccessDenied);
         assert_eq!(classify(Some("ReceiptHandleIsInvalid"), None, None), AwsErrorKind::ReceiptHandleInvalid);
         assert_eq!(
             classify(

@@ -277,7 +277,7 @@ impl Lease {
         self.permit.lock().take();
         self.end_settling();
         let metrics = &self.inner.metrics;
-        let queue = self.inner.settings.queue_url.as_str();
+        let queue = self.inner.settings.queue_name();
         let message_id = self.message.message_id.as_str();
         match (outcome, result) {
             (Outcome::Acked, Ok(())) => {
@@ -399,7 +399,7 @@ impl Lease {
                     EventKind::MessageRetryScheduled,
                     format!("message will be retried in {:.1}s", delay.as_secs_f64()),
                 )
-                .field("queue", &self.inner.settings.queue_url)
+                .field("queue", self.inner.settings.queue_name())
                 .field("sqs_message_id", &self.message.message_id)
                 .field("delay_seconds", delay.as_secs_f64())
                 .field("receive_count", self.message.system.approximate_receive_count)
@@ -417,7 +417,7 @@ impl Lease {
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageReleased, || {
                 Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", &self.inner.settings.queue_url)
+                    .field("queue", self.inner.settings.queue_name())
                     .field("sqs_message_id", &self.message.message_id)
             });
         }
@@ -466,19 +466,20 @@ impl Lease {
         };
         self.finish(Outcome::DeadLettered, &result);
         let message_id = self.message.message_id.as_str();
-        let queue = self.inner.settings.queue_url.as_str();
+        let queue = self.inner.settings.queue_name();
+        let dead_letter_queue = self.inner.settings.dead_letter_queue_name.as_deref().unwrap_or(&dlq_url);
         match &result {
             Ok(()) => self.inner.client.events().emit(EventKind::MessageDeadLettered, || {
                 Event::new(EventKind::MessageDeadLettered, format!("message dead-lettered: {reason}"))
                     .field("queue", queue)
-                    .field("dead_letter_queue", dlq_url)
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
                 Event::new(EventKind::MessageDeadLetterFailed, "failed to forward message to the dead-letter queue")
                     .field("queue", queue)
-                    .field("dead_letter_queue", dlq_url)
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
                     .error(error)
@@ -577,7 +578,7 @@ impl Lease {
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageRequeued, || {
                 Event::new(EventKind::MessageRequeued, "message requeued")
-                    .field("queue", &self.inner.settings.queue_url)
+                    .field("queue", self.inner.settings.queue_name())
                     .field("sqs_message_id", &message.message_id)
                     .field("attempt", attempt)
                     .field("delay_seconds", delay.unwrap_or_default().as_secs_f64())

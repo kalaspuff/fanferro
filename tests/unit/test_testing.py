@@ -110,6 +110,9 @@ def test_invalid_attempts_are_refused(options: dict[str, Any], error: str) -> No
 def test_topic_matchers_match_a_built_message() -> None:
     by_name = build_message({"a": 1}, topic="orders")
     by_arn = build_message({"a": 1}, topic="arn:aws:sns:eu-north-1:123456789012:orders")
+    # As on AWS, where SNS does not sign the notifications of FIFO topics.
+    by_fifo_name = build_message({"a": 1}, topic="orders.fifo")
+    assert [m.topic_verified for m in (by_name, by_arn, by_fifo_name, build_message({}))] == [True, True, False, None]
     assert (m.topic() == "orders")(by_name)
     assert (m.topic() == "orders")(by_arn)
     assert (m.topic() == "arn:aws:sns:eu-north-1:123456789012:orders")(by_arn)

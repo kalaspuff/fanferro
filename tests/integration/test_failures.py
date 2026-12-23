@@ -1098,3 +1098,87 @@ async def test_dead_letter_without_a_dead_letter_queue_says_what_happened(
     assert (stats.messages_retried, stats.messages_acked, stats.messages_dead_lettered) == (
         (0, 1, 0) if fallback == "discard" else (1, 0, 0)
     )
+
+
+async def test_events_of_a_consumer_name_its_queue(client_factory: ClientFactory, name: Any) -> None:
+    # The core's events held the queue's URL and the consumer's its name: no one search found both.
+    client = client_factory()
+    queue = client.queue(name("orders"), dead_letter=fanferro.DeadLetterQueue(name("orders-dlq")))
+    assert queue.dead_letter_queue is not None
+    events: list[fanferro.Event] = []
+    client.on(["message.*", "consumer.*", "lease.*", "receive.*"], events.append)
+    consumer = client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=2, backoff=FAST_RETRY))
+
+    async def handle(message: fanferro.Message[dict[str, Any]]) -> None:
+        if message.body["fail"]:
+            raise RuntimeError("no")
+
+    consumer.default(handle)
+    async with client, consumer:
+        await queue.send_batch([{"fail": False}, {"fail": True}])
+        await wait_for(lambda: {"message.acked", "message.dead_lettered"} <= {event.kind for event in events})
+    kinds = {event.kind for event in events if "queue" in event.fields}
+    assert {"message.acked", "message.failed", "message.retry_scheduled", "message.dead_lettered"} <= kinds
+    assert {"consumer.started", "consumer.stopped"} <= kinds
+    assert {event.fields["queue"] for event in events if "queue" in event.fields} == {queue.name}
+    dead = [event.fields["dead_letter_queue"] for event in events if event.kind == "message.dead_lettered"]
+    assert dead == [queue.dead_letter_queue.name]
+
+
+async def test_events_name_a_queue_declared_with_a_url_as_the_application_does(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    owner = client_factory()
+    dead = await owner.queue(name("prod-orders-dlq")).resolve()
+    live = await owner.queue(name("prod-orders")).resolve()
+    client = client_factory()
+    queue = client.queue("orders", url=live.url)
+    client.queue("orders-dlq", url=dead.url)
+    events: list[fanferro.Event] = []
+    client.on(["message.*", "consumer.*"], events.append)
+    consumer = client.consumer(queue, wait_time=1, dead_letter=fanferro.DeadLetterPolicy(queue="orders-dlq"))
+
+    async def handle(body: dict[str, Any]) -> None:
+        raise fanferro.Reject("no")
+
+    consumer.default(handle)
+    async with client, consumer:
+        await queue.send({"n": 1})
+        await wait_for(lambda: "message.dead_lettered" in {event.kind for event in events})
+    assert {event.fields["queue"] for event in events if "queue" in event.fields} == {"orders"}
+    assert [e.fields["dead_letter_queue"] for e in events if e.kind == "message.dead_lettered"] == ["orders-dlq"]
+
+
+@pytest.mark.parametrize("how", ["redrive policy", "fallback", "fallback for a url"])
+async def test_dead_letter_events_name_the_queue_that_holds_the_message(
+    client_factory: ClientFactory, name: Any, how: str
+) -> None:
+    owner = client_factory()
+    source = owner.queue(name("prod-orders"), dead_letter=fanferro.DeadLetterQueue(name("prod-orders-dlq")))
+    live = await source.resolve()
+    assert source.dead_letter_queue is not None
+    dead = await source.dead_letter_queue.resolve()
+    client = client_factory()
+    queue = client.queue("orders", url=live.url)
+    if how == "redrive policy":  # found by its ARN, but declared under a name of the application's own
+        client.queue("orders-dlq", url=dead.url)
+        policy, expected = fanferro.DeadLetterPolicy(), "orders-dlq"
+    else:
+        missing = name("missing-dlq")
+        fallback = fanferro.Provisioning(on_missing=fanferro.Fallback(lambda _failure: dead))
+        # A declared URL does not make the missing queue the one that holds the message.
+        url = f"{dead.url}-missing" if how == "fallback for a url" else None
+        client.queue(missing, url=url, provisioning=fallback)
+        policy, expected = fanferro.DeadLetterPolicy(queue=missing), dead.name
+    events: list[fanferro.Event] = []
+    client.on("message.dead_lettered", events.append)
+    consumer = client.consumer(queue, wait_time=1, dead_letter=policy)
+
+    async def handle(body: dict[str, Any]) -> None:
+        raise fanferro.Reject("no")
+
+    consumer.default(handle)
+    async with client, consumer:
+        await queue.send({"n": 1})
+        await wait_for(lambda: bool(events))
+    assert [event.fields["dead_letter_queue"] for event in events] == [expected]
