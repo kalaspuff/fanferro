@@ -70,7 +70,7 @@ wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl, buil
 		$$build || exit 1; \
 		for python in $(FREE_THREADED); do \
 			echo "==> $$target ($$compat, $$python)"; \
-			$$build --interpreter "$$(uv python find $$python)" || exit 1; \
+			$$build --interpreter $$python || exit 1; \
 		done; \
 	done
 
