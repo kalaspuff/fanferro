@@ -257,6 +257,33 @@ async def test_a_relay_that_ends_marks_again(end: str, memory_client: fanferro.C
         assert (store.published, store.marks) == ([record], 2)
 
 
+async def test_a_second_cancellation_ends_a_relay_whose_last_marking_hangs(memory_client: fanferro.Client) -> None:
+    class Store(_CountingStore):
+        marks = 0
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            await asyncio.Event().wait()
+
+    store = Store()
+    queue = memory_client.queue("outbox-hangs")
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, poll_interval=60)
+        task = asyncio.create_task(relay.run())
+        await wait_for(lambda: bool(relay._unmarked), timeout=5, interval=0.001)
+        task.cancel()
+        await _turns()
+        assert (store.marks, task.done()) == (2, False)
+        task.cancel()
+        await _turns()
+        assert task.cancelled()
+        for marking in relay._settling:
+            marking.cancel()
+
+
 @pytest.mark.parametrize("cancels", [1, 2])
 async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
     cancels: int, memory_client: fanferro.Client

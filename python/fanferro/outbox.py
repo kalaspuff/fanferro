@@ -894,11 +894,11 @@ class OutboxRelay:
                 await asyncio.shield(task)
             raise
 
-    async def _mark_again(self) -> None:
+    async def _mark_again(self, *, cancelled: bool = False) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
         ids, self._unmarked = self._unmarked, []
         if ids:
-            await self._finish(self._mark(ids))
+            await self._finish(self._mark(ids), cancelled=cancelled)
 
     async def _mark(self, ids: list[str]) -> None:
         try:
@@ -978,6 +978,7 @@ class OutboxRelay:
         """Publishes continuously until :meth:`stop` is called."""
         self._stopped.clear()
         self._refused_pause = self.poll_interval
+        cancelled = False
         try:
             while not self._stopped.is_set():
                 try:
@@ -988,11 +989,14 @@ class OutboxRelay:
                 if count == 0 or self._unmarked:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             # No next round does: else they are published again after the lease. (Cancelled twice, the
             # last round may still be settling: the store gets one call at a time.)
             if all(task.done() for task in self._settling):
-                await self._mark_again()
+                await self._mark_again(cancelled=cancelled)
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""
