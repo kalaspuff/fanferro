@@ -265,7 +265,7 @@ class ClientCounters(_Snapshot):
         messages_published: Messages sent to queues or published to topics.
         publish_failures: Publish operations that failed.
         bytes_published: Encoded bytes published (body plus attributes).
-        publish_retries: Batch entries retried after partial failures.
+        publish_retries: Batch entries sent again after they, or their call, failed.
         payloads_offloaded: Payloads offloaded to external storage.
         bytes_offloaded: Bytes offloaded to external storage.
     """

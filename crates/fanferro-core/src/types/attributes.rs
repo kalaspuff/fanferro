@@ -404,7 +404,7 @@ pub fn validate_attribute_name(name: &str) -> Result<()> {
 pub fn validate_attributes(attributes: &MessageAttributes) -> Result<()> {
     if attributes.len() > MAX_ATTRIBUTES {
         return Err(Error::validation(format!(
-            "a message can carry at most {MAX_ATTRIBUTES} attributes, fanferro's own included, got {}; send the data in the body",
+            "a message can carry at most {MAX_ATTRIBUTES} attributes, fanferro's own included, got {} (SQS refuses more, and SNS drops the message for raw subscriptions); send the data in the body",
             attributes.len(),
         )));
     }
