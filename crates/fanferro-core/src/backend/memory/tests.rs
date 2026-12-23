@@ -366,8 +366,10 @@ async fn dead_letter_queues_let_only_the_source_queues_their_redrive_allow_polic
         let policy = redrive_policy(target, "3");
         let err = sqs.create_queue("refused", &policy, &StringMap::new()).await.unwrap_err();
         assert_eq!(err.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidParameterValue"), "{err}");
-        let expected =
-            format!("Value {} for parameter RedrivePolicy is invalid. Reason: {refused}", policy["RedrivePolicy"]);
+        // SQS quotes its own rendering of the policy here.
+        let expected = format!(
+            "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn={target}) for parameter RedrivePolicy is invalid. Reason: {refused}"
+        );
         assert!(err.to_string().contains(&expected), "{err}");
         let err = sqs.set_queue_attributes(&other, &policy).await.unwrap_err();
         assert!(err.to_string().contains(refused), "{err}");
@@ -389,43 +391,82 @@ async fn dead_letter_queues_let_only_the_source_queues_their_redrive_allow_polic
 }
 
 #[tokio::test]
-async fn redrive_allow_policies_are_validated_as_sqs_documents_them() {
+async fn redrive_allow_policies_are_refused_as_by_sqs() {
+    // What SQS answered on 2026-12-23 (docs/parity Q11), and other policies of the same kinds.
     let (_, backend) = broker();
     let sqs = &backend.sqs;
-    let arns = |count: usize| {
-        (0..count).map(|i| format!(r#""arn:aws:sqs:us-east-1:000000000000:q{i}""#)).collect::<Vec<_>>().join(",")
+    let arns = |count: usize| (0..count).map(|i| format!("arn:aws:sqs:us-east-1:000000000000:q{i}")).collect();
+    let policy = |permission: &str, arns: Vec<String>| {
+        serde_json::json!({"redrivePermission": permission, "sourceQueueArns": arns}).to_string()
     };
+    let one = |arn: &str| policy("byQueue", vec![arn.to_string()]);
     let valid = [
         r#"{"redrivePermission":"allowAll"}"#.to_string(),
         r#"{"redrivePermission":"denyAll"}"#.to_string(),
-        format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":[{}]}}"#, arns(10)),
-        r#"{"redrivePermission":"byQueue","sourceQueueArns":[]}"#.to_string(),
-        r#"{"redrivePermission":"byQueue"}"#.to_string(),
-        "{}".to_string(),
+        policy("byQueue", arns(1)),
+        policy("byQueue", arns(10)),
     ];
+    let no_format = [
+        "not json",
+        "[]",
+        r#"["denyAll"]"#,
+        r#""denyAll""#,
+        "{}",
+        r#"{"redrivePermission":"denyALL"}"#,
+        r#"{"redrivePermission":true}"#,
+        r#"{"redrivePermission":"allowAll","sourceQueueArns":null}"#,
+        r#"{"redrivePermission":"denyAll","reason":"x"}"#,
+        r#"{"redrivePermission":"byQueue","sourceQueueArns":"arn:aws:sqs:us-east-1:000000000000:q"}"#,
+        r#"{"sourceQueueArns":["arn:aws:sqs:us-east-1:000000000000:q"]}"#,
+    ];
+    let only_by_queue = "To specify one or more source queue ARNs, you must set redrivePermission to byQueue.";
+    let without_arns =
+        "When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.";
+    let no_arn = "One or more of the specified source queue ARNs are not valid ARNs.";
     let invalid = [
-        "not json".to_string(),
-        r#"["denyAll"]"#.to_string(),
-        r#"{"redrivePermission":"denyALL"}"#.to_string(),
-        r#"{"redrivePermission":true}"#.to_string(),
-        format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":[{}]}}"#, arns(11)),
-        r#"{"redrivePermission":"byQueue","sourceQueueArns":"arn:aws:sqs:us-east-1:000000000000:q"}"#.to_string(),
-        format!(r#"{{"redrivePermission":"allowAll","sourceQueueArns":[{}]}}"#, arns(1)),
-        format!(r#"{{"redrivePermission":"denyAll","sourceQueueArns":[{}]}}"#, arns(1)),
-        format!(r#"{{"sourceQueueArns":[{}]}}"#, arns(1)),
+        (policy("allowAll", arns(1)), only_by_queue),
+        (policy("denyAll", arns(1)), only_by_queue),
+        (r#"{"redrivePermission":"byQueue"}"#.to_string(), without_arns),
+        (policy("byQueue", arns(0)), without_arns),
+        (policy("byQueue", arns(11)), "The maximum number of source queue ARNs you can specify is 10."),
+        (one("q"), no_arn),
+        (one("arn:aws:sns:us-east-1:000000000000:q"), no_arn),
+        (
+            one("arn:aws:sqs:us-east-1:111111111111:q"),
+            "The source queue ARNs and the current SQS queue must in the same AWS account.",
+        ),
+        (
+            one("arn:aws:sqs:us-west-2:000000000000:q"),
+            "All source queue ARNs must be in the same region as the current SQS queue.",
+        ),
     ];
     let url = sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
     for (n, policy) in valid.iter().enumerate() {
         sqs.create_queue(&format!("valid-{n}"), &allow_policy(policy), &StringMap::new()).await.unwrap();
         sqs.set_queue_attributes(&url, &allow_policy(policy)).await.unwrap();
     }
-    for (n, policy) in invalid.iter().enumerate() {
-        let err =
-            sqs.create_queue(&format!("invalid-{n}"), &allow_policy(policy), &StringMap::new()).await.unwrap_err();
-        assert_eq!(err.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidAttributeValue"), "{policy}: {err}");
-        assert!(err.to_string().contains("Invalid value for the parameter RedriveAllowPolicy."), "{err}");
-        assert!(sqs.set_queue_attributes(&url, &allow_policy(policy)).await.is_err(), "{policy}");
+    let refused = no_format
+        .map(|policy| {
+            let text = "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it\u{2019}s in an unsupported format.";
+            (policy.to_string(), "InvalidAttributeValue", text.to_string())
+        })
+        .into_iter()
+        .chain(invalid.map(|(policy, reason)| {
+            let text = format!(
+                "Value {policy} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. {reason}"
+            );
+            (policy, "InvalidParameterValue", text)
+        }));
+    for (policy, code, text) in refused {
+        for err in [
+            sqs.create_queue("refused", &allow_policy(&policy), &StringMap::new()).await.unwrap_err(),
+            sqs.set_queue_attributes(&url, &allow_policy(&policy)).await.unwrap_err(),
+        ] {
+            let aws = err.aws().unwrap();
+            assert_eq!((aws.code.as_deref(), aws.message.as_deref()), (Some(code), Some(text.as_str())), "{policy}");
+        }
     }
+    assert!(sqs.get_queue_url("refused", None).await.is_err());
     // An empty value removes the policy.
     sqs.set_queue_attributes(&url, &allow_policy("")).await.unwrap();
     assert!(!sqs.get_queue_attributes(&url).await.unwrap().contains_key("RedriveAllowPolicy"));
@@ -1356,6 +1397,16 @@ async fn topics_and_subscriptions_are_validated_and_reported_like_sns() {
         invalid(err),
         parameter("Invalid parameter: Attributes Reason: Topic already exists with different attributes")
     );
+    for size in ["1023", "1048577", "large"] {
+        let settings = attributes(&[("MaximumMessageSize", size)]);
+        let err = backend.sns.create_topic("sized", &settings, &StringMap::new()).await.unwrap_err();
+        let text = format!(
+            "Invalid parameter: Attributes Reason: MaximumMessageSize: {size} is not an integer between 1024 and 1048576 bytes"
+        );
+        assert_eq!(invalid(err), parameter(&text));
+    }
+    backend.sns.set_topic_attribute(&topic, "MaximumMessageSize", "1024").await.unwrap();
+    backend.sns.set_topic_attribute(&topic, "MaximumMessageSize", "1048576").await.unwrap();
     let err = backend.sns.set_topic_attribute(&topic, "SignatureVersion", "3").await.unwrap_err();
     assert_eq!(invalid(err), parameter("Invalid parameter: SignatureVersion: Invalid value '[3]'. Must be 1 or 2."));
     let err = backend.sns.set_topic_attribute(&topic, "FifoTopic", "true").await.unwrap_err();

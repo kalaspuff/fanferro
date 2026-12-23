@@ -114,9 +114,10 @@ earlier receives, redrive to DLQs (the receive count carries over, and a `Redriv
 refuse fails when it is set), FIFO groups and deduplication, delays, queue attributes SQS would
 refuse, the 60 seconds before a deleted queue's name can be used again and between two purges,
 SNS fan-out with filter policies (none to queues encrypted with `alias/aws/sqs`, which SNS cannot
-use, and none a queue's policy does not allow), dead-letter queues of subscriptions, raw and wrapped
-delivery, X-Ray headers of active topics, presigned URLs. Filter policies support what SNS supports (exact values,
-`prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `cidr`, `anything-but`, `numeric`, `exists`,
+use, and none a queue's policy does not allow), dead-letter queues of subscriptions (also for
+messages a queue's policy refuses, as AWS documents; no run on AWS has confirmed that), raw and
+wrapped delivery, X-Ray headers of active topics, presigned URLs. Filter policies support what SNS
+supports (exact values, `prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `cidr`, `anything-but`, `numeric`, `exists`,
 `$or`, nested keys of `MessageBody` policies), with its limits, and a policy SNS would refuse fails
 when it is set. Share one `MemoryBroker` between clients with `memory_client(broker=broker)`.
 `memory_client()` creates what its resources need while it provisions, the buckets of

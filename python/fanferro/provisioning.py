@@ -316,8 +316,8 @@ class QueueAttributes:
         policy: Access policy document.
         redrive_allow_policy: Which source queues may use this queue as a dead-letter queue:
             ``{"redrivePermission": "allowAll"}`` (the default), ``"denyAll"``, or ``"byQueue"``
-            with up to 10 ``"sourceQueueArns"``. SQS refuses a ``RedrivePolicy`` naming this
-            queue from any other queue.
+            with 1 to 10 ``"sourceQueueArns"`` of the same account and region. SQS refuses
+            a ``RedrivePolicy`` naming this queue from any other queue.
         extra: Raw attributes for anything not modelled here (passed through verbatim).
     """
 
@@ -379,7 +379,7 @@ class TopicAttributes:
         content_based_deduplication: FIFO: deduplicate on a SHA-256 of the message.
         tracing: AWS X-Ray active tracing (``"Active"``) or ``"PassThrough"``.
         signature_version: ``1`` (SHA1) or ``2`` (SHA256) for notification signatures.
-        max_message_size: Maximum message size in bytes (up to 1 MiB where supported).
+        max_message_size: Maximum message size in bytes (1 KiB - 1 MiB).
         fifo_throughput_scope: FIFO: ``"Topic"`` or ``"MessageGroup"``.
         policy: Access policy document.
         delivery_policy: Delivery retry policy document.
