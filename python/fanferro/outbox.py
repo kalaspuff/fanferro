@@ -18,7 +18,7 @@ large, an invalid attribute) is given up after ``OutboxRelay.max_attempts`` atte
 that it does not hold back the rows behind it.
 
 The table lives in your database, so the relay reads it through an :class:`OutboxStore`:
-:class:`SqliteOutbox` is one for SQLite, ``docs/guides/patterns.md`` has one for PostgreSQL, and
+:class:`SqliteOutbox` is one for SQLite, ``fanferro guide patterns`` prints one for PostgreSQL, and
 :func:`fanferro.testing.check_outbox_store` checks one you write against the rules it must keep.
 """
 
