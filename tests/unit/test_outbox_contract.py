@@ -17,6 +17,10 @@ from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxStore, SqliteOut
 from fanferro.testing import OutboxContractError, check_outbox_store
 
 LEASE = 0.5
+"""For broken stores: the check polls more often with a short lease, so that races show."""
+ROOMY_LEASE = 2
+"""For stores that must pass: the check is inconclusive when a relay holds records for half its lease, as on a
+busy CI runner."""
 
 
 async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3) -> None:
@@ -34,8 +38,8 @@ async def broken(store: InMemoryOutbox, *, lease: float = LEASE) -> OutboxContra
 
 @pytest.mark.parametrize("relays", [2, 5])
 async def test_the_in_memory_store_keeps_the_contract(relays: int) -> None:
-    store = InMemoryOutbox(lease=LEASE)
-    await check(store, relays=relays)
+    store = InMemoryOutbox(lease=ROOMY_LEASE)
+    await check(store, lease=ROOMY_LEASE, relays=relays)
     assert store.pending == []
     assert len(store.abandoned) == 1
 
@@ -45,7 +49,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
         """The four methods of the protocol."""
 
         def __init__(self) -> None:
-            self.inner = InMemoryOutbox(lease=LEASE)
+            self.inner = InMemoryOutbox(lease=ROOMY_LEASE)
             self.claim_batch = self.inner.claim_batch
             self.mark_published = self.inner.mark_published
             self.mark_failed = self.inner.mark_failed
@@ -53,7 +57,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
 
     store = NoRelease()
     typed: OutboxStore = store
-    await check_outbox_store(lambda: typed, store.inner.add, lease=LEASE)
+    await check_outbox_store(lambda: typed, store.inner.add, lease=ROOMY_LEASE)
 
 
 # -- broken stores -----------------------------------------------------------------------------
@@ -407,7 +411,7 @@ async def test_a_lease_too_short_for_the_store_is_not_called_a_broken_rule() -> 
             await asyncio.sleep(0.25)
             return await super().claim_batch(limit)
 
-    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease"):
+    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease, such as 5 s, both"):
         await check(Slow(lease=0.2), lease=0.2)
 
 
@@ -448,7 +452,7 @@ def _adder(path: Path) -> Callable[[fanferro.PreparedMessage], None]:
 
 async def test_the_sqlite_store_keeps_the_contract(database: Path) -> None:
     await SqliteOutbox(database).create_table()
-    await check_outbox_store(lambda: SqliteOutbox(database, lease=1), _adder(database), lease=1)
+    await check_outbox_store(lambda: SqliteOutbox(database, lease=5), _adder(database), lease=5)
     with sqlite3.connect(database) as db:
         rows = db.execute("SELECT abandoned, attempts, error FROM outbox").fetchall()
     db.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -144,9 +145,10 @@ class _Check:
             longest = max([self.longest_hold, *held])
             if longest >= self.lease / 2:
                 self.broken = ConfigurationError(
-                    f"the check is inconclusive: a relay held records for {longest:.2f} s, close to their"
-                    f" lease of {self.lease:g} s, and claims that ran out break the rules too. Give the store under"
-                    " test a longer lease, and pass the same lease= here"
+                    f"the check is inconclusive (the store may be right): a relay held records for {longest:.2f} s,"
+                    f" more than half their lease of {self.lease:g} s, so claims may have run out by themselves, on a"
+                    f" slow database or a busy machine. Use a longer lease, such as {max(5, math.ceil(longest * 4))} s,"
+                    " both for the store under test and for check_outbox_store(lease=...)"
                 )
             else:
                 self.broken = OutboxContractError(rule, what)
@@ -385,14 +387,14 @@ async def check_outbox_store(
     :class:`~fanferro.outbox.OutboxRelay` at once, whose publishes fail at times, one of which
     is cancelled and one of which dies in the middle of a batch. Nothing is sent. Run it as a test
     against the real database, with an empty outbox (best a new table: ids sorted as text show only
-    where they get another digit) and a short lease (it takes about three times the lease). Races
-    between claims show in most runs, not in every one::
+    where they get another digit) and a lease of about 5 seconds (it takes about three times the
+    lease). Races between claims show in most runs, not in every one::
 
         async def test_outbox_store(pool: asyncpg.Pool) -> None:
             async def add(message: fanferro.PreparedMessage) -> None:
                 await pool.execute("INSERT INTO outbox ...", message.message_id, message.to_json(), message.fifo_group)
 
-            await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
+            await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=5), add, lease=5)
 
     Args:
         store: Returns the store of one relay; called once for each relay. Return a new store on
@@ -400,7 +402,9 @@ async def check_outbox_store(
         add: Stores a message as the application does in its transaction, committed when it returns
             (sync or async). Records are expected back in the order they were added.
         lease: How long the claims of ``store()`` last (seconds or a ``timedelta``): configure it with
-            a lease of one or two seconds, and at least 2 if it keeps times in whole seconds.
+            a lease of about 5 seconds. With a shorter one the check may be inconclusive, or blame a
+            correct store, on a busy machine such as a CI runner: its claims run out while it works.
+            Use at least 2 if it keeps times in whole seconds.
         relays: How many relays run at once.
 
     Raises:

@@ -395,7 +395,7 @@ async def test_outbox_store(pool: asyncpg.Pool) -> None:  # an empty outbox in a
             message.fifo_group,
         )
 
-    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
+    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=5), add, lease=5)
 ```
 
 Transactions that add events to the same FIFO group must run one at a time (lock the row the events

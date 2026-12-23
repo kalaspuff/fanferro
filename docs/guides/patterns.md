@@ -118,8 +118,9 @@ Published rows are deleted; rows given up stay with `abandoned = 1` and their la
 
 A store that passes a test with one relay can still lose or reorder messages with two.
 `fanferro.testing.check_outbox_store` runs a store of yours on its real database through the whole
-contract, with several relays, one of which dies in the middle of a batch. It takes a few seconds
-and publishes nothing:
+contract, with several relays, one of which dies in the middle of a batch. It publishes
+nothing, and takes about three times the lease you give it. Keep that at about 5 seconds: with a
+shorter one, claims of a correct store may run out on a busy machine, such as a CI runner:
 
 ```python
 async def test_outbox_store(pool: asyncpg.Pool) -> None:   # a test database, with an empty outbox
@@ -128,7 +129,7 @@ async def test_outbox_store(pool: asyncpg.Pool) -> None:   # a test database, wi
             "INSERT INTO outbox (id, message, fifo_group) VALUES ($1, $2, $3)",
             message.message_id, message.to_json(), message.fifo_group)
 
-    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
+    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=5), add, lease=5)
 ```
 
 A failure (`OutboxContractError`, an `AssertionError`) names the rule and what happened:
