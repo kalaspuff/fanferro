@@ -88,6 +88,7 @@ This release fixes faults of 0.11.0 that lose, repeat or hold back messages. Mos
 ### Tests
 
 - Thread tests leave the workers time between garbage collections, and the test of an engine started after shutdown waits for the runtime to close (#480, #485)
+- **outbox:** The test of a store that locks lets its relays meet every time (#487)
 
 ## [0.11.0] - 2026-12-23
 
