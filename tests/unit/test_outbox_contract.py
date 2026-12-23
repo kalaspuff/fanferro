@@ -8,6 +8,7 @@ import dataclasses
 import json
 import pickle
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -780,6 +781,72 @@ async def test_a_cancelled_sqlite_claim_holds_nothing(database: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await claim
     assert len(await outbox.claim_batch(10)) == 2
+
+
+@pytest.mark.parametrize("ends", ["the program", "two cancellations"])
+def test_a_sqlite_claim_holds_nothing_once_its_relay_has_ended(database: Path, ends: str) -> None:
+    """``asyncio.run`` cancels every task as it ends, those a store or a relay started included."""
+    blocker = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+
+    async def main() -> None:
+        outbox = SqliteOutbox(database)
+        await outbox.create_table()
+        for message in await _prepared(3):
+            _adder(database)(message)
+        blocker.execute("BEGIN IMMEDIATE")  # the claim waits in its thread
+        relay = asyncio.create_task(fanferro.outbox.OutboxRelay(fanferro.testing.memory_client(), outbox).run())
+        await asyncio.sleep(0.1)
+        threading.Timer(0.2, blocker.execute, ["COMMIT"]).start()
+        if ends == "two cancellations":
+            for _ in range(2):
+                relay.cancel()
+                await asyncio.sleep(0.01)
+            await asyncio.wait([relay])
+
+    asyncio.run(main())
+    blocker.close()
+    assert _claims(database) == [False] * 3
+
+
+def test_a_sqlite_relay_releases_what_waits_when_the_program_ends_while_it_marks(database: Path) -> None:
+    blocker = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    marking = threading.Event()
+
+    class Outbox(SqliteOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            if not marking.is_set():
+                marking.set()
+                blocker.execute("BEGIN IMMEDIATE")
+                threading.Timer(0.3, blocker.execute, ["COMMIT"]).start()
+            await super().mark_published(ids)
+
+    async def main() -> None:
+        outbox = Outbox(database)
+        await outbox.create_table()
+        broker = fanferro.MemoryBroker()
+        client = fanferro.testing.memory_client(broker=broker)
+        async with client:
+            refusing, open_ = client.queue("refusing.fifo"), client.queue("open.fifo")
+            for message in [await refusing.prepare({"n": n}, group_id="g") for n in range(3)]:
+                _adder(database)(message)
+            _adder(database)(await open_.prepare({"n": 3}, group_id="h"))
+            with broker.fail("sqs:SendMessage", code="AccessDenied", resource="refusing.fifo"):
+                relay = asyncio.create_task(fanferro.outbox.OutboxRelay(client, outbox).run())
+                while not marking.is_set():
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)
+        assert not relay.done()
+
+    asyncio.run(main())
+    blocker.close()
+    assert _claims(database) == [False] * 3
+
+
+def _claims(database: Path) -> list[bool]:
+    """Whether each row left is claimed."""
+    with contextlib.closing(sqlite3.connect(database)) as db:
+        rows = db.execute("SELECT claimed_until FROM outbox ORDER BY seq").fetchall()
+    return [until > time.time() for (until,) in rows]
 
 
 async def test_a_sqlite_relay_ends_when_cancelled_while_the_database_is_locked(database: Path) -> None:
