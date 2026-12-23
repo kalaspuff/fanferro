@@ -185,7 +185,7 @@ A relay reports little, since it goes on by itself: what it cannot mend needs yo
 | --- | --- | --- |
 | `outbox.destination_refused` | a destination refuses every message (a missing permission, topic or KMS key); once | `destination` |
 | `outbox.destination_recovered` | it accepts them again, or no record has waited for it for two minutes | `destination`, `reason` (`published` or `nothing waits`) |
-| `outbox.store_failed` | a call of the store failed; at most once a minute per method | `store`, `method`, `consecutive_failures` |
+| `outbox.store_failed` | a call of the store failed; at most once a minute per method (and without `method`: `max_store_failures` ends the relay) | `store`, `method`, `consecutive_failures` |
 | `outbox.record_abandoned` | a record was given up after `max_attempts` | `record_id`, `destination`, `message_id`, `message_type`, `attempt` |
 
 They reach `client.on("outbox.*", hook)` and the log (`fanferro.outbox`), with the exception. OpenTelemetry gets

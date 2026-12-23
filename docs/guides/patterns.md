@@ -171,8 +171,8 @@ messages, since the payload is uploaded when the row is published. That is also 
 send before the transaction, or give both processes a bucket.
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
-both. On SIGTERM the consumers drain first, so that what their handlers add may still go out; then the relay
-ends its round and marks what it published.
+both. On SIGTERM the consumers drain first; then the relay ends its round, makes one more for what their last
+handlers added, and marks what it published.
 
 A web application that has to start while AWS is out takes `Provisioning.assume()` and `account_id=` (see
 [provisioning](provisioning.md)): then `prepare` needs no call. It may run the relay itself, in a task, since the
@@ -231,9 +231,11 @@ row, after pauses that double from `poll_interval` to 10 seconds, and last at le
 took, so that tries that hang leave the larger part of the time to the others. One row that is accepted ends the
 trouble. So what waits goes out at most 10 seconds after the trouble ends, or twice the time the last try took if
 that is longer (three `round_timeout`s in all if there was no answer), and one `round_timeout` later when another
-destination gives no answer then. A row (or FIFO group) that gets no answer while others of its destination do is treated as
-a destination of its own from then on, and rows whose large payload S3 does not take as one for the bucket
-(while S3 gives no answer, each new one holds up one round first).
+destination gives no answer then. While many rows wait and none can go out, rounds are further apart, at most 10
+seconds, to spare the database; new rows for a destination that works may wait that long too. A row (or FIFO
+group) that gets no answer while others of its destination do is treated as a destination of its own from then
+on, and rows whose large payload S3 does not take as one for the bucket (while S3 gives no answer, each new one
+holds up one round first).
 
 **An error of the store ends no relay.** It pauses for longer after each round that fails, up to 10 seconds. Rows
 that were published but could not be marked are marked again after `poll_interval`; if that fails too, they are
@@ -258,8 +260,7 @@ consumers:
   the relay marks what it published: it gives up a claim or a publish by itself after `round_timeout`.
 * **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every message
   (`refusing`), or one has accepted nothing for a minute for another reason (`failing`; it takes up to two to
-  tell when there is no answer). A restart does not
-  help, so the relay stays live and goes on trying.
+  tell when there is no answer). A restart does not help, so the relay stays live and goes on trying.
 
 ```python
 health = relay.health()                  # fanferro.RelayHealth

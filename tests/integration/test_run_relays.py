@@ -20,6 +20,10 @@ from fanferro.testing import drain, wait_for
 type ClientFactory = Callable[..., fanferro.Client]
 
 
+async def _ignore(message: fanferro.Message[Any]) -> None:
+    pass
+
+
 async def test_a_relay_runs_beside_the_consumers(client_factory: ClientFactory, name: Any, tmp_path: Path) -> None:
     client = client_factory()
     queue = client.queue(name("run-relay"))
@@ -46,11 +50,12 @@ async def test_a_relay_runs_beside_the_consumers(client_factory: ClientFactory, 
         assert (consumer.state, relay.state) == ("stopped", "stopped")
 
 
-async def test_what_the_last_handlers_store_goes_out(memory_client: fanferro.Client) -> None:
-    # The relay stops after the consumers have drained, not with them.
+@pytest.mark.parametrize("stop", ["stop", "close"])
+async def test_what_the_last_handlers_store_goes_out(stop: str, memory_client: fanferro.Client) -> None:
+    # The relay stops after the consumers have drained, with one more round: it had just begun a long pause.
     outbox = InMemoryOutbox()
     queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
-    relay = OutboxRelay(memory_client, outbox, poll_interval=0.01)
+    relay = OutboxRelay(memory_client, outbox, poll_interval=60)
     consumer = memory_client.consumer(queue, wait_time=1)
     handling = asyncio.Event()
 
@@ -59,17 +64,20 @@ async def test_what_the_last_handlers_store_goes_out(memory_client: fanferro.Cli
         handling.set()
         await wait_for(lambda: consumer.state == "stopping")
         outbox.add(await answers.prepare({"n": 1}))
-        await wait_for(lambda: bool(outbox.published))
         assert relay.state == "running"
 
     async with memory_client:
         await queue.send({"n": 0})
         run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
         await asyncio.wait_for(handling.wait(), 10)
-        memory_client.stop()
+        if stop == "stop":
+            memory_client.stop()
+        else:
+            await memory_client.close()
         await asyncio.wait_for(run, 10)
         assert consumer.stats().processed == 1
-        assert len(await drain(answers)) == 1
+        assert len(outbox.published) == 1
+        assert not outbox.pending
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
@@ -268,3 +276,127 @@ async def test_a_relay_cancelled_before_it_began_has_ended(memory_client: fanfer
         task.cancel()
         await asyncio.wait([task])
         assert relay.state == "stopped"
+
+
+async def test_closing_the_client_while_its_consumers_start_starts_no_relay(memory_client: fanferro.Client) -> None:
+    consumer = memory_client.consumer(memory_client.queue("run-closed"), wait_time=1)
+    consumer.default(_ignore)
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    starting, go_on = asyncio.Event(), asyncio.Event()
+    start = consumer.start
+
+    async def slow() -> None:
+        starting.set()
+        await go_on.wait()
+        await start()
+
+    consumer.start = slow  # type: ignore[method-assign]  # pyrefly: ignore[bad-assignment]
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await starting.wait()
+    go_on.set()
+    with contextlib.suppress(fanferro.FanferroError):  # the consumer finds the client closed
+        await asyncio.wait_for(run, 10)
+    assert relay.state != "running"
+
+
+async def test_closing_the_client_ends_its_run(memory_client: fanferro.Client) -> None:
+    consumer = memory_client.consumer(memory_client.queue("run-close"), wait_time=1)
+    consumer.default(_ignore)
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: consumer.state == relay.state == "running")
+    await asyncio.wait_for(run, 10)
+    assert (consumer.state, relay.state) == ("stopped", "stopped")
+
+
+async def test_relays_of_one_name_with_different_stores_are_refused(memory_client: fanferro.Client) -> None:
+    stores = InMemoryOutbox(), InMemoryOutbox()
+    relays = [OutboxRelay(memory_client, store) for store in stores]
+    async with memory_client:
+        with pytest.raises(fanferro.ConfigurationError, match=r"different stores are named .*name="):
+            await memory_client.run(*relays, install_signal_handlers=False)
+        assert {relay.state for relay in relays} == {"created"}
+
+
+async def test_a_cancelled_run_marks_what_a_cut_off_round_published(memory_client: fanferro.Client) -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            marking.set()
+            await go_on.wait()
+            await super().mark_published(ids)
+
+    marking, go_on = asyncio.Event(), asyncio.Event()
+    outbox = Outbox()
+    OutboxRelay(memory_client, outbox)
+    async with memory_client:
+        outbox.add(await memory_client.queue("run-marked").prepare({"n": 1}))
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await marking.wait()
+        memory_client.stop()
+        await asyncio.sleep(0)
+        memory_client.stop()  # cuts the round off
+        for _ in range(5):
+            await asyncio.sleep(0)
+        run.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 10)
+        assert len(outbox.published) == 1
+
+
+async def test_a_running_relay_refuses_rounds_of_the_application(memory_client: fanferro.Client) -> None:
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        with pytest.raises(RuntimeError, match="is running"):
+            await relay.run_once()
+        memory_client.stop()
+        await asyncio.wait_for(run, 10)
+        assert await relay.run_once() == 0
+
+
+async def test_a_relay_that_ended_is_not_run_beside_its_successor(memory_client: fanferro.Client) -> None:
+    relays: list[OutboxRelay] = []
+    async with memory_client:
+        for _ in range(3):
+            relays.append(OutboxRelay(memory_client, InMemoryOutbox()))
+            run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+            await wait_for(lambda: relays[-1].state == "running")
+            assert [relay.state for relay in relays].count("running") == 1
+            memory_client.stop()
+            await asyncio.wait_for(run, 10)
+
+
+async def test_a_relay_restarted_at_once_keeps_running(memory_client: fanferro.Client) -> None:
+    relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.01)
+    async with memory_client:
+        first = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        relay.stop()
+        while relay.state != "stopped":  # noqa: ASYNC110 - the very step after which it may run again
+            await asyncio.sleep(0)
+        again = asyncio.create_task(relay.run())
+        await asyncio.wait_for(first, 10)
+        await asyncio.sleep(0.05)
+        assert relay.state == "running"
+        relay.stop()
+        await asyncio.wait_for(again, 10)
+
+
+def test_a_relay_runs_in_one_event_loop_after_another(memory_client: fanferro.Client) -> None:
+    relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=60)
+
+    async def run() -> None:
+        running = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay.state == "running")
+        await asyncio.sleep(0.02)  # it waits for stop()
+        relay.stop()
+        await asyncio.wait_for(running, 10)
+
+    asyncio.run(run())
+    asyncio.run(run())
