@@ -344,12 +344,12 @@ async def test_trace_context_never_pushes_a_message_over_the_attribute_limit(ote
         own_binary = len((await queue.prepare(b"\xff")).wire.attributes)
         token = otel_context.attach(_request_context_with_tracestate())
         try:
-            await queue.send({"n": 0}, attributes=attributes(8 - own))  # room for both
-            await queue.send({"n": 1}, attributes=attributes(9 - own))  # room for traceparent
-            await queue.send({"n": 2}, attributes=attributes(9 - own))  # warned once only
-            await queue.send({"n": 3}, attributes=attributes(10 - own))  # no room at all
-            await queue.send(b"\xff", attributes=attributes(9 - own_binary))  # the base64 encoding needs one
-            await other.send({"n": 4}, attributes=attributes(10 - own))  # another destination warns again
+            await queue.send({"n": 0}, attributes=attributes(98 - own))  # room for both
+            await queue.send({"n": 1}, attributes=attributes(99 - own))  # room for traceparent
+            await queue.send({"n": 2}, attributes=attributes(99 - own))  # warned once only
+            await queue.send({"n": 3}, attributes=attributes(100 - own))  # no room at all
+            await queue.send(b"\xff", attributes=attributes(99 - own_binary))  # the base64 encoding needs one
+            await other.send({"n": 4}, attributes=attributes(100 - own))  # another destination warns again
         finally:
             otel_context.detach(token)
         await consume_until(consumer, lambda: len(handled) == 5)

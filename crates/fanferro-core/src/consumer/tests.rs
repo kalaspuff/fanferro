@@ -2809,18 +2809,18 @@ async fn certificate_failures_end_when_no_message_fails_for_a_while() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn messages_with_ten_attributes_are_dead_lettered_and_requeued_within_the_limit() {
+async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_within_the_limit() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
     for (body, attempt) in [("dead", false), ("counted", true), ("full", false)] {
         let mut attributes = MessageAttributes::new();
-        for index in 0..9 {
+        for index in 0..99 {
             attributes.insert(format!("a{index}"), AttributeValue::string("x"));
         }
         if attempt {
             attributes.insert("fanferro.attempt".into(), AttributeValue::number("1"));
         } else {
-            attributes.insert("a9".into(), AttributeValue::string("x"));
+            attributes.insert("a99".into(), AttributeValue::string("x"));
         }
         let request = SendRequest { body: body.into(), attributes, ..SendRequest::default() };
         fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
@@ -2840,11 +2840,11 @@ async fn messages_with_ten_attributes_are_dead_lettered_and_requeued_within_the_
     }
     let dead = fx.broker.queue_messages(&dlq).unwrap();
     assert_eq!(dead.len(), 1);
-    assert_eq!(dead[0].attributes.len(), 10);
+    assert_eq!(dead[0].attributes.len(), 100);
     assert!(!dead[0].attributes.contains_key("fanferro.dead-letter"));
     let requeued: Vec<_> = fx.stored().into_iter().filter(|message| message.body == "counted").collect();
     assert_eq!(requeued.len(), 1);
-    assert_eq!(requeued[0].attributes.len(), 10);
+    assert_eq!(requeued[0].attributes.len(), 100);
     assert_eq!(requeued[0].attributes.get("fanferro.attempt"), Some(&AttributeValue::number("2")));
     engine.close(true).await;
 }

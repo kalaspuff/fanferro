@@ -27,8 +27,8 @@ compact reference for writing applications with it. Print it with `fanferro guid
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
    no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
-9. **Stay within 10 message attributes**; fanferro uses 1-2 by default for JSON bodies and up to 4
-   for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
+9. **Attributes are for routing and filtering, not for data**: at most 100 per message, of which
+   fanferro uses 1-2 by default for JSON bodies and up to 4 for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
    base64-encoded; +1-2 for trace context). Messages are raw by default (the body is the JSON
    document); use `Client(envelope=fanferro.envelopes.CloudEvents())` when consumers need
@@ -605,7 +605,7 @@ dead-letter queue (and the queue, for `Requeue`), `s3:GetObject` on payload buck
   fanferro's retries finish (fanferro logs a `config.warning`). On FIFO queues keep it at least twice
   `max_attempts` (unset, it is 20): SQS also counts the receives of messages handed back while an
   earlier message of their group was retried.
-* Using more than 10 attributes, empty attribute values, or names starting with `fanferro.`.
+* Using more than 100 attributes, empty attribute values, or names starting with `fanferro.`.
 * Ordering numbers with a text operand: `m.header("schemaversion") >= "2"` compares text, so `"10"`
   is below it. Compare with a number: `>= 2`.
 * Combining matchers without parentheses: `(m.topic() == "a") | (m.topic() == "b")`, or with

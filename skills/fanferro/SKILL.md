@@ -37,7 +37,7 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
    on `async def h(messages: list[fanferro.Message[T]])`; return `fanferro.BatchResult(failed=...)` to fail
    only some messages, never buffer messages yourself with `auto_ack=False`.
 7. Business events from DB writes go through the transactional outbox (`topic.prepare()` + `fanferro.outbox.OutboxRelay`).
-8. ≤ 10 message attributes (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,
+8. ≤ 100 message attributes, for routing and filtering rather than data (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,
    +1-2 for tracing); `fanferro.*` names are reserved.
    Messages are raw JSON bodies by default; opt into CloudEvents with
    `Client(envelope=fanferro.envelopes.CloudEvents())`. tomodachi services: envelopes

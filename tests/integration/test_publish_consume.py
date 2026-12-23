@@ -807,11 +807,11 @@ async def test_prepare_refuses_attributes_a_publish_refuses(memory_client: fanfe
     queue = memory_client.queue(name("prepare-attributes"))
     own = len((await queue.prepare({"x": 1})).wire.attributes)
     own_binary = len((await queue.prepare(b"\xff")).wire.attributes)
-    many = {f"a{i}": "x" for i in range(10 - own)}
+    many = {f"a{i}": "x" for i in range(100 - own)}
     await queue.prepare({"x": 1}, attributes=many)  # exactly at the limit
     refused: list[tuple[Any, dict[str, Any]]] = [
         ({"x": 1}, {**many, "one-more": "x"}),
-        (b"\xff", {f"a{i}": "x" for i in range(10 - own_binary)}),  # the base64 encoding needs one
+        (b"\xff", {f"a{i}": "x" for i in range(100 - own_binary)}),  # the base64 encoding needs one
         ({"x": 1}, {"empty": ""}),
         ({"x": 1}, {"AWS.trace": "x"}),
         ({"x": 1}, {"with space": "x"}),
@@ -943,8 +943,38 @@ async def test_reserved_attributes_are_rejected(client_factory: ClientFactory, n
     async with client:
         with pytest.raises(fanferro.ValidationError, match="reserved"):
             await queue.send({"x": 1}, attributes={"fanferro.type": "spoof"})
-        with pytest.raises(fanferro.ValidationError, match="at most 10"):
-            await queue.send({"x": 1}, attributes={f"a{i}": "v" for i in range(10)})
+        with pytest.raises(fanferro.ValidationError, match="at most 100 attributes"):
+            await queue.send({"x": 1}, attributes={f"a{i}": "v" for i in range(100)})
+
+
+async def test_messages_carry_up_to_a_hundred_attributes(client_factory: ClientFactory, name: Any) -> None:
+    # docs/parity M13: SQS and SNS took ten until 2026. fanferro adds one of its own (`fanferro.id`), and
+    # a requeue and dead-lettering add one each, for which 99 leave room.
+    client = client_factory(verify_md5=True)
+    topic = client.topic(name("hundred-topic"))
+    queue = client.queue(name("hundred"), dead_letter=fanferro.DeadLetterQueue(name("hundred-dlq")))
+    client.subscription(topic, queue, raw_message_delivery=True)
+    attributes = {f"a{i}": str(i) for i in range(98)}
+    retry = fanferro.RetryPolicy(max_attempts=2, strategy="requeue", backoff=fanferro.Backoff.immediate())
+    consumer = client.consumer(queue, wait_time=1, retry=retry)
+    attempts: list[int | None] = []
+
+    @consumer.default
+    async def fail(message: fanferro.Message[Any]) -> None:
+        assert dict(message.attributes) == {k: fanferro.AttributeValue.string(v) for k, v in attributes.items()}
+        attempts.append(message.attempt)
+        raise RuntimeError("no luck")
+
+    async with client:
+        await topic.publish({"x": 1}, attributes=attributes)
+        await queue.send({"x": 2}, attributes=attributes)
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_dead_lettered == 2)
+        assert queue.dead_letter_queue is not None
+        dead = await drain(queue.dead_letter_queue)
+    assert sorted(attempts, key=str) == [1, 1, 2, 2]
+    # fanferro.id and fanferro.attempt fill the hundred: no room for fanferro.dead-letter.
+    assert [len(message.raw_attributes) for message in dead] == [100, 100]
+    assert [message.dead_letter_info for message in dead] == [None, None]
 
 
 async def test_numbers_of_more_than_38_digits_are_refused_before_sending(

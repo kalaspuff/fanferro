@@ -48,7 +48,8 @@ use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
-    NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal, validate_attributes,
+    MAX_ATTRIBUTES, NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal,
+    validate_each_attribute,
 };
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
@@ -680,7 +681,18 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
             }
         }
     }
-    validate_attributes(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
+    if request.attributes.len() > MAX_ATTRIBUTES {
+        // docs/parity M13
+        return Err(invalid(
+            "sqs",
+            operation,
+            format!(
+                "Number of message attributes [{}] exceeds the allowed maximum [{MAX_ATTRIBUTES}].",
+                request.attributes.len()
+            ),
+        ));
+    }
+    validate_each_attribute(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
     let size = request.body.len() + attributes_encoded_len(&request.attributes);
     if size > queue.max_message_size() {
         return Err(invalid(
@@ -1715,7 +1727,9 @@ fn publish_locked(
             ));
         }
     }
-    validate_attributes(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
+    // No limit on their number: SNS documents that it takes more than a hundred and discards the
+    // message for its raw subscriptions, whose queues refuse it (docs/parity M13).
+    validate_each_attribute(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
     let limit = topic
         .attributes
         .get("MaximumMessageSize")

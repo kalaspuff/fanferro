@@ -47,14 +47,14 @@ await topic.publish(
 )
 ```
 
-At most **10 attributes** per message, including fanferro's (`fanferro.id` with the default raw
+At most **100 attributes** per message, including fanferro's (`fanferro.id` with the default raw
 envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
 is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
 offloaded payload). Names starting with `fanferro.` are reserved. Header integers fit in 64 bits
 (send larger ones as text). An empty body (`b""` or `""` with the raw envelope) is refused too, as
 SQS and SNS refuse it. Violations raise `ValidationError` before any network call.
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves
-room.
+room. AWS raised the limit from 10 in 2026. Names, types and values count toward the message size.
 
 ### Number attributes
 

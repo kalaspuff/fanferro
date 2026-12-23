@@ -6,7 +6,7 @@
 //!    `always`) are stored in S3 and replaced by a pointer ([`claim_check`]);
 //! 3. messages still over the destination limit fail fast with [`Error::MessageTooLarge`], and
 //!    payloads over the offload settings' `max_bytes` with [`Error::PayloadTooLarge`];
-//! 4. attributes are validated (names, values, at most 10; for offloaded messages before the
+//! 4. attributes are validated (names, values, at most 100; for offloaded messages before the
 //!    upload, with one left for the pointer).
 //!
 //! Incoming ([`Transport::decode`], after [`sns_notification::unwrap`]): pointers are
@@ -181,11 +181,10 @@ impl Transport {
             // pointer adds one attribute (counted first, so that the error gives the right limit).
             if attributes.len() >= MAX_ATTRIBUTES {
                 return Err(Error::validation(format!(
-                    "a message whose payload is offloaded can carry at most {} attributes (the pointer to the payload \
-                     needs one), got {} ({})",
+                    "a message whose payload is offloaded can carry at most {} attributes, fanferro's own included (the \
+                     pointer to the payload needs one), got {}",
                     MAX_ATTRIBUTES - 1,
                     attributes.len(),
-                    attributes.keys().cloned().collect::<Vec<_>>().join(", ")
                 )));
             }
             validate_attributes(&attributes)?;
@@ -399,10 +398,10 @@ mod tests {
             (0..count).map(|i| (format!("a{i}"), AttributeValue::string("x"))).collect()
         };
         let cases = [
-            WireMessage::new(Bytes::from_static(b"text"), attributes(10)),
-            WireMessage::new(Bytes::from_static(b"text"), attributes(11)),
-            WireMessage::new(Bytes::from_static(&[0, 255]), attributes(9)),
-            WireMessage::new(Bytes::from_static(&[0, 255]), attributes(10)),
+            WireMessage::new(Bytes::from_static(b"text"), attributes(100)),
+            WireMessage::new(Bytes::from_static(b"text"), attributes(101)),
+            WireMessage::new(Bytes::from_static(&[0, 255]), attributes(99)),
+            WireMessage::new(Bytes::from_static(&[0, 255]), attributes(100)),
             WireMessage::new(Bytes::from_static(b"text"), [("a".into(), AttributeValue::string(""))].into()),
             WireMessage::new(Bytes::from_static(b"text"), [("AWS.x".into(), AttributeValue::string("x"))].into()),
             WireMessage::new(
@@ -482,12 +481,12 @@ mod tests {
         // fail before anything is stored (it left an orphaned object).
         let (transport, _) = transport(Some(offload(10, PointerFormat::Fanferro)));
         let body = Bytes::from(vec![b'a'; 64]);
-        for count in [10, 11] {
+        for count in [100, 101] {
             let attributes: MessageAttributes =
                 (0..count).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect();
             let error = transport.encode(WireMessage::new(body.clone(), attributes), "id", 100_000).await.unwrap_err();
             assert!(matches!(error, Error::Validation(_)), "{error:?}");
-            assert!(error.to_string().contains("at most 9 attributes"), "{count}: {error}");
+            assert!(error.to_string().contains("at most 99 attributes"), "{count}: {error}");
         }
         let mut reserved_name = MessageAttributes::new();
         reserved_name.insert("AWS.trace".into(), AttributeValue::string("v"));

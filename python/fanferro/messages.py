@@ -59,6 +59,8 @@ type Outcome = Literal["acked", "retried", "requeued", "dead_lettered", "release
 """How a message was settled."""
 
 _INTERNAL_PREFIX = "fanferro."
+MAX_ATTRIBUTES = 100
+"""Message attributes SQS and SNS accept per message (``MAX_ATTRIBUTES`` of the core)."""
 _HIDDEN_ATTRIBUTES = frozenset({"ExtendedPayloadSize", "SQSLargePayloadSize"})
 
 
@@ -693,7 +695,7 @@ class OutgoingMessage:
     Attributes:
         body: The application object (encoded by a codec).
         type: Message type name (defaults to the name registered for the body's class).
-        attributes: User message attributes (at most 10 in total, including fanferro's own).
+        attributes: User message attributes (at most 100 in total, including fanferro's own).
         headers: Envelope headers (CloudEvents extension attributes; lowercase alphanumeric names).
         id: Message id (stable across retries; used for deduplication).
         time: Creation time (defaults to now).
