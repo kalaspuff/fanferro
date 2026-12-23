@@ -39,7 +39,7 @@ This release closes several ways a crafted message could make a consumer do what
    CREATE INDEX outbox_claimed ON outbox (fifo_group) WHERE claimed_until IS NOT NULL;
    ```
 
-6. **Provision each shared queue again** if several topics were subscribed to it in quick succession: that adds back permissions that were lost. A verify-only run (`Provisioning.existing()`) reports them as drift of `QueuePolicy(<queue ARN>)` (#425).
+6. **Provision each shared queue again** if several topics were subscribed to it in quick succession: with `Provisioning.ensure()`, that adds back permissions that were lost. A verify-only run (`Provisioning.existing()`) reports them as drift of `QueuePolicy(<queue ARN>)` (#425).
 7. **Check what your probes and alerts read**: `healthy()` and `ready()` mean something else now (#435), and so do some metrics (#324).
 8. **Run your type checker**: handlers are now checked against the type of their route (#306).
 
