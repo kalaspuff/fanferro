@@ -2276,13 +2276,16 @@ async def redrive_allow_policy_malformed(probe: Probe) -> None:
         "other_account": by_queue(f"arn:aws:sqs:{region}:{FOREIGN_ACCOUNT}:{probe.name('source')}"),
         "other_region": by_queue(f"arn:aws:sqs:{other_region}:{account}:{probe.name('source')}"),
     }
-    plain = probe.name("malformed-set")
-    await probe.client().queue(plain).resolve()
     for key, policy in policies.items():
         attributes = {"RedriveAllowPolicy": policy}
         created = probe.client().queue(probe.name(f"malformed-{key.replace('_', '')}"), attributes=attributes)
         await probe.outcome(f"{key}.create", created.resolve())
-        await probe.outcome(f"{key}.set", probe.client().queue(plain, attributes=attributes).resolve())
+        # The queue has another policy first: provisioning sends no `{}` to a queue without one.
+        name = probe.name(f"malformedset-{key.replace('_', '')}")
+        await probe.client().queue(name, attributes={"RedriveAllowPolicy": '{"redrivePermission":"denyAll"}'}).resolve()
+        changed = probe.client().queue(name, attributes=attributes)
+        if await probe.outcome(f"{key}.set", changed.resolve()) is not None:
+            probe.fact(f"{key}.set_report", describe_report(changed.last_report))
 
 
 @scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=420)
@@ -2298,6 +2301,8 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     assert dlq is not None
     sqs = probe.target.boto3_client("sqs")
     deny = {"RedriveAllowPolicy": json.dumps({"redrivePermission": "denyAll"})}
+    await queue.send({"label": "before"})
+    await receive_until_dead_lettered(probe, queue, dlq, 1)
     await raw_call(probe, "tighten", sqs.set_queue_attributes, QueueUrl=dlq.url, Attributes=deny)
     if probe.target.real:
         await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
@@ -2306,11 +2311,14 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     probe.fact("source_keeps_policy", policy is not None)
     sources = await raw_call(probe, "list_sources", sqs.list_dead_letter_source_queues, QueueUrl=dlq.url)
     probe.fact("listed_sources", len((sources or {}).get("queueUrls", [])))
-    await queue.send({"label": "moved"})
-    await receive_until_dead_lettered(probe, queue, dlq, 1)
-    probe.fact("sqs_moves_after_tightening", (await dlq.approximate_count()).visible)
-    await move_task(probe, dlq, "move_task", None, expect=1)
-    await moved_messages(probe, client, queue, "move_task", expect=1)
+    await queue.send({"label": "after"})
+    await receive_until_dead_lettered(probe, queue, dlq, 2)
+    # "before" is there for the move task even when SQS stops moving messages; "after" then comes
+    # from the queue itself, and later than its first attempt.
+    dead = (await dlq.approximate_count()).visible
+    probe.fact("dead_letter_queue_count", dead)
+    await move_task(probe, dlq, "move_task", None, expect=dead)
+    await moved_messages(probe, client, queue, "move_task", expect=2)
     if policy is not None:  # as SQS returns it: other text is a different value for CreateQueue
         same = {"RedrivePolicy": policy}
         await raw_call(probe, "create_source_again", sqs.create_queue, QueueName=queue.name, Attributes=same)
