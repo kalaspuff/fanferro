@@ -118,7 +118,6 @@ _VERSIONS = itertools.count(1_000_000)
 class _NewerMessage(PreparedMessage):
     """A message as a newer version of fanferro would store it."""
 
-    __slots__ = ("version",)
     version: int
 
     @classmethod
