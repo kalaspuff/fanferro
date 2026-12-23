@@ -398,6 +398,9 @@ async def test_outbox_store(pool: asyncpg.Pool) -> None:  # an empty outbox in a
     await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
 ```
 
+Transactions that add events to the same FIFO group must run one at a time (lock the row the events
+are about first): the one that commits first is sent first, whatever its row number.
+
 In tests, run a
 round with `await relay.run_once()` (it returns how many records it published); `relay.stop()` ends
 `run()` (a relay-only process has no consumers, so `client.run()` refuses to run: stop the relay
