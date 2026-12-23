@@ -7,8 +7,48 @@ Results reach the event loop through a socket pair the loop watches: two file de
 event loop that awaits fanferro operations, released after the loop is closed.
 Create clients **after** forking (gunicorn/uvicorn workers, multiprocessing): a client created
 before `fork()` raises `ShutdownError` in the child instead of sharing connections with the parent.
+Fork before other threads create their first client, or import what they need first
+(`opentelemetry`, `pydantic`...): a module that another thread is importing at that moment can never be
+imported in the child, which is CPython's doing.
 fanferro's errors pickle, so one raised in a process pool worker or a multiprocessing child reaches
 the parent as itself, with its attributes (see the [error reference](../reference/errors.md)).
+
+### Threads
+
+A client belongs to one event loop: use it, its queues, topics, consumers and messages on the thread
+that runs that loop. A process may run any number of loops in threads, each with a client of its own:
+
+```python
+def worker() -> None:
+    async def main() -> None:
+        async with fanferro.Client(region="eu-west-1") as client:
+            client.consumer(client.queue("orders"), router)
+            await client.run()
+
+    asyncio.run(main())
+
+threads = [threading.Thread(target=worker) for _ in range(4)]
+```
+
+| From any thread | On the client's event loop only |
+| --- | --- |
+| `client.health()`, `client.metrics()`, `consumer.health()`, `consumer.stats()` | everything else of a client, its resources and its consumers |
+| what clients of several threads share: a `MemoryBroker`, an `InMemoryIdempotencyStore`, an `InMemoryOutbox`, a `SqliteOutbox`, an OpenTelemetry provider | settling a message (`message.ack()`...) |
+| | an `OutboxRelay` |
+
+Finish setting up what the threads' clients share (a codec registry, a router) before you start them.
+From another thread, hand the work to the loop:
+
+```python
+future = asyncio.run_coroutine_threadsafe(queue.send(order), loop)
+result = future.result()   # blocks this thread, not the loop
+```
+
+`run()` handles signals only on the main thread: stop the consumers of other threads yourself
+(`loop.call_soon_threadsafe(client.stop)`) and join the threads before the process exits. Daemon
+threads end wherever they are: the messages they hold come back once their visibility timeout runs
+out, and CPython itself may then hang or abort as it exits, since a thread it stops keeps the locks
+it holds (rare, less so on free-threaded builds).
 
 ## Graceful shutdown
 

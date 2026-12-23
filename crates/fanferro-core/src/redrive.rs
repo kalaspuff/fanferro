@@ -73,6 +73,9 @@ const BATCH: usize = 10;
 /// FIFO queues, which consumers of the queue share.
 pub const MAX_HELD: usize = 100_000;
 
+/// The longest pause `max_per_second` makes between messages: a year.
+const MAX_PAUSE_SECONDS: f64 = 365.0 * 86_400.0;
+
 /// Times a delete that failed with an error that may pass is tried.
 const DELETE_ATTEMPTS: u32 = 5;
 
@@ -910,7 +913,8 @@ impl<'a> Redrive<'a> {
                 () = tokio::time::sleep_until(self.next_send) => {}
                 () = self.scan.cancelled.cancelled() => return,
             }
-            self.next_send = Instant::now() + Duration::from_secs_f64(count as f64 / rate);
+            // Capped: a rate next to zero would not fit a `Duration`.
+            self.next_send = Instant::now() + Duration::from_secs_f64((count as f64 / rate).min(MAX_PAUSE_SECONDS));
         }
     }
 }
