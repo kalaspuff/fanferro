@@ -150,9 +150,10 @@ class RedriveResult:
     visible again; only their receive count went up."""
     unreached: int | None = 0
     """About how many messages of a FIFO queue were not looked at: SQS hands out no further messages
-    of a group while an earlier one stays in the queue. Whether they match is not known. ``None`` when
-    SQS did not say how many. On a standard queue 0, unless the redrive stopped because the queue has
-    as many messages in flight as SQS allows (a :class:`~fanferro.RedriveError`)."""
+    of a group while an earlier one stays in the queue or is in flight, and none at all while too many
+    messages are in flight. Whether they match is not known. ``None`` when SQS did not say how many.
+    On a standard queue 0, unless the redrive stopped because the queue has as many messages in flight as
+    SQS allows (a :class:`~fanferro.RedriveError`)."""
     unreleased: int = 0
     """How many of the messages that stay may still be hidden, because making them visible again failed
     (``sqs:ChangeMessageVisibility`` denied, say). They come back when their visibility timeout runs out."""
