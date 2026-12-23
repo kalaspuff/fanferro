@@ -257,18 +257,22 @@ async fn what_a_queue_does_not_take_goes_to_the_subscriptions_dead_letter_queue(
     let document: Value = serde_json::from_str(&shared.take(&dlq)[0]).unwrap();
     assert_eq!(document["Message"], "the queue is gone");
 
-    // It belongs to the subscription's account and Region.
-    for target in [
-        "arn:aws:sqs:us-east-1:222222222222:undelivered",
-        "arn:aws:sqs:eu-west-1:111111111111:undelivered",
-        "arn:aws:sns:us-east-1:111111111111:undelivered",
-        "undelivered",
+    // It belongs to the subscription's account and Region. The first text is AWS's (docs/parity X3).
+    for (target, reason) in [
+        ("arn:aws:sqs:us-east-1:222222222222:undelivered", "must belong to the same account as the subscription"),
+        ("arn:aws:sqs:eu-west-1:111111111111:undelivered", "must be in the same Region as the subscription"),
+        ("arn:aws:sns:us-east-1:111111111111:undelivered", "must be the ARN of an SQS queue"),
+        ("undelivered", "must be the ARN of an SQS queue"),
     ] {
+        let refused = |prefix: &str| {
+            let text = format!("Invalid parameter: {prefix}RedrivePolicy: deadLetterTargetArn {reason}");
+            ("InvalidParameter".to_string(), text)
+        };
         let set = shared.own.sns.set_subscription_attribute(&subscription, "RedrivePolicy", &redrive(target)).await;
-        assert_eq!(code_and_message(&set.unwrap_err()).0, "InvalidParameter", "{target}");
+        assert_eq!(code_and_message(&set.unwrap_err()), refused(""), "{target}");
         let settings = attributes(&[("RedrivePolicy", &redrive(target))]);
         let subscribed = shared.own.sns.subscribe(TOPIC, "sqs", DLQ, &settings).await;
-        assert_eq!(code_and_message(&subscribed.unwrap_err()).0, "InvalidParameter", "{target}");
+        assert_eq!(code_and_message(&subscribed.unwrap_err()), refused("Attributes Reason: "), "{target}");
     }
     let missing = shared.own.sns.set_subscription_attribute(&subscription, "RedrivePolicy", "{}").await;
     assert_eq!(code_and_message(&missing.unwrap_err()).0, "InvalidParameter");
@@ -396,6 +400,43 @@ async fn malformed_policies_and_owners_are_refused() {
     for owner in ["partner", "22222222222", "arn:aws:iam::222222222222:root"] {
         assert!(matches!(broker.create_queue("q", Some(owner), &StringMap::new()), Err(Error::Validation(_))));
         assert!(matches!(broker.create_topic("t", Some(owner), &StringMap::new()), Err(Error::Validation(_))));
+    }
+}
+
+#[tokio::test]
+async fn malformed_policies_are_refused_with_the_texts_of_aws() {
+    // What SQS and SNS answered on 2026-12-23 (docs/parity X7).
+    let (_, backend) = broker();
+    let statement = |id: usize, action: &str, resource: &str| json!({"Sid": id.to_string(), "Effect": "Allow", "Principal": "*", "Action": action, "Resource": resource});
+    let of = |count: usize, action: &str| {
+        json!({"Statement": (0..count).map(|id| statement(id, action, "*")).collect::<Vec<_>>()}).to_string()
+    };
+    let no_resource = json!({"Statement": {"Effect": "Allow", "Action": "sqs:SendMessage"}}).to_string();
+    let queue = |reason: &str| ("InvalidAttributeValue", format!("Invalid value for the parameter Policy.{reason}"));
+    let null = "Policy Error: null";
+    let scope = "Policy statement action out of service scope!";
+    let too_many = "21 statements were found in the submitted policy, max allowed is 20".to_string();
+    for (n, (policy, of_queue, of_topic)) in [
+        ("{".to_string(), Some(queue("")), Some(null)),
+        (r#"{"Statement": []}"#.to_string(), Some(queue("")), Some(null)),
+        (no_resource, Some(queue(" Reason: Missing required field Resource.")), Some(null)),
+        (of(21, "sqs:SendMessage"), Some(("InvalidParameterValue", too_many)), Some(scope)),
+        (of(20, "sqs:SendMessage"), None, Some(scope)),
+        (of(20, "sns:Publish"), None, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let settings = attributes(&[("Policy", &policy)]);
+        let created = backend.sqs.create_queue(&format!("q{n}"), &settings, &StringMap::new()).await;
+        let answer = created.err().map(|error| code_and_message(&error));
+        assert_eq!(answer, of_queue.map(|(code, text)| (code.to_string(), text)), "{policy}");
+        let created = backend.sns.create_topic(&format!("t{n}"), &settings, &StringMap::new()).await;
+        let answer = created.err().map(|error| code_and_message(&error));
+        // Only what SNS says of an attribute it could read names the attributes.
+        let prefix = if of_topic == Some(scope) { "Attributes Reason: " } else { "" };
+        let expected = of_topic.map(|text| format!("Invalid parameter: {prefix}{text}"));
+        assert_eq!(answer, expected.map(|text| ("InvalidParameter".to_string(), text)), "{policy}");
     }
 }
 
