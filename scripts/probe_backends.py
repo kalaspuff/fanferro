@@ -54,9 +54,10 @@ import fanferro
 from fanferro import AttributeValue, Backoff, OutgoingMessage, Provisioning, QueueAttributes, TopicAttributes
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
 
 PREFIX = "ffprobe-"
+ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("memory", "ministack", "localstack", "aws")
 EMULATOR_ACCOUNT = "000000000000"
 FOREIGN_ACCOUNT = "123456789012"
@@ -140,7 +141,8 @@ class Target:
 
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 _HEX = re.compile(r"\b[0-9a-fA-F]{32,}\b")
-_CALLER = re.compile(r"arn:aws[\w-]*:(?:iam|sts)::\d{12}:[^\s,)\"']+")
+# The name of a user or session may hold a comma; one at the end is the sentence's.
+_CALLER = re.compile(r"arn:aws[\w-]*:(?:iam|sts)::\d{12}:[^\s)\"']+(?<!,)")
 _ACCOUNT = re.compile(r"(?<!\d)\d{12}(?!\d)")
 _ISO_TIME = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}| UTC)?")
 _REQUEST_ID = re.compile(r" \(request id [^)]*\)")
@@ -159,6 +161,8 @@ class Normalizer:
     def text(self, value: str) -> str:
         """Normalises one string."""
         out = value.replace(f"{PREFIX}{self.run}", "<run>")
+        for path, name in ((ROOT, "<repository>"), (Path.home(), "<home>")):  # in tracebacks
+            out = out.replace(str(path), name)
         if self.endpoint:
             out = out.replace(self.endpoint.rstrip("/"), "<endpoint>")
         out = _REQUEST_ID.sub("", out)  # whether there is one is recorded as info.request_id
@@ -2292,7 +2296,7 @@ async def redrive_allow_policy_malformed(probe: Probe) -> None:
             probe.fact(f"{key}.set_report", describe_report(changed.last_report))
 
 
-@scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=420)
+@scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=600)
 async def redrive_allow_policy_tightened(probe: Probe) -> None:
     """A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive
     policy, whether SQS still moves a message there, creating the source again, a move task."""
@@ -2466,12 +2470,6 @@ async def sns_queue_policies(probe: Probe) -> None:
         "no_json": "allow",
         "no_statements": json.dumps({"Version": "2012-10-17", "Statement": []}),
         "no_principal": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*"}]}),
-        "only_no_principal": json.dumps(
-            {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
-        ),
-        "only_no_resource": json.dumps(
-            {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": sns, "Action": "*"}]}
-        ),
         # SQS documents 20 statements and 10 conditions, without saying whether the latter are per statement.
         "conditions_11": json.dumps(
             {"Version": "2012-10-17", "Statement": [exact | {"Sid": f"s{n}"} for n in range(11)]}
@@ -2485,21 +2483,45 @@ async def sns_queue_policies(probe: Probe) -> None:
         await probe.outcome(f"malformed.{key}.queue", client.queue(probe.name(name), attributes=attributes).resolve())
         await probe.outcome(f"malformed.{key}.topic", client.topic(probe.name(name), attributes=attributes).resolve())
 
-    # Which actions a topic's policy may name, with `*` for the topic, and two statements of one id.
-    of_topic = {"Effect": "Allow", "Principal": {"AWS": account}, "Resource": "*"}
-    for key, actions in {
-        "publish": ["sns:Publish"],
-        "subscribe": ["sns:Subscribe"],
-        "unsubscribe": ["sns:Unsubscribe"],
-        "unknown": ["sns:NoSuchAction"],
-        "all_of_sns": ["sns:*"],
-        "all": ["*"],
-        "same_id": ["sns:Publish", "sns:Subscribe"],
+    # One thing missing or unusual at a time, in a statement that is right for the service otherwise.
+    region = arn.split(":")[3]
+
+    async def of_queue(key: str, change: dict[str, Any]) -> None:
+        name = probe.name(f"queuepolicy-{key.replace('_', '')}")
+        whole = {"Principal": {"AWS": account}, "Resource": f"arn:aws:sqs:{region}:{account}:{name}"}
+        await probe.outcome(
+            f"queue_policy.{key}",
+            client.queue(name, attributes=policy_of([{"Action": "sqs:SendMessage"} | whole | change])).resolve(),
+        )
+
+    async def of_topic(key: str, *changes: dict[str, Any]) -> None:
+        name = probe.name(f"topicpolicy-{key.replace('_', '')}")
+        whole = {"Principal": {"AWS": account}, "Resource": f"arn:aws:sns:{region}:{account}:{name}"}
+        statements = [{"Sid": "one", "Action": "sns:Publish"} | whole | change for change in changes]
+        await probe.outcome(f"topic_policy.{key}", client.topic(name, attributes=policy_of(statements)).resolve())
+
+    for check in (of_queue, of_topic):
+        await check("whole", {})
+        for missing in ("Principal", "Resource", "Action", "Effect"):
+            await check(f"no_{missing.lower()}", {missing: None})
+    for key, action in {
+        "subscribe": "sns:Subscribe",
+        "unsubscribe": "sns:Unsubscribe",
+        "unknown": "sns:NoSuchAction",
+        "all_of_sns": "sns:*",
+        "all": "*",
     }.items():
-        document = [of_topic | {"Sid": "one", "Action": action} for action in actions]
-        attributes = {"Policy": json.dumps({"Version": "2012-10-17", "Statement": document})}
-        topic = client.topic(probe.name(f"topicpolicy-{key.replace('_', '')}"), attributes=attributes)
-        await probe.outcome(f"topic_policy.{key}", topic.resolve())
+        await of_topic(key, {"Action": action})
+    await of_topic("any_resource", {"Resource": "*"})
+    await of_topic("same_id", {}, {"Action": "sns:Subscribe"})
+
+
+def policy_of(statements: list[dict[str, Any]]) -> dict[str, str]:
+    """The ``Policy`` attribute with these statements, allowing unless they say otherwise, without the
+    parts that are ``None``."""
+    parts = [{"Effect": "Allow"} | statement for statement in statements]
+    parts = [{name: value for name, value in part.items() if value is not None} for part in parts]
+    return {"Policy": json.dumps({"Version": "2012-10-17", "Statement": parts})}
 
 
 @scenario("sns.source_account", targets=("memory", "aws"), timeout=480)
@@ -2586,8 +2608,12 @@ async def sqs_principal_arn(probe: Probe) -> None:
             probe.name(f"principal-{key.replace('_', '-')}"),
             attributes=QueueAttributes(policy={"Version": "2012-10-17", "Statement": [deny]}),
         )
-        await queue.resolve()
-        queues[key] = queue
+        try:
+            await queue.resolve()
+        except fanferro.ProvisioningError as error:  # without its text
+            probe.fact(f"{key}.refused", getattr(error.report.error, "code", None) or type(error).__name__)
+        else:
+            queues[key] = queue
     if probe.target.real:
         await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
     sqs = probe.target.boto3_client("sqs")
@@ -2611,10 +2637,12 @@ OBJECT_KEYS = {
 }
 
 
-@scenario("s3.object_keys", targets=RAW_TARGETS, timeout=900)
+@scenario("s3.object_keys", targets=RAW_TARGETS, timeout=1200)
 async def s3_object_keys(probe: Probe) -> None:
     """How object keys are written in S3's events: through an EventBridge rule, and as S3's own
     notifications, of the same objects of one bucket."""
+    from botocore.exceptions import ClientError
+
     client = probe.client()
     via_rule = client.queue(probe.name("keys-rule"), attributes=may_send("events.amazonaws.com"))
     directly = client.queue(probe.name("keys-s3"), attributes=may_send("s3.amazonaws.com"))
@@ -2622,17 +2650,37 @@ async def s3_object_keys(probe: Probe) -> None:
     s3, events, sqs = (probe.target.boto3_client(service) for service in ("s3", "events", "sqs"))
     bucket, rule = probe.bucket("keys"), probe.name("keys")
 
-    def set_up() -> None:
+    def create_bucket() -> None:
         elsewhere = {"CreateBucketConfiguration": {"LocationConstraint": probe.target.region}}
         s3.create_bucket(Bucket=bucket, **(elsewhere if probe.target.region != "us-east-1" else {}))
+
+    def create_rule() -> None:
         pattern = {"source": ["aws.s3"], "detail": {"bucket": {"name": [bucket]}}}
         events.put_rule(Name=rule, EventPattern=json.dumps(pattern))
-        events.put_targets(Rule=rule, Targets=[{"Id": RULE_TARGET, "Arn": via_rule.arn}])
+
+    def put_target() -> None:
+        failed = events.put_targets(Rule=rule, Targets=[{"Id": RULE_TARGET, "Arn": via_rule.arn}])
+        if failed.get("FailedEntryCount"):
+            entry = failed["FailedEntries"][0]
+            error = {"Code": entry.get("ErrorCode"), "Message": entry.get("ErrorMessage")}
+            raise ClientError({"Error": error}, "PutTargets")
+
+    def notify(*, queue: bool) -> None:
         to_queue = [{"QueueArn": directly.arn, "Events": ["s3:ObjectCreated:*"]}]
         s3.put_bucket_notification_configuration(
             Bucket=bucket,
-            NotificationConfiguration={"EventBridgeConfiguration": {}, "QueueConfigurations": to_queue},
+            NotificationConfiguration={"EventBridgeConfiguration": {}}
+            | ({"QueueConfigurations": to_queue} if queue else {}),
         )
+
+    async def step(key: str, function: Callable[[], None]) -> bool:
+        """Runs a step of the setup, again for a while when it is refused: what it relies on is new."""
+        deadline = time.monotonic() + (90 if probe.target.real else 5)
+        while True:
+            await raw_call(probe, f"set_up.{key}", function)
+            if probe.facts[f"set_up.{key}"] == "ok" or time.monotonic() > deadline:
+                return probe.facts[f"set_up.{key}"] == "ok"
+            await asyncio.sleep(5)
 
     def receive(queue: fanferro.Queue) -> list[dict[str, Any]]:
         messages = sqs.receive_message(QueueUrl=queue.url, MaxNumberOfMessages=10, WaitTimeSeconds=1)
@@ -2640,37 +2688,48 @@ async def s3_object_keys(probe: Probe) -> None:
             sqs.delete_message(QueueUrl=queue.url, ReceiptHandle=message["ReceiptHandle"])
         return [json.loads(message["Body"]) for message in messages.get("Messages", [])]
 
-    probe.cleanups.append(lambda: delete_rule(events, rule))
-    if await raw_call(probe, "set_up", set_up) is None and probe.facts["set_up"] != "ok":
+    probe.cleanups += [lambda: delete_rule(events, rule), lambda: delete_bucket(s3, bucket)]
+    if not await step("bucket", create_bucket):
         return
-    from_rule: list[str] = []
-    from_s3: list[str] = []
+    with_rule = await step("rule", create_rule) and await step("target", put_target)
+    with_queue = await step("notifications", lambda: notify(queue=True))
+    if not with_queue:  # S3 checks that it may send to the queue: at least the rule gets its events
+        with_rule = with_rule and await step("notifications_to_rule", lambda: notify(queue=False))
+    from_rule: set[str] = set()
+    from_s3: set[str] = set()
+    expected = set(OBJECT_KEYS.values())
 
-    async def look() -> None:
-        from_rule.extend([event["detail"]["object"]["key"] for event in await asyncio.to_thread(receive, via_rule)])
-        for event in await asyncio.to_thread(receive, directly):  # S3 sends a test event first, without records
-            from_s3.extend(record["s3"]["object"]["key"] for record in event.get("Records", []))
+    def written(keys: set[str]) -> list[str]:
+        return sorted(key for key in keys if not key.startswith("canary-"))
 
-    # EventBridge gets a bucket's events about five minutes after it was turned on.
-    deadline = time.monotonic() + (600 if probe.target.real else 10)
-    canaries = 0
-    while time.monotonic() < deadline and not (from_rule and from_s3):
-        await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=f"canary-{canaries}", Body=b"x")
-        canaries += 1
-        for _ in range(5 if probe.target.real else 1):
-            await look()
-    probe.fact("info.canaries", canaries)
-    probe.fact("live", {"rule": bool(from_rule), "s3": bool(from_s3)})
-    for key in OBJECT_KEYS.values():
-        await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=key, Body=b"x")
+    async def put_until(keys: Iterable[str], done: Callable[[], bool], timeout: float) -> int:
+        """Puts the objects again and again until ``done()``; returns how many times."""
+        rounds, started = 0, time.monotonic()
+        while time.monotonic() - started < timeout and not done():
+            rounds += 1
+            for key in keys:
+                await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=key, Body=b"x")
+            again = time.monotonic() + (15 if probe.target.real else 2)
+            while time.monotonic() < again and not done():
+                found = await asyncio.to_thread(receive, via_rule)
+                from_rule.update(event["detail"]["object"]["key"] for event in found)
+                found = await asyncio.to_thread(receive, directly)  # the first is a test event, without records
+                from_s3.update(record["s3"]["object"]["key"] for event in found for record in event.get("Records", []))
+        return rounds
 
-    def written(keys: list[str]) -> list[str]:
-        return sorted({key for key in keys if not key.startswith("canary-")})
+    # S3 takes about five minutes to send events after they were turned on.
+    def live() -> bool:
+        return (bool(from_rule) or not with_rule) and (bool(from_s3) or not with_queue)
 
-    deadline = time.monotonic() + probe.target.delivery_timeout
-    while time.monotonic() < deadline and min(len(written(from_rule)), len(written(from_s3))) < len(OBJECT_KEYS):
-        await look()
-    probe.fact("sent", sorted(OBJECT_KEYS.values()))
+    probe.fact("info.canaries", await put_until(["canary-1"], live, 420 if probe.target.real else 10))
+
+    def complete() -> bool:
+        return (len(written(from_rule)) >= len(expected) or not with_rule) and (
+            len(written(from_s3)) >= len(expected) or not with_queue
+        )
+
+    probe.fact("info.rounds", await put_until(sorted(expected), complete, 180 if probe.target.real else 15))
+    probe.fact("sent", sorted(expected))
     probe.fact("rule", written(from_rule))
     probe.fact("s3", written(from_s3))
 
@@ -2681,6 +2740,15 @@ RULE_TARGET = "queue"
 def may_send(service: str) -> QueueAttributes:
     """The attributes of a queue that an AWS service may send to."""
     return QueueAttributes(policy={"Version": "2012-10-17", "Statement": [allow_sns({"Service": service})]})
+
+
+def delete_bucket(s3: Any, name: str) -> None:
+    """Deletes a bucket with its objects."""
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=name):
+        keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+        if keys:
+            s3.delete_objects(Bucket=name, Delete={"Objects": keys})
+    s3.delete_bucket(Bucket=name)
 
 
 def delete_rule(events: Any, name: str) -> None:
@@ -3034,44 +3102,49 @@ async def run_scenario(target: Target, run: str, item: Scenario, normalizer: Nor
 
 def sweep(target: Target, prefix: str) -> list[str]:
     """Deletes queues, topics, buckets and EventBridge rules whose names start with ``prefix``
-    (AWS-protocol targets)."""
+    (AWS-protocol targets). What cannot be deleted is printed and does not keep the rest."""
     deleted: list[str] = []
-    sqs = target.boto3_client("sqs")
-    for url in sqs.list_queues(QueueNamePrefix=prefix, MaxResults=1000).get("QueueUrls", []):
-        with contextlib.suppress(Exception):
-            sqs.delete_queue(QueueUrl=url)
-            deleted.append(url.rsplit("/", 1)[-1])
-    sns = target.boto3_client("sns")
-    for page in sns.get_paginator("list_topics").paginate():
-        for topic in page.get("Topics", []):
-            arn = topic["TopicArn"]
-            if arn.rsplit(":", 1)[-1].startswith(prefix):
-                with contextlib.suppress(Exception):
-                    for sub_page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=arn):
-                        for subscription in sub_page.get("Subscriptions", []):
+
+    @contextlib.contextmanager
+    def guarded(what: str) -> Generator[None]:
+        try:
+            yield
+        except Exception as error:  # noqa: BLE001 - the other resources are to go too
+            print(f"cleanup of {what} failed: {type(error).__name__}: {error}", file=sys.stderr)
+
+    with guarded("queues"):
+        sqs = target.boto3_client("sqs")
+        for url in sqs.list_queues(QueueNamePrefix=prefix, MaxResults=1000).get("QueueUrls", []):
+            name = url.rsplit("/", 1)[-1]
+            with guarded(name):
+                sqs.delete_queue(QueueUrl=url)
+                deleted.append(name)
+    with guarded("topics"):
+        sns = target.boto3_client("sns")
+        arns = [topic["TopicArn"] for page in sns.get_paginator("list_topics").paginate() for topic in page["Topics"]]
+        for arn in arns:
+            name = arn.rsplit(":", 1)[-1]
+            if name.startswith(prefix):
+                with guarded(name):
+                    for page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=arn):
+                        for subscription in page.get("Subscriptions", []):
                             if subscription["SubscriptionArn"].startswith("arn:"):
                                 sns.unsubscribe(SubscriptionArn=subscription["SubscriptionArn"])
                     sns.delete_topic(TopicArn=arn)
-                    deleted.append(arn.rsplit(":", 1)[-1])
-    with contextlib.suppress(Exception):
+                    deleted.append(name)
+    with guarded("rules"):
         events = target.boto3_client("events")
         for rule in events.list_rules(NamePrefix=prefix).get("Rules", []):
-            with contextlib.suppress(Exception):
+            with guarded(rule["Name"]):
                 delete_rule(events, rule["Name"])
                 deleted.append(rule["Name"])
-    s3 = target.boto3_client("s3")
-    with contextlib.suppress(Exception):
+    with guarded("buckets"):
+        s3 = target.boto3_client("s3")
         for bucket in s3.list_buckets().get("Buckets", []):
-            name = bucket["Name"]
-            if not name.startswith(prefix):
-                continue
-            with contextlib.suppress(Exception):
-                for page in s3.get_paginator("list_objects_v2").paginate(Bucket=name):
-                    keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
-                    if keys:
-                        s3.delete_objects(Bucket=name, Delete={"Objects": keys})
-                s3.delete_bucket(Bucket=name)
-                deleted.append(name)
+            if bucket["Name"].startswith(prefix):
+                with guarded(bucket["Name"]):
+                    delete_bucket(s3, bucket["Name"])
+                    deleted.append(bucket["Name"])
     return deleted
 
 
