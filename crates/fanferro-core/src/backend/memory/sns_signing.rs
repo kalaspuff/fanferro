@@ -18,6 +18,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use serde_json::Value;
 
+use crate::fork;
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::arn::{Arn, dns_suffix};
 
@@ -60,8 +61,11 @@ impl Signing {
 
     fn signer(&self) -> &Signer {
         self.0.get_or_init(|| {
-            let key = KeyPair::generate(KeySize::Rsa2048).expect("generating an RSA key");
-            let certificate = self_signed_certificate(&key);
+            let (key, certificate) = fork::drawing(|| {
+                let key = KeyPair::generate(KeySize::Rsa2048).expect("generating an RSA key");
+                let certificate = self_signed_certificate(&key);
+                (key, certificate)
+            });
             let encoded = BASE64.encode(certificate);
             let mut certificate_pem = String::from("-----BEGIN CERTIFICATE-----\n");
             for line in encoded.as_bytes().chunks(64) {
@@ -96,10 +100,11 @@ impl Signature {
         let signer = signing.signer();
         let mut signature = vec![0; signer.key.public_modulus_len()];
         let canonical = fields.canonical_strings().swap_remove(0);
-        signer
-            .key
-            .sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), canonical.as_bytes(), &mut signature)
-            .expect("signing with RSA");
+        // Blinding draws random bytes.
+        fork::drawing(|| {
+            signer.key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), canonical.as_bytes(), &mut signature)
+        })
+        .expect("signing with RSA");
         let host = match Arn::parse(&fields.topic_arn) {
             Ok(arn) => format!("sns.{}.{}", arn.region, dns_suffix(&arn.partition)),
             Err(_) => "sns.us-east-1.amazonaws.com".into(),
