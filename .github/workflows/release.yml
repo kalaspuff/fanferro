@@ -145,10 +145,10 @@ jobs:
       - name: Wheels for free-threaded CPython
         # After the abi3 wheel, whose compiled dependencies they reuse.
         # By version, not as interpreters of this machine: maturin would name the extension after its
-        # platform, and the target's Python would not find it.
+        # platform, and the target's Python would not find it. Nothing to install for that, and nothing
+        # that should be: uvx would run maturin on the new Python, and Cargo compile everything again.
         run: |
           for python in $FREE_THREADED; do
-            uv python install "$python"
             uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --interpreter "$python" --out dist
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

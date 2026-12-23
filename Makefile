@@ -62,7 +62,6 @@ FREE_THREADED ?= 3.14t 3.15t
 WHEEL_TARGETS ?= x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 wheels:  ## Release wheels (dist profile) for x86_64/aarch64 × glibc/musl, built like release.yml (needs zig)
-	uv python install $(FREE_THREADED)
 	@for target in $(WHEEL_TARGETS); do \
 		case $$target in *-musl) compat=musllinux_1_2 ;; *) compat=manylinux2014 ;; esac; \
 		build="maturin build --locked --profile dist --zig --target $$target --compatibility $$compat --out target/wheels"; \
