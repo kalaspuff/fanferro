@@ -26,7 +26,7 @@ from fanferro._core import (
     validate_wire,
 )
 from fanferro._utils import Duration, LoopLocal, optional_seconds, seconds
-from fanferro.envelopes import _BUILTIN_ENVELOPES, default_envelopes
+from fanferro.envelopes import default_envelopes
 from fanferro.envelopes.compat import _outgoing_metadata
 from fanferro.errors import (
     ConfigurationError,
@@ -1063,8 +1063,10 @@ class Queue(_Destination):
             types: Move only messages of these types: message classes (their type name and aliases)
                 or type names. A message's type is the one fanferro recorded when it dead-lettered it,
                 else the one in its envelope (``fanferro.type``, a CloudEvents ``type``,
-                ``aws.s3.event``...) as the client's built-in ``accept_envelopes`` read it. Offloaded
-                payloads are not fetched. A message without a type matches none.
+                ``aws.s3.event``...) as the client's ``accept_envelopes`` read it. A custom envelope
+                is not called: a message that no built-in one before it reads matches by the
+                recorded type only. Offloaded payloads are not fetched. A message without a type
+                matches none.
             reason: Move only messages fanferro dead-lettered for exactly this reason
                 (``dead_letter_info.reason``, such as ``"retries exhausted"``).
             limit: How many messages to move at most (default: all).
@@ -1212,13 +1214,9 @@ class Queue(_Destination):
                 raise ValidationError("types must name at least one message type (leave it out for no filter)")
         if reason is not None and (not isinstance(reason, str) or not reason):
             raise ValidationError(f"reason must be a non-empty string, got {reason!r}")
-        # A custom envelope is Python code the core cannot run: the type its consumer read is in
-        # the messages fanferro dead-lettered.
-        envelopes = [
-            envelope
-            for envelope in self._client.accept_envelopes or default_envelopes()
-            if isinstance(envelope, _BUILTIN_ENVELOPES)
-        ]
+        # A custom envelope is Python code the core cannot run, so a message that it may claim (none
+        # before it does) has only the type fanferro recorded when it dead-lettered the message.
+        envelopes = self._client.accept_envelopes or default_envelopes()
         return {"types": names, "reason": reason, "envelopes": envelopes}
 
     async def purge(self) -> None:

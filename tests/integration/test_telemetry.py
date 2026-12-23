@@ -491,3 +491,39 @@ async def test_a_global_sdk_configured_after_the_client_traces_its_messages(name
     provider.shutdown()
     assert [span.name for span in exporter.get_finished_spans()] == [f"send {queue.name}"]
     assert ["traceparent" in message.raw_attributes for message in messages] == [False, True, False]
+
+
+async def test_records_released_at_an_invocations_deadline_are_no_errors(otel: Any) -> None:
+    # Their handler never started: a full event with little concurrency raised the error rate.
+    tracer_provider, exporter, meter_provider, reader = otel
+    telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    client = testing.memory_client(telemetry=telemetry)
+    queue = client.queue("orders")
+
+    class NoTimeLeft:
+        def get_remaining_time_in_millis(self) -> int:
+            return 500  # less than the margin of 1 s
+
+    async def handle(body: dict[str, int]) -> None:
+        raise AssertionError("no time left")
+
+    released: list[fanferro.Event] = []
+    client.on("message.released", released.append)
+    handler = fanferro.aws_lambda.sqs_handler(client, handle)
+    async with client:
+        await queue.send({"n": 1})
+        await handler.handle(await testing.receive_sqs_event(queue), NoTimeLeft())
+    assert len(released) == 1
+    (span,) = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.CONSUMER]
+    assert span.status.status_code is not StatusCode.ERROR
+    assert not span.events
+    points = [
+        point
+        for resource_metrics in reader.get_metrics_data().resource_metrics
+        for scope in resource_metrics.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "messaging.process.duration"
+        for point in metric.data.data_points
+    ]
+    assert points
+    assert all("error.type" not in point.attributes for point in points)
