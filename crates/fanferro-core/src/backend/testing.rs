@@ -78,8 +78,15 @@ impl ObjectStoreApi for SlowUploads {
     ) -> Result<()> {
         self.puts.around(self.delay, self.inner.put_object(bucket, key, data, options, owner)).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
-        self.inner.get_object(bucket, key, max_bytes, owner).await
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        owner: Option<&str>,
+        verify: bool,
+    ) -> Result<Bytes> {
+        self.inner.get_object(bucket, key, max_bytes, owner, verify).await
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
         self.inner.delete_object(bucket, key, owner).await
@@ -102,11 +109,21 @@ pub(crate) struct SlowDownloads {
     delay: Duration,
     /// `GetObject` calls.
     pub(crate) gets: Overlap,
+    /// Whether each `GetObject` call asked to verify S3's checksum.
+    pub(crate) verified: parking_lot::Mutex<Vec<bool>>,
+    /// Makes the next download arrive damaged.
+    pub(crate) damage_next: std::sync::atomic::AtomicBool,
 }
 
 impl SlowDownloads {
     pub(crate) fn new(inner: Arc<dyn ObjectStoreApi>, delay: Duration) -> Self {
-        Self { inner, delay, gets: Overlap::default() }
+        Self {
+            inner,
+            delay,
+            gets: Overlap::default(),
+            verified: parking_lot::Mutex::default(),
+            damage_next: std::sync::atomic::AtomicBool::default(),
+        }
     }
 }
 
@@ -122,8 +139,20 @@ impl ObjectStoreApi for SlowDownloads {
     ) -> Result<()> {
         self.inner.put_object(bucket, key, data, options, owner).await
     }
-    async fn get_object(&self, bucket: &str, key: &str, max_bytes: usize, owner: Option<&str>) -> Result<Bytes> {
-        self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes, owner)).await
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        owner: Option<&str>,
+        verify: bool,
+    ) -> Result<Bytes> {
+        self.verified.lock().push(verify);
+        let data = self.gets.around(self.delay, self.inner.get_object(bucket, key, max_bytes, owner, verify)).await?;
+        if self.damage_next.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Bytes::from(vec![b'?'; data.len()]));
+        }
+        Ok(data)
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
         self.inner.delete_object(bucket, key, owner).await

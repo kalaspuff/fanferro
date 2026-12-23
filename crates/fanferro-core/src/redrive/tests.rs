@@ -545,7 +545,7 @@ async fn deleting_leaves_an_offloaded_payload_in_s3() {
     let (dlq, _) = filled(&client, "", [request]).await;
     assert_eq!(client.delete_messages(&dlq, &delete("x")).await.unwrap().deleted, 1);
     assert!(bodies(&broker, &dlq).is_empty());
-    assert_eq!(client.backend().objects.get_object("payloads", "k", 10, None).await.unwrap(), "data");
+    assert_eq!(client.backend().objects.get_object("payloads", "k", 10, None, true).await.unwrap(), "data");
 }
 
 #[tokio::test(start_paused = true)]

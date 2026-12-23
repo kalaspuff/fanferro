@@ -316,13 +316,16 @@ pub trait ObjectStoreApi: Send + Sync + Debug {
         options: &PutOptions,
         expected_owner: Option<&str>,
     ) -> Result<()>;
-    /// `GetObject`, failing if the object is larger than `max_bytes`.
+    /// `GetObject`, failing if the object is larger than `max_bytes`. `verify_checksum` compares it
+    /// with the checksum S3 stores with it, which hashes it once more: `false` is for callers that
+    /// know the object's hash and check that themselves.
     async fn get_object(
         &self,
         bucket: &str,
         key: &str,
         max_bytes: usize,
         expected_owner: Option<&str>,
+        verify_checksum: bool,
     ) -> Result<Bytes>;
     /// `DeleteObject`.
     async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()>;

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_runtime::auth::PayloadSigningOverride;
+use aws_sdk_s3::config::ResponseChecksumValidation;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, ServerSideEncryption, StorageClass};
@@ -151,16 +152,24 @@ impl ObjectStoreApi for AwsObjectStore {
         key: &str,
         max_bytes: usize,
         expected_owner: Option<&str>,
+        verify_checksum: bool,
     ) -> Result<Bytes> {
-        let output = self
+        let mut call = self
             .client
             .get_object()
             .bucket(bucket)
             .key(key)
             .set_expected_bucket_owner(expected_owner.map(str::to_string))
-            .send()
-            .await
-            .map_err(|err| map_sdk_error("s3", "GetObject", err))?;
+            .customize();
+        if !verify_checksum {
+            // By default the SDK asks S3 for the object's checksum and hashes what it downloads, on the
+            // worker thread: about 0.4 ms per MB for the SHA-256 that `put_object` stores.
+            call = call.config_override(
+                aws_sdk_s3::config::Builder::default()
+                    .response_checksum_validation(ResponseChecksumValidation::WhenRequired),
+            );
+        }
+        let output = call.send().await.map_err(|err| map_sdk_error("s3", "GetObject", err))?;
         let length = output.content_length().and_then(|length| u64::try_from(length).ok());
         let mut buffer = PayloadBuffer::new(length, max_bytes)?;
         let mut body = output.body;

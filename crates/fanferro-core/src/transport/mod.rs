@@ -590,7 +590,7 @@ mod tests {
             assert!(error.to_string().contains("refusing to read a payload from bucket \"records\""), "{error}");
             let error = transport.delete_payload(&pointer("records")).await.unwrap_err();
             assert!(error.to_string().contains("refusing to delete a payload from bucket \"records\""), "{error}");
-            assert_eq!(&backend.objects.get_object("records", "k", 100, None).await.unwrap()[..], b"data");
+            assert_eq!(&backend.objects.get_object("records", "k", 100, None, true).await.unwrap()[..], b"data");
             if offload_settings.is_some() {
                 let decoded = transport.decode(body("payloads"), attributes()).await.unwrap();
                 assert_eq!(&decoded.wire.body[..], b"data");
@@ -638,7 +638,7 @@ mod tests {
         assert!(message.contains("to be owned by account 000000000000"), "{message}");
         assert!(message.contains("LargePayloads.bucket_owner"), "{message}");
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied));
-        assert!(backend.objects.get_object("payloads", "x/m1", 100, None).await.is_err(), "nothing uploaded");
+        assert!(backend.objects.get_object("payloads", "x/m1", 100, None, true).await.is_err(), "nothing uploaded");
 
         // Configured as the other account's bucket, it is used, and read back with that owner.
         let settings =
@@ -698,8 +698,8 @@ mod tests {
         };
         let error = transport.delete_payload(&pointer("records")).await.unwrap_err();
         assert!(error.to_string().contains("refusing to delete a payload from bucket \"records\""), "{error}");
-        assert_eq!(&backend.objects.get_object("records", "k", 100, None).await.unwrap()[..], b"data");
+        assert_eq!(&backend.objects.get_object("records", "k", 100, None, true).await.unwrap()[..], b"data");
         transport.delete_payload(&pointer("payloads")).await.unwrap();
-        assert!(backend.objects.get_object("payloads", "k", 100, None).await.is_err());
+        assert!(backend.objects.get_object("payloads", "k", 100, None, true).await.is_err());
     }
 }
