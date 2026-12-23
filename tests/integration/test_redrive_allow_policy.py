@@ -80,8 +80,12 @@ async def test_a_policy_that_was_not_applied_is_what_the_error_names(memory_clie
     async with fanferro.testing.memory_client(broker=memory_client.broker) as later:
         create_only = fanferro.Provisioning.create_missing()
         queue = later.queue(second, dead_letter=allow(first, second), provisioning=create_only)
-        with pytest.raises(fanferro.ProvisioningError, match=rf"{dead_letter} differs from its spec: .*update=True"):
+        with pytest.raises(fanferro.ProvisioningError, match=rf"{dead_letter} differs from its spec, .*update=True"):
             await queue.resolve()
+        # Applying a policy that does not allow the queue either would not help.
+        third = later.queue(name("third"), dead_letter=allow(first, second), provisioning=create_only)
+        with pytest.raises(fanferro.ProvisioningError, match=f"add {prefix}{third.name} to its sourceQueueArns"):
+            await third.resolve()
 
 
 async def test_the_arn_to_add_is_that_of_the_url(memory_client: fanferro.Client, name: Any) -> None:
