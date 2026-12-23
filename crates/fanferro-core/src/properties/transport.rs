@@ -14,7 +14,7 @@ use crate::error::Error;
 use crate::transport::claim_check::{EncryptionSettings, ReferenceMode};
 use crate::transport::sns_notification::{self, SnsUnwrap};
 use crate::transport::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat, Transport, validate_wire};
-use crate::types::attributes::validate_attributes;
+use crate::types::attributes::{MAX_ATTRIBUTES, validate_attributes};
 use crate::types::text::{as_sqs_safe_text, is_sqs_safe_char};
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, WireMessage};
 
@@ -73,14 +73,18 @@ fn valid_attribute() -> impl Strategy<Value = AttributeValue> {
     ]
 }
 
-/// Message attributes that SQS accepts, without the transport's.
+/// Message attributes that SQS accepts, without the transport's: a few of every kind, or about as
+/// many as a message may carry.
 fn valid_attributes() -> impl Strategy<Value = MessageAttributes> {
-    proptest::collection::btree_map(
+    let few = proptest::collection::btree_map(
         "[a-zA-Z][a-zA-Z0-9_-]{0,8}",
         prop_oneof![9 => valid_attribute(), 1 => any_attribute()],
         0..10,
-    )
-    .prop_filter("valid attributes", |attributes| validate_attributes(attributes).is_ok())
+    );
+    let many = (MAX_ATTRIBUTES - 3..=MAX_ATTRIBUTES, valid_attribute())
+        .prop_map(|(count, value)| (0..count).map(|index| (format!("a{index}"), value.clone())).collect());
+    prop_oneof![4 => few, 1 => many]
+        .prop_filter("valid attributes", |attributes: &MessageAttributes| validate_attributes(attributes).is_ok())
 }
 
 /// A body that is as long as `len` at least, for offloading.
@@ -140,14 +144,14 @@ proptest! {
                 }
                 Err(error) => {
                     // Offloading needs room for the pointer's attribute.
-                    prop_assert!(offloads && wire.attributes.len() >= 9 || validated.is_err(), "{error}");
+                    prop_assert!(offloads && wire.attributes.len() >= MAX_ATTRIBUTES || validated.is_err(), "{error}");
                     return Ok(());
                 }
             };
             prop_assert!(validated.is_ok() || encoded.offloaded.is_some(), "{validated:?}");
             prop_assert!(encoded.encoded_len() <= limit, "{} > {limit}", encoded.encoded_len());
             prop_assert!(as_sqs_safe_text(&encoded.body).is_some(), "the body is SQS text");
-            prop_assert!(encoded.attributes.len() <= 10);
+            prop_assert!(encoded.attributes.len() <= MAX_ATTRIBUTES);
             let decoded = transport.decode(encoded.body, encoded.attributes).await.unwrap();
             prop_assert_eq!(decoded.wire, wire);
             Ok(())
