@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator, Coroutine, Sequence
 from typing import Any
 
@@ -363,7 +364,7 @@ async def test_records_behind_a_long_backlog_of_a_destination_in_trouble_go_out_
             async with _running(relay):
                 await wait_for(lambda: last in outbox.published, timeout=4)  # it took 10 s
                 # A destination whose records another relay published does not end the rest.
-                relay._troubles[(await gone.resolve()).url] = outbox_module._Trouble()
+                relay._troubles[(await gone.resolve()).url] = outbox_module._Trouble("outbox-gone", time.monotonic())
                 await wait_for(lambda: relay._idle() > 0.5, timeout=15)
 
 
