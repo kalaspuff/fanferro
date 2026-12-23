@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import types
 import typing
 import uuid
 from collections.abc import Callable, Sequence
@@ -24,6 +25,7 @@ from hypothesis import strategies as st
 from pydantic.alias_generators import to_camel
 
 import fanferro
+from fanferro._utils import by_identity, substitute, unwrap_alias
 from fanferro.codecs import (
     BytesCodec,
     Codec,
@@ -35,7 +37,6 @@ from fanferro.codecs import (
     ProtobufCodec,
     PydanticCodec,
     TextCodec,
-    _pydantic,
     is_json_content_type,
     to_jsonable,
 )
@@ -260,6 +261,12 @@ def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegis
 
 type MaybeKitten = Kitten | None
 type Maybe[T] = T | None
+type Maybes[T] = list[T | None]
+type OldMaybes[T] = typing.List[T | None]  # noqa: UP006
+type Noted[T] = Annotated[T | None, "a note"]
+type Marked[T] = Literal["none"] | T
+type MarkedLast[T] = T | Literal["none"]
+type Counted[T] = tuple[int, *tuple[T, ...]]
 
 
 @dataclasses.dataclass
@@ -632,6 +639,14 @@ class South(pydantic.BaseModel):
 
 
 @dataclasses.dataclass
+class Held[T]:
+    held: T
+
+
+type Holder[T] = Held[T]
+
+
+@dataclasses.dataclass
 class Compass:
     way: North | South
     back: South | North
@@ -652,10 +667,61 @@ def test_equal_unions_in_another_order_are_read_in_their_own_order(registry: Cod
     assert registry.decode(b'{"way": {"n": 1}, "back": {"n": 1}}', Compass, None) == Compass(North(n=1), South(n=1))
 
 
-def test_types_written_out_for_each_message_do_not_pile_up() -> None:
+def test_what_is_remembered_by_identity_is_made_once_for_a_type_and_does_not_pile_up() -> None:
+    made: list[Any] = []
+    remembered = by_identity(lambda hint: made.append(hint) or len(made))
+    first, second = North | South, South | North
+    assert [remembered(first), remembered(second), remembered(first), remembered(second)] == [1, 2, 1, 2]
     for _ in range(2000):
-        assert PydanticCodec().decode(b"[1]", list[int], None) == [1]
-    assert len(_pydantic._ADAPTERS) <= _pydantic._MAX_ADAPTERS
+        remembered(list[int])
+    assert remembered.__closure__ is not None
+    (known,) = [cell.cell_contents for cell in remembered.__closure__ if isinstance(cell.cell_contents, dict)]
+    assert len(known) <= 512
+
+
+def test_a_generic_alias_stands_for_the_same_type_for_every_message(registry: CodecRegistry) -> None:
+    # A new one for each message was never found among the adapters, which made decoding slower.
+    target = Maybe[South | North]
+    assert unwrap_alias(target) is unwrap_alias(target)
+
+
+@pytest.mark.parametrize(
+    ("alias", "body"),
+    [
+        (Maybe, b'{"n": 1}'),
+        (Maybes, b'[{"n": 1}]'),
+        (OldMaybes, b'[{"n": 1}]'),
+        (Noted, b'{"n": 1}'),
+        (Marked, b'{"n": 1}'),
+        (MarkedLast, b'{"n": 1}'),
+        (Holder, b'{"held": {"n": 1}}'),
+    ],
+    ids=str,
+)
+def test_a_generic_alias_reads_unions_in_their_own_order(registry: CodecRegistry, alias: Any, body: bytes) -> None:
+    # Regression: `typing` finds what it made of `(T | None)[North | South]` for `[South | North]` too.
+    for first, second in ((North, South), (South, North), (North, South)):
+        decoded = registry.decode(body, alias[first | second], None)
+        while not isinstance(decoded, (North, South)):
+            decoded = decoded.held if isinstance(decoded, Held) else decoded[-1]
+        assert type(decoded) is first
+
+
+class Copied[T]:
+    def copy_with(self, value: T) -> Copied[T]:
+        raise NotImplementedError
+
+
+def test_a_generic_class_is_not_taken_for_an_alias_of_typing() -> None:
+    assert substitute(Copied, {Copied.__type_params__[0]: int}) == Copied[int]
+
+
+def test_a_generic_alias_is_filled_as_typing_does() -> None:
+    assert unwrap_alias(Counted[str]) == tuple[int, *tuple[str, ...]]
+    assert unwrap_alias(Maybes[None]) == list[types.NoneType]
+    maybe: Any = Maybe
+    assert unwrap_alias(maybe["Kitten"]) == typing.Optional["Kitten"]
+    assert unwrap_alias(OldMaybes[int]) == typing.List[int | None]  # noqa: UP006
 
 
 def _parsed(loads: Callable[[bytes], Any], data: bytes) -> tuple[Any, ...]:
