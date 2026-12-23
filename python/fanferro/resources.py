@@ -734,6 +734,12 @@ class Topic(_Destination):
         return f"Topic({self.name!r})"
 
 
+def queue_of_url(url: str) -> tuple[str, str]:
+    """The account id and queue name that end a queue URL (the account is ``""`` when there is none)."""
+    *_, account, name = ("", *url.split("?", 1)[0].rstrip("/").split("/"))
+    return account, name
+
+
 class Queue(_Destination):
     """An SQS queue. Its ``name`` is the AWS name, including the client's ``queue_prefix``."""
 
@@ -741,6 +747,12 @@ class Queue(_Destination):
     def kind(self) -> Literal["queue"]:
         """``"queue"``."""
         return "queue"
+
+    @property
+    def fifo(self) -> bool:
+        """Whether the queue is FIFO (``.fifo`` suffix, in the URL when it was declared with one)."""
+        name = self.name if self._url is None else queue_of_url(self._url)[1]
+        return name.endswith(".fifo")
 
     def __init__(
         self,

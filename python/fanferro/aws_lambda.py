@@ -50,7 +50,7 @@ from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.consumer import Consumer
 from fanferro.errors import BatchItemFailuresError, ConfigurationError
 from fanferro.provisioning import Provisioning
-from fanferro.resources import Queue
+from fanferro.resources import Queue, queue_of_url
 from fanferro.routing import Router
 
 if TYPE_CHECKING:
@@ -314,7 +314,7 @@ def _is_queue_of(queue: Queue, arn: str) -> bool:
     *_, account, name = arn.split(":", 5)
     if queue._url is None:
         return queue.name == name
-    *_, url_account, url_name = ("", *queue._url.split("?", 1)[0].rstrip("/").split("/"))
+    url_account, url_name = queue_of_url(queue._url)
     # Emulators and proxies may have something else than an account id there.
     return url_name == name and (url_account == account or not _is_account_id(url_account))
 

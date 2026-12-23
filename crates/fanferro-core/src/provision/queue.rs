@@ -74,7 +74,9 @@ impl Client {
             (None, Some(url)) => arn::queue_name_from_url(url)?,
             (None, None) => return Err(Error::validation("a queue spec needs a name or a url")),
         };
-        let fifo = name.ends_with(".fifo");
+        // A URL says which queue it is, whatever name it was declared with.
+        let of_url = spec.url.as_deref().and_then(|url| arn::queue_name_from_url(url).ok());
+        let fifo = of_url.as_ref().unwrap_or(&name).ends_with(".fifo");
         let mut report: Report<QueueInfo> = Report::new(ResourceKind::Queue, name.clone());
         let mut desired = spec.attributes.clone();
         if fifo {
