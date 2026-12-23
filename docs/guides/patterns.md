@@ -182,8 +182,10 @@ exists, and one that starts while the database is locked waits for it; `create_t
 The relay needs no topics or queues declared: a row holds the ARN or URL of its destination. It needs the
 region, credentials that may publish there, and `large_payloads=` like the application that prepares the
 messages, since the payload is uploaded when the row is published. That is also when the size is checked: without
-`large_payloads=`, a message that is too large is stored, refused and given up. Compare `len(prepared.wire.body)` with the
-[limits](publishing.md#size-limits) before the transaction, or give both processes a bucket.
+`large_payloads=`, a message that is too large is stored, refused and given up. Compare
+`len(prepared.wire.body)` with the [limits](publishing.md#size-limits) before the transaction, or give both
+processes a bucket. A topic or queue with a `large_payloads=` of its own must be created with it on the relay's
+client too (`client.topic("orders", large_payloads=...)`), or the client's applies.
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
 both. On SIGTERM the consumers drain first; then the relay ends its round, makes one more for what their last
@@ -266,9 +268,10 @@ group) that gets no answer while others of its destination do is treated as a de
 on, and rows whose large payload S3 does not take as one for the bucket (while S3 gives no answer, each new one
 holds up one round first).
 
-**An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after each round that fails, up to 10 seconds. Rows
-that were published but could not be marked are marked again after `poll_interval`; if that fails too, they are
-published again when their lease ends, not before. So a row may be marked published more than once.
+**An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after
+each round that fails, up to 10 seconds. Rows that were published but could not be marked are marked again after
+`poll_interval`; if that fails too, they are published again when their lease ends, not before. So a row may be
+marked published more than once.
 
 **A relay that ends leaves no claims behind.** Stopped, it finishes its round. Cancelled, as `asyncio.run` does
 with every task that is left, it marks what it published and releases the rest. A store may not know whether a
