@@ -13,9 +13,17 @@ alias or `PydanticCodec(by_alias=True)`, and decoding accepts names and aliases 
 or later), `msgspec.Struct`, the notifications and events of AWS services in `fanferro.aws` (S3,
 SES, CloudWatch, Auto Scaling, Lambda, EventBridge; [AWS notifications](aws-notifications.md)),
 dataclasses (nested, typed: enums, datetimes, UUIDs, Decimals, optionals, literals of values or
-enum members, `type` aliases, generic dataclasses, named tuples from objects or arrays, `TypedDict`
-fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...), `bytes`, `str`, JSON
-data. Library codecs only activate when the library is imported by your application.
+enum members, `type` aliases, pydantic models, generic dataclasses, named tuples from objects or
+arrays, `TypedDict` fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...),
+`bytes`, `str`, JSON data. Library codecs only activate when the library is imported by your application.
+
+A field of a dataclass that may be one of several types (`pet: Cat | Dog`) is read as the first that
+fits, and a dataclass that ignores the fields it does not know may fit. Pydantic models are tried for
+what fits none of the other types, and of several models, or of several lists or dicts of models, the
+one that fits best is taken (`list[Cat] | list[Dog]`, and models behind `type` aliases and `NewType`).
+Of dataclasses that hold models, and of lists that mix models with other types, it is the first that
+fits. Where a message could fit more than one, tell them apart with a literal field
+(`kind: Literal["cat"]`).
 
 The dataclass codec writes datetimes, dates and times in ISO 8601, UUIDs and Decimals as strings
 (Decimals keep their precision), and timedeltas as ISO 8601 durations of days and seconds, exact to

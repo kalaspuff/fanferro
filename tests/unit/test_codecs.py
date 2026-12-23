@@ -9,9 +9,10 @@ import re
 import subprocess
 import sys
 import textwrap
+import typing
 import uuid
-from collections.abc import Callable
-from typing import Annotated, Any, Literal, NamedTuple
+from collections.abc import Callable, Sequence
+from typing import Annotated, Any, Literal, NamedTuple, NewType
 
 import msgspec
 import pydantic
@@ -36,6 +37,7 @@ from fanferro.codecs import (
     to_jsonable,
 )
 from fanferro.codecs._base import loads_json
+from fanferro.codecs._dataclass import convert
 from fanferro.testing import memory_client
 
 
@@ -120,6 +122,230 @@ def test_pydantic(registry: CodecRegistry) -> None:
     with pytest.raises(fanferro.DecodeError, match="validation failed"):
         registry.decode(b'{"id": "x"}', Model, "application/json")
     assert isinstance(registry.decoder_for(Model, None), PydanticCodec)
+
+
+class Appointment(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True, alias_generator=to_camel)
+
+    starts_at: datetime.datetime
+    room: str | None = None
+
+
+@dataclasses.dataclass
+class Schedule:
+    first: Appointment
+    others: list[Appointment]
+    by_room: dict[str, Appointment]
+    last: Appointment | None = None
+
+
+def test_models_in_a_dataclass_are_read_as_they_are_written(registry: CodecRegistry) -> None:
+    # They were written but not read: every such message ended in the dead-letter queue.
+    at = Appointment.model_validate_json('{"startsAt": "2026-12-01T09:00:00Z"}')
+    schedule = Schedule(first=at, others=[at], by_room={"a": at}, last=at)
+    encoded = registry.encode(schedule)
+    assert registry.decode(encoded.data, Schedule, encoded.content_type) == schedule
+    assert registry.decode(encoded.data, Schedule | None, encoded.content_type) == schedule
+    with pytest.raises(fanferro.DecodeError) as raised:
+        registry.decode(b'{"first": {"startsAt": "secret"}, "others": [], "by_room": {}}', Schedule, None)
+    assert str(raised.value).startswith("$.first: validation failed for Appointment: startsAt: ")
+    assert "secret" not in str(raised.value)
+
+
+class Kitten(pydantic.BaseModel):
+    name: str
+
+
+class Puppy(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(alias_generator=to_camel)
+
+    name: str
+    pet_breed: str = ""
+
+
+class Lizard(pydantic.BaseModel):
+    name: str
+    scale: str = pydantic.Field(default="", validation_alias="lizardScale", serialization_alias="lizardScale")
+
+
+@dataclasses.dataclass
+class Bird:
+    name: str
+    wings: int
+
+
+@dataclasses.dataclass
+class Fish:
+    name: str
+
+
+type Furry = Kitten | Puppy
+type Nest = dict[str, Nest] | list[Nest] | Kitten
+type Kittens = list[Kitten]
+type Many[T] = list[T]
+type Tree[T] = T | dict[str, Tree[T]]
+Named = NewType("Named", Kitten)
+
+
+@dataclasses.dataclass
+class Owner:
+    pet: Kitten | Puppy | Lizard | None = None
+    pets: list[Kitten] | list[Puppy] | None = None
+    by_name: dict[str, Kitten] | dict[str, Puppy] | None = None
+    flying: Kitten | Bird | None = None
+    furry_or_flying: Furry | Bird | None = None
+    furry_or_flying_by_name: dict[str, Furry] | dict[str, Bird] | None = None
+    labels: Kitten | dict[str, str] | None = None
+    nest: Nest | None = None
+    furry_or_lizard: Furry | Lizard | None = None
+    named: Named | Puppy | None = None
+    noted: Annotated[Kitten, {"unhashable": 1}] | Puppy | None = None
+    maybes: list[Kitten | None] | list[Puppy | None] | None = None
+    aliased: Kittens | list[Puppy] | None = None
+    generic: Many[Kitten] | Many[Puppy] | None = None
+    furries: list[Furry] | list[Lizard] | None = None
+    abstract: Sequence[Kitten] | Sequence[Puppy] | None = None
+    furry_or_text: Furry | str | Lizard | None = None
+    trees: Tree[Kitten] | Tree[Puppy] | None = None
+
+
+@pytest.mark.parametrize(
+    ("data", "owner"),
+    [
+        ('{"pet": {"name": "a"}}', Owner(pet=Kitten(name="a"))),
+        ('{"pet": {"name": "a", "petBreed": "b", "new": 1}}', Owner(pet=Puppy(name="a", petBreed="b"))),
+        ('{"pet": {"name": "a", "lizardScale": "b"}}', Owner(pet=Lizard(name="a", lizardScale="b"))),
+        ('{"pets": [{"name": "a", "petBreed": "b"}]}', Owner(pets=[Puppy(name="a", petBreed="b")])),
+        ('{"by_name": {"a": {"name": "a", "petBreed": "b"}}}', Owner(by_name={"a": Puppy(name="a", petBreed="b")})),
+        # Dataclasses and plain types read what they did before models could be read at all.
+        ('{"flying": {"name": "a", "wings": 2}}', Owner(flying=Bird("a", 2))),
+        ('{"flying": {"name": "a"}}', Owner(flying=Kitten(name="a"))),
+        ('{"furry_or_flying": {"name": "a", "wings": 2}}', Owner(furry_or_flying=Bird("a", 2))),
+        (
+            '{"furry_or_flying_by_name": {"a": {"name": "a", "wings": 2}}}',
+            Owner(furry_or_flying_by_name={"a": Bird("a", 2)}),
+        ),
+        (
+            '{"nest": [{"name": "a"}, {"b": [{"name": "c"}]}]}',
+            Owner(nest=[Kitten(name="a"), {"b": [Kitten(name="c")]}]),
+        ),
+        ('{"labels": {"name": "a", "color": "red"}}', Owner(labels={"name": "a", "color": "red"})),
+        # Models behind aliases, NewType and Annotated, and optional ones, are models too.
+        (
+            '{"furry_or_lizard": {"name": "a", "lizardScale": "b"}}',
+            Owner(furry_or_lizard=Lizard(name="a", lizardScale="b")),
+        ),
+        ('{"furry_or_lizard": {"name": "a", "petBreed": "b"}}', Owner(furry_or_lizard=Puppy(name="a", petBreed="b"))),
+        ('{"named": {"name": "a", "petBreed": "b"}}', Owner(named=Puppy(name="a", petBreed="b"))),
+        ('{"noted": {"name": "a", "petBreed": "b"}}', Owner(noted=Puppy(name="a", petBreed="b"))),
+        ('{"maybes": [null, {"name": "a", "petBreed": "b"}]}', Owner(maybes=[None, Puppy(name="a", petBreed="b")])),
+        ('{"aliased": [{"name": "a", "petBreed": "b"}]}', Owner(aliased=[Puppy(name="a", petBreed="b")])),
+        ('{"generic": [{"name": "a", "petBreed": "b"}]}', Owner(generic=[Puppy(name="a", petBreed="b")])),
+        ('{"furries": [{"name": "a", "lizardScale": "b"}]}', Owner(furries=[Lizard(name="a", lizardScale="b")])),
+        ('{"abstract": [{"name": "a", "petBreed": "b"}]}', Owner(abstract=[Puppy(name="a", petBreed="b")])),
+        ('{"furry_or_text": "a"}', Owner(furry_or_text="a")),
+        (
+            '{"furry_or_text": {"name": "a", "lizardScale": "b"}}',
+            Owner(furry_or_text=Lizard(name="a", lizardScale="b")),
+        ),
+        ('{"trees": {"name": "a", "petBreed": "b"}}', Owner(trees=Puppy(name="a", petBreed="b"))),
+    ],
+)
+def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegistry, data: str, owner: Owner) -> None:
+    assert registry.decode(data.encode(), Owner, None) == owner
+
+
+type MaybeKitten = Kitten | None
+type Maybe[T] = T | None
+
+
+@dataclasses.dataclass
+class KittenBox:
+    pet: Kitten
+
+
+@dataclasses.dataclass
+class BirdBox:
+    pet: Bird
+
+
+class LooksLikeAModel:
+    @classmethod
+    def model_validate_json(cls, data: str) -> None:
+        raise AssertionError("not a pydantic model")
+
+
+BIRD = {"name": "a", "wings": 2}
+
+
+@pytest.mark.parametrize(
+    ("target", "value", "expected"),
+    [
+        (MaybeKitten | str, None, None),
+        (Maybe[Kitten] | Bird, BIRD, Bird("a", 2)),
+        (Named | Bird, BIRD, Bird("a", 2)),
+        (Sequence[Kitten] | list[Bird], [BIRD], [Bird("a", 2)]),
+        (tuple[Kitten, int] | tuple[Bird, int], [BIRD, 1], (Bird("a", 2), 1)),
+        (list[Kitten | int] | list[Bird], [BIRD], [Bird("a", 2)]),
+        (KittenBox | BirdBox, {"pet": BIRD}, BirdBox(Bird("a", 2))),
+        (Annotated[Kitten, {"unhashable": 1}] | Fish, {"name": "a"}, Fish("a")),
+        (LooksLikeAModel | dict[str, int], {"a": 1}, {"a": 1}),
+        (KittenBox | BirdBox, {"pet": {"name": "a"}}, KittenBox(Kitten(name="a"))),
+    ],
+    ids=str,
+)
+def test_what_fits_without_a_model_is_read_without_one(target: Any, value: Any, expected: Any) -> None:
+    assert convert(value, target) == expected
+
+
+@pytest.mark.parametrize("bare", [typing.List, typing.Dict, typing.Tuple, typing.Set, list, dict], ids=str)  # noqa: UP006
+def test_a_union_of_a_model_and_a_bare_collection_refuses_what_fits_neither(bare: Any) -> None:
+    with pytest.raises(fanferro.DecodeError):
+        convert(1, Kitten | bare)
+    assert convert({"name": "a"}, Kitten | Puppy | bare) in (Kitten(name="a"), {"name": "a"})
+
+
+@dataclasses.dataclass
+class Parsed:
+    texts: list[str]
+    items: list[Any] = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        # Each parsed value is gone before the next one, which may get its id.
+        self.items = [convert(json.loads(text), Kitten | Fish) for text in self.texts]
+
+
+def test_a_union_is_not_given_the_result_of_a_value_that_is_gone() -> None:
+    names = [f"{n}" for n in range(50)]
+    parsed = convert({"texts": [json.dumps({"name": name}) for name in names]}, Parsed | Bird)
+    assert [fish.name for fish in parsed.items] == names
+
+
+@dataclasses.dataclass
+class Folder:
+    entries: list[Folder | Archive | Kitten]
+
+
+@dataclasses.dataclass
+class Archive:
+    entries: list[Folder | Archive | Kitten]
+    packed: bool = True
+
+
+@pytest.mark.parametrize("name", ["a", 1], ids=["valid", "invalid"])
+def test_nested_unions_take_no_time_that_doubles_with_each_level(name: object) -> None:
+    value: dict[str, Any] = {"name": name}
+    for _ in range(40):  # each level was converted once for each member of the union
+        value = {"entries": [value]}
+    if name == "a":
+        folder = convert(value, Folder)
+        for _ in range(39):
+            (folder,) = folder.entries
+        assert folder == Folder([Kitten(name="a")])
+    else:
+        with pytest.raises(fanferro.DecodeError) as raised:
+            convert(value, Folder)
+        assert len(str(raised.value)) < 5000
 
 
 class Account(pydantic.BaseModel):

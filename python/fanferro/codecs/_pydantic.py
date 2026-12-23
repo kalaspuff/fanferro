@@ -47,6 +47,15 @@ def _names_and_aliases() -> dict[str, Any]:
     return {"by_alias": True, "by_name": True} if (major, minor) >= (2, 11) else {}
 
 
+def read_json(target: Any, data: str) -> Any:
+    """``data`` as ``target``, a model or a union of types that hold models, for other codecs.
+
+    Raises:
+        DecodeError: It is not valid; the error quotes no values.
+    """
+    return _READER.decode(data.encode(), target, None)
+
+
 def _other_codec(target: Any) -> bool:
     """Whether ``target`` is a dataclass or a msgspec struct (not one of pydantic's own)."""
     if not isinstance(target, type):
@@ -167,3 +176,6 @@ def _message(detail: Any) -> str:
         return template.format(**detail.get("ctx", {}))
     except (KeyError, IndexError):  # a pydantic version with other context
         return template.split(" found using ", 1)[0]
+
+
+_READER = PydanticCodec()
