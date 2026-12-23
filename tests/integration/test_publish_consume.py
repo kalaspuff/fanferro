@@ -1083,12 +1083,12 @@ async def test_numbers_of_more_than_38_digits_are_refused_before_sending(
 
 @pytest.mark.parametrize(
     "value",
-    [decimal.Decimal("1E+126"), 10**126, 1e300, decimal.Decimal("-1E-129"), decimal.Decimal("1.5E-128"), 1e-300],
+    [decimal.Decimal("1E+126"), 10**126, 1e300, decimal.Decimal("-1E-129"), decimal.Decimal("9.9E-129"), 1e-300],
 )
 async def test_numbers_out_of_range_are_refused_before_sending(
     client_factory: ClientFactory, name: Any, value: float | decimal.Decimal
 ) -> None:
-    # docs/parity M12: AWS refuses 10^126 and beyond, and more than 128 decimal places.
+    # docs/parity M12: AWS refuses 10^126 and beyond, and what is closer to zero than 10^-128.
     client = client_factory()
     queue = client.queue(name("range"))
     topic = client.topic(name("range-topic"))
@@ -1112,6 +1112,7 @@ async def test_numbers_are_sent_in_a_form_that_aws_takes(client_factory: ClientF
         "power": 10**40,
         "largest": decimal.Decimal("9.9E+125"),
         "smallest": decimal.Decimal("-1E-128"),
+        "small": decimal.Decimal("1.5E-128"),
         "zero": decimal.Decimal("0E-200"),
         "padded": decimal.Decimal("1.5" + "0" * 40),
         "float": 1e40,
