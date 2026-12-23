@@ -1415,7 +1415,7 @@ mod topic_lists {
         };
         let before = count().await;
         for topic in topics {
-            let entry = crate::backend::SnsEntry { message: "x".into(), ..Default::default() };
+            let entry = crate::backend::PublishRequest { message: "x".into(), ..Default::default() };
             client.backend().sns.publish(&topic.arn, entry).await.unwrap();
         }
         count().await - before
@@ -1589,7 +1589,7 @@ mod topic_lists {
 
     #[tokio::test]
     async fn topics_are_revoked_one_by_one_from_either_form() {
-        let (_, client) = broker_and_client();
+        let (broker, client) = broker_and_client();
         let topics = numbered(&client, 4).await;
         let queue = listener(&client).await;
         let theirs: Value = serde_json::from_str(THEIRS).unwrap();
@@ -1618,7 +1618,8 @@ mod topic_lists {
         assert_eq!(statements(&policy_text(&client, &queue).await), [theirs]);
         // And the policy, when nothing else is left of it.
         set_policy(&client, &queue, &policy_of(&single_topics(&queue, &topics[..1]))).await;
-        assert_eq!(client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap(), [topics[0].arn.as_str()]);
+        let other = another_client(&broker);
+        assert_eq!(other.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap(), [topics[0].arn.as_str()]);
         assert_eq!(policy_text(&client, &queue).await, "");
     }
 

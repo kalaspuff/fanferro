@@ -435,7 +435,8 @@ impl Client {
     /// without `sns:ListSubscriptionsByTopic`) keeps its permission, with a `config.warning`.
     /// Returns the ARNs of the topics that were removed.
     pub async fn prune_topic_permissions(&self, queue_url: &str, queue_arn: &str) -> Result<Vec<String>> {
-        let attributes = self.queue_attributes(queue_url).await?;
+        // A stale read lacks the topics allowed just before; SNS says which of them still deliver.
+        let attributes = self.queue_attributes_to_change(queue_url, queue_arn).await?;
         let topics =
             attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy, queue_arn)).unwrap_or_default();
         let mut revoked = Vec::new();
