@@ -181,8 +181,8 @@ most runs, not in every one, and less often on a busy machine (`relays=6` finds 
 
 The check cannot see three things: records of one transaction that share a timestamp (order by a
 sequence); transactions that add to one FIFO group at the same time ([above](#postgresql)); and a
-lease shorter than a round, whose records another relay publishes too (a round of 50 records takes
-well under a minute, unless AWS throttles it). When the first of the two relays then fails or releases a
+lease shorter than a round, whose records another relay publishes too (a round ends after at most 30
+seconds, the relay's `round_timeout`, and then marks what it published). When the first of the two relays then fails or releases a
 record, the PostgreSQL store above ends the claim of the second as well, and a third may send a FIFO group
 at the same time, so give that lease room. `SqliteOutbox` leaves a claim that another relay took over alone.
 
@@ -206,9 +206,22 @@ wait for the lease to end. The PostgreSQL store above has that gap for the momen
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers
-(below). Rows for standard destinations go out in one batch per destination, the destinations at
-once. FIFO rows are relayed one by one in order within their message group, up to eight groups at
-once, and a failure holds back the rest of its group. The relay calls the store one call at a time.
+(below). Rows for standard destinations go out in batches of ten, up to eight at once per
+destination, and FIFO rows one by one in order within their message group, up to eight groups at once
+per destination; a failure holds back the rest of its group. The destinations are sent to at the same
+time. The relay calls the store one call at a time.
+
+A round ends after at most `OutboxRelay(round_timeout=30)` seconds, also when AWS or the database
+does not answer. It marks what was published and releases the rest without counting an attempt; a
+message that AWS accepted without an answer is sent again, as after any timeout. Keep `round_timeout`
+below the lease of the store: a relay that went on after its lease would send rows that another one
+has claimed. The limit does not cover marking: a database that hangs then holds the relay up until its
+driver gives up, so set a timeout there too (asyncpg: `command_timeout=30`).
+
+While nothing works, because AWS throttles, fails or does not answer, or because every call of the store
+fails, the relay pauses for longer after each round, from `poll_interval` up to 10 seconds. The first
+row that goes out ends that. An outage therefore ends for your rows up to 10 seconds late, and
+until then a row for a destination that does work may wait as long.
 
 A row that is refused for what it is (an invalid attribute, too large) is given up after
 `OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`, so that it does not hold back

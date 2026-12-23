@@ -550,12 +550,14 @@ async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interv
 
 def test_the_relay_defaults_are_the_documented_ones() -> None:
     relay = OutboxRelay(fanferro.testing.memory_client(), InMemoryOutbox())
-    assert (relay.batch_size, relay.poll_interval, relay.max_attempts) == (50, 1.0, 10)
+    assert (relay.batch_size, relay.poll_interval, relay.round_timeout, relay.max_attempts) == (50, 1.0, 30.0, 10)
     doc = OutboxRelay.__doc__ or ""
-    for documented in ("(default 50)", "(default 1 second)", "(default 10;"):
+    for documented in ("(default 50)", "(default 1 second)", "(default 30 seconds;", "(default 10;"):
         assert documented in doc
     for guide in ("docs/guides/patterns.md", "python/fanferro/AGENT_GUIDE.md"):
-        assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text(encoding="utf-8")
+        text = (ROOT / guide).read_text(encoding="utf-8")
+        assert "OutboxRelay(max_attempts=10)" in text
+        assert "OutboxRelay(round_timeout=30)" in text
 
 
 def _large_payload_client(broker: fanferro.MemoryBroker) -> fanferro.Client:

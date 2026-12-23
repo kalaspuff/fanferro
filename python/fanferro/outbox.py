@@ -36,8 +36,9 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fanferro._fork import ForkSafeLock
-from fanferro._utils import Duration, seconds
+from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.errors import ConfigurationError
+from fanferro.events import EventKind
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 
 if TYPE_CHECKING:
@@ -168,8 +169,17 @@ _MAX_LOOKED_PAST = 1000
 _REFUSED_BY_DESTINATION = frozenset({"access_denied", "kms", "not_found"})
 """Kinds of AWS errors that would refuse any message: permissions, credentials, a key or a missing destination."""
 
+_LONGEST_PAUSE = 10.0
+"""Seconds between the rounds of a relay for which nothing works (or ``poll_interval``, if that is longer)."""
+
 _MAX_CONCURRENT_GROUPS = 8
-"""FIFO message groups a relay round publishes at once (each group's records one after another)."""
+"""FIFO message groups of a destination a round publishes at once (each group's records one after another)."""
+
+_MAX_CONCURRENT_BATCHES = 8
+"""Batches of a standard destination a round publishes at once."""
+
+_BATCH = 10
+"""Records per batch: what one call takes, so that a round that ends loses the results of no other calls."""
 
 
 _PAYLOADS = " payloads"
@@ -249,6 +259,16 @@ class _Round:
         """Ids of the records that wait for a refusing destination, or behind one that does in their FIFO group."""
         self._store_turn = asyncio.Lock()
         """Held around calls to the store: groups publish at once, but the store sees one call at a time."""
+        self.timed_out = False
+        """Whether the round ended because of ``round_timeout``."""
+
+    def nothing_works(self) -> bool:
+        """Whether nothing could be published for a reason that may pass: AWS throttles, fails or does not answer."""
+        if self.published:
+            return False
+        return self.timed_out or any(
+            getattr(error, "retryable", False) and not isinstance(error, _HeldBack) for _record, error in self.failed
+        )
 
     def _attempted(self) -> list[OutboxRecord]:
         """The records to publish now: a batch of them, and one for each destination that refused the last.
@@ -299,35 +319,45 @@ class _Round:
         return min(records, key=lambda record: failed.get(record.id, len(failed)))
 
     async def run(self) -> None:
-        records = self._attempted()
-        standard = [r for r in records if not r.message.destination.get("fifo")]
-        groups: dict[str | None, list[OutboxRecord]] = {}
-        for record in records:
+        standard: dict[str, list[OutboxRecord]] = {}
+        groups: dict[str, dict[str | None, list[OutboxRecord]]] = {}
+        for record in self._attempted():
+            destination = _destination(record)
             if record.message.destination.get("fifo"):
-                groups.setdefault(record.message.fifo_group, []).append(record)
-        limit = asyncio.Semaphore(_MAX_CONCURRENT_GROUPS)
+                groups.setdefault(destination, {}).setdefault(record.message.fifo_group, []).append(record)
+            else:
+                standard.setdefault(destination, []).append(record)
 
-        async def in_order(records: list[OutboxRecord]) -> None:
+        async def in_turn(limit: asyncio.Semaphore, records: list[OutboxRecord]) -> None:
             async with limit:
                 await self._publish_group(records)
 
-        await _together([self._publish_standard(standard), *map(in_order, groups.values())])
+        work = [self._publish_standard(records) for records in standard.values()]
+        for by_group in groups.values():
+            # Of the destination: one that does not answer takes no turns from the others.
+            limit = asyncio.Semaphore(_MAX_CONCURRENT_GROUPS)
+            work.extend(in_turn(limit, group) for group in by_group.values())
+        await _together(work)
 
     async def _publish_standard(self, records: list[OutboxRecord]) -> None:
-        """Publishes records of standard destinations in batches (the destinations at once)."""
-        if not records:
-            return
+        """Publishes the records of a standard destination in batches, then marks them."""
         failures: list[tuple[OutboxRecord, BaseException]] = []
-        try:
-            batch = await self.relay.client.publish_prepared_batch([r.message for r in records])
-        except Exception as error:  # noqa: BLE001 - every record of the batch failed
-            failures = [(record, error) for record in records]
-        else:
+        limit = asyncio.Semaphore(_MAX_CONCURRENT_BATCHES)
+
+        async def publish(records: list[OutboxRecord]) -> None:
+            async with limit:
+                try:
+                    batch = await self.relay.client.publish_prepared_batch([r.message for r in records])
+                except Exception as error:  # noqa: BLE001 - every record of the batch failed
+                    failures.extend((record, error) for record in records)
+                    return
             for record, result in zip(records, batch.results, strict=True):
                 if isinstance(result, PublishResult):
                     self._published(record, result)
                 elif isinstance(result, BatchFailure):
                     failures.append((record, result.error))
+
+        await _together([publish(records[start : start + _BATCH]) for start in range(0, len(records), _BATCH)])
         await self.mark_published()
         for record, error in failures:
             await self.failed_attempt(record, error)
@@ -806,11 +836,11 @@ class SqliteOutbox:
 class OutboxRelay:
     """Publishes pending outbox records.
 
-    Records for standard destinations are sent in batches, one batch per destination, all at once.
+    Records for standard destinations are sent in batches of ten, up to eight at once per destination.
     Records for FIFO destinations are sent one by one in order within their message group, and a
     failure stops the rest of that group for the round, so the group's order is preserved; up to
-    eight groups are sent at once, alongside the batches. The relay calls the store one call at a
-    time. Several relays keep that order only if the store claims the
+    eight groups per destination are sent at once. The destinations are sent to at the same time. The
+    relay calls the store one call at a time. Several relays keep that order only if the store claims the
     records of a FIFO group exclusively (see :class:`OutboxStore`); otherwise run a single relay for
     FIFO destinations.
 
@@ -834,12 +864,22 @@ class OutboxRelay:
     need no upload when S3 refuses large payloads: alert on that log, or on the age of your oldest
     pending record.
 
+    A round ends within ``round_timeout``, whatever AWS does, and releases what it has not published. While
+    nothing works, because AWS throttles, fails or does not answer, or because the store fails, the pauses
+    between rounds double from ``poll_interval`` up to 10 seconds; one published record ends that.
+
     Args:
         client: The fanferro client.
         store: The outbox store.
         batch_size: Records claimed per round (default 50).
         poll_interval: Pause after an empty or failed round, or one whose records could not be marked,
-            in seconds or a ``timedelta`` (default 1 second).
+            in seconds or a ``timedelta`` (default 1 second). Longer while nothing works (see above).
+        round_timeout: How long a round may take to claim and publish its records, in seconds or a
+            ``timedelta`` (default 30 seconds; ``None``: no limit). Records that AWS or the store did not
+            answer for by then are released, without counting an attempt, and a later round publishes
+            them. A message that AWS accepted without the relay knowing is then sent twice, as after any
+            timeout. Keep it below the lease of the store, with room to mark what was published: a relay
+            that still publishes when its claims run out sends the same records as another one.
         max_attempts: Attempts refused for what the record is before it is given up (default 10;
             ``None``: retry it forever).
     """
@@ -851,6 +891,7 @@ class OutboxRelay:
         *,
         batch_size: int = 50,
         poll_interval: Duration = 1.0,
+        round_timeout: Duration | None = 30.0,
         max_attempts: int | None = 10,
     ) -> None:
         if max_attempts is not None and max_attempts < 1:
@@ -859,6 +900,9 @@ class OutboxRelay:
         self.store = store
         self.batch_size = batch_size
         self.poll_interval: float = seconds(poll_interval, "poll_interval")
+        self.round_timeout: float | None = optional_seconds(round_timeout, "round_timeout")
+        if self.round_timeout == 0:
+            raise ConfigurationError("round_timeout must be more than 0 seconds (or None)")
         self.max_attempts = max_attempts
         self._stopped = asyncio.Event()
         self._warned_store = False
@@ -875,6 +919,8 @@ class OutboxRelay:
         """Records of such destinations in the last round: the next one claims as many more."""
         self._unmarked: list[str] = []
         """Ids of records published in the last round that the store failed to mark."""
+        self._nothing_works = False
+        """Whether the last round could publish nothing for a reason that may pass."""
         self._settling: set[asyncio.Task[None]] = set()
 
     async def run_once(self) -> int:
@@ -884,24 +930,53 @@ class OutboxRelay:
         attempted are released (``OutboxStore.release``), also when the round is cancelled or
         stopped by an error. An error of the store while recording one record's failure is logged
         and does not end the round. Records that the store failed to mark stay claimed, and the next
-        round marks them first.
+        round marks them first. A round that takes longer than ``round_timeout`` ends as if it were
+        cancelled, and returns.
+
+        Raises:
+            TimeoutError: The store did not answer the claim within ``round_timeout``.
         """
         await self._mark_again()
-        records = list(await self.store.claim_batch(self.batch_size + self._waiting))
+        self._nothing_works = False
+        deadline = None if self.round_timeout is None else asyncio.get_running_loop().time() + self.round_timeout
+        clock = asyncio.timeout_at(deadline)
+        try:
+            async with clock:
+                records = list(await self.store.claim_batch(self.batch_size + self._waiting))
+        except TimeoutError as error:
+            if not clock.expired():
+                raise
+            raise TimeoutError(
+                f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
+            ) from error
         if not records:
             self._waiting = 0
             return 0
         round_ = _Round(self, records)
         cancelled = False
+        clock = asyncio.timeout_at(deadline)
         try:
-            await round_.run()
+            async with clock:
+                await round_.run()
         except asyncio.CancelledError:
             cancelled = True
             raise
+        except TimeoutError:
+            if not clock.expired():
+                raise
+            round_.timed_out = True
         finally:
             # A cancelled round (relay.run() cancelled at shutdown) still marks what it published and
             # releases the rest.
             await self._finish(round_.settle, cancelled=cancelled)
+        if round_.timed_out:
+            _LOGGER.warning(
+                "outbox round ended after %g s (round_timeout): %d of %d records published, the others are released",
+                self.round_timeout,
+                len(round_.published),
+                len(records),
+            )
+        self._nothing_works = round_.nothing_works()
         return len(round_.published)
 
     async def _finish(self, work: Callable[[], Coroutine[Any, Any, None]], *, cancelled: bool = False) -> None:
@@ -1009,7 +1084,8 @@ class OutboxRelay:
     async def run(self) -> None:
         """Publishes continuously until :meth:`stop` is called."""
         self._stopped.clear()
-        self._refused_pause = self.poll_interval
+        self._refused_pause = pause = self.poll_interval
+        self._check_lease()
         cancelled = False
         try:
             while not self._stopped.is_set():
@@ -1017,10 +1093,14 @@ class OutboxRelay:
                     count = await self.run_once()
                 except Exception:
                     _LOGGER.exception("outbox relay round failed")
-                    count = 0
+                    count, self._nothing_works = 0, True
+                if not self._nothing_works:
+                    pause = self.poll_interval
                 if count == 0 or self._unmarked:
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
+                        await asyncio.wait_for(self._stopped.wait(), timeout=pause)
+                if self._nothing_works:
+                    pause = min(pause * 2, max(_LONGEST_PAUSE, self.poll_interval))
         except asyncio.CancelledError:
             cancelled = True
             raise
@@ -1029,6 +1109,20 @@ class OutboxRelay:
             # last round may still be settling: the store gets one call at a time.)
             if all(task.done() for task in self._settling):
                 await self._mark_again(cancelled=cancelled)
+
+    def _check_lease(self) -> None:
+        """Warns when claims run out before a round ends, if the store has a ``lease`` as fanferro's have."""
+        lease = getattr(self.store, "lease", None)
+        if not isinstance(lease, int | float) or isinstance(lease, bool):
+            return
+        if self.round_timeout is None or self.round_timeout < lease:
+            return
+        self.client.events.emit(
+            EventKind.CONFIG_WARNING,
+            f"the outbox relay's round_timeout ({self.round_timeout:g} s) is not shorter than the lease of its store"
+            f" ({lease:g} s): another relay may publish the records that this one still publishes; pass a longer"
+            " lease or a shorter round_timeout",
+        )
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""

@@ -1,0 +1,312 @@
+"""OutboxRelay when AWS or the store does not answer: rounds end in time, and pauses grow while nothing works."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Coroutine, Sequence
+from typing import Any
+
+import pytest
+
+import fanferro
+from fanferro import outbox as outbox_module
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
+from fanferro.testing import drain, wait_for
+
+
+class _Hanging:
+    """Publishes of a client that AWS leaves without an answer, to destinations whose name starts so."""
+
+    def __init__(self, client: fanferro.Client, *prefixes: str) -> None:
+        self.prefixes = prefixes
+        self.hung = 0
+        self._publish = client.publish_prepared
+        self._publish_batch = client.publish_prepared_batch
+
+    async def _hang(self, message: fanferro.PreparedMessage) -> None:
+        if message.destination_name.startswith(self.prefixes):
+            self.hung += 1
+            await asyncio.sleep(3600)
+
+    async def publish(self, message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        await self._hang(message)
+        return await self._publish(message)
+
+    async def publish_batch(self, messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        batch = await self._publish_batch([m for m in messages if not m.destination_name.startswith(self.prefixes)])
+        for message in messages:
+            await self._hang(message)
+        return batch
+
+
+def _hang(monkeypatch: pytest.MonkeyPatch, client: fanferro.Client, *prefixes: str) -> _Hanging:
+    hanging = _Hanging(client, *prefixes)
+    monkeypatch.setattr(client, "publish_prepared", hanging.publish)
+    monkeypatch.setattr(client, "publish_prepared_batch", hanging.publish_batch)
+    return hanging
+
+
+@pytest.mark.parametrize("name", ["outbox-hanging", "outbox-hanging.fifo"])
+async def test_a_round_ends_when_aws_does_not_answer(
+    name: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue(name)
+    async with memory_client:
+        group = "g" if name.endswith(".fifo") else None
+        for n in range(3):
+            outbox.add(await queue.prepare({"n": n}, group_id=group))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.1)
+        with monkeypatch.context() as patched:
+            _hang(patched, memory_client, "outbox-hanging")
+            async with asyncio.timeout(5):
+                assert await relay.run_once() == 0
+        assert outbox.claimed == []  # free for the next round, of any relay
+        assert [record.attempts for record in outbox.pending] == [0, 0, 0]
+        assert await relay.run_once() == 3
+        assert [m.json()["n"] for m in await drain(queue)] == [0, 1, 2]
+
+
+async def test_a_round_publishes_nothing_once_its_claims_have_ended(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Eight FIFO groups are sent at once. When each waits for AWS, a round of 40 went on long after its lease,
+    # with records that another relay had claimed and published meanwhile.
+    outbox = InMemoryOutbox(lease=0.6)
+    queue = memory_client.queue("outbox-slow-groups.fifo")
+    late: list[bool] = []
+
+    async def slow(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        late.append(not outbox.claimed)
+        await asyncio.sleep(0.25)
+        raise fanferro.ThrottledError("no answer")
+
+    async with memory_client:
+        for n in range(40):
+            outbox.add(await queue.prepare({"n": n}, group_id=f"g-{n}"))
+        monkeypatch.setattr(memory_client, "publish_prepared", slow)
+        async with asyncio.timeout(10):
+            await OutboxRelay(memory_client, outbox, round_timeout=0.3).run_once()
+    assert len(late) >= 8
+    assert not any(late)
+
+
+async def test_what_was_published_is_marked_when_another_destination_hangs(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Else every round publishes it again, for as long as the other one hangs.
+    outbox = InMemoryOutbox()
+    healthy, dead = memory_client.queue("outbox-answers"), memory_client.queue("outbox-dead")
+    async with memory_client:
+        for n in range(12):
+            outbox.add(await healthy.prepare({"n": n}))
+            outbox.add(await dead.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.2)
+        with monkeypatch.context() as patched:
+            _hang(patched, memory_client, "outbox-dead")
+            async with asyncio.timeout(5):
+                assert await relay.run_once() == 12
+                assert await relay.run_once() == 0
+        assert sorted(m.json()["n"] for m in await drain(healthy)) == list(range(12))
+        assert {r.message.destination_name for r in outbox.pending} == {"outbox-dead"}
+
+
+async def test_what_was_published_is_marked_when_another_batch_hangs(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-half")
+    async with memory_client:
+        records = [outbox.add(await queue.prepare({"n": n})) for n in range(30)]
+        publish = memory_client.publish_prepared_batch
+
+        async def half(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if json.loads(messages[0].wire.body)["n"] == 10:
+                await asyncio.sleep(3600)
+            return await publish(messages)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", half)
+        assert await OutboxRelay(memory_client, outbox, round_timeout=0.2).run_once() == 20
+    assert [record.id for record in outbox.pending] == records[10:20]
+
+
+class _HangingStore(InMemoryOutbox):
+    """Never answers ``claim_batch`` while ``hangs`` is set, like a database behind a dead connection."""
+
+    hangs = True
+    claims = 0
+
+    async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+        self.claims += 1
+        if self.hangs:
+            await asyncio.sleep(3600)
+        return await super().claim_batch(limit)
+
+
+async def test_a_relay_goes_on_when_its_store_did_not_answer(
+    memory_client: fanferro.Client, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _HangingStore()
+    queue = memory_client.queue("outbox-dead-store")
+    async with memory_client:
+        store.add(await queue.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01, round_timeout=0.05)
+        with caplog.at_level(logging.ERROR, "fanferro.outbox"):
+            running = asyncio.create_task(relay.run())
+            await wait_for(lambda: store.claims >= 2, timeout=5)
+            store.hangs = False
+            await wait_for(lambda: len(store.published) == 1, timeout=5)
+        relay.stop()
+        await running
+    assert "round_timeout" in str(caplog.records[0].exc_info)
+
+
+async def _rounds(relay: OutboxRelay, store: InMemoryOutbox, seconds: float) -> int:
+    """How many rounds a running relay begins in ``seconds``."""
+    rounds = 0
+    claim = store.claim_batch
+
+    async def counted(limit: int) -> Sequence[OutboxRecord]:
+        nonlocal rounds
+        rounds += 1
+        return await claim(limit)
+
+    store.claim_batch = counted  # type: ignore[method-assign]
+    running = asyncio.create_task(relay.run())
+    await asyncio.sleep(seconds)
+    relay.stop()
+    await running
+    return rounds
+
+
+@pytest.mark.parametrize("outage", ["aws", "store"])
+async def test_a_long_outage_is_asked_after_less_and_less(
+    outage: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each round of an outage claims a batch, sends it, and writes and logs every failed attempt.
+    monkeypatch.setattr(outbox_module, "_LONGEST_PAUSE", 5.0, raising=False)
+    store = InMemoryOutbox()
+    queue = memory_client.queue("outbox-outage")
+    async with memory_client:
+        store.add(await queue.prepare({"n": 0}))
+        if outage == "store":
+
+            async def fail(limit: int) -> Sequence[OutboxRecord]:
+                raise ConnectionError("the database is down")
+
+            store.claim_batch = fail  # type: ignore[method-assign]
+        else:
+            unavailable = fanferro.ThrottledError("Rate exceeded")
+            unavailable.retryable = True  # as raised by the core
+
+            async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+                raise unavailable
+
+            monkeypatch.setattr(memory_client, "publish_prepared_batch", refuse)
+        rounds = await _rounds(OutboxRelay(memory_client, store, poll_interval=0.01), store, 1.0)
+    assert 3 <= rounds <= 8  # pauses of 10, 20, 40, 80, 160, 320 and 640 ms, rather than a hundred of 10 ms
+
+
+async def test_a_dead_destination_takes_no_turns_from_others(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its older records fill every slot of the round: the others would never go out.
+    outbox = InMemoryOutbox()
+    queues = [memory_client.queue(f"outbox-{name}") for name in ("dead", "dead.fifo", "alive", "alive.fifo")]
+    async with memory_client:
+        for queue in queues:
+            for n in range(90 if "dead" in queue.name else 1):
+                group = f"g-{n}" if queue.name.endswith(".fifo") else None
+                outbox.add(await queue.prepare({"n": n}, group_id=group))
+        relay = OutboxRelay(memory_client, outbox, batch_size=200, round_timeout=0.2)
+        _hang(monkeypatch, memory_client, "outbox-dead")
+        assert await relay.run_once() == 2
+    assert {record.message.destination_name for record in outbox.pending} == {"outbox-dead", "outbox-dead.fifo"}
+
+
+async def test_a_published_record_ends_the_long_pauses(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pauses: list[float] = []
+    outcomes = iter([-1, 0, 0, -1, 5, 0, -1, -1, None])  # -1: nothing works; 0: nothing to do; None: stop
+    relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=1)
+
+    async def run_once() -> int:
+        outcome = next(outcomes)
+        if outcome is None:
+            relay.stop()
+        relay._nothing_works = outcome == -1
+        return max(outcome or 0, 0)
+
+    async def wait_for_stop(waiter: Coroutine[Any, Any, bool], timeout: float) -> None:
+        waiter.close()
+        pauses.append(timeout)
+
+    monkeypatch.setattr(relay, "run_once", run_once)
+    monkeypatch.setattr(asyncio, "wait_for", wait_for_stop)
+    await relay.run()
+    # A round that publishes is followed by the next at once.
+    assert pauses == [1, 1, 1, 1, 1, 1, 2, 1]
+
+
+async def test_the_pauses_of_an_outage_have_a_limit(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for poll_interval, expected in ((1, [1, 2, 4, 8, 10, 10]), (60, [60] * 6)):
+        pauses: list[float] = []
+        relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=poll_interval)
+
+        async def fail() -> int:
+            raise ConnectionError("the database is down")
+
+        async def wait_for_stop(
+            waiter: Coroutine[Any, Any, bool],
+            timeout: float,
+            pauses: list[float] = pauses,
+            relay: OutboxRelay = relay,
+        ) -> None:
+            waiter.close()
+            pauses.append(timeout)
+            if len(pauses) == 6:
+                relay.stop()
+
+        with monkeypatch.context() as patched:
+            patched.setattr(relay, "run_once", fail)
+            patched.setattr(asyncio, "wait_for", wait_for_stop)
+            await relay.run()
+        assert pauses == expected
+
+
+async def test_a_refusing_destination_makes_no_pause_longer(memory_client: fanferro.Client) -> None:
+    # Its records wait, and are tried every poll_interval: what else comes in must not wait longer for that.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-refusing")
+    assert memory_client.broker is not None
+    async with memory_client:
+        outbox.add(await queue.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox)
+        with memory_client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            assert await relay.run_once() == 0
+        assert not relay._nothing_works
+
+
+@pytest.mark.parametrize(("lease", "warned"), [(20, True), (30, True), (60, False)])
+async def test_a_round_timeout_longer_than_the_lease_is_warned_about(
+    lease: float, warned: bool, memory_client: fanferro.Client
+) -> None:
+    warnings: list[str] = []
+    memory_client.on("config.warning", lambda event: warnings.append(event.message))
+    relay = OutboxRelay(memory_client, InMemoryOutbox(lease=lease))
+    running = asyncio.create_task(relay.run())
+    await asyncio.sleep(0)
+    relay.stop()
+    await running
+    assert [("round_timeout" in text and f"{lease} s" in text) for text in warnings] == [True] * warned
+
+
+def test_a_round_timeout_of_nothing_is_refused(memory_client: fanferro.Client) -> None:
+    with pytest.raises(fanferro.ConfigurationError, match="round_timeout"):
+        OutboxRelay(memory_client, InMemoryOutbox(), round_timeout=0)
+    assert OutboxRelay(memory_client, InMemoryOutbox(), round_timeout=None).round_timeout is None

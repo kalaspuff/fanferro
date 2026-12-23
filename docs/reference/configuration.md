@@ -202,11 +202,16 @@ also its maximum).
 holds the records it claimed, longer than a round takes), `timeout` (30 s, for another writer of the
 database). `InMemoryOutbox`: `lease` (60 s).
 
+`OutboxRelay`: `batch_size` (50 records claimed per round), `poll_interval` (1 s: the pause after a
+round that published nothing; it grows to 10 s while nothing works), `round_timeout` (30 s to claim and
+publish, below the store's lease; `None` for no limit), `max_attempts` (10 refusals of a record for
+what it is before it is given up; `None` for no limit).
+
 Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Heartbeat`,
 `Batch.max_wait`), in `AwsRetry`, `Timeouts` and `LargePayloads.presign_ttl`, in
 `Retry(delay=...)`, `Requeue(delay=...)`, `message.retry()`, `message.requeue()`,
 `message.extend()`, `consumer.stop()` and `run_until_idle()`, `IdempotencyMiddleware`,
-`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)`, the outbox stores,
+`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=, round_timeout=)`, the outbox stores,
 `sqs_handler(timeout_margin=)` and a publish's `delay` are seconds or a `timedelta`; `Backoff`,
 `ShutdownPolicy`, `Batch` and `OutgoingMessage` keep them as float seconds, `Heartbeat`, `AwsRetry`,
 `Timeouts` and `LargePayloads` as given.
