@@ -28,8 +28,8 @@ that you pass on with it. `AwsError.kind` is a `Literal` of its values, so check
 comparisons report a misspelt one.
 
 A project with its code in `src/` and helpers in `tests/` needs `search-path = ["src", "."]` in
-`[tool.pyrefly]` (and `extraPaths` or an installed package for pyright): pyrefly takes `src` alone for the
-import root and does not find `tests.helpers`.
+`[tool.pyrefly]`: it takes `src` alone for the import root and does not find `tests.helpers`, which
+the other three do.
 
 ## Differences to know about
 
