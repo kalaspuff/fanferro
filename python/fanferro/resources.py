@@ -1038,7 +1038,10 @@ class Queue(_Destination):
         from this queue only once it was sent. Messages that cannot be moved stay here and are
         listed in :attr:`RedriveResult.not_moved <fanferro.RedriveResult.not_moved>`.
 
-        Runs until the queue has no visible messages left or ``limit`` messages were moved. FIFO
+        Each message is moved once: one that fails again and comes back while the redrive runs stays
+        here and is listed in ``not_moved`` too, also when it failed for another ``reason`` this time.
+
+        Runs until the queue has no other visible messages left or ``limit`` messages were moved. FIFO
         messages keep their message group; within a group they are moved in order.
 
         With ``types`` or ``reason`` only the messages they match are moved::

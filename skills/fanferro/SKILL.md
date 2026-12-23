@@ -16,13 +16,15 @@ described in the installed docstrings (`help(fanferro.Consumer)`, `help(fanferro
 `fanferro events` (event kinds), `fanferro attributes` (reserved message attributes),
 `fanferro dlq stats|peek|redrive|delete --queue-url URL` (inspect a dead-letter queue, move its messages back
 or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `await dlq.redrive(types=[...])`,
-`await dlq.delete_messages(types=[...], dry_run=True)`). Never SQS's own "Start DLQ redrive" in the console
+`await dlq.delete_messages(types=[...], dry_run=True)`). A message that fails again during a redrive stays in
+the dead-letter queue, in `result.not_moved` (`result.ok` is false). Never SQS's own "Start DLQ redrive" in the console
 (`StartMessageMoveTask`): it reports success and leaves messages fanferro dead-lettered where they are.
 
 ## Non-negotiables
 
-1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`. With event loops in
-   several threads, one per loop; from another thread, `asyncio.run_coroutine_threadsafe(..., loop)`.
+1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:` (it waits while AWS
+   throttles provisioning: no retry loop around it). With event loops in several threads, one per loop; from
+   another thread, `asyncio.run_coroutine_threadsafe(..., loop)`.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,

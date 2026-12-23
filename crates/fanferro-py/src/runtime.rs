@@ -35,6 +35,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping, PySequence};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -324,19 +325,32 @@ struct Completion {
 }
 
 impl Completion {
-    fn resolve(self, py: Python<'_>) {
+    /// Resolves the future. Python code runs while it does (the loop's `call_soon`), so a signal
+    /// handler may too: what it raises is the caller's to pass on.
+    fn resolve(self, py: Python<'_>) -> PyResult<()> {
         let Self { future, outcome } = self;
         let future = future.into_bound(py);
-        // Cancelled awaitables (and futures that cannot be inspected) take no outcome.
-        if !matches!(future.call_method0(interned!(py, "done")).and_then(|done| done.is_truthy()), Ok(false)) {
-            return;
+        // Cancelled awaitables take no outcome.
+        if future.call_method0(interned!(py, "done"))?.is_truthy()? {
+            return Ok(());
         }
-        // Fails only when the loop is closed: then nobody waits for the outcome.
-        let _ = match outcome(py) {
-            Ok(value) => future.call_method1(interned!(py, "set_result"), (value,)),
-            Err(error) => future.call_method1(interned!(py, "set_exception"), (error.into_value(py),)),
+        match outcome(py) {
+            Ok(value) => future.call_method1(interned!(py, "set_result"), (value,))?,
+            Err(error) => future.call_method1(interned!(py, "set_exception"), (error.into_value(py),))?,
         };
+        Ok(())
     }
+}
+
+/// Whether `error` is an `Exception`, unlike `KeyboardInterrupt` and `SystemExit`.
+fn is_exception(py: Python<'_>, error: &PyErr) -> bool {
+    error.is_instance_of::<PyException>(py)
+}
+
+/// Whether a signal handler raised `error` while `call` ran, rather than `call` itself: trying again
+/// tells an `Exception` of a handler from one that `call` always raises.
+fn came_from_signal_handler<T>(py: Python<'_>, error: &PyErr, call: impl Fn() -> PyResult<T>) -> bool {
+    !is_exception(py, error) || call().is_ok()
 }
 
 /// How a [`LoopBridge`] wakes its event loop.
@@ -401,26 +415,35 @@ impl LoopBridge {
         // Python is called without holding `LOOPS`: a thread switch in between could otherwise let
         // another thread wait for the lock while holding the GIL this thread needs.
         let known: Vec<Py<PyAny>> = LOOPS.lock().iter().map(|registered| registered.event_loop.clone_ref(py)).collect();
-        let closed: Vec<Py<PyAny>> = known
-            .into_iter()
-            .filter(|known| {
-                !matches!(
-                    known.bind(py).call_method0(interned!(py, "is_closed")).and_then(|closed| closed.is_truthy()),
-                    Ok(false)
-                )
-            })
-            .collect();
-        let bridge = Self::connect(py, event_loop);
-        let removed: Vec<Registered> = {
+        let mut closed: Vec<Py<PyAny>> = Vec::new();
+        for known in known {
+            let is_closed = || known.bind(py).call_method0(interned!(py, "is_closed"))?.is_truthy();
+            match is_closed() {
+                Ok(true) => closed.push(known),
+                Ok(false) => {}
+                Err(error) if came_from_signal_handler(py, &error, is_closed) => return Err(error),
+                // The loop does not say: it counts as open, since dropping the bridge of another
+                // thread's loop would leave its awaitables waiting.
+                Err(_) => {}
+            }
+        }
+        let bridge = Self::connect(py, event_loop)?;
+        let (bridge, removed) = {
             let mut loops = LOOPS.lock();
-            let (keep, removed) = loops.drain(..).partition(|registered: &Registered| {
-                registered.pid == pid
-                    && !registered.event_loop.is(event_loop)
-                    && !closed.iter().any(|closed| registered.event_loop.is(closed))
-            });
+            let (keep, removed): (Vec<Registered>, Vec<Registered>) =
+                loops.drain(..).partition(|registered: &Registered| {
+                    registered.pid == pid && !closed.iter().any(|closed| registered.event_loop.is(closed))
+                });
             *loops = keep;
-            loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
-            removed
+            // A signal handler that ran above may have created an awaitable, and with it a bridge.
+            let known = loops.iter().find(|registered| registered.event_loop.is(event_loop));
+            let bridge = if let Some(registered) = known {
+                registered.bridge.clone()
+            } else {
+                loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
+                bridge
+            };
+            (bridge, removed)
         };
         for registered in removed {
             if registered.pid == pid {
@@ -434,29 +457,42 @@ impl LoopBridge {
 
     /// Creates the bridge of `event_loop`: a socket the loop watches where possible, otherwise
     /// `call_soon_threadsafe`.
-    fn connect(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> Arc<Self> {
+    fn connect(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> PyResult<Arc<Self>> {
         #[cfg(unix)]
-        if let Some(bridge) = Self::connect_socket(py, event_loop) {
-            return bridge;
+        if let Some(bridge) = Self::connect_socket(py, event_loop)? {
+            return Ok(bridge);
         }
         #[cfg(not(unix))]
         let _ = py;
-        Arc::new(Self::new(Wake::Threadsafe { event_loop: event_loop.clone().unbind() }))
+        Ok(Arc::new(Self::new(Wake::Threadsafe { event_loop: event_loop.clone().unbind() })))
     }
 
     #[cfg(unix)]
-    fn connect_socket(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> Option<Arc<Self>> {
+    fn connect_socket(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> PyResult<Option<Arc<Self>>> {
         use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
 
-        let (reader, writer) = std::os::unix::net::UnixStream::pair().ok()?;
-        reader.set_nonblocking(true).ok()?;
-        writer.set_nonblocking(true).ok()?;
+        let pair = || -> std::io::Result<(UnixStream, UnixStream)> {
+            let (reader, writer) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            writer.set_nonblocking(true)?;
+            Ok((reader, writer))
+        };
+        let Ok((reader, writer)) = pair() else { return Ok(None) };
         let fd = reader.as_raw_fd();
         let bridge = Arc::new(Self::new(Wake::Socket { reader, writer }));
-        let drain = Py::new(py, Drain { bridge: bridge.clone() }).ok()?;
-        // Not every loop supports file descriptors (e.g. the proactor event loop on Windows).
-        event_loop.call_method1(interned!(py, "add_reader"), (fd, drain)).ok()?;
-        Some(bridge)
+        let drain = Py::new(py, Drain { bridge: bridge.clone() })?;
+        let add_reader = || event_loop.call_method1(interned!(py, "add_reader"), (fd, &drain));
+        match add_reader() {
+            Ok(_) => Ok(Some(bridge)),
+            Err(error) if came_from_signal_handler(py, &error, add_reader) => {
+                // The loop may watch the socket already, for a bridge nobody will use.
+                let _ = event_loop.call_method1(interned!(py, "remove_reader"), (fd,));
+                Err(error)
+            }
+            // Not every loop supports file descriptors (e.g. the proactor event loop on Windows).
+            Err(_) => Ok(None),
+        }
     }
 
     /// Queues the outcome of a finished future and wakes the loop for the first one of a batch.
@@ -515,12 +551,14 @@ impl LoopBridge {
         });
     }
 
-    /// Resolves every pending future (on the loop's thread).
-    fn drain(&self, py: Python<'_>) {
+    /// Resolves every pending future (on the loop's thread), and then raises the first exception a
+    /// signal handler raised meanwhile, for the loop to handle as if one of its own callbacks had run:
+    /// `KeyboardInterrupt` and `SystemExit` end `run_until_complete()`.
+    fn drain(&self, py: Python<'_>) -> PyResult<()> {
         if self.closed.load(Ordering::Acquire) {
             // Nothing to resolve; for a bridge inherited across fork(), the queue and the socket
             // still belong to the parent (and the queue's lock may never be released here).
-            return;
+            return Ok(());
         }
         #[cfg(unix)]
         if let Wake::Socket { reader, .. } = &self.wake {
@@ -531,9 +569,24 @@ impl LoopBridge {
         }
         self.signaled.store(false, Ordering::SeqCst);
         let batch = std::mem::take(&mut *self.pending.lock());
+        let mut raised: Option<PyErr> = None;
         for completion in batch {
-            completion.resolve(py);
+            let Err(error) = completion.resolve(py) else { continue };
+            // One of them can be raised: rather `SystemExit` or `KeyboardInterrupt` than an ordinary
+            // exception, which the loop only logs.
+            raised = Some(match raised {
+                Some(first) if is_exception(py, &first) && !is_exception(py, &error) => {
+                    first.write_unraisable(py, None);
+                    error
+                }
+                Some(first) => {
+                    error.write_unraisable(py, None);
+                    first
+                }
+                None => error,
+            });
         }
+        raised.map_or(Ok(()), Err)
     }
 
     /// Drops pending and future outcomes (the loop is closed).
@@ -553,7 +606,7 @@ struct Drain {
 
 #[pymethods]
 impl Drain {
-    fn __call__(&self, py: Python<'_>) {
-        self.bridge.drain(py);
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        self.bridge.drain(py)
     }
 }

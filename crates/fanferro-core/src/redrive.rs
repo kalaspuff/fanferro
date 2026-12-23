@@ -548,9 +548,28 @@ fn refused<T>(results: &[Result<T>]) -> Option<Error> {
     results.iter().map(refusal).reduce(|first, next| next.and(first)).flatten()
 }
 
+/// The client's time, which goes on evenly from the start of a run when the system's clock is set.
+struct Clock {
+    started: OffsetDateTime,
+    since: std::time::Instant,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self { started: OffsetDateTime::now_utc(), since: std::time::Instant::now() }
+    }
+}
+
+impl Clock {
+    fn now(&self) -> OffsetDateTime {
+        self.started + self.since.elapsed()
+    }
+}
+
 /// The messages a redrive moved, to know those that come back. Hashes, as a run may move millions.
 #[derive(Default)]
 struct Moved {
+    clock: Clock,
     /// The ids SQS gave the messages sent.
     sent: HashSet<u64>,
     /// What the messages say (see [`content`]): a consumer that retries with requeued copies dead-letters
@@ -578,7 +597,7 @@ impl Moved {
     /// Takes note of the messages of a receive.
     fn received(&mut self, messages: &[ReceivedMessage]) {
         self.receives += 1;
-        let now = OffsetDateTime::now_utc();
+        let now = self.clock.now();
         for system in messages.iter().map(|message| &message.system) {
             let latest = system.sent_timestamp.max(system.approximate_first_receive_timestamp);
             self.ahead = self.ahead.max(latest.map(|time| time - now));
@@ -977,7 +996,7 @@ impl<'a> Redrive<'a> {
     ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
-        let at = OffsetDateTime::now_utc();
+        let at = self.moved.clock.now();
         let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
