@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from typing import Any
 
@@ -237,13 +238,86 @@ async def test_teardown(client_factory: ClientFactory, name: Any) -> None:
 
 
 def _topics_allowed_by_fanferro(attributes: dict[str, str]) -> set[str]:
-    """The topics whose statements fanferro added to a queue policy."""
+    """The topics fanferro's statements in a queue policy list."""
     statements = json.loads(attributes.get("Policy") or "{}").get("Statement", [])
+    topics: set[str] = set()
+    for statement in statements:
+        if statement.get("Sid", "").startswith("fanferro-sns-"):
+            listed = statement["Condition"]["ArnEquals"]["aws:SourceArn"]
+            topics.update([listed] if isinstance(listed, str) else listed)
+    return topics
+
+
+def _statement_of_an_older_fanferro(queue_arn: str, topic_arn: str) -> dict[str, Any]:
+    """The statement versions up to 0.12 added for each topic."""
     return {
-        statement["Condition"]["ArnEquals"]["aws:SourceArn"]
-        for statement in statements
-        if statement.get("Sid", "").startswith("fanferro-sns-")
+        "Sid": f"fanferro-sns-{hashlib.sha256(topic_arn.encode()).hexdigest()[:16]}",
+        "Effect": "Allow",
+        "Principal": {"Service": "sns.amazonaws.com"},
+        "Action": "sqs:SendMessage",
+        "Resource": queue_arn,
+        "Condition": {"ArnEquals": {"aws:SourceArn": topic_arn}},
     }
+
+
+async def test_a_queue_takes_more_topics_than_sqs_allows_statements(client_factory: ClientFactory, name: Any) -> None:
+    client = client_factory()
+    topics = [client.topic(name(f"topic-{index}")) for index in range(25)]
+    queue = client.queue(name("listener"))
+    subscriptions = [client.subscription(topic, queue) for topic in topics]
+    async with client:
+        arns = {topic.arn for topic in topics}
+        attributes = await queue.get_attributes()
+        assert _topics_allowed_by_fanferro(attributes) == arns
+        assert len(json.loads(attributes["Policy"])["Statement"]) == 1
+        for number, topic in enumerate(topics):
+            await topic.publish({"n": number})
+        await wait_for(lambda: _visible(queue, 25))
+        await subscriptions[7].delete()
+        assert _topics_allowed_by_fanferro(await queue.get_attributes()) == arns - {topics[7].arn}
+
+
+async def _visible(queue: fanferro.Queue, count: int) -> bool:
+    return (await queue.approximate_count()).visible == count
+
+
+async def test_the_statements_of_an_older_fanferro_are_merged_by_the_next_write(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    client = client_factory()
+    topics = [client.topic(name(f"topic-{index}")) for index in range(21)]
+    for topic in topics:
+        await topic.resolve()
+    queue_name = name("listener")
+    queue_arn = topics[0].arn.replace(":sns:", ":sqs:").rsplit(":", 1)[0] + f":{queue_name}"
+    theirs = {
+        "Sid": "theirs",
+        "Effect": "Allow",
+        "Principal": {"AWS": "arn:aws:iam::111111111111:root"},
+        "Action": "sqs:GetQueueUrl",
+        "Resource": queue_arn,
+    }
+    old = [theirs, *(_statement_of_an_older_fanferro(queue_arn, topic.arn) for topic in topics[:19])]
+    owner = client_factory()
+    attributes = fanferro.QueueAttributes(policy={"Version": "2012-10-17", "Statement": old})
+    assert (await owner.queue(queue_name, attributes=attributes).resolve()).arn == queue_arn
+    await owner.close()
+    queue = client.queue(queue_name)
+    reports = []
+    for topic in topics:
+        subscription = client.subscription(topic, queue)
+        await subscription.resolve()
+        assert subscription.last_report is not None
+        reports.append(subscription.last_report)
+    # Those the older version allowed need no write; the next one merges their statements.
+    assert not any(action.startswith("allowed") for report in reports[:19] for action in report.actions)
+    assert any(action.startswith("merged 19 single-topic statements") for action in reports[19].actions)
+    stored = await queue.get_attributes()
+    assert _topics_allowed_by_fanferro(stored) == {topic.arn for topic in topics}
+    statements = json.loads(stored["Policy"])["Statement"]
+    assert len(statements) == 2
+    assert statements[0] == theirs
+    await client.close()
 
 
 async def test_deleting_a_subscription_revokes_its_queue_policy_statements(

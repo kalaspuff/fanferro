@@ -1248,18 +1248,18 @@ class Queue(_Destination):
         await core.purge_queue(info.url)
 
     async def prune_topic_permissions(self) -> list[str]:
-        """Removes the statements fanferro added to the queue's policy for topics that no longer deliver to it.
+        """Takes topics that no longer deliver to the queue out of the statement fanferro keeps in its policy.
 
-        Subscribing a queue adds a statement that lets the topic send to it (``manage_queue_policy``).
-        :meth:`Subscription.delete` removes it; this removes those left behind by subscriptions
-        deleted otherwise (no longer declared, removed by another tool, or of a deleted topic). A
-        statement stays while SNS lists a subscription of its topic whose endpoint or dead-letter
-        queue is this queue, whoever declared it; one whose topic's subscriptions cannot be listed
-        (another account's topic) stays too, with a ``config.warning`` event. Statements the
-        application wrote itself are not touched.
+        Subscribing a queue lists the topic there, which lets it send to the queue
+        (``manage_queue_policy``). :meth:`Subscription.delete` takes it out; this takes out those
+        left behind by subscriptions deleted otherwise (no longer declared, removed by another
+        tool, or of a deleted topic). A topic stays while SNS lists a subscription of it whose
+        endpoint or dead-letter queue is this queue, whoever declared it; one whose subscriptions
+        cannot be listed (another account's topic) stays too, with a ``config.warning`` event.
+        Statements that somebody else wrote or changed are not touched.
 
         Returns:
-            The ARNs of the topics whose statements were removed.
+            The ARNs of the topics that were taken out.
         """
         info = await self.resolve()
         core = await self._client._core()
@@ -1291,7 +1291,8 @@ class Subscription(_Resource):
         filter_policy: SNS filter policy.
         filter_policy_scope: ``"MessageAttributes"`` or ``"MessageBody"``.
         dead_letter_queue: Subscription-level dead-letter queue for messages SNS cannot deliver.
-        manage_queue_policy: Add a queue policy statement allowing the topic to send messages.
+        manage_queue_policy: Let the topic send messages in the queue's policy (one statement lists all
+            topics of the queue).
     """
 
     @property
@@ -1375,9 +1376,9 @@ class Subscription(_Resource):
     async def delete(self) -> None:
         """Removes the subscription (teardown/tests).
 
-        With ``manage_queue_policy``, also removes the statements that subscribing added to the
-        policies of the queue and of the subscription's dead-letter queue, from each queue that no
-        other subscription of the topic still delivers to.
+        With ``manage_queue_policy``, also takes the topic out of the statement that lists the
+        queue's topics in its policy, and out of that of the subscription's dead-letter queue, for
+        each queue that no other subscription of the topic still delivers to.
 
         Raises:
             ConfigurationError: The subscription is assumed (``Provisioning.assume()``), so its ARN
@@ -1396,7 +1397,7 @@ class Subscription(_Resource):
             )
         core = await self._client._core()
         dead_letter = _redrive_target(info.attributes)
-        # What the subscription had, should SNS no longer know it: a retry after its statements
+        # What the subscription had, should SNS no longer know it: a retry after its permissions
         # could not be removed (the cached info is kept until they are) revokes them still.
         targets = {"topic_arn": info.topic_arn, "queue_arns": [arn for arn in (info.queue_arn, dead_letter) if arn]}
         async with self._client._queue_policy_turn(info.queue_arn, dead_letter):
