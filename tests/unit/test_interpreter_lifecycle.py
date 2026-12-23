@@ -328,13 +328,15 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
     # they started (the runtime may be starting too) and in the middle of their work. Regression: a
     # consumer started on the runtime that had just shut down waited for itself, attached to the
     # interpreter, which then never finished (about 1 exit in 15 without the GIL).
-    # Without the GIL, finalizing itself hangs about once in 300 exits, whatever the threads run: it waits
-    # for a lock of a dict that a thread CPython has stopped for good holds. So there the process ends
-    # once fanferro has shut down and garbage collections, which stop every thread, show none stuck.
+    # Finalizing with daemon threads is safe on CPython 3.14 with the GIL only, whatever they run:
+    # without it, the interpreter waits for a lock of a dict or a type that a thread it stopped for good
+    # holds (about 1 exit in 300), and before 3.14 it ends threads with pthread_exit(), which aborts in
+    # the Rust frames of any extension. There the process ends once fanferro has shut down and
+    # garbage collections, which take the GIL or stop every thread, show that none is stuck.
     chance = random.Random(7)
     code = (
         """
-    import atexit, gc, os, sysconfig, time
+    import atexit, gc, os, sys, sysconfig, time
 
     def after_shutdown():  # registered before fanferro's own hook, so it runs after it
         for _ in range(10):
@@ -342,7 +344,7 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
             time.sleep(0.005)
         os._exit(0)
 
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+    if sys.version_info < (3, 14) or sysconfig.get_config_var("Py_GIL_DISABLED"):
         atexit.register(after_shutdown)
 """
         + BUSY_THREADS
@@ -428,6 +430,7 @@ def test_forking_while_threads_use_fanferro_leaves_the_child_working() -> None:
             print("the child failed", done[1], flush=True)
             os._exit(1)
     print("done", flush=True)
+    os._exit(0)  # without finalizing: see the test above
 """
     )
     for round_ in range(ROUNDS):
