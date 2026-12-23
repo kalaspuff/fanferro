@@ -9,7 +9,7 @@
     AWS_PROFILE=sandbox uv run python scripts/probe_backends.py cleanup --target aws --region eu-north-1
 
 Run it on real AWS with credentials of a test account, limited to the ``iam-policy`` (the
-``ffprobe-*`` queues, topics and buckets): a run takes about 15 minutes and a few thousand requests,
+``ffprobe-*`` queues, topics, buckets and EventBridge rules): a run takes about 15 minutes and a few thousand requests,
 well within the free tier. Results for resources of other accounts and regions depend on the
 credentials' IAM policy (IAM may refuse before the service looks), so use that policy.
 
@@ -20,8 +20,8 @@ different targets can be compared: ``compare`` lists every fact that differs fro
 (real AWS). Facts whose name starts with ``info.`` are shown but never count as differences.
 
 Every resource is named ``ffprobe-<run>-...`` and deleted after its scenario; ``cleanup`` deletes
-what an interrupted run left behind (queues, topics and buckets whose names start with
-``ffprobe-``). The result files contain no credentials and no account ids.
+what an interrupted run left behind (queues, topics, buckets and EventBridge rules whose names
+start with ``ffprobe-``). The result files contain no credentials and no account ids.
 """
 
 from __future__ import annotations
@@ -301,6 +301,7 @@ class Probe:
         self.facts: dict[str, Any] = {}
         self.clients: list[fanferro.Client] = []
         self.buckets: set[str] = set()
+        self.cleanups: list[Callable[[], Any]] = []
 
     def name(self, label: str) -> str:
         """A resource name unique to this run (queue and topic names allow 80 characters)."""
@@ -342,6 +343,9 @@ class Probe:
 
     async def close(self) -> None:
         """Deletes what the scenario's clients created and closes them."""
+        for cleanup in self.cleanups:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(cleanup)
         for client in self.clients:
             for subscription in client.subscriptions:
                 if subscription.resolved:
@@ -2291,7 +2295,7 @@ async def redrive_allow_policy_malformed(probe: Probe) -> None:
 @scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=420)
 async def redrive_allow_policy_tightened(probe: Probe) -> None:
     """A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive
-    policy, creating the source again, SQS's moves in both directions."""
+    policy, whether SQS still moves a message there, creating the source again, a move task."""
     client = probe.client()
     queue = client.queue(
         probe.name("tight"), dead_letter=fanferro.DeadLetterQueue(probe.name("tight-dlq"), max_receive_count=1)
@@ -2312,10 +2316,33 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     sources = await raw_call(probe, "list_sources", sqs.list_dead_letter_source_queues, QueueUrl=dlq.url)
     probe.fact("listed_sources", len((sources or {}).get("queueUrls", [])))
     await queue.send({"label": "after"})
-    await receive_until_dead_lettered(probe, queue, dlq, 2)
-    # "before" is there for the move task even when SQS stops moving messages; "after" then comes
-    # from the queue itself, and later than its first attempt.
-    dead = (await dlq.approximate_count()).visible
+    # SQS moves a message when it would hand it out for the second time (max_receive_count=1): either
+    # the dead-letter queue has it (its counts lag, so look), or the source hands it out again.
+    received: list[int] = []
+    dead_lettered: set[str] = set()
+
+    def receive(url: str) -> list[dict[str, Any]]:
+        return list(
+            sqs.receive_message(
+                QueueUrl=url,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=1,
+                VisibilityTimeout=1,
+                MessageSystemAttributeNames=["ApproximateReceiveCount"],
+            ).get("Messages", [])
+        )
+
+    deadline = time.monotonic() + (90 if probe.target.real else 10)
+    while time.monotonic() < deadline and "after" not in dead_lettered and max(received, default=0) < 5:
+        found = await asyncio.to_thread(receive, queue.url)
+        received += [int(message["Attributes"]["ApproximateReceiveCount"]) for message in found]
+        for message in await asyncio.to_thread(receive, dlq.url):
+            dead_lettered.add(json.loads(message["Body"])["label"])
+    probe.fact("after.dead_lettered", "after" in dead_lettered)
+    probe.fact("after.received_again", max(received, default=0) > 1)
+    probe.fact("info.after.receives", received)
+    await asyncio.sleep(2)  # what was looked at is visible again
+    dead = len(dead_lettered)
     probe.fact("dead_letter_queue_count", dead)
     await move_task(probe, dlq, "move_task", None, expect=dead)
     await moved_messages(probe, client, queue, "move_task", expect=2)
@@ -2373,7 +2400,7 @@ def allow_sns(principal: Any, condition: dict[str, Any] | None = None, **stateme
 @scenario("sns.queue_policies", timeout=480)
 async def sns_queue_policies(probe: Probe) -> None:
     """Which queue policies let SNS deliver for a topic of the same account, and what a subscription's
-    dead-letter queue gets of the messages a policy refuses."""
+    dead-letter queue gets of the messages a policy, or the queue itself, refuses."""
     client = probe.client()
     topic = client.topic(probe.name("policies-topic"))
     arn = (await topic.resolve()).arn
@@ -2391,16 +2418,21 @@ async def sns_queue_policies(probe: Probe) -> None:
         "source_owner": [allow_sns(sns, {"StringEquals": {"aws:SourceOwner": account}})],
         "topic_account": [allow_sns({"AWS": account})],
         "anyone": [allow_sns("*", {"ArnEquals": {"aws:SourceArn": arn}})],
+        # The control of "none" and "denied": SNS may send, but the message is longer than the queue takes.
+        "too_long": [exact],
     }
+    refused = ("none", "denied", "too_long")
     queues: dict[str, fanferro.Queue] = {}
     dead_letters: dict[str, fanferro.Queue] = {}
     for key, statement in statements.items():
         policy = {"Version": "2012-10-17", "Statement": statement} if statement else None
-        queue = client.queue(probe.name(f"policy-{key}"), attributes=QueueAttributes(policy=policy))
+        limit = 1024 if key == "too_long" else None
+        attributes = QueueAttributes(policy=policy, max_message_size=limit)
+        queue = client.queue(probe.name(f"policy-{key.replace('_', '-')}"), attributes=attributes)
         dlq = None
-        if key in ("none", "denied"):  # one with raw delivery, one without
+        if key in refused:  # "denied" without raw delivery
             allowed = QueueAttributes(policy={"Version": "2012-10-17", "Statement": [exact]})
-            dlq = client.queue(probe.name(f"policy-{key}-dlq"), attributes=allowed)
+            dlq = client.queue(probe.name(f"policy-{key.replace('_', '-')}-dlq"), attributes=allowed)
         subscription = client.subscription(
             topic, queue, raw_message_delivery=key != "denied", dead_letter_queue=dlq, manage_queue_policy=False
         )
@@ -2411,13 +2443,21 @@ async def sns_queue_policies(probe: Probe) -> None:
     listened = [*queues.values(), *dead_letters.values()]
     async with Collector(probe, client, listened) as collector:
         await warm_up(probe, topic, collector, queues["documented"])
-        await topic.publish({"label": "policy"}, attributes={"kind": "x"})
-        await collector.wait(lambda: "policy" in collector.labels(queues["documented"]))
+        await topic.publish({"label": "policy", "blob": "x" * 2000}, attributes={"kind": "x"})
+        # An answer of "none" needs a long wait: the fifth run stopped listening after 3 seconds.
+        await collector.wait(
+            lambda: (
+                "policy" in collector.labels(queues["documented"])
+                and all("policy" in collector.labels(dlq) for dlq in dead_letters.values())
+            ),
+            timeout=180 if probe.target.real else None,
+        )
         for key, queue in queues.items():
             probe.fact(f"{key}.delivered", "policy" in collector.labels(queue))
         for key, dlq in dead_letters.items():
             dead = [message for message in collector[dlq] if label_of(message) == "policy"]
             probe.fact(f"{key}.dead_lettered", len(dead))
+            probe.fact(f"info.{key}.dead_lettered_canaries", len(collector[dlq]) - len(dead))
             for message in dead[:1]:
                 probe.fact(f"{key}.dead_lettered_attributes", sorted(message.raw_attributes))
                 probe.fact(f"{key}.dead_lettered_wrapped", message.topic_arn is not None)
@@ -2426,6 +2466,12 @@ async def sns_queue_policies(probe: Probe) -> None:
         "no_json": "allow",
         "no_statements": json.dumps({"Version": "2012-10-17", "Statement": []}),
         "no_principal": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*"}]}),
+        "only_no_principal": json.dumps(
+            {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]}
+        ),
+        "only_no_resource": json.dumps(
+            {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": sns, "Action": "*"}]}
+        ),
         # SQS documents 20 statements and 10 conditions, without saying whether the latter are per statement.
         "conditions_11": json.dumps(
             {"Version": "2012-10-17", "Statement": [exact | {"Sid": f"s{n}"} for n in range(11)]}
@@ -2438,6 +2484,210 @@ async def sns_queue_policies(probe: Probe) -> None:
         name = f"badpolicy-{key.replace('_', '')}"
         await probe.outcome(f"malformed.{key}.queue", client.queue(probe.name(name), attributes=attributes).resolve())
         await probe.outcome(f"malformed.{key}.topic", client.topic(probe.name(name), attributes=attributes).resolve())
+
+    # Which actions a topic's policy may name, with `*` for the topic, and two statements of one id.
+    of_topic = {"Effect": "Allow", "Principal": {"AWS": account}, "Resource": "*"}
+    for key, actions in {
+        "publish": ["sns:Publish"],
+        "subscribe": ["sns:Subscribe"],
+        "unsubscribe": ["sns:Unsubscribe"],
+        "unknown": ["sns:NoSuchAction"],
+        "all_of_sns": ["sns:*"],
+        "all": ["*"],
+        "same_id": ["sns:Publish", "sns:Subscribe"],
+    }.items():
+        document = [of_topic | {"Sid": "one", "Action": action} for action in actions]
+        attributes = {"Policy": json.dumps({"Version": "2012-10-17", "Statement": document})}
+        topic = client.topic(probe.name(f"topicpolicy-{key.replace('_', '')}"), attributes=attributes)
+        await probe.outcome(f"topic_policy.{key}", topic.resolve())
+
+
+@scenario("sns.source_account", targets=("memory", "aws"), timeout=480)
+async def sns_source_account(probe: Probe) -> None:
+    """How a queue policy's condition on ``aws:SourceAccount`` compares with an account id written as a
+    number, and under ARN operators, for the topic's own account."""
+    if probe.target.kind == "memory":  # an id with zeros in front is no JSON number
+        broker = fanferro.MemoryBroker(region=probe.target.region, account_id="222222222222")
+        probe.target = dataclasses.replace(probe.target, broker=broker)
+    client = probe.client()
+    topic = client.topic(probe.name("account-topic"))
+    account = (await topic.resolve()).arn.split(":")[4]
+    conditions: dict[str, dict[str, Any]] = {
+        "text": {"StringEquals": {"aws:SourceAccount": account}},
+        "not_text": {"StringNotEquals": {"aws:SourceAccount": account}},
+        "arn_like_any": {"ArnLike": {"aws:SourceAccount": "*"}},
+        "arn_equals": {"ArnEquals": {"aws:SourceAccount": account}},
+        "arn_not_equals": {"ArnNotEquals": {"aws:SourceAccount": account}},
+        "arn_not_equals_other": {"ArnNotEquals": {"aws:SourceAccount": FOREIGN_ACCOUNT}},
+    }
+    if not account.startswith("0"):
+        conditions |= {
+            "number": {"StringEquals": {"aws:SourceAccount": int(account)}},
+            "not_number": {"StringNotEquals": {"aws:SourceAccount": int(account)}},
+            "numeric_equals": {"NumericEquals": {"aws:SourceAccount": int(account)}},
+        }
+    probe.fact("info.account_can_be_a_number", not account.startswith("0"))
+    queues: dict[str, fanferro.Queue] = {}
+    for key, condition in conditions.items():
+        statement = allow_sns({"Service": "sns.amazonaws.com"}, condition)
+        policy = {"Version": "2012-10-17", "Statement": [statement]}
+        queue = client.queue(probe.name(f"account-{key.replace('_', '-')}"), attributes=QueueAttributes(policy=policy))
+        subscription = client.subscription(topic, queue, manage_queue_policy=False)
+        if await probe.outcome(f"{key}.subscribe", subscription.resolve()) is not None:
+            queues[key] = queue
+    async with Collector(probe, client, queues.values()) as collector:
+        await warm_up(probe, topic, collector, queues["text"])
+        await topic.publish({"label": "account"})
+        await collector.wait(lambda: "account" in collector.labels(queues["text"]))
+        await asyncio.sleep(10 if probe.target.real else 0)
+    for key, queue in queues.items():
+        probe.fact(f"{key}.delivered", "account" in collector.labels(queue))
+
+
+@scenario("sqs.principal_arn", targets=RAW_TARGETS, timeout=300)
+async def sqs_principal_arn(probe: Probe) -> None:
+    """What ``aws:PrincipalArn`` matches: queues whose policy denies sending under a condition on the
+    account's root ARN, the caller's own ARN, and its role's or its session's, tell by refusing.
+
+    The questions about sessions need the credentials of an assumed role (SSO gives them). No fact
+    holds the caller's ARN or an error's text: a session's name may be a person's.
+    """
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    client = probe.client()
+    caller = (await asyncio.to_thread(probe.target.boto3_client("sts").get_caller_identity))["Arn"]
+    account, _, identity = caller.partition(":iam::" if ":iam::" in caller else ":sts::")[2].partition(":")
+    kind, _, name = identity.partition("/")
+    probe.fact("info.caller", kind)  # root, user, assumed-role or federated-user
+    root = f"arn:aws:iam::{account}:root"
+
+    def when(operator: str, arn: str) -> dict[str, Any]:
+        return {"Principal": "*", "Condition": {operator: {"aws:PrincipalArn": arn}}}
+
+    denied: dict[str, dict[str, Any]] = {
+        "anyone": {"Principal": "*"},
+        "principal_root": {"Principal": {"AWS": root}},
+        "root": when("ArnEquals", root),
+        "root_as_text": when("StringEquals", root),
+        "not_root": when("ArnNotEquals", root),
+        "caller": when("ArnEquals", caller),
+        "any_user": when("ArnLike", f"arn:aws:iam::{account}:user/*"),
+        "any_role": when("ArnLike", f"arn:aws:iam::{account}:role/*"),
+        "any_session": when("ArnLike", f"arn:aws:sts::{account}:assumed-role/*"),
+    }
+    if kind == "assumed-role":
+        # A role of SSO has a path, which the ARN of its session leaves out.
+        denied["own_role"] = when("ArnLike", f"arn:aws:iam::{account}:role/*{name.partition('/')[0]}")
+        denied["not_session"] = when("ArnNotEquals", caller)
+    queues: dict[str, fanferro.Queue] = {}
+    for key, statement in denied.items():
+        deny = {"Effect": "Deny", "Action": "sqs:SendMessage", "Resource": "*"} | statement
+        queue = client.queue(
+            probe.name(f"principal-{key.replace('_', '-')}"),
+            attributes=QueueAttributes(policy={"Version": "2012-10-17", "Statement": [deny]}),
+        )
+        await queue.resolve()
+        queues[key] = queue
+    if probe.target.real:
+        await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
+    sqs = probe.target.boto3_client("sqs")
+    for key, queue in queues.items():
+        try:
+            await asyncio.to_thread(sqs.send_message, QueueUrl=queue.url, MessageBody="x")
+        except (BotoCoreError, ClientError) as error:
+            code = str(getattr(error, "response", {}).get("Error", {}).get("Code"))
+            probe.fact(f"{key}.denied", True if "AccessDenied" in code else code)
+        else:
+            probe.fact(f"{key}.denied", False)
+
+
+OBJECT_KEYS = {
+    "plain": "plain.txt",
+    "space": "with space.txt",
+    "plus": "a+b.txt",
+    "percent": "already%20encoded.txt",
+    "unicode": "smörgås/räksmörgås.txt",
+    "punctuation": "x=1&y=(2)/z:3,4;5@6!'~*.txt",
+}
+
+
+@scenario("s3.object_keys", targets=RAW_TARGETS, timeout=900)
+async def s3_object_keys(probe: Probe) -> None:
+    """How object keys are written in S3's events: through an EventBridge rule, and as S3's own
+    notifications, of the same objects of one bucket."""
+    client = probe.client()
+    via_rule = client.queue(probe.name("keys-rule"), attributes=may_send("events.amazonaws.com"))
+    directly = client.queue(probe.name("keys-s3"), attributes=may_send("s3.amazonaws.com"))
+    await client.provision()
+    s3, events, sqs = (probe.target.boto3_client(service) for service in ("s3", "events", "sqs"))
+    bucket, rule = probe.bucket("keys"), probe.name("keys")
+
+    def set_up() -> None:
+        elsewhere = {"CreateBucketConfiguration": {"LocationConstraint": probe.target.region}}
+        s3.create_bucket(Bucket=bucket, **(elsewhere if probe.target.region != "us-east-1" else {}))
+        pattern = {"source": ["aws.s3"], "detail": {"bucket": {"name": [bucket]}}}
+        events.put_rule(Name=rule, EventPattern=json.dumps(pattern))
+        events.put_targets(Rule=rule, Targets=[{"Id": RULE_TARGET, "Arn": via_rule.arn}])
+        to_queue = [{"QueueArn": directly.arn, "Events": ["s3:ObjectCreated:*"]}]
+        s3.put_bucket_notification_configuration(
+            Bucket=bucket,
+            NotificationConfiguration={"EventBridgeConfiguration": {}, "QueueConfigurations": to_queue},
+        )
+
+    def receive(queue: fanferro.Queue) -> list[dict[str, Any]]:
+        messages = sqs.receive_message(QueueUrl=queue.url, MaxNumberOfMessages=10, WaitTimeSeconds=1)
+        for message in messages.get("Messages", []):
+            sqs.delete_message(QueueUrl=queue.url, ReceiptHandle=message["ReceiptHandle"])
+        return [json.loads(message["Body"]) for message in messages.get("Messages", [])]
+
+    probe.cleanups.append(lambda: delete_rule(events, rule))
+    if await raw_call(probe, "set_up", set_up) is None and probe.facts["set_up"] != "ok":
+        return
+    from_rule: list[str] = []
+    from_s3: list[str] = []
+
+    async def look() -> None:
+        from_rule.extend([event["detail"]["object"]["key"] for event in await asyncio.to_thread(receive, via_rule)])
+        for event in await asyncio.to_thread(receive, directly):  # S3 sends a test event first, without records
+            from_s3.extend(record["s3"]["object"]["key"] for record in event.get("Records", []))
+
+    # EventBridge gets a bucket's events about five minutes after it was turned on.
+    deadline = time.monotonic() + (600 if probe.target.real else 10)
+    canaries = 0
+    while time.monotonic() < deadline and not (from_rule and from_s3):
+        await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=f"canary-{canaries}", Body=b"x")
+        canaries += 1
+        for _ in range(5 if probe.target.real else 1):
+            await look()
+    probe.fact("info.canaries", canaries)
+    probe.fact("live", {"rule": bool(from_rule), "s3": bool(from_s3)})
+    for key in OBJECT_KEYS.values():
+        await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=key, Body=b"x")
+
+    def written(keys: list[str]) -> list[str]:
+        return sorted({key for key in keys if not key.startswith("canary-")})
+
+    deadline = time.monotonic() + probe.target.delivery_timeout
+    while time.monotonic() < deadline and min(len(written(from_rule)), len(written(from_s3))) < len(OBJECT_KEYS):
+        await look()
+    probe.fact("sent", sorted(OBJECT_KEYS.values()))
+    probe.fact("rule", written(from_rule))
+    probe.fact("s3", written(from_s3))
+
+
+RULE_TARGET = "queue"
+
+
+def may_send(service: str) -> QueueAttributes:
+    """The attributes of a queue that an AWS service may send to."""
+    return QueueAttributes(policy={"Version": "2012-10-17", "Statement": [allow_sns({"Service": service})]})
+
+
+def delete_rule(events: Any, name: str) -> None:
+    """Deletes a rule of the default event bus, with its only target."""
+    with contextlib.suppress(Exception):  # it may have none
+        events.remove_targets(Rule=name, Ids=[RULE_TARGET])
+    events.delete_rule(Name=name)
 
 
 @scenario("sns.pending_subscription")
@@ -2783,7 +3033,8 @@ async def run_scenario(target: Target, run: str, item: Scenario, normalizer: Nor
 
 
 def sweep(target: Target, prefix: str) -> list[str]:
-    """Deletes queues, topics and buckets whose names start with ``prefix`` (AWS-protocol targets)."""
+    """Deletes queues, topics, buckets and EventBridge rules whose names start with ``prefix``
+    (AWS-protocol targets)."""
     deleted: list[str] = []
     sqs = target.boto3_client("sqs")
     for url in sqs.list_queues(QueueNamePrefix=prefix, MaxResults=1000).get("QueueUrls", []):
@@ -2802,6 +3053,12 @@ def sweep(target: Target, prefix: str) -> list[str]:
                                 sns.unsubscribe(SubscriptionArn=subscription["SubscriptionArn"])
                     sns.delete_topic(TopicArn=arn)
                     deleted.append(arn.rsplit(":", 1)[-1])
+    with contextlib.suppress(Exception):
+        events = target.boto3_client("events")
+        for rule in events.list_rules(NamePrefix=prefix).get("Rules", []):
+            with contextlib.suppress(Exception):
+                delete_rule(events, rule["Name"])
+                deleted.append(rule["Name"])
     s3 = target.boto3_client("s3")
     with contextlib.suppress(Exception):
         for bucket in s3.list_buckets().get("Buckets", []):
@@ -3027,9 +3284,15 @@ def iam_policy(account: str) -> dict[str, Any]:
                 "Resource": [f"arn:aws:s3:::{PREFIX}*", f"arn:aws:s3:::{PREFIX}*/*"],
             },
             {
+                "Sid": "ProbeRules",  # s3.object_keys
+                "Effect": "Allow",
+                "Action": ["events:PutRule", "events:PutTargets", "events:RemoveTargets", "events:DeleteRule"],
+                "Resource": f"arn:aws:events:*:{account}:rule/{PREFIX}*",
+            },
+            {
                 "Sid": "Cleanup",
                 "Effect": "Allow",
-                "Action": ["sqs:ListQueues", "sns:ListTopics", "s3:ListAllMyBuckets"],
+                "Action": ["sqs:ListQueues", "sns:ListTopics", "s3:ListAllMyBuckets", "events:ListRules"],
                 "Resource": "*",
             },
             {
