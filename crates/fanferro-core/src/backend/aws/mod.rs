@@ -546,9 +546,44 @@ mod tests {
             ..AwsConfig::default()
         };
         let backend = connect(&config).await.unwrap();
-        let error = backend.objects.get_object("payloads", "key", 1 << 20, None).await.unwrap_err();
+        let error = backend.objects.get_object("payloads", "key", 1 << 20, None, true).await.unwrap_err();
         assert!(error.is_retryable(), "{error:?}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_checksum_of_a_payload_is_checked_unless_the_caller_does() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // S3 answers with the checksum of another payload: only a download that hashes it can notice.
+        for verify_checksum in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let length = connection.read(&mut request).await.unwrap();
+                let checksum = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; // of nothing
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nx-amz-checksum-sha256: {checksum}\r\n\r\n");
+                connection.write_all(format!("{head}data").as_bytes()).await.unwrap();
+                String::from_utf8_lossy(&request[..length]).to_ascii_lowercase()
+            });
+            let config = AwsConfig {
+                region: Some("us-east-1".into()),
+                endpoint_url: Some(format!("http://{address}")),
+                credentials: Some(StaticCredentials {
+                    access_key_id: "test".into(),
+                    secret_access_key: "test".into(),
+                    session_token: None,
+                }),
+                retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
+                ..AwsConfig::default()
+            };
+            let backend = connect(&config).await.unwrap();
+            let fetched = backend.objects.get_object("payloads", "key", 1 << 20, None, verify_checksum).await;
+            assert_eq!(fetched.is_err(), verify_checksum, "{fetched:?}");
+            assert_eq!(server.await.unwrap().contains("x-amz-checksum-mode: enabled"), verify_checksum);
+        }
     }
 
     #[tokio::test]

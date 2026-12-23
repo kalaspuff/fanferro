@@ -867,8 +867,8 @@ async fn objects_and_presigned_urls() {
     assert!(!backend.objects.bucket_exists("b", None).await.unwrap());
     backend.objects.create_bucket("b").await.unwrap();
     backend.objects.put_object("b", "p/k 1", Bytes::from_static(b"data"), &PutOptions::default(), None).await.unwrap();
-    assert_eq!(&backend.objects.get_object("b", "p/k 1", 10, None).await.unwrap()[..], b"data");
-    assert!(backend.objects.get_object("b", "p/k 1", 2, None).await.is_err());
+    assert_eq!(&backend.objects.get_object("b", "p/k 1", 10, None, true).await.unwrap()[..], b"data");
+    assert!(backend.objects.get_object("b", "p/k 1", 2, None, true).await.is_err());
     let url = backend.objects.presign_get("b", "p/k 1", Duration::from_secs(60)).await.unwrap();
     assert_eq!(&backend.http.get(&url, 100).await.unwrap()[..], b"data");
     let expired = format!("{}?expires=1", url.split_once('?').unwrap().0);
@@ -898,14 +898,14 @@ async fn buckets_have_owners() {
         );
     };
     denied(backend.objects.put_object("theirs", "k", data(), &options, own).await.unwrap_err());
-    denied(backend.objects.get_object("theirs", "k", 10, own).await.unwrap_err());
+    denied(backend.objects.get_object("theirs", "k", 10, own, true).await.unwrap_err());
     denied(backend.objects.delete_object("theirs", "k", own).await.unwrap_err());
     denied(backend.objects.bucket_exists("theirs", own).await.unwrap_err());
-    assert_eq!(&backend.objects.get_object("theirs", "k", 10, Some("111111111111")).await.unwrap()[..], b"data");
+    assert_eq!(&backend.objects.get_object("theirs", "k", 10, Some("111111111111"), true).await.unwrap()[..], b"data");
     assert!(backend.objects.bucket_exists("theirs", Some("111111111111")).await.unwrap());
     assert!(!backend.objects.bucket_exists("missing", own).await.unwrap());
 
-    let error = backend.objects.get_object("theirs", "k", 10, Some("me")).await.unwrap_err();
+    let error = backend.objects.get_object("theirs", "k", 10, Some("me"), true).await.unwrap_err();
     assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidBucketOwnerAWSAccountID"));
     let error = backend.objects.create_bucket("theirs").await.unwrap_err();
     assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("BucketAlreadyExists"));
@@ -913,7 +913,7 @@ async fn buckets_have_owners() {
     backend.objects.create_bucket("mine").await.unwrap();
     backend.objects.create_bucket("mine").await.unwrap();
     backend.objects.put_object("mine", "k", data(), &options, own).await.unwrap();
-    denied(backend.objects.get_object("mine", "k", 10, Some("111111111111")).await.unwrap_err());
+    denied(backend.objects.get_object("mine", "k", 10, Some("111111111111"), true).await.unwrap_err());
 }
 
 #[tokio::test]
@@ -933,7 +933,7 @@ async fn tests_create_buckets_and_objects() {
     broker.put_object("theirs", "in/a", Bytes::from_static(b"a")).unwrap();
     broker.put_object("theirs", "in/b", Bytes::from_static(b"b")).unwrap();
     broker.put_object("theirs", "out/c", Bytes::from_static(b"c")).unwrap();
-    let fetched = backend.objects.get_object("theirs", "in/a", 10, Some("111111111111")).await.unwrap();
+    let fetched = backend.objects.get_object("theirs", "in/a", 10, Some("111111111111"), true).await.unwrap();
     assert_eq!(&fetched[..], b"a");
     assert_eq!(broker.object_keys("theirs", "in/").unwrap(), ["in/a", "in/b"]);
     assert_eq!(broker.object_keys("theirs", "").unwrap().len(), 3);
@@ -957,11 +957,11 @@ async fn uploads_are_checked_against_their_sha256() {
     let sha256 = |data: &[u8]| Some(hex::encode(sha2::Sha256::digest(data)));
     let matching = PutOptions { sha256: sha256(b"data"), ..PutOptions::default() };
     backend.objects.put_object("b", "k", Bytes::from_static(b"data"), &matching, None).await.unwrap();
-    assert_eq!(&backend.objects.get_object("b", "k", 10, None).await.unwrap()[..], b"data");
+    assert_eq!(&backend.objects.get_object("b", "k", 10, None, true).await.unwrap()[..], b"data");
     let other = PutOptions { sha256: sha256(b"other"), ..PutOptions::default() };
     let error = backend.objects.put_object("b", "k", Bytes::from_static(b"changed"), &other, None).await.unwrap_err();
     assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("BadDigest"), "{error}");
-    assert_eq!(&backend.objects.get_object("b", "k", 10, None).await.unwrap()[..], b"data", "nothing was stored");
+    assert_eq!(&backend.objects.get_object("b", "k", 10, None, true).await.unwrap()[..], b"data", "nothing was stored");
 }
 
 #[tokio::test(start_paused = true)]

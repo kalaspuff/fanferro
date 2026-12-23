@@ -504,14 +504,17 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             FetchPreference::S3 if has_s3 => {
                 let (Some(bucket), Some(key)) = (&pointer.bucket, &pointer.key) else { continue };
                 match check_bucket_allowed(bucket, settings, "read") {
-                    Ok(()) => get_object(backend, settings, bucket, key).await,
+                    Ok(()) => get_verified_object(backend, settings, pointer, bucket, key).await,
                     Err(err) => Err(err),
                 }
             }
             FetchPreference::Url => match &pointer.url {
                 Some(url) => {
                     match check_url_allowed(url, settings, backend).and_then(|()| check_url_pointer(pointer)) {
-                        Ok(()) => backend.http.get(url, settings.max_bytes).await,
+                        Ok(()) => match backend.http.get(url, settings.max_bytes).await {
+                            Ok(data) => return verify(pointer, data, settings.verify_checksum).await,
+                            Err(err) => Err(err),
+                        },
                         Err(err) => Err(err),
                     }
                 }
@@ -520,7 +523,9 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             FetchPreference::S3 => continue,
         };
         match result {
-            Ok(data) => return verify(pointer, data, settings.verify_checksum).await,
+            Ok(data) => return Ok(data),
+            // The payload is there, but not what the pointer says: its URL refers to the same object.
+            Err(err @ Error::PayloadIntegrity(_)) => return Err(err),
             Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => missing_object = Some(err),
             Err(err) => last_error = Some(err),
         }
@@ -532,12 +537,39 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
         .unwrap_or_else(|| Error::Payload("claim check pointer has neither bucket/key nor url".into())))
 }
 
+/// The payload object, compared with S3's checksum only when `verify` does not compare it with the
+/// pointer's SHA-256, so that it is hashed once.
+async fn get_verified_object(
+    backend: &Backend,
+    settings: &FetchSettings,
+    pointer: &PayloadPointer,
+    bucket: &str,
+    key: &str,
+) -> Result<Bytes> {
+    if settings.verify_checksum && pointer.sha256.is_some() {
+        let data = get_object(backend, settings, bucket, key, false).await?;
+        match verify(pointer, data, true).await {
+            // Damaged on the way, or not the payload that was published? S3's checksum tells: a second
+            // download that arrives damaged too is an error to retry, not one of the payload.
+            Err(Error::PayloadIntegrity(_)) => {}
+            verified => return verified,
+        }
+    }
+    verify(pointer, get_object(backend, settings, bucket, key, true).await?, settings.verify_checksum).await
+}
+
 /// `GetObject` of a payload in a bucket the settings allow, checking its owner.
-async fn get_object(backend: &Backend, settings: &FetchSettings, bucket: &str, key: &str) -> Result<Bytes> {
+async fn get_object(
+    backend: &Backend,
+    settings: &FetchSettings,
+    bucket: &str,
+    key: &str,
+    verify_checksum: bool,
+) -> Result<Bytes> {
     let owner = expected_owner(backend, settings.owner_of(bucket)).await?;
     backend
         .objects
-        .get_object(bucket, key, settings.max_bytes, Some(&owner))
+        .get_object(bucket, key, settings.max_bytes, Some(&owner), verify_checksum)
         .await
         .map_err(|err| explain_owner_denied(err, bucket, &owner, "PayloadFetch.bucket_owners"))
 }
@@ -776,6 +808,8 @@ fn is_region(label: &str) -> bool {
 mod tests {
     use super::*;
     use crate::backend::memory::MemoryBroker;
+    use crate::backend::testing::SlowDownloads;
+    use std::sync::Arc;
 
     /// Fetch settings that allow the bucket the tests offload to.
     fn fetch_settings() -> FetchSettings {
@@ -918,6 +952,34 @@ mod tests {
         assert!(matches!(fetch(&backend, &fetch_settings(), &tampered).await, Err(Error::PayloadIntegrity(_))));
         let wrong_size = PayloadPointer { size: Some(1), ..pointer };
         assert!(matches!(fetch(&backend, &fetch_settings(), &wrong_size).await, Err(Error::PayloadIntegrity(_))));
+    }
+
+    #[tokio::test]
+    async fn s3s_checksum_is_checked_only_where_the_pointers_is_not() {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        backend.objects.create_bucket("b").await.unwrap();
+        let pointer = offload(&backend, &settings("b"), "m1", Bytes::from_static(b"payload")).await.unwrap();
+        let downloads = Arc::new(SlowDownloads::new(backend.objects.clone(), Duration::ZERO));
+        backend.objects = downloads.clone();
+        let asked = || std::mem::take(&mut *downloads.verified.lock());
+
+        fetch(&backend, &fetch_settings(), &pointer).await.unwrap();
+        assert_eq!(asked(), [false], "the pointer's SHA-256 is compared");
+        let unchecked = FetchSettings { verify_checksum: false, ..fetch_settings() };
+        fetch(&backend, &unchecked, &pointer).await.unwrap();
+        assert_eq!(asked(), [true]);
+        let without = PayloadPointer { sha256: None, ..pointer.clone() };
+        fetch(&backend, &fetch_settings(), &without).await.unwrap();
+        assert_eq!(asked(), [true]);
+
+        // A download damaged on the way is fetched again; another payload than the pointer's is refused.
+        downloads.damage_next.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(&fetch(&backend, &fetch_settings(), &pointer).await.unwrap()[..], b"payload");
+        assert_eq!(asked(), [false, true]);
+        let tampered = PayloadPointer { sha256: Some("00".into()), ..pointer };
+        assert!(matches!(fetch(&backend, &fetch_settings(), &tampered).await, Err(Error::PayloadIntegrity(_))));
+        assert_eq!(asked(), [false, true]);
     }
 
     #[tokio::test]
