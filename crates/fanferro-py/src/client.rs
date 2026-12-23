@@ -1,7 +1,6 @@
 //! `CoreClient`: publishing, provisioning, events and metrics; plus the in-memory broker.
 
 use bytes::Bytes;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 use pythonize::depythonize;
 
 use crate::consumer::PyConsumerEngine;
-use crate::convert::{Repr, attributes_to_py, seconds, string_map_to_py, time_to_py};
+use crate::convert::{Repr, StringMap, attributes_to_py, seconds, string_map_to_py, time_to_py};
 use crate::envelopes::{builtin, builtin_set};
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
 use crate::once::interned;
@@ -505,24 +504,14 @@ impl PyMemoryBroker {
 
     /// Creates a queue, owned by `owner` (the broker's account by default); its URL.
     #[pyo3(signature = (name, *, owner=None, attributes=None))]
-    fn create_queue(
-        &self,
-        name: &str,
-        owner: Option<&str>,
-        attributes: Option<BTreeMap<String, String>>,
-    ) -> PyResult<String> {
-        self.inner()?.create_queue(name, owner, &attributes.unwrap_or_default()).map_err(to_py_err)
+    fn create_queue(&self, name: &str, owner: Option<&str>, attributes: Option<StringMap>) -> PyResult<String> {
+        self.inner()?.create_queue(name, owner, &attributes.unwrap_or_default().0).map_err(to_py_err)
     }
 
     /// Creates a topic, owned by `owner` (the broker's account by default); its ARN.
     #[pyo3(signature = (name, *, owner=None, attributes=None))]
-    fn create_topic(
-        &self,
-        name: &str,
-        owner: Option<&str>,
-        attributes: Option<BTreeMap<String, String>>,
-    ) -> PyResult<String> {
-        self.inner()?.create_topic(name, owner, &attributes.unwrap_or_default()).map_err(to_py_err)
+    fn create_topic(&self, name: &str, owner: Option<&str>, attributes: Option<StringMap>) -> PyResult<String> {
+        self.inner()?.create_topic(name, owner, &attributes.unwrap_or_default().0).map_err(to_py_err)
     }
 
     /// Creates an S3 bucket, owned by `owner` (the broker's account by default).

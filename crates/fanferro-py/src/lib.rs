@@ -3,6 +3,19 @@
 //! This crate is a thin binding layer over `fanferro-core`. Keep logic in the core crate
 //! and keep this crate to conversions, async bridging and Python ergonomics. Every public
 //! item must be reflected in `python/fanferro/_core.pyi` (CI checks the names).
+//!
+//! # Threads
+//!
+//! The module works without the GIL (`gil_used = false`), and holding the GIL never excludes other
+//! threads here either:
+//!
+//! * Every class is `frozen`. What they share is behind the locks and atomics of the core crate, and
+//!   `unsafe` is forbidden, so the compiler checks it (`Send + Sync`).
+//! * No lock is held while Python runs or an object is released (either may run any code, switch
+//!   threads or stop them all), and no thread holding a lock waits to attach to the interpreter.
+//!   So a thread may wait for a lock while attached: whoever holds it gets on without Python.
+//! * Values created on first use are in a `once::Once`, which locks nothing while it creates them.
+//! * Futures of asyncio are only touched on the thread of their event loop (see `runtime.rs`).
 
 mod client;
 mod consumer;
@@ -90,7 +103,7 @@ fn _shutdown(py: Python<'_>) {
     runtime::shutdown(py);
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     errors::register(m)?;

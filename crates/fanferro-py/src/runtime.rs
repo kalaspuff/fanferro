@@ -20,7 +20,8 @@
 //!
 //! * On Unix the loop watches one end of a socket pair (`loop.add_reader`), and a Tokio thread
 //!   wakes it by writing a byte to the other end: runtime threads never attach to the
-//!   interpreter, so they never wait for the GIL and never compete with the event loop for it.
+//!   interpreter, so they never wait for the GIL and never compete with the event loop for it (nor
+//!   hold up a garbage collection, which stops every attached thread, where there is no GIL).
 //! * Elsewhere (the proactor event loop on Windows, loops without `add_reader`), a blocking task
 //!   attaches once per batch and schedules the batch with `loop.call_soon_threadsafe`.
 //!
@@ -107,8 +108,8 @@ fn shut_down_error() -> PyErr {
 }
 
 /// Stops the runtime: running tasks are dropped at their next await point and queued work
-/// is discarded. Waits (without holding the GIL, so that blocking tasks attached to the
-/// interpreter can finish) up to [`SHUTDOWN_TIMEOUT`]. Registered with `atexit` on import.
+/// is discarded. Waits (detached from the interpreter, so that blocking tasks can attach to it and
+/// finish) up to [`SHUTDOWN_TIMEOUT`]. Registered with `atexit` on import.
 pub fn shutdown(py: Python<'_>) {
     let state = {
         let mut state = RUNTIME.lock();
@@ -133,7 +134,9 @@ pub fn reset_after_fork() {
     }
     drop(state);
     // The parent's bridges belong to its event loops and its runtime threads. (`LOOPS` itself is
-    // only locked by threads attached to the interpreter, so no other thread held it at fork().)
+    // only locked by threads attached to the interpreter, which never detach while they hold it, so
+    // no other thread held it at fork(): the forking thread had the GIL, or, without one, CPython
+    // had stopped every other attached thread first.)
     let inherited: Vec<Registered> = LOOPS.lock().drain(..).collect();
     for registered in inherited {
         registered.abandon();
@@ -423,8 +426,9 @@ impl LoopBridge {
     }
 
     fn register(py: Python<'_>, event_loop: &Bound<'_, PyAny>, pid: u32) -> PyResult<Arc<Self>> {
-        // Python is called without holding `LOOPS`: a thread switch in between could otherwise let
-        // another thread wait for the lock while holding the GIL this thread needs.
+        // Python is called without holding `LOOPS`: this thread could otherwise wait for the GIL, or
+        // stop for a garbage collection, while another waits for the lock, attached to the interpreter
+        // (which keeps the GIL from this thread, and the collection from starting).
         let known: Vec<Py<PyAny>> = LOOPS.lock().iter().map(|registered| registered.event_loop.clone_ref(py)).collect();
         let mut closed: Vec<Py<PyAny>> = Vec::new();
         for known in known {
