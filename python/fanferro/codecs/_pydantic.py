@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import sys
 import typing
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fanferro._utils import printable
 from fanferro.codecs._base import (
@@ -18,9 +18,6 @@ from fanferro.codecs._base import (
     referenced_types,
 )
 from fanferro.errors import DecodeError, EncodeError
-
-if TYPE_CHECKING:
-    from collections.abc import Callable
 
 __all__ = ["PydanticCodec"]
 
@@ -50,25 +47,13 @@ def _names_and_aliases() -> dict[str, Any]:
     return {"by_alias": True, "by_name": True} if (major, minor) >= (2, 11) else {}
 
 
-def validator(target: Any, *, strict: bool | None = None) -> Callable[[str | bytes], Any]:
-    """A function that reads JSON as ``target``: a model, or a type that refers to models.
+def read_json(target: Any, data: str) -> Any:
+    """``data`` as ``target``, a model or a union of types that hold models, for other codecs.
 
-    It raises a :class:`~fanferro.errors.DecodeError` that quotes no values for what is not valid.
+    Raises:
+        DecodeError: It is not valid; the error quotes no values.
     """
-    import pydantic
-
-    model = isinstance(target, type) and issubclass(target, pydantic.BaseModel)
-    validate = target.model_validate_json if model else _adapter(target).validate_json
-    options = _names_and_aliases()
-
-    def read(data: str | bytes) -> Any:
-        try:
-            return validate(data, strict=strict, **options)
-        except pydantic.ValidationError as error:
-            name = getattr(target, "__name__", target)
-            raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
-
-    return read
+    return _READER.decode(data.encode(), target, None)
 
 
 def _other_codec(target: Any) -> bool:
@@ -146,7 +131,16 @@ class PydanticCodec(SettingsEquality):
         return not any(_other_codec(referenced) for referenced in referenced_types(target))
 
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
-        return validator(target, strict=self.strict)(data)
+        import pydantic
+
+        options = _names_and_aliases()
+        try:
+            if isinstance(target, type) and issubclass(target, pydantic.BaseModel):
+                return target.model_validate_json(data, strict=self.strict, **options)
+            return _adapter(target).validate_json(data, strict=self.strict, **options)
+        except pydantic.ValidationError as error:
+            name = getattr(target, "__name__", target)
+            raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
 
     def type_name(self, target: Any) -> str | None:
         return None
@@ -182,3 +176,6 @@ def _message(detail: Any) -> str:
         return template.format(**detail.get("ctx", {}))
     except (KeyError, IndexError):  # a pydantic version with other context
         return template.split(" found using ", 1)[0]
+
+
+_READER = PydanticCodec()

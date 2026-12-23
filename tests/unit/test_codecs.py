@@ -10,8 +10,8 @@ import subprocess
 import sys
 import textwrap
 import uuid
-from collections.abc import Callable
-from typing import Annotated, Any, Literal, NamedTuple
+from collections.abc import Callable, Sequence
+from typing import Annotated, Any, Literal, NamedTuple, NewType
 
 import msgspec
 import pydantic
@@ -36,6 +36,7 @@ from fanferro.codecs import (
     to_jsonable,
 )
 from fanferro.codecs._base import loads_json
+from fanferro.codecs._dataclass import convert
 from fanferro.testing import memory_client
 
 
@@ -172,6 +173,11 @@ class Bird:
     wings: int
 
 
+@dataclasses.dataclass
+class Fish:
+    name: str
+
+
 type Furry = Kitten | Puppy
 type Nest = dict[str, Nest] | list[Nest] | Kitten
 
@@ -213,6 +219,77 @@ class Owner:
 )
 def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegistry, data: str, owner: Owner) -> None:
     assert registry.decode(data.encode(), Owner, None) == owner
+
+
+type MaybeKitten = Kitten | None
+type Maybe[T] = T | None
+Named = NewType("Named", Kitten)
+
+
+@dataclasses.dataclass
+class KittenBox:
+    pet: Kitten
+
+
+@dataclasses.dataclass
+class BirdBox:
+    pet: Bird
+
+
+class LooksLikeAModel:
+    @classmethod
+    def model_validate_json(cls, data: str) -> None:
+        raise AssertionError("not a pydantic model")
+
+
+BIRD = {"name": "a", "wings": 2}
+
+
+@pytest.mark.parametrize(
+    ("target", "value", "expected"),
+    [
+        (MaybeKitten | str, None, None),
+        (Maybe[Kitten] | Bird, BIRD, Bird("a", 2)),
+        (Named | Bird, BIRD, Bird("a", 2)),
+        (Sequence[Kitten] | list[Bird], [BIRD], [Bird("a", 2)]),
+        (tuple[Kitten, int] | tuple[Bird, int], [BIRD, 1], (Bird("a", 2), 1)),
+        (list[Kitten | int] | list[Bird], [BIRD], [Bird("a", 2)]),
+        (KittenBox | BirdBox, {"pet": BIRD}, BirdBox(Bird("a", 2))),
+        (Annotated[Kitten, {"unhashable": 1}] | Fish, {"name": "a"}, Fish("a")),
+        (LooksLikeAModel | dict[str, int], {"a": 1}, {"a": 1}),
+        (KittenBox | BirdBox, {"pet": {"name": "a"}}, KittenBox(Kitten(name="a"))),
+    ],
+    ids=str,
+)
+def test_what_fits_without_a_model_is_read_without_one(target: Any, value: Any, expected: Any) -> None:
+    assert convert(value, target) == expected
+
+
+@dataclasses.dataclass
+class Folder:
+    entries: list[Folder | Archive | Kitten]
+
+
+@dataclasses.dataclass
+class Archive:
+    entries: list[Folder | Archive | Kitten]
+    packed: bool = True
+
+
+@pytest.mark.parametrize("name", ["a", 1], ids=["valid", "invalid"])
+def test_nested_unions_take_no_time_that_doubles_with_each_level(name: object) -> None:
+    value: dict[str, Any] = {"name": name}
+    for _ in range(40):  # each level was converted once for each member of the union
+        value = {"entries": [value]}
+    if name == "a":
+        folder = convert(value, Folder)
+        for _ in range(39):
+            (folder,) = folder.entries
+        assert folder == Folder([Kitten(name="a")])
+    else:
+        with pytest.raises(fanferro.DecodeError) as raised:
+            convert(value, Folder)
+        assert len(str(raised.value)) < 5000
 
 
 class Account(pydantic.BaseModel):
