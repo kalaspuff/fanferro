@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from fanferro._utils import unwrap_alias
 from fanferro.codecs._aws import AwsNotificationCodec
 from fanferro.codecs._base import Codec, EncodedBody, media_type
 from fanferro.codecs._dataclass import DataclassCodec
@@ -128,6 +129,7 @@ class CodecRegistry:
 
     def decoder_for(self, target: Any, content_type: str | None) -> Codec:
         """The first codec that can decode ``content_type`` data into ``target``."""
+        target = unwrap_alias(target)
         key = (target, media_type(content_type))
         try:
             cached = self._decoders.get(key)
@@ -150,6 +152,7 @@ class CodecRegistry:
 
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
         """Decodes ``data`` into ``target``."""
+        target = unwrap_alias(target)
         return self.decoder_for(target, content_type).decode(data, target, content_type)
 
     def __repr__(self) -> str:
