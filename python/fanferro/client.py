@@ -35,6 +35,7 @@ from fanferro.provisioning import (
     ProvisioningFailure,
     ProvisioningReport,
     QueueAttributes,
+    QueueInfo,
     TopicAttributes,
     attributes_to_aws,
 )
@@ -1087,7 +1088,15 @@ class Client:
                 f"{report.kind} {report.name} differs from its spec ({details}); "
                 "enable Provisioning(update=True) to fix it"
             )
-        return f"provisioning {report.kind} {report.name} failed: {report.error}"
+        description = f"provisioning {report.kind} {report.name} failed: {report.error}"
+        dead_letter = report.dead_letter.resource if report.dead_letter else None
+        if isinstance(dead_letter, QueueInfo) and "RedriveAllowPolicy attribute prevents" in str(report.error):
+            arn = f"{dead_letter.arn.rpartition(':')[0]}:{report.name}"
+            return (
+                f"{description} The redrive_allow_policy of {dead_letter.name} must allow this queue: add {arn} to its "
+                "sourceQueueArns (byQueue), or set it to allowAll"
+            )
+        return description
 
     # -- consumers -------------------------------------------------------------------------
 

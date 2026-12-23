@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 import fanferro
+import fanferro.testing
 from tests.conftest import ClientFactory
 
 REFUSED = "RedriveAllowPolicy attribute prevents you from completing this request"
@@ -30,8 +31,11 @@ async def test_a_dead_letter_queue_admits_the_source_queues_it_names(client_fact
     assert (await queue.get_attributes())["RedrivePolicy"]
 
     stranger = client.queue(name("stranger"), dead_letter=_dead_letter(dead_letter, allow))
-    with pytest.raises(fanferro.ProvisioningError, match=REFUSED):
+    with pytest.raises(fanferro.ProvisioningError, match=REFUSED) as refused:
         await stranger.resolve()
+    # The error says what to change.
+    assert f"add {arn_prefix}:{stranger.name} to its sourceQueueArns" in str(refused.value)
+    assert f"The redrive_allow_policy of {dead_letter} must allow this queue" in str(refused.value)
 
 
 async def test_a_dead_letter_queue_that_denies_all_cannot_be_named(memory_client: fanferro.Client, name: Any) -> None:
@@ -40,3 +44,24 @@ async def test_a_dead_letter_queue_that_denies_all_cannot_be_named(memory_client
     queue = memory_client.queue(name("source"), dead_letter=_dead_letter(name("dlq"), {"redrivePermission": "denyAll"}))
     with pytest.raises(fanferro.ProvisioningError, match=REFUSED):
         await queue.resolve()
+
+
+async def test_a_queue_keeps_a_dead_letter_queue_that_was_closed_to_it(name: Any) -> None:
+    # As on AWS (docs/parity Q11): the queue keeps its RedrivePolicy, which only a change of it or
+    # creating the queue again runs into. MiniStack accepts both.
+    broker = fanferro.MemoryBroker()
+    source, dead_letter, deny = name("source"), name("dlq"), {"redrivePermission": "denyAll"}
+
+    async def provision(max_receive_count: int) -> None:
+        async with fanferro.testing.memory_client(broker=broker) as client:
+            closed = fanferro.QueueAttributes(redrive_allow_policy=deny) if tightened else None
+            dlq = fanferro.DeadLetterQueue(dead_letter, max_receive_count=max_receive_count, attributes=closed)
+            client.queue(source, dead_letter=dlq)
+            await client.provision()
+
+    tightened = False
+    await provision(3)
+    tightened = True
+    await provision(3)
+    with pytest.raises(fanferro.ProvisioningError, match=r"or set it to allowAll"):
+        await provision(5)

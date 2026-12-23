@@ -276,6 +276,9 @@ A dead-letter queue's `redrive_allow_policy` says which queues may name it in th
 policy, also `byQueue` without ARNs and ARNs next to `allowAll` or `denyAll`. It also refuses a queue
 that names a dead-letter queue whose policy does not allow it, when creating the queue and when
 setting its `RedrivePolicy`. Either is a `ProvisioningError`, from the in-memory broker too.
+A queue that named the dead-letter queue before its policy became stricter keeps its `RedrivePolicy`.
+Provisioning finds it as it was and succeeds, but creating the queue again or changing its
+`max_receive_count` fails until the policy allows it; the error says which ARN to add.
 Provisioning creates a dead-letter queue before its queue, so `byQueue` may name a source queue that
 does not exist yet (attributes given to a `DeadLetterQueue` replace its
 default 14-day `message_retention`):
