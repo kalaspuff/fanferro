@@ -565,7 +565,7 @@ class Client:
         core = self._core_client
         if core is None or (self._pump_task is not None and not self._pump_task.done()):
             return
-        self._dispatch_core(core.drain_events(self.event_buffer))
+        self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
         self._report_dropped(core)
 
     async def _flush_core_events(self) -> None:
@@ -630,6 +630,8 @@ class Client:
         except Exception:  # noqa: BLE001 - the operation that needs the connection raises the error
             return
         current = asyncio.current_task()
+        # Now and then, since log levels may change; and here, since a Lambda invocation starts a new pump.
+        self._update_event_filter()
         refreshed = monotonic()
         try:
             while self._pump_users > 0 and self._pump_task is current:
@@ -640,7 +642,7 @@ class Client:
                     refreshed = monotonic()
                     self._update_event_filter()
         finally:
-            self._dispatch_core(core.drain_events(self.event_buffer))
+            self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
             self._report_dropped(core)
 
     # -- resources -------------------------------------------------------------------------

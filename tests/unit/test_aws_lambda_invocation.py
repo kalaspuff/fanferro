@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -120,3 +121,31 @@ async def test_a_cancelled_invocation_leaves_the_events_of_the_client_running() 
             pump = client._pump_task
             assert pump is not None
             assert not pump.done()
+
+
+async def test_an_invocation_logs_events_whose_log_level_was_lowered_since(caplog: pytest.LogCaptureFixture) -> None:
+    # Each invocation starts a new event pump, whose timer for looking at the log levels never ran out.
+    client = memory_client()
+    queue = client.queue("orders")
+
+    async def handle(_body: Any) -> None:
+        pass
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
+    records = [_record("m", "arn:aws:sqs:us-east-1:000000000000:orders")]
+    async with client:
+        with caplog.at_level(logging.INFO, "fanferro"):
+            await handler.handle({"Records": records})
+            assert "message acked" not in caplog.text
+        with caplog.at_level(logging.DEBUG, "fanferro"):
+            await handler.handle({"Records": records})
+            assert "message acked" in caplog.text
+
+
+async def test_the_smallest_event_buffer_still_delivers_an_event() -> None:
+    client = memory_client(event_buffer=0)  # the core buffers one all the same
+    created: list[fanferro.Event] = []
+    client.on("resource.created", created.append)
+    await client.queue("orders").resolve()
+    assert [event.kind for event in created] == ["resource.created"]
+    await client.close()
