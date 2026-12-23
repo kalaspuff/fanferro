@@ -29,7 +29,7 @@ use pythonize::depythonize;
 
 use crate::consumer::PyConsumerEngine;
 use crate::convert::{Repr, attributes_to_py, seconds, string_map_to_py, time_to_py};
-use crate::envelopes::builtin_set;
+use crate::envelopes::{builtin, builtin_set};
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
 use crate::runtime::{convert, future_into_py, handle};
 use crate::types::PyWireMessage;
@@ -158,7 +158,8 @@ fn received_message_to_py(py: Python<'_>, message: &ReceivedMessage) -> PyResult
     dict.into_py_any(py)
 }
 
-/// The filter of a redrive or a delete (`None` without a condition).
+/// The filter of a redrive or a delete (`None` without a condition). The core reads types with the
+/// built-in envelopes up to the first one implemented in Python, which it cannot call.
 fn message_filter(
     types: Option<Vec<String>>,
     reason: Option<String>,
@@ -170,7 +171,9 @@ fn message_filter(
     let mut filter =
         MessageFilter { types: types.map(|types| types.into_iter().collect()), reason, ..Default::default() };
     if let Some(envelopes) = envelopes {
-        filter.envelopes = builtin_set(&envelopes)?;
+        let known = envelopes.iter().take_while(|envelope| builtin(envelope).is_some()).count();
+        filter.envelopes = builtin_set(&envelopes[..known])?;
+        filter.custom_envelopes = known < envelopes.len();
     }
     Ok(Some(filter))
 }
@@ -409,15 +412,24 @@ impl PyMemoryBroker {
 #[pymethods]
 impl PyMemoryBroker {
     #[new]
-    #[pyo3(signature = (region="us-east-1".to_string(), account_id="000000000000".to_string(), *, orphaned_polls=false))]
-    fn new(region: String, account_id: String, orphaned_polls: bool) -> Self {
-        let options = MemoryOptions { orphaned_polls };
-        Self {
+    #[pyo3(signature = (region="us-east-1".to_string(), account_id="000000000000".to_string(), *, orphaned_polls=false, in_flight_limit=120_000))]
+    fn new(region: String, account_id: String, orphaned_polls: bool, in_flight_limit: i64) -> PyResult<Self> {
+        let in_flight_limit = usize::try_from(in_flight_limit).ok().filter(|limit| *limit > 0).ok_or_else(|| {
+            ValidationError::new_err(format!("in_flight_limit must be at least 1, got {in_flight_limit}"))
+        })?;
+        let options = MemoryOptions { orphaned_polls, in_flight_limit };
+        Ok(Self {
             inner: MemoryBroker::with_options(region.clone(), account_id.clone(), options),
             region,
             account_id,
             pid: std::process::id(),
-        }
+        })
+    }
+
+    /// How many messages of a queue can be in flight before receives return no more (SQS: 120,000).
+    #[getter]
+    fn in_flight_limit(&self) -> usize {
+        self.inner.options().in_flight_limit
     }
 
     /// Whether long polls whose client aborted them go on until their wait time ends, as on SQS.
@@ -567,7 +579,10 @@ impl PyMemoryBroker {
             }
             Err(_) => repr.raw("<created before fork()>"),
         };
-        Ok(if self.inner.options().orphaned_polls { repr.field("orphaned_polls", true)? } else { repr }.finish())
+        let options = self.inner.options();
+        let repr = if options.orphaned_polls { repr.field("orphaned_polls", true)? } else { repr };
+        let lowered = options.in_flight_limit != MemoryOptions::default().in_flight_limit;
+        Ok(if lowered { repr.field("in_flight_limit", options.in_flight_limit)? } else { repr }.finish())
     }
 }
 
@@ -919,8 +934,8 @@ impl PyCoreClient {
     }
 
     /// Moves the messages of a dead-letter queue to their source or `to` (awaitable dict).
-    /// `types` and `reason` limit it to the messages they match, `envelopes` (built-in ones) read
-    /// the types.
+    /// `types` and `reason` limit it to the messages they match, `envelopes` (those consumers try, in
+    /// order) read the types.
     #[pyo3(signature = (url, *, to=None, types=None, reason=None, envelopes=None, limit=None, max_per_second=None, reset_attempts=true, visibility_timeout=60.0, wait_time=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn redrive<'py>(
@@ -1082,7 +1097,8 @@ impl PyCoreClient {
         let client = self.client()?;
         let config: ConsumerConfig = depythonize(config).map_err(|err| config_error("consumer configuration", err))?;
         let envelopes = envelopes.map(|envelopes| builtin_set(&envelopes)).transpose()?;
-        let _guard = handle().enter();
+        let runtime = handle()?;
+        let _guard = runtime.enter();
         let engine = ConsumerEngine::with_envelopes(&client, config, envelopes).map_err(to_py_err)?;
         Ok(PyConsumerEngine::new(engine, self.pid))
     }

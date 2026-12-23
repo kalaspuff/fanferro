@@ -279,7 +279,11 @@ struct Queues {
 }
 
 async fn queues(fifo: bool) -> Queues {
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let suffix = if fifo { ".fifo" } else { "" };
     let mut attributes = StringMap::new();

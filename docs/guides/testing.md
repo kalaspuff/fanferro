@@ -316,6 +316,13 @@ deployments as they behave on SQS; it is off by default, so that a test that sto
 goes on at once does not wait for visibility timeouts. fanferro's consumers keep the messages they
 release while stopping out of such polls, on SQS and on such a broker.
 
+SQS allows about 120,000 messages of a queue in flight (received, not deleted yet and not visible
+again), and the broker allows exactly that many. `MemoryBroker(in_flight_limit=100)` lowers the limit, to
+test what an application does when its consumers reach it: the queue hands out no more until some are
+deleted or released, so a long poll returns nothing, as for an empty queue, and a short poll
+(`wait_time=0`) of a standard queue fails with `OverLimit`. See
+[failure handling](failure-handling.md#too-many-messages-in-flight) for what fanferro reports then.
+
 ### Waiting for retries and delays
 
 `run_until_idle()` stops once the queue has no visible messages. A message that failed and waits

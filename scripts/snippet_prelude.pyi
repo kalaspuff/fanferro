@@ -156,6 +156,7 @@ dlq: fanferro.Queue
 jobs: fanferro.Queue
 consumer: fanferro.Consumer
 router: fanferro.Router
+loop: asyncio.AbstractEventLoop
 envelope: fanferro.Envelope
 order: OrderPlaced
 job: Job

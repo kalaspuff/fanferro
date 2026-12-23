@@ -54,7 +54,7 @@ pub use lease::{Lease, LeaseStatus};
 use crate::backend::ReceivedMessage;
 use crate::client::Client;
 use crate::envelope::EnvelopeSet;
-use crate::error::{Error, Result};
+use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
@@ -65,6 +65,12 @@ use crate::types::{Payload, reserved};
 use config::Settings;
 use lease::LeaseEntry;
 use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
+
+/// How often a consumer whose receives return nothing looks at the queue's counts at most (see
+/// [`EngineInner::explain_empty_receive`]).
+const COUNTS_INTERVAL: Duration = Duration::from_secs(300);
+/// How long it waits for them: the receive loop that asks does not receive meanwhile.
+const COUNTS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A received message handed to the application.
 #[derive(Debug)]
@@ -221,6 +227,11 @@ pub(crate) struct EngineInner {
     paused: watch::Sender<bool>,
     state: Mutex<EngineState>,
     pollers: Mutex<Pollers>,
+    /// The tasks of the receive loops, which [`ConsumerEngine::stop_receiving`] waits for. A loop is
+    /// spawned under this lock and never under the lock of `pollers`: once the runtime has shut
+    /// down, spawning drops the loop on the spot, and its [`PollerSlot`] takes that lock.
+    /// (`poller_tasks` before `pollers` where both are held.)
+    poller_tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -242,6 +253,9 @@ pub(crate) struct EngineInner {
     pub(crate) deleted: Mutex<Vec<String>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
+    /// When an empty receive may look at the queue's counts again (`None`: never; see
+    /// [`EngineInner::explain_empty_receive`]).
+    next_look_at_counts: Mutex<Option<Instant>>,
 }
 
 /// How the receive loops are doing (see [`ConsumerEngine::receive_health`]).
@@ -370,7 +384,6 @@ impl Drop for NotReceiving<'_> {
 /// full (see [`EngineInner::add_poller`]).
 #[derive(Debug, Default)]
 struct Pollers {
-    handles: Vec<JoinHandle<()>>,
     /// Loops running.
     active: usize,
     /// In-flight permits that ended extra loops added and that are still to be taken back
@@ -500,32 +513,33 @@ impl EngineInner {
     /// free and fewer than `max_pollers` loops run. It stops at its first receive that does not
     /// come back full.
     pub(crate) fn add_poller(self: &Arc<Self>) {
-        let mut pollers = self.pollers.lock();
-        // Under the lock: `stop_receiving` cancels before it takes the loops to wait for.
-        if self.receive_token.is_cancelled() || pollers.active >= self.settings.max_pollers || self.is_paused() {
-            return;
-        }
-        self.take_back_surplus(&mut pollers);
-        if self.permits.available_permits() < usize::from(self.settings.batch_size) {
-            return;
-        }
-        pollers.handles.retain(|handle| !handle.is_finished());
-        let handle = self.spawn_poller(&mut pollers, true);
-        pollers.handles.push(handle);
+        let mut tasks = self.poller_tasks.lock();
+        let slot = {
+            let mut pollers = self.pollers.lock();
+            // Under the lock of the tasks: `stop_receiving` cancels before it takes those to wait for.
+            if self.receive_token.is_cancelled() || pollers.active >= self.settings.max_pollers || self.is_paused() {
+                return;
+            }
+            self.take_back_surplus(&mut pollers);
+            if self.permits.available_permits() < usize::from(self.settings.batch_size) {
+                return;
+            }
+            self.poller_slot(&mut pollers, self.settings.extra_poller_slots)
+        };
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(self.runtime.spawn(poller::poll_loop(slot, true)));
     }
 
-    /// Spawns a receive loop (`extra`: one that ends at its first receive that is not full, and
-    /// adds `extra_poller_slots` in-flight permits while it runs).
-    fn spawn_poller(self: &Arc<Self>, pollers: &mut Pollers, extra: bool) -> JoinHandle<()> {
+    /// Registers a receive loop that adds `added` in-flight permits while it runs. Spawn the loop
+    /// after giving back the lock of `pollers` (see `poller_tasks`).
+    fn poller_slot(self: &Arc<Self>, pollers: &mut Pollers, added: usize) -> PollerSlot {
         pollers.active += 1;
         self.metrics.pollers.add(1);
-        let added = if extra { self.settings.extra_poller_slots } else { 0 };
         // Permits an ended loop left behind are reused before new ones are added.
         let reused = added.min(pollers.surplus);
         pollers.surplus -= reused;
         self.permits.add_permits(added - reused);
-        let slot = PollerSlot { inner: self.clone(), added };
-        self.runtime.spawn(poller::poll_loop(slot, extra))
+        PollerSlot { inner: self.clone(), added }
     }
 
     /// Takes back the free permits ended extra loops added (see [`Pollers::surplus`]).
@@ -880,6 +894,40 @@ impl EngineInner {
         health.last_error = Some(ReceiveFailure { error: error.clone(), at: OffsetDateTime::now_utc() });
     }
 
+    /// After a receive that returned nothing: tells whether the queue is empty or has as many messages
+    /// in flight as SQS allows, which looks the same to a long poll (and to any poll of a FIFO queue).
+    ///
+    /// It takes a `GetQueueAttributes` call, so one is made at most every [`COUNTS_INTERVAL`] for all
+    /// receive loops, and none any more once the consumer is told that it may not.
+    pub(crate) async fn explain_empty_receive(&self) {
+        {
+            let mut next = self.next_look_at_counts.lock();
+            let now = Instant::now();
+            if next.is_none_or(|at| now < at) {
+                return;
+            }
+            *next = Some(now + COUNTS_INTERVAL);
+        }
+        let counts = tokio::select! {
+            () = self.receive_token.cancelled() => return,
+            counts = tokio::time::timeout(COUNTS_TIMEOUT, self.client.queue_counts(self.queue())) => counts,
+        };
+        match counts {
+            Ok(Ok(Some(counts))) if counts.at_limit() => {
+                self.client.events().emit(EventKind::ReceiveInFlightLimit, || {
+                    Event::new(EventKind::ReceiveInFlightLimit, counts.describe())
+                        .field("queue", self.queue())
+                        .field("visible", counts.visible)
+                        .field("in_flight", counts.in_flight)
+                });
+            }
+            Ok(Err(error)) if error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied) => {
+                *self.next_look_at_counts.lock() = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) async fn wait_unpaused(&self) -> bool {
         let mut receiver = self.paused.subscribe();
         loop {
@@ -997,6 +1045,7 @@ impl ConsumerEngine {
                 paused: watch::Sender::new(false),
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
+                poller_tasks: Mutex::new(Vec::new()),
                 receives: Mutex::new(ReceivesInFlight::default()),
                 // Messages received by someone else are left to them (see `ConsumerConfig::external`).
                 leave_dropped: AtomicBool::new(settings.external),
@@ -1009,6 +1058,7 @@ impl ConsumerEngine {
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
                 health: Mutex::new(HealthState::new()),
+                next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
             }),
         })
@@ -1054,10 +1104,10 @@ impl ConsumerEngine {
         }
         *inner.background.lock() = background;
         if !inner.settings.external {
-            let mut pollers = inner.pollers.lock();
+            let mut tasks = inner.poller_tasks.lock();
             for _ in 0..inner.settings.pollers {
-                let handle = inner.spawn_poller(&mut pollers, false);
-                pollers.handles.push(handle);
+                let slot = inner.poller_slot(&mut inner.pollers.lock(), 0);
+                tasks.push(inner.runtime.spawn(poller::poll_loop(slot, false)));
             }
         }
         inner.client.events().emit(EventKind::ConsumerStarted, || {
@@ -1217,7 +1267,7 @@ impl ConsumerEngine {
         if abort {
             self.inner.abort_token.cancel();
         }
-        let pollers = std::mem::take(&mut self.inner.pollers.lock().handles);
+        let pollers = std::mem::take(&mut *self.inner.poller_tasks.lock());
         for poller in pollers {
             let _ = poller.await;
         }
