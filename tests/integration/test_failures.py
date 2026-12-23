@@ -1149,7 +1149,7 @@ async def test_events_name_a_queue_declared_with_a_url_as_the_application_does(
     assert [e.fields["dead_letter_queue"] for e in events if e.kind == "message.dead_lettered"] == ["orders-dlq"]
 
 
-@pytest.mark.parametrize("how", ["redrive policy", "fallback"])
+@pytest.mark.parametrize("how", ["redrive policy", "fallback", "fallback for a url"])
 async def test_dead_letter_events_name_the_queue_that_holds_the_message(
     client_factory: ClientFactory, name: Any, how: str
 ) -> None:
@@ -1166,7 +1166,9 @@ async def test_dead_letter_events_name_the_queue_that_holds_the_message(
     else:
         missing = name("missing-dlq")
         fallback = fanferro.Provisioning(on_missing=fanferro.Fallback(lambda _failure: dead))
-        client.queue(missing, provisioning=fallback)
+        # A declared URL does not make the missing queue the one that holds the message.
+        url = f"{dead.url}-missing" if how == "fallback for a url" else None
+        client.queue(missing, url=url, provisioning=fallback)
         policy, expected = fanferro.DeadLetterPolicy(queue=missing), dead.name
     events: list[fanferro.Event] = []
     client.on("message.dead_lettered", events.append)

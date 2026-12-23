@@ -1112,8 +1112,7 @@ class Consumer:
             queue = client.queue(self.dead_letter_policy.queue)
         if queue is not None:
             found = await queue.resolve()
-            # Declared by name alone, a queue has another only if a fallback took its place.
-            return (found.name if queue._url is None else queue.name), found.url
+            return found.name, found.url  # another name than declared if a fallback took its place
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
         if isinstance(target, str) and target.count(":") >= 5:
