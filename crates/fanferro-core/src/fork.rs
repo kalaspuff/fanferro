@@ -20,12 +20,18 @@ static FORKING: AtomicUsize = AtomicUsize::new(0);
 const PATIENCE: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_micros(50);
 
+/// One thread fewer. Never below zero: a child starts to count from zero, even if the thread that
+/// forked was counted.
+fn leave(threads: &AtomicUsize) {
+    let _ = threads.try_update(Ordering::SeqCst, Ordering::SeqCst, |count| count.checked_sub(1));
+}
+
 /// Runs `draw`, which draws random bytes from aws-lc, while no thread forks. Not reentrant.
 pub(crate) fn drawing<T>(draw: impl FnOnce() -> T) -> T {
     struct Drawing;
     impl Drop for Drawing {
         fn drop(&mut self) {
-            DRAWING.fetch_sub(1, Ordering::SeqCst);
+            leave(&DRAWING);
         }
     }
 
@@ -59,7 +65,7 @@ pub fn after(in_child: bool) {
         DRAWING.store(0, Ordering::SeqCst);
         FORKING.store(0, Ordering::SeqCst);
     } else {
-        FORKING.fetch_sub(1, Ordering::SeqCst);
+        leave(&FORKING);
     }
 }
 
@@ -99,6 +105,14 @@ mod tests {
         after(false);
         has_drawn.recv().unwrap();
         second.join().unwrap();
+        assert_eq!((DRAWING.load(Ordering::SeqCst), FORKING.load(Ordering::SeqCst)), (0, 0));
+
+        // Neither waits for good: here one thread does both, so nothing it waits for can happen.
+        let start = Instant::now();
+        drawing(before);
+        assert!(start.elapsed() >= PATIENCE);
+        drawing(|| after(true));
+        assert!(start.elapsed() >= 2 * PATIENCE);
         assert_eq!((DRAWING.load(Ordering::SeqCst), FORKING.load(Ordering::SeqCst)), (0, 0));
     }
 }
