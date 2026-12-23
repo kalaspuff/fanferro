@@ -96,10 +96,11 @@ async with fanferro.health.serve(client, port=8080), client:
 
 **Live** means that a restart would not help. A process that is still provisioning is live, so no
 startup probe is needed; so is one that drains, and one that backs off because SQS throttles it or
-the network fails: restarting every worker then makes things worse. (Provisioning gives up after
-five attempts, though: `async with client` then raises, and the process ends unless you catch it.
-`Provisioning.assume()` makes no calls that could be throttled, see
-[provisioning](provisioning.md).) `/livez` fails when
+the network fails: restarting every worker then makes things worse. For the same reason `async with
+client` goes on provisioning for up to `Client(startup_patience=...)` (5 minutes) while AWS
+throttles it; it raises, and so ends the process, for other errors, such as a missing queue.
+(`Provisioning.assume()` makes no calls that could be throttled, see [provisioning](provisioning.md).)
+`/livez` fails when
 
 * the event loop is blocked: the server cannot answer, so the probe times out;
 * a consumer's dispatcher, which hands messages to handlers, has not run for `max_dispatch_gap`
@@ -455,7 +456,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 | requeued | not listed | fanferro sent a copy with the next attempt number first |
 | retried (an exception, `Retry`) | listed | its visibility timeout is set to the retry policy's backoff (`ChangeMessageVisibility`; if that fails, it comes back after the queue's visibility timeout) |
 | released, not settled (`auto_ack=False`), settlement failed | listed | it comes back |
-| still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled (`consumer.error`) |
+| handler still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled and has failed (`HandlerTimeoutError`): retried with the policy's backoff, or dead-lettered after its last attempt |
+| handler not started by then | listed | released: it comes back at once |
 | FIFO: a later record of a group with a listed or requeued record | listed, unprocessed | the group comes back in order |
 
 * The handler keeps one event loop between invocations, and with it the client's connections; Rust
