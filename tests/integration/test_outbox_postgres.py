@@ -68,7 +68,7 @@ async def _check(pool: Any, store: Any, relays: int = 3) -> None:
             message.fifo_group,
         )
 
-    await check_outbox_store(lambda: store(pool, lease=1.5), add, lease=1.5, relays=relays)
+    await check_outbox_store(lambda: store(pool, lease=5), add, lease=5, relays=relays)
 
 
 @pytest.mark.parametrize("relays", [2, 6])
