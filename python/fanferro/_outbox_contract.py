@@ -301,13 +301,13 @@ class _Relay:
         try:
             async with timeout:
                 return await call
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - becomes the cause of what is raised
             if self.check.broken is None:
                 hung = isinstance(error, TimeoutError) and timeout.expired()
                 what = f"did not return within {limit:g} s" if hung else f"raised {type(error).__name__}: {error}"
                 self.check.broken = OutboxContractError(rule, f"{method} {what}")
                 self.check.broken.__cause__ = error
-            raise self.check.broken from error
+            raise self.check.broken from self.check.broken.__cause__  # not a later error of another relay
         finally:
             self.idle.set()
 

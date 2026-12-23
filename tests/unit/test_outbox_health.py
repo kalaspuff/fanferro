@@ -365,7 +365,9 @@ async def test_a_relay_takes_the_place_of_one_of_its_name_that_ended(memory_clie
             second = OutboxRelay(memory_client, InMemoryOutbox())
             assert memory_client.relays == [first, second]
         third = OutboxRelay(memory_client, InMemoryOutbox())
-        assert memory_client.relays == [second, third]
+        assert memory_client.relays == [first, second, third]  # third may be for single rounds
+        async with _running(third):
+            await wait_for(lambda: memory_client.relays == [second, third])
 
 
 async def test_records_refused_for_what_they_are_count_as_nothing_published(
@@ -388,3 +390,23 @@ async def test_records_refused_for_what_they_are_count_as_nothing_published(
     assert health.publish_gap > 0.02
     assert health.last_publish_error is not None
     assert health.last_publish_error.error_type.endswith("ValidationError")
+
+
+async def test_a_helper_relay_does_not_hide_one_that_stopped(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        ended = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.01)
+        run = asyncio.create_task(ended.run())
+        await wait_for(lambda: ended.health().ready())
+        ended.stop()
+        await run
+        helper = OutboxRelay(memory_client, InMemoryOutbox())
+        await helper.run_once()
+        assert list(memory_client.relays) == [ended, helper]
+        assert not memory_client.health().ready()
+        assert list(memory_client.health().relays) == ["outbox"]
+
+        run = asyncio.create_task(helper.run())  # takes its place
+        await wait_for(lambda: memory_client.health().ready())
+        assert list(memory_client.relays) == [helper]
+        helper.stop()
+        await run
