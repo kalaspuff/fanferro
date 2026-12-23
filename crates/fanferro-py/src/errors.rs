@@ -28,8 +28,9 @@ use fanferro_core::error::{AwsErrorKind, Error};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyTuple, PyType};
+
+use crate::once::Once;
 
 create_exception!(fanferro.errors, FanferroError, PyException, "Base class of all fanferro errors.");
 create_exception!(
@@ -66,7 +67,7 @@ create_exception!(fanferro.errors, ShutdownError, FanferroError, "The consumer o
 
 /// An exception class deriving from `FanferroError` and a built-in exception, created once.
 struct TwoBaseException {
-    class: PyOnceLock<Py<PyType>>,
+    class: Once<Py<PyType>>,
     name: &'static str,
     doc: &'static str,
     builtin: fn(Python<'_>) -> Bound<'_, PyType>,
@@ -95,14 +96,14 @@ impl TwoBaseException {
 }
 
 static CONFIGURATION_ERROR: TwoBaseException = TwoBaseException {
-    class: PyOnceLock::new(),
+    class: Once::new(),
     name: "ConfigurationError",
     doc: "Invalid configuration (also a ValueError).",
     builtin: |py| py.get_type::<PyValueError>(),
 };
 
 static LEASE_ERROR: TwoBaseException = TwoBaseException {
-    class: PyOnceLock::new(),
+    class: Once::new(),
     name: "LeaseError",
     doc: "The message was already settled or its lease is no longer valid (also a RuntimeError).",
     builtin: |py| py.get_type::<PyRuntimeError>(),

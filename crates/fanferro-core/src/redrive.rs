@@ -16,6 +16,10 @@
 //! source, a source that does not exist, a failed send) stay in the dead-letter queue and are
 //! listed in the report.
 //!
+//! A message that fails again while the redrive runs comes back to the dead-letter queue as a new
+//! message. The redrive knows those it moved ([`Moved`]) and leaves them there: moving them over and
+//! over would never end.
+//!
 //! A redrive can be limited to some messages with a [`MessageFilter`], and
 //! [`Client::delete_messages`] deletes those a filter takes. Both hold every message they receive
 //! hidden until they end ([`hold`]) and then release what is left, so each message is looked at
@@ -44,6 +48,7 @@ mod hold;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use time::OffsetDateTime;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -52,9 +57,11 @@ pub use self::filter::MessageFilter;
 use self::hold::Hold;
 use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
 use crate::client::Client;
+use crate::consumer::settle::may_have_applied;
 use crate::error::{Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
+use crate::retry::Backoff;
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
@@ -66,6 +73,12 @@ const BATCH: usize = 10;
 /// The most messages a run holds hidden: below the 120,000 SQS allows in flight on standard and
 /// FIFO queues, which consumers of the queue share.
 pub const MAX_HELD: usize = 100_000;
+
+/// The longest pause `max_per_second` makes between messages: a year.
+const MAX_PAUSE_SECONDS: f64 = 365.0 * 86_400.0;
+
+/// Times a delete that failed with an error that may pass is tried.
+const DELETE_ATTEMPTS: u32 = 5;
 
 /// Options of [`Client::peek`].
 #[derive(Clone, Debug)]
@@ -170,7 +183,8 @@ pub struct RedriveReport {
     pub moved: usize,
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
-    /// The messages that stay in the dead-letter queue.
+    /// The messages that stay in the dead-letter queue, those that came back after this run had moved
+    /// them included.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -487,16 +501,32 @@ impl<'a> Scan<'a> {
     }
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
+    ///
+    /// Failures that may pass are tried again, [`DELETE_ATTEMPTS`] times in all: a message that was
+    /// moved is in both queues until it is deleted, and the next run would move it a second time.
+    /// Deleting twice changes nothing.
     async fn delete(&self, messages: &[ReceivedMessage]) -> Vec<Result<()>> {
-        let handles = messages.iter().map(|message| self.hold.receipt_handle(message)).collect();
-        let results: Vec<Result<()>> =
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        let mut results: Vec<Result<()>> = vec![Ok(()); messages.len()];
+        let mut waiting: Vec<usize> = (0..messages.len()).collect();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let handles = waiting.iter().map(|&index| self.hold.receipt_handle(&messages[index])).collect();
             match self.client.backend().sqs.delete_message_batch(self.queue_url, handles).await {
-                Ok(results) => results
-                    .into_iter()
-                    .map(|result| result.map_err(|e| entry_error("sqs", "DeleteMessageBatch", &e)))
-                    .collect(),
-                Err(error) => vec![Err(error); messages.len()],
-            };
+                Ok(outcomes) => {
+                    for (&index, outcome) in waiting.iter().zip(outcomes) {
+                        results[index] = outcome.map_err(|e| entry_error("sqs", "DeleteMessageBatch", &e));
+                    }
+                }
+                Err(error) => waiting.iter().for_each(|&index| results[index] = Err(error.clone())),
+            }
+            waiting.retain(|&index| results[index].as_ref().is_err_and(Error::is_retryable));
+            if waiting.is_empty() || attempt >= DELETE_ATTEMPTS {
+                break;
+            }
+            tokio::time::sleep(backoff.delay(attempt)).await;
+        }
         for (message, result) in messages.iter().zip(&results) {
             if result.is_ok() {
                 self.hold.forget(&message.message_id);
@@ -504,6 +534,129 @@ impl<'a> Scan<'a> {
         }
         results
     }
+}
+
+/// The client's time, which goes on evenly from the start of a run when the system's clock is set.
+struct Clock {
+    started: OffsetDateTime,
+    since: std::time::Instant,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self { started: OffsetDateTime::now_utc(), since: std::time::Instant::now() }
+    }
+}
+
+impl Clock {
+    fn now(&self) -> OffsetDateTime {
+        self.started + self.since.elapsed()
+    }
+}
+
+/// The messages a redrive moved, to know those that come back. Hashes, as a run may move millions.
+#[derive(Default)]
+struct Moved {
+    clock: Clock,
+    /// The ids SQS gave the messages sent.
+    sent: HashSet<u64>,
+    /// What the messages say (see [`content`]): a consumer that retries with requeued copies dead-letters
+    /// one with an SQS id of its own, and a message need not have an id besides that.
+    contents: HashMap<u64, Sent>,
+    /// How far SQS's clock is ahead of the client's at least, by the times of the messages received.
+    ahead: Option<time::Duration>,
+    /// One of them was received for the first time, just then: that is how far it is ahead.
+    measured: bool,
+    /// How many receives returned messages.
+    receives: usize,
+}
+
+/// When messages of one content were sent first.
+struct Sent {
+    /// The client's time before the first was sent: a copy is not older.
+    at: OffsetDateTime,
+    /// [`Moved::receives`] then: what was received until then is no copy.
+    receives: usize,
+    /// SQS did not say whether it stored one of them, so its id is not known.
+    unanswered: bool,
+}
+
+impl Moved {
+    /// Takes note of the messages of a receive.
+    fn received(&mut self, messages: &[ReceivedMessage]) {
+        self.receives += 1;
+        let now = self.clock.now();
+        for system in messages.iter().map(|message| &message.system) {
+            let latest = system.sent_timestamp.max(system.approximate_first_receive_timestamp);
+            self.ahead = self.ahead.max(latest.map(|time| time - now));
+            self.measured |=
+                system.approximate_receive_count == 1 && system.approximate_first_receive_timestamp.is_some();
+        }
+    }
+
+    /// The time by SQS's clock when the client's says `time`. Until a message was received for the first
+    /// time, the client's is taken to be right, unless messages have later times.
+    fn sqs_time(&self, time: OffsetDateTime) -> OffsetDateTime {
+        let ahead = self.ahead.unwrap_or_default();
+        time.saturating_add(if self.measured { ahead } else { ahead.max(time::Duration::ZERO) })
+    }
+
+    /// Takes note of a message sent since `at`, which says `content`, as `id`, or without an answer of
+    /// SQS (`None`).
+    fn add(&mut self, content: u64, at: OffsetDateTime, id: Option<&str>) {
+        self.sent.extend(id.map(hash));
+        let first = Sent { at, receives: self.receives, unanswered: false };
+        self.contents.entry(content).or_insert(first).unanswered |= id.is_none();
+    }
+
+    /// Whether `message` is one that was sent, by its id: SQS's redrive policy keeps it, and fanferro
+    /// records it.
+    fn has_id(&self, message: &ReceivedMessage) -> bool {
+        self.sent.contains(&hash(message.message_id.as_str()))
+            || recorded(message, "sqs_message_id").is_some_and(|id| self.sent.contains(&hash(id.as_str())))
+    }
+
+    /// Whether `message`, which says `content`, is a copy of one that was sent. One that only says the
+    /// same as another can be told from a copy if it was there before the other was sent, or if no
+    /// consumer requeued it.
+    fn has_copy(&self, content: u64, message: &ReceivedMessage) -> bool {
+        self.contents.get(&content).is_some_and(|sent| {
+            let known_by_id = !sent.unanswered && !may_be_requeued(message);
+            let since = message.system.sent_timestamp.is_none_or(|time| time >= self.sqs_time(sent.at));
+            !known_by_id && self.receives > sent.receives && since
+        })
+    }
+}
+
+/// Whether a consumer may have dead-lettered `message` as a requeued copy, which has an SQS id of its
+/// own: those have an attempt, unless there was no room to say why it was dead-lettered. What SQS's
+/// redrive policy moved kept its id.
+fn may_be_requeued(message: &ReceivedMessage) -> bool {
+    let has = |name| message.attributes.contains_key(name);
+    has(reserved::ATTEMPT) || !has(reserved::DEAD_LETTER) && message.system.dead_letter_queue_source_arn.is_none()
+}
+
+fn hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::BuildHasher as _;
+    static STATE: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(std::hash::RandomState::new);
+    STATE.hash_one(value)
+}
+
+/// What every copy of a message sent to `url` has: its body and attributes, but for those that count its
+/// attempts and say why it was dead-lettered, and between FIFO queues its message group.
+fn content(url: &str, message: &ReceivedMessage, fifo: bool) -> u64 {
+    let mut attributes = message.attributes.clone();
+    attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::DEAD_LETTER].contains(&name.as_str()));
+    make_numbers_sendable(&mut attributes);
+    let group = message.system.message_group_id.as_ref().filter(|_| fifo && url.ends_with(".fifo"));
+    hash((url, &message.body, attributes, group))
+}
+
+/// A text of the `fanferro.dead-letter` attribute.
+fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
+    let text = message.attributes.get(reserved::DEAD_LETTER)?.as_text()?;
+    let info: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(info.get(name)?.as_str()?.to_owned())
 }
 
 struct Redrive<'a> {
@@ -521,6 +674,7 @@ struct Redrive<'a> {
     blocked_groups: HashSet<(Option<String>, String)>,
     /// When the next message may be sent (`max_per_second`).
     next_send: Instant,
+    moved: Moved,
 }
 
 impl<'a> Redrive<'a> {
@@ -535,6 +689,7 @@ impl<'a> Redrive<'a> {
             arn: None,
             blocked_groups: HashSet::new(),
             next_send: Instant::now(),
+            moved: Moved::default(),
         }
     }
 
@@ -555,7 +710,9 @@ impl<'a> Redrive<'a> {
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
-                received.extend(self.scan.next(max).await?);
+                let messages = self.scan.next(max).await?;
+                self.moved.received(&messages);
+                received.extend(messages);
                 if received.is_empty() {
                     return Ok(());
                 }
@@ -574,6 +731,19 @@ impl<'a> Redrive<'a> {
         while count < wanted
             && let Some(message) = received.pop_front()
         {
+            // Before the filter: it may have failed for another reason this time.
+            if self.came_back(&message).await {
+                let destination = self.destination(&message).await.ok();
+                if self.scan.fifo() {
+                    self.block_group(destination.clone(), &message);
+                }
+                let error = Error::validation(
+                    "this redrive moved the message before, or one that says the same, and it failed again: fix its \
+                     cause, then redrive it",
+                );
+                self.not_moved(message, destination, error);
+                continue;
+            }
             if self.options.filter.as_ref().is_some_and(|filter| filter.matches(&message).is_none()) {
                 self.report.skipped += 1;
                 if self.scan.fifo() {
@@ -610,6 +780,20 @@ impl<'a> Redrive<'a> {
         }
         for (url, messages) in sends {
             self.send(url, messages).await;
+        }
+    }
+
+    /// Whether this run moved the message before.
+    async fn came_back(&mut self, message: &ReceivedMessage) -> bool {
+        if self.moved.contents.is_empty() {
+            return false;
+        }
+        if self.moved.has_id(message) {
+            return true;
+        }
+        match self.destination(message).await {
+            Ok(url) => self.moved.has_copy(content(&url, message, self.scan.fifo()), message),
+            Err(_) => false,
         }
     }
 
@@ -785,17 +969,26 @@ impl<'a> Redrive<'a> {
     ) {
         let fifo = url.ends_with(".fifo");
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
+        let at = self.moved.clock.now();
         let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
-                .map(|result| result.map(|_| ()).map_err(|e| entry_error("sqs", "SendMessageBatch", &e)))
+                .map(|result| {
+                    result.map(|output| output.message_id).map_err(|e| entry_error("sqs", "SendMessageBatch", &e))
+                })
                 .collect(),
             Err(error) => vec![Err(error); messages.len()],
         };
         for (message, result) in messages.into_iter().zip(results) {
             match result {
-                Ok(()) => sent.push(message),
+                Ok(id) => {
+                    self.moved.add(content(url, &message, self.scan.fifo()), at, Some(&id));
+                    sent.push(message);
+                }
                 Err(error) => {
+                    if error.is_retryable() && may_have_applied(&error) {
+                        self.moved.add(content(url, &message, self.scan.fifo()), at, None);
+                    }
                     if fifo {
                         self.block_group(Some(url.to_owned()), &message);
                         failed.insert(message.system.message_group_id.clone());
@@ -814,7 +1007,8 @@ impl<'a> Redrive<'a> {
                 () = tokio::time::sleep_until(self.next_send) => {}
                 () = self.scan.cancelled.cancelled() => return,
             }
-            self.next_send = Instant::now() + Duration::from_secs_f64(count as f64 / rate);
+            // Capped: a rate next to zero would not fit a `Duration`.
+            self.next_send = Instant::now() + Duration::from_secs_f64((count as f64 / rate).min(MAX_PAUSE_SECONDS));
         }
     }
 }

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 __all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds", "substitute", "unwrap_alias"]
 
 type Duration = float | int | timedelta
+"""What options in seconds take: a number of seconds, or a ``timedelta``."""
 
 
 def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:

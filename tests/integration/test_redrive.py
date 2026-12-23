@@ -233,6 +233,79 @@ async def test_types_are_read_from_every_builtin_envelope(client_factory: Client
         assert len(await dlq.peek(wait_time=0)) == 2
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("strategy", ["visibility", "requeue", "requeue without ids", "sqs"])
+async def test_a_redrive_ends_while_its_messages_fail_again(
+    client_factory: ClientFactory, name: Any, strategy: str, filtered: bool
+) -> None:
+    # They came back to the dead-letter queue as new messages, and were moved over and over (#448).
+    client = client_factory()
+    receives = 1 if strategy == "sqs" else 50
+    queue = client.queue(name("failing"), dead_letter=fanferro.DeadLetterQueue(name("dlq"), max_receive_count=receives))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    retry = fanferro.RetryPolicy(
+        max_attempts=99 if strategy == "sqs" else 2,
+        backoff=FAST_RETRY,
+        strategy="requeue" if strategy.startswith("requeue") else "visibility",
+    )
+    # Messages of another producer may have no id but SQS's, which a requeued copy does not keep.
+    envelope = Raw(id_attribute=None) if strategy == "requeue without ids" else None
+    consumer = client.consumer(queue, wait_time=1, retry=retry, shutdown=POLITE)
+    handled: list[int] = []
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        handled.append(message.body.order_id)
+        raise ValueError("still broken")
+
+    async with client:
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(3)], envelope=envelope)
+        await consumer.start()
+
+        async def dead_lettered() -> bool:
+            return (await dlq.approximate_count()).visible == 3
+
+        await wait_for(dead_lettered, timeout=20)
+        result = await asyncio.wait_for(dlq.redrive(types=[OrderCreated] if filtered else None, wait_time=2), 30)
+        await wait_for(dead_lettered, timeout=20)
+        await consumer.stop()
+        assert result.moved == 3
+        assert all("failed again" in str(failure.error) for failure in result.not_moved)
+        assert len(handled) == (6 if strategy == "sqs" else 12)
+
+
+class VersionedEnvelope:
+    """An application's envelope: a raw message whose type carries the version in an attribute."""
+
+    name = "versioned"
+
+    def wrap(self, payload: fanferro.Payload) -> fanferro.WireMessage:
+        return Raw().wrap(payload)
+
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        version = wire.attributes.get("schema-version")
+        payload = Raw().unwrap(wire)
+        if version is None or payload is None:
+            return None
+        return fanferro.Payload(payload.data, message_type=f"{payload.message_type}.v{version.value}", id=payload.id)
+
+
+async def test_a_message_a_custom_envelope_may_claim_is_not_deleted_by_guess(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # SQS's redrive policy moved these: no type was recorded. The consumer reads "order.v2" where the
+    # built-in Raw after the custom envelope reads "order", and deleted the message.
+    client = client_factory(accept_envelopes=[CloudEvents(), VersionedEnvelope(), Raw()])
+    dlq = client.queue(name("custom-dlq"))
+    async with client:
+        await dlq.send({"n": 1}, type="order", attributes={"schema-version": "2"})
+        await dlq.send({"n": 2}, type="order", envelope=CloudEvents())  # claimed before the custom one is asked
+        result = await dlq.delete_messages(types=["order"], wait_time=0)
+        assert (result.matched, result.skipped) == ({"order": 1}, 1)
+        assert [message.json()["n"] for message in await dlq.peek(wait_time=0)] == [1]
+
+
 async def test_a_type_alias_matches_its_class(name: Any) -> None:
     client = memory_client()
     client.types.register(OrderCreated, "test.order_created.v2", "test.order_created.v1")

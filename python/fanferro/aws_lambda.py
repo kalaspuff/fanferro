@@ -208,8 +208,9 @@ class SqsEventHandler:
         Args:
             event: The event Lambda invoked the function with (``{"Records": [...]}``).
             context: Lambda's context object: handlers still running ``timeout_margin`` seconds
-                before the invocation times out are cancelled, and their records reported as
-                failed. ``None`` sets no limit.
+                before the invocation times out are cancelled, which counts as a failure: their
+                records are reported as failed and come back after the retry policy's backoff.
+                ``None`` sets no limit.
 
         Returns:
             ``{"batchItemFailures": [{"itemIdentifier": <SQS message id>}, ...]}``.

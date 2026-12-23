@@ -35,18 +35,29 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use parking_lot::Mutex;
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::sync::PyOnceLock;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList, PyMapping, PySequence};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::errors::{FanferroError, ShutdownError, to_py_err_with};
+use crate::once::{Once, interned};
 
-/// The runtime and the process that created it.
-static RUNTIME: Mutex<Option<(u32, Runtime)>> = Mutex::new(None);
-/// After [`shutdown`]: the handle of the stopped runtime (spawning on it cancels the task).
-static STOPPED: Mutex<Option<Handle>> = Mutex::new(None);
+/// The runtime of this process. One lock for every change: [`handle`] and [`shutdown`] run on any
+/// threads, and a runtime started behind the back of `shutdown` would outlive the interpreter.
+static RUNTIME: Mutex<State> = Mutex::new(State::Idle);
+/// Whether `RUNTIME` is `ShutDown`, readable without its lock.
 static SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+enum State {
+    /// Not started yet.
+    Idle,
+    /// Started by the process `pid` (a child forked since then has a copy without its threads).
+    Running { pid: u32, runtime: Runtime },
+    /// After [`shutdown`]: for good.
+    ShutDown,
+}
+
 /// How long [`shutdown`] waits for running tasks (they stop at their next await point).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -58,26 +69,21 @@ fn worker_threads() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4)))
 }
 
-/// A handle to the current process's runtime (created on first use).
+/// A handle to the current process's runtime (created on first use); `ShutdownError` after
+/// [`shutdown`].
 ///
-/// After [`shutdown`] this is the handle of the stopped runtime: tasks spawned on it are
-/// cancelled immediately instead of starting new threads.
-pub fn handle() -> Handle {
+/// Threads attached to the interpreter wait for the lock while attached: whoever holds it never
+/// needs the interpreter.
+pub fn handle() -> PyResult<Handle> {
     let pid = std::process::id();
-    let mut guard = RUNTIME.lock();
-    if let Some((owner, runtime)) = guard.as_ref()
-        && *owner == pid
-    {
-        return runtime.handle().clone();
-    }
-    if let Some((_, inherited)) = guard.take() {
-        // Inherited from the parent across fork(): its worker threads do not exist here.
-        std::mem::forget(inherited);
-    }
-    if SHUT_DOWN.load(Ordering::Acquire)
-        && let Some(stopped) = STOPPED.lock().clone()
-    {
-        return stopped;
+    let mut state = RUNTIME.lock();
+    match &*state {
+        State::Running { pid: owner, runtime } if *owner == pid => return Ok(runtime.handle().clone()),
+        State::ShutDown => {
+            drop(state);
+            return Err(shut_down_error());
+        }
+        State::Idle | State::Running { .. } => {}
     }
     let runtime = Builder::new_multi_thread()
         .enable_all()
@@ -86,8 +92,9 @@ pub fn handle() -> Handle {
         .build()
         .expect("failed to start the fanferro Tokio runtime");
     let handle = runtime.handle().clone();
-    *guard = Some((pid, runtime));
-    handle
+    // Inherited from the parent across fork(): its worker threads do not exist here.
+    std::mem::forget(std::mem::replace(&mut *state, State::Running { pid, runtime }));
+    Ok(handle)
 }
 
 /// Whether [`shutdown`] has run (the interpreter is exiting).
@@ -103,30 +110,28 @@ fn shut_down_error() -> PyErr {
 /// is discarded. Waits (without holding the GIL, so that blocking tasks attached to the
 /// interpreter can finish) up to [`SHUTDOWN_TIMEOUT`]. Registered with `atexit` on import.
 pub fn shutdown(py: Python<'_>) {
-    SHUT_DOWN.store(true, Ordering::Release);
-    let taken = RUNTIME.lock().take();
-    let Some((owner, runtime)) = taken else {
-        return;
+    let state = {
+        let mut state = RUNTIME.lock();
+        SHUT_DOWN.store(true, Ordering::Release);
+        std::mem::replace(&mut *state, State::ShutDown)
     };
-    if owner != std::process::id() {
-        std::mem::forget(runtime);
-        return;
+    match state {
+        State::Running { pid, runtime } if pid == std::process::id() => {
+            py.detach(|| runtime.shutdown_timeout(SHUTDOWN_TIMEOUT));
+        }
+        inherited => std::mem::forget(inherited),
     }
-    *STOPPED.lock() = Some(runtime.handle().clone());
-    py.detach(|| runtime.shutdown_timeout(SHUTDOWN_TIMEOUT));
 }
 
 /// Forgets the runtime and the event loop bridges inherited from a parent process (called after
 /// `fork()`).
 pub fn reset_after_fork() {
     let pid = std::process::id();
-    let mut guard = RUNTIME.lock();
-    if guard.as_ref().is_some_and(|(owner, _)| *owner != pid)
-        && let Some((_, inherited)) = guard.take()
-    {
-        std::mem::forget(inherited);
+    let mut state = RUNTIME.lock();
+    if matches!(&*state, State::Running { pid: owner, .. } if *owner != pid) {
+        std::mem::forget(std::mem::replace(&mut *state, State::Idle));
     }
-    drop(guard);
+    drop(state);
     // The parent's bridges belong to its event loops and its runtime threads. (`LOOPS` itself is
     // only locked by threads attached to the interpreter, so no other thread held it at fork().)
     let inherited: Vec<Registered> = LOOPS.lock().drain(..).collect();
@@ -192,7 +197,7 @@ where
     let bridge = LoopBridge::running(py)?;
     let future = rust_future_type(py)?.call0()?;
     let target = future.clone().unbind();
-    let task = handle().spawn(async move {
+    let task = handle()?.spawn(async move {
         let outcome: Outcome = match AssertUnwindSafe(fut).catch_unwind().await {
             Ok(output) => Box::new(move |py| output.into_py_result(py)),
             Err(panic) => {
@@ -202,7 +207,7 @@ where
         };
         bridge.complete(Completion { future: target, outcome });
     });
-    future.setattr(pyo3::intern!(py, "_fanferro_abort"), Abort(task.abort_handle()))?;
+    future.setattr(interned!(py, "_fanferro_abort"), Abort(task.abort_handle()))?;
     Ok(future)
 }
 
@@ -263,7 +268,7 @@ class RustFuture(asyncio.Future):
 ";
 
 fn rust_future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
-    static TYPE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static TYPE: Once<Py<PyAny>> = Once::new();
     TYPE.get_or_try_init(py, || {
         let globals = PyDict::new(py);
         globals.set_item("__name__", "fanferro._core")?;
@@ -276,8 +281,24 @@ fn rust_future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     .map(|class| class.bind(py))
 }
 
+/// Creates what PyO3 would create on first use in cells of its own, which do not survive a `fork()`
+/// at that moment (see `once.rs`): the classes the module does not export, the abstract base classes
+/// arguments are checked against, the name pythonize looks up, what collecting an iterator asks its
+/// size with, and the names of types in error messages. Called on import, which other threads wait for.
+pub fn prepare(py: Python<'_>) -> PyResult<()> {
+    py.get_type::<Abort>();
+    py.get_type::<Drain>();
+    let nothing = py.None().into_bound(py);
+    let _ = nothing.cast::<PyMapping>();
+    let _ = nothing.cast::<PySequence>();
+    pythonize::depythonize::<std::collections::BTreeMap<String, String>>(PyDict::new(py).as_any())?;
+    let _ = PyList::empty(py).try_iter()?.size_hint();
+    let _ = (nothing.get_type().name(), nothing.get_type().qualname());
+    Ok(())
+}
+
 fn get_running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    static GET_RUNNING_LOOP: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static GET_RUNNING_LOOP: Once<Py<PyAny>> = Once::new();
     GET_RUNNING_LOOP
         .get_or_try_init(py, || py.import("asyncio")?.getattr("get_running_loop").map(Bound::unbind))?
         .bind(py)
@@ -304,19 +325,32 @@ struct Completion {
 }
 
 impl Completion {
-    fn resolve(self, py: Python<'_>) {
+    /// Resolves the future. Python code runs while it does (the loop's `call_soon`), so a signal
+    /// handler may too: what it raises is the caller's to pass on.
+    fn resolve(self, py: Python<'_>) -> PyResult<()> {
         let Self { future, outcome } = self;
         let future = future.into_bound(py);
-        // Cancelled awaitables (and futures that cannot be inspected) take no outcome.
-        if !matches!(future.call_method0(pyo3::intern!(py, "done")).and_then(|done| done.is_truthy()), Ok(false)) {
-            return;
+        // Cancelled awaitables take no outcome.
+        if future.call_method0(interned!(py, "done"))?.is_truthy()? {
+            return Ok(());
         }
-        // Fails only when the loop is closed: then nobody waits for the outcome.
-        let _ = match outcome(py) {
-            Ok(value) => future.call_method1(pyo3::intern!(py, "set_result"), (value,)),
-            Err(error) => future.call_method1(pyo3::intern!(py, "set_exception"), (error.into_value(py),)),
+        match outcome(py) {
+            Ok(value) => future.call_method1(interned!(py, "set_result"), (value,))?,
+            Err(error) => future.call_method1(interned!(py, "set_exception"), (error.into_value(py),))?,
         };
+        Ok(())
     }
+}
+
+/// Whether `error` is an `Exception`, unlike `KeyboardInterrupt` and `SystemExit`.
+fn is_exception(py: Python<'_>, error: &PyErr) -> bool {
+    error.is_instance_of::<PyException>(py)
+}
+
+/// Whether a signal handler raised `error` while `call` ran, rather than `call` itself: trying again
+/// tells an `Exception` of a handler from one that `call` always raises.
+fn came_from_signal_handler<T>(py: Python<'_>, error: &PyErr, call: impl Fn() -> PyResult<T>) -> bool {
+    !is_exception(py, error) || call().is_ok()
 }
 
 /// How a [`LoopBridge`] wakes its event loop.
@@ -381,26 +415,35 @@ impl LoopBridge {
         // Python is called without holding `LOOPS`: a thread switch in between could otherwise let
         // another thread wait for the lock while holding the GIL this thread needs.
         let known: Vec<Py<PyAny>> = LOOPS.lock().iter().map(|registered| registered.event_loop.clone_ref(py)).collect();
-        let closed: Vec<Py<PyAny>> = known
-            .into_iter()
-            .filter(|known| {
-                !matches!(
-                    known.bind(py).call_method0(pyo3::intern!(py, "is_closed")).and_then(|closed| closed.is_truthy()),
-                    Ok(false)
-                )
-            })
-            .collect();
-        let bridge = Self::connect(py, event_loop);
-        let removed: Vec<Registered> = {
+        let mut closed: Vec<Py<PyAny>> = Vec::new();
+        for known in known {
+            let is_closed = || known.bind(py).call_method0(interned!(py, "is_closed"))?.is_truthy();
+            match is_closed() {
+                Ok(true) => closed.push(known),
+                Ok(false) => {}
+                Err(error) if came_from_signal_handler(py, &error, is_closed) => return Err(error),
+                // The loop does not say: it counts as open, since dropping the bridge of another
+                // thread's loop would leave its awaitables waiting.
+                Err(_) => {}
+            }
+        }
+        let bridge = Self::connect(py, event_loop)?;
+        let (bridge, removed) = {
             let mut loops = LOOPS.lock();
-            let (keep, removed) = loops.drain(..).partition(|registered: &Registered| {
-                registered.pid == pid
-                    && !registered.event_loop.is(event_loop)
-                    && !closed.iter().any(|closed| registered.event_loop.is(closed))
-            });
+            let (keep, removed): (Vec<Registered>, Vec<Registered>) =
+                loops.drain(..).partition(|registered: &Registered| {
+                    registered.pid == pid && !closed.iter().any(|closed| registered.event_loop.is(closed))
+                });
             *loops = keep;
-            loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
-            removed
+            // A signal handler that ran above may have created an awaitable, and with it a bridge.
+            let known = loops.iter().find(|registered| registered.event_loop.is(event_loop));
+            let bridge = if let Some(registered) = known {
+                registered.bridge.clone()
+            } else {
+                loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
+                bridge
+            };
+            (bridge, removed)
         };
         for registered in removed {
             if registered.pid == pid {
@@ -414,29 +457,42 @@ impl LoopBridge {
 
     /// Creates the bridge of `event_loop`: a socket the loop watches where possible, otherwise
     /// `call_soon_threadsafe`.
-    fn connect(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> Arc<Self> {
+    fn connect(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> PyResult<Arc<Self>> {
         #[cfg(unix)]
-        if let Some(bridge) = Self::connect_socket(py, event_loop) {
-            return bridge;
+        if let Some(bridge) = Self::connect_socket(py, event_loop)? {
+            return Ok(bridge);
         }
         #[cfg(not(unix))]
         let _ = py;
-        Arc::new(Self::new(Wake::Threadsafe { event_loop: event_loop.clone().unbind() }))
+        Ok(Arc::new(Self::new(Wake::Threadsafe { event_loop: event_loop.clone().unbind() })))
     }
 
     #[cfg(unix)]
-    fn connect_socket(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> Option<Arc<Self>> {
+    fn connect_socket(py: Python<'_>, event_loop: &Bound<'_, PyAny>) -> PyResult<Option<Arc<Self>>> {
         use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
 
-        let (reader, writer) = std::os::unix::net::UnixStream::pair().ok()?;
-        reader.set_nonblocking(true).ok()?;
-        writer.set_nonblocking(true).ok()?;
+        let pair = || -> std::io::Result<(UnixStream, UnixStream)> {
+            let (reader, writer) = UnixStream::pair()?;
+            reader.set_nonblocking(true)?;
+            writer.set_nonblocking(true)?;
+            Ok((reader, writer))
+        };
+        let Ok((reader, writer)) = pair() else { return Ok(None) };
         let fd = reader.as_raw_fd();
         let bridge = Arc::new(Self::new(Wake::Socket { reader, writer }));
-        let drain = Py::new(py, Drain { bridge: bridge.clone() }).ok()?;
-        // Not every loop supports file descriptors (e.g. the proactor event loop on Windows).
-        event_loop.call_method1(pyo3::intern!(py, "add_reader"), (fd, drain)).ok()?;
-        Some(bridge)
+        let drain = Py::new(py, Drain { bridge: bridge.clone() })?;
+        let add_reader = || event_loop.call_method1(interned!(py, "add_reader"), (fd, &drain));
+        match add_reader() {
+            Ok(_) => Ok(Some(bridge)),
+            Err(error) if came_from_signal_handler(py, &error, add_reader) => {
+                // The loop may watch the socket already, for a bridge nobody will use.
+                let _ = event_loop.call_method1(interned!(py, "remove_reader"), (fd,));
+                Err(error)
+            }
+            // Not every loop supports file descriptors (e.g. the proactor event loop on Windows).
+            Err(_) => Ok(None),
+        }
     }
 
     /// Queues the outcome of a finished future and wakes the loop for the first one of a batch.
@@ -459,16 +515,25 @@ impl LoopBridge {
             }
             Wake::Threadsafe { .. } => {
                 let bridge = self.clone();
-                handle().spawn_blocking(move || bridge.schedule());
+                // Outcomes mostly come from tasks: a runtime thread that held the lock of `RUNTIME`
+                // at fork() would leave it locked in the child for good.
+                match Handle::try_current().or_else(|_| handle()) {
+                    Ok(runtime) => drop(runtime.spawn_blocking(move || bridge.schedule())),
+                    Err(_) => self.leak(),
+                }
             }
         }
+    }
+
+    /// Leaks the pending futures: the interpreter is exiting, and nothing may touch Python any more.
+    fn leak(&self) {
+        std::mem::forget(std::mem::take(&mut *self.pending.lock()));
     }
 
     /// Schedules [`LoopBridge::drain`] on the loop (fallback mode, on a blocking thread).
     fn schedule(self: Arc<Self>) {
         if is_shut_down() {
-            // No event loop to go to: leak the futures (nothing may touch Python any more).
-            std::mem::forget(std::mem::take(&mut *self.pending.lock()));
+            self.leak();
             return;
         }
         Python::attach(|py| {
@@ -478,7 +543,7 @@ impl LoopBridge {
                 Wake::Socket { .. } => return,
             };
             let scheduled = Py::new(py, Drain { bridge: self.clone() })
-                .and_then(|drain| event_loop.call_method1(pyo3::intern!(py, "call_soon_threadsafe"), (drain,)));
+                .and_then(|drain| event_loop.call_method1(interned!(py, "call_soon_threadsafe"), (drain,)));
             if scheduled.is_err() {
                 // The loop is closed: nobody waits for these futures any more.
                 self.close();
@@ -486,12 +551,14 @@ impl LoopBridge {
         });
     }
 
-    /// Resolves every pending future (on the loop's thread).
-    fn drain(&self, py: Python<'_>) {
+    /// Resolves every pending future (on the loop's thread), and then raises the first exception a
+    /// signal handler raised meanwhile, for the loop to handle as if one of its own callbacks had run:
+    /// `KeyboardInterrupt` and `SystemExit` end `run_until_complete()`.
+    fn drain(&self, py: Python<'_>) -> PyResult<()> {
         if self.closed.load(Ordering::Acquire) {
             // Nothing to resolve; for a bridge inherited across fork(), the queue and the socket
             // still belong to the parent (and the queue's lock may never be released here).
-            return;
+            return Ok(());
         }
         #[cfg(unix)]
         if let Wake::Socket { reader, .. } = &self.wake {
@@ -502,9 +569,24 @@ impl LoopBridge {
         }
         self.signaled.store(false, Ordering::SeqCst);
         let batch = std::mem::take(&mut *self.pending.lock());
+        let mut raised: Option<PyErr> = None;
         for completion in batch {
-            completion.resolve(py);
+            let Err(error) = completion.resolve(py) else { continue };
+            // One of them can be raised: rather `SystemExit` or `KeyboardInterrupt` than an ordinary
+            // exception, which the loop only logs.
+            raised = Some(match raised {
+                Some(first) if is_exception(py, &first) && !is_exception(py, &error) => {
+                    first.write_unraisable(py, None);
+                    error
+                }
+                Some(first) => {
+                    error.write_unraisable(py, None);
+                    first
+                }
+                None => error,
+            });
         }
+        raised.map_or(Ok(()), Err)
     }
 
     /// Drops pending and future outcomes (the loop is closed).
@@ -524,7 +606,7 @@ struct Drain {
 
 #[pymethods]
 impl Drain {
-    fn __call__(&self, py: Python<'_>) {
-        self.bridge.drain(py);
+    fn __call__(&self, py: Python<'_>) -> PyResult<()> {
+        self.bridge.drain(py)
     }
 }
