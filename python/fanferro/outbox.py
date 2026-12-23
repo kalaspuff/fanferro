@@ -493,8 +493,7 @@ class _Round:
         if refused or _may_pass(error):
             self.relay._note_upload(record, refused=upload)
         if refused:
-            name = record.message.destination_name + (" (large payloads)" if upload else "")
-            self._refused.setdefault(self.relay._destination(record), (name, error))
+            self._refused.setdefault(self.relay._destination(record), (self.relay._named(record), error))
         try:
             async with self._store_turn:
                 await self.relay._failed(record, error)
@@ -558,13 +557,13 @@ class _Round:
         if len(relay._alone) > _MAX_FAILING_RECORDS:
             del relay._alone[next(iter(relay._alone))]
         errors = {
-            relay._destination(record): (record.message.destination_name, error)
+            relay._destination(record): (relay._named(record), error)
             for record, error in reversed(self.failed)
             if _may_pass(error)
         }
         for record in self._tried:
             if record.id in slow:
-                name = "" if _turn(record) in relay._alone else record.message.destination_name
+                name = "" if _turn(record) in relay._alone else relay._named(record)
                 errors[relay._destination(record)] = (name, TimeoutError("no answer within round_timeout"))
         silent = {relay._destination(record) for record in self._tried if record.id in slow}
         errors.update(self._refused)
@@ -1124,7 +1123,7 @@ class OutboxRelay:
         now = time.monotonic()
         waiting_since = self._waiting_since
         named = [trouble for trouble in list(self._troubles.values()) if trouble.name and trouble.failure is not None]
-        failing = min((trouble for trouble in named if not trouble.refusing), key=lambda t: t.since, default=None)
+        failing = sorted((trouble for trouble in named if not trouble.refusing), key=lambda t: t.since)
         store_timeout = getattr(self.store, "timeout", None)
         return RelayHealth(
             name=self.name,
@@ -1134,8 +1133,8 @@ class OutboxRelay:
             round_gap=round(max(0.0, now - waiting_since), 6) if waiting_since is not None else 0.0,
             round_timeout=self.round_timeout,
             store_timeout=float(store_timeout) if isinstance(store_timeout, int | float) else None,
-            publish_gap=round(max(0.0, failing.seen - failing.since), 6) if failing is not None else 0.0,
-            last_publish_error=failing.failure if failing is not None else None,
+            publish_gap=round(max(0.0, failing[0].seen - failing[0].since), 6) if failing else 0.0,
+            failing={trouble.name: trouble.failure for trouble in failing if trouble.failure},
             consecutive_store_failures=self._store_failures,
             last_store_error=self._last_store_error,
             refusing={trouble.name: trouble.failure for trouble in named if trouble.refusing and trouble.failure},
@@ -1155,11 +1154,16 @@ class OutboxRelay:
         self._store_error = error
         self._last_store_error = RelayFailure._from_error(error, datetime.now(UTC))
 
+    def _forgotten_after(self) -> float:
+        """:data:`_FORGOTTEN_AFTER`, or longer where two rounds may be further apart than that."""
+        round_timeout = 300.0 if self.round_timeout is None else self.round_timeout
+        return max(_FORGOTTEN_AFTER, 2 * (self.poll_interval + round_timeout))
+
     def _forget_troubles(self) -> None:
         """Forgets the destinations in trouble that no record has waited for in a while."""
         now = time.monotonic()
         for destination, trouble in list(self._troubles.items()):
-            if now - trouble.seen > _FORGOTTEN_AFTER:
+            if now - trouble.seen > self._forgotten_after():
                 del self._troubles[destination]
                 if trouble.refusing:
                     _LOGGER.info("no outbox record waits for %s any more", trouble.name)
@@ -1197,7 +1201,7 @@ class OutboxRelay:
         self._last_round_at = datetime.now(UTC)
         # What was published and could not be marked stays claimed, so that the next rounds are empty: they do not
         # tell that marking works again.
-        if self._marks_fail is None or time.monotonic() - self._marks_fail > _FORGOTTEN_AFTER:
+        if self._marks_fail is None or time.monotonic() - self._marks_fail > self._forgotten_after():
             self._store_failures = 0
         return count
 
@@ -1314,6 +1318,10 @@ class OutboxRelay:
         if self._alone and (turn := _turn(record)) in self._alone:
             name += f" {turn}"
         return name
+
+    def _named(self, record: OutboxRecord) -> str:
+        """The name to report ``record``'s destination by."""
+        return record.message.destination_name + (" (large payloads)" if record.id in self._uploads_refused else "")
 
     def _wait(self, last: float, *, answered: bool) -> float:
         """How long to leave a destination in trouble alone, after ``last`` seconds the time before."""

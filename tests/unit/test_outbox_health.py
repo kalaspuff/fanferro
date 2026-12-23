@@ -13,7 +13,8 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -110,8 +111,8 @@ def _health(**changes: object) -> fanferro.RelayHealth:
         last_round_at=datetime.now(UTC),
         round_gap=0.0,
         round_timeout=30.0,
+        failing={},
         publish_gap=0.0,
-        last_publish_error=None,
         consecutive_store_failures=0,
         last_store_error=None,
         refusing={},
@@ -135,10 +136,12 @@ def test_a_call_that_the_relay_gives_up_by_itself_is_not_stuck() -> None:
 def test_a_long_outage_of_aws_is_not_ready_but_live() -> None:
     error = fanferro.ThrottledError("Rate exceeded")
     failure = fanferro.RelayFailure._from_error(error, datetime.now(UTC))
-    assert _health(publish_gap=60, last_publish_error=failure).ready()
-    health = _health(publish_gap=61, last_publish_error=failure)
+    assert _health(publish_gap=60, failing={"orders": failure}).ready()
+    health = _health(publish_gap=61, failing={"orders": failure, "billing": failure})
     assert health.healthy()
-    assert health.not_ready() == ("outbox relay outbox could publish nothing for 61 s (last: ThrottledError)",)
+    assert health.not_ready() == (
+        "outbox relay outbox could publish nothing to orders for 61 s (last: ThrottledError)",
+    )
     assert health.ready(max_relay_gap=70)
 
 
@@ -168,11 +171,48 @@ async def test_an_outage_begins_with_the_first_round_that_could_publish_nothing(
             await store.release([held])
         health = relay.health()
         assert health.publish_gap >= 0.04
-        assert health.last_publish_error is not None
-        assert health.last_publish_error.error_type == "fanferro.errors.ThrottledError"
+        assert health.failing["health-outage"].error_type == "fanferro.errors.ThrottledError"
         await relay.run_once()
         assert relay.health().publish_gap == 0
-        assert relay.health().last_publish_error is None
+        assert relay.health().failing == {}
+
+
+async def test_an_outage_of_the_bucket_is_named() -> None:
+    client = fanferro.testing.memory_client(large_payloads=fanferro.LargePayloads(bucket="payloads", threshold=2000))
+    store = InMemoryOutbox()
+    queue = client.queue("health-bucket")
+    assert client.broker is not None
+    async with client:
+        relay = OutboxRelay(client, store)
+        store.add(await queue.prepare({"text": "x" * 5000}))
+        store.add(await queue.prepare({"text": ""}))
+        with client.broker.fail("s3:PutObject", code="SlowDown", status=503):
+            await relay.run_once()
+            assert len(store.published) == 1
+            assert list(relay.health().failing) == ["health-bucket (large payloads)"]
+        await relay.run_once()
+        assert relay.health().failing == {}
+
+
+@pytest.mark.parametrize("options", [{"poll_interval": 200}, {"round_timeout": 200}, {"round_timeout": None}])
+async def test_an_outage_is_not_forgotten_between_rounds_that_are_far_apart(
+    options: dict[str, Any], memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(outbox_module, "time", clock)
+    store = InMemoryOutbox()
+    queue = memory_client.queue("health-seldom")
+    throttled = fanferro.ThrottledError("Rate exceeded")
+    throttled.retryable = True  # as raised by the core
+    async with memory_client:
+        relay = OutboxRelay(memory_client, store, **options)
+        store.add(await queue.prepare({"n": 1}))
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", AsyncMock(side_effect=throttled))
+        for _ in range(3):
+            await relay.run_once()
+            now += 200
+        assert relay.health().publish_gap == pytest.approx(400, abs=1)
 
 
 @pytest.mark.parametrize("method", ["claim_batch", "mark_published"])
