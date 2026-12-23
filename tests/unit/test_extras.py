@@ -744,7 +744,7 @@ def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "class MyPostgresOutbox" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main(["guide", "no-such-topic"])
-    assert "'patterns'" in capsys.readouterr().err
+    assert "patterns" in capsys.readouterr().err  # quoted in some versions of Python
     main([])
     assert "usage" in capsys.readouterr().out
 
