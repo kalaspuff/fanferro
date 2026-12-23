@@ -248,6 +248,8 @@ class _Trouble:
 
     name: str
     """What :meth:`OutboxRelay.health` calls it; empty for a slow record, which is no destination."""
+    since: float
+    """When it first accepted nothing (monotonic)."""
     until: float = 0.0
     """When to try it again, with one record (monotonic)."""
     wait: float = 0.0
@@ -257,7 +259,6 @@ class _Trouble:
     refusing: bool = False
     """Whether it refuses every message (a missing permission, topic or key)."""
     failure: RelayFailure | None = None
-    since: float = field(default_factory=time.monotonic)
     seen: float = 0.0
     """When a round last had a record for it (monotonic)."""
     tried: dict[str, bool] = field(default_factory=dict[str, bool])
@@ -575,7 +576,7 @@ class _Round:
         for destination, (name, error) in errors.items():
             if destination in working:
                 continue
-            trouble = relay._troubles.setdefault(destination, _Trouble(name))
+            trouble = relay._troubles.setdefault(destination, _Trouble(name, now))
             if destination in self._refused and not trouble.refusing:
                 trouble.name = name
                 _LOGGER.error(
@@ -1128,7 +1129,7 @@ class OutboxRelay:
         now = time.monotonic()
         waiting_since = self._waiting_since
         named = [trouble for trouble in list(self._troubles.values()) if trouble.name and trouble.failure is not None]
-        failing = sorted((trouble for trouble in named if not trouble.refusing), key=lambda t: t.since)
+        failing = sorted((trouble for trouble in named if not trouble.refusing), key=lambda t: t.since - t.seen)
         store_timeout = getattr(self.store, "timeout", None)
         return RelayHealth(
             name=self.name,

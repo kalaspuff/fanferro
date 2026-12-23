@@ -326,7 +326,7 @@ async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
         store.add(await refusing.prepare({"n": 2}))
         relay = OutboxRelay(memory_client, store, batch_size=2, poll_interval=60)
         # Its record is released, not tried.
-        trouble = outbox_module._Trouble("refusing", until=float("inf"), seen=time.monotonic())
+        trouble = outbox_module._Trouble("refusing", time.monotonic(), until=float("inf"), seen=time.monotonic())
         relay._troubles[(await refusing.resolve()).url] = trouble
         task = asyncio.create_task(relay.run())
         await asyncio.wait_for(store.settling.wait(), 5)
