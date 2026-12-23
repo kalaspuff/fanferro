@@ -8,6 +8,175 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+This release closes several ways a crafted message could make a consumer do what its sender wanted, and fixes losses and duplicates that nothing reported. It also has many breaking changes, most of them small: read "Before you upgrade" below first.
+
+**Why upgrade from 0.10.1**
+
+- **TLS:** the bundled `rustls-webpki` has a security advisory that affects every HTTPS connection to AWS (RUSTSEC-2026-0382, certificates of distrusted intermediates could be accepted) (#308).
+- **Claim-check buckets:** whoever could send to a queue chose the S3 bucket and key that its consumer read, and with `delete_offloaded_payloads=True` deleted. Consumers now keep to the buckets of their own client (#309), and S3 checks who owns them (#328).
+- **SNS notifications:** a message sent straight to a queue could pass for a notification of any topic. Consumers now verify SNS's signature (#332).
+- **Decoding:** a crafted message could cost a consumer gigabytes of memory, or raise errors that fanferro did not expect while decoding (#315, #319).
+- **Lost topic permissions:** subscribing several topics to one queue within about a minute could remove an earlier topic's permission from the queue's policy, because SQS may answer with attributes up to 60 seconds old. SNS then dropped that topic's messages without an error (#425).
+- **The PostgreSQL outbox store of the patterns guide:** it let two relays publish the same rows, and a FIFO group's rows out of order. **If you copied it, change yours**: upgrading fanferro does not fix it (#436).
+
+### Before you upgrade
+
+1. **Upgrade consumers before producers** if your messages are dataclasses with `timedelta` values: they are now written as ISO 8601 durations, which the dataclass codec of 0.10.1 and earlier refuses. Code that reads them as plain JSON data gets a string where it got a number, whatever its version of fanferro: make it accept both before you upgrade producers (#369).
+2. **Give consumers a route to SNS** if SNS wraps the messages they get (subscriptions without raw message delivery, which is not fanferro's default): they fetch SNS's signing certificate over HTTPS from `sns.<region>.amazonaws.com`. A private subnet needs a NAT gateway or an SNS interface VPC endpoint (#332).
+3. **Set `verify_sns_signatures=False` on clients of MiniStack and LocalStack**, whose notifications have no signature that verifies. fanferro does not infer it from the endpoint (#332).
+4. **List the payload buckets of other services and accounts** on consumers, `PayloadFetch(allowed_buckets=[...], bucket_owners={...})`, and set `LargePayloads(bucket_owner=...)` on publishers to a bucket of another account. Without this, consumers dead-letter those messages, and publishing fails with `AccessDenied`. Set `account_id=` on clients with payloads that cannot reach STS (#309, #328).
+5. **Replace a copied PostgreSQL outbox store**, table included, with [the guide's new one](https://github.com/kalaspuff/fanferro/blob/v0.11.0/docs/guides/patterns.md#postgresql), and run a single relay until you have. Once the pending rows are published, this brings the old table up to date:
+
+   ```sql
+   ALTER TABLE outbox DROP CONSTRAINT outbox_pkey;
+   ALTER TABLE outbox ALTER COLUMN id SET NOT NULL, ADD UNIQUE (id),
+       ADD COLUMN seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+       ADD COLUMN claimed_until timestamptz;
+   DROP INDEX outbox_pending;
+   CREATE INDEX outbox_pending ON outbox (seq) WHERE published_at IS NULL AND abandoned_at IS NULL;
+   CREATE INDEX outbox_claimed ON outbox (fifo_group) WHERE claimed_until IS NOT NULL;
+   ```
+
+6. **Provision each shared queue again** if several topics were subscribed to it in quick succession: with `Provisioning.ensure()`, that adds back permissions that were lost. A verify-only run (`Provisioning.existing()`) reports them as drift of `QueuePolicy(<queue ARN>)` (#425).
+7. **Check what your probes and alerts read**: `healthy()` and `ready()` mean something else now (#435), and so do some metrics (#324).
+8. **Run your type checker**: handlers are now checked against the type of their route (#306).
+
+### Breaking changes
+
+#### Messages on the wire
+
+- **codecs:** `timedelta` values are written as ISO 8601 durations, exact to the microsecond (`P1DT3600.5S`), instead of float seconds. The dataclass codec reads both forms from 0.11.0 on, so upgrade its consumers first. pydantic consumers already read both, msgspec consumers read only durations, and plain JSON data holds a string where it held a number (#369).
+- `Number` attributes of 10^126 or more, or with more than 128 decimal places, raise `ValidationError`, because AWS refuses them; send them as `str`. A number AWS would refuse only for how it is written is sent in an equal form (`10**40` as `1E+40`) (#429, #370).
+
+#### SNS notifications
+
+- **consumer:** Consumers unwrap SNS notifications, and handle subscription confirmations, only when SNS signed them. Others fail to decode and are dead-lettered. While the certificate cannot be fetched, messages are released and retried, with an `sns.certificate_unavailable` event. `Client(verify_sns_signatures=False)` turns the check off, for emulators and for queues that only your topics may send to (#332).
+- **consumer:** `auto_confirm_subscriptions` confirms only the topics that the client subscribes the queue to (#332).
+- **consumer:** A body shaped like an SNS notification is unwrapped only when the message has no SQS attributes of its own (#317).
+
+#### Payloads in S3
+
+- **payloads:** Consumers read and delete payloads only in the buckets that their client offloads to. Name others in `PayloadFetch(allowed_buckets=[...])`; `["*"]` allows any, as before (#309).
+- **payloads:** Every S3 call for a payload requires the bucket to belong to the client's own account. Name other accounts with `LargePayloads(bucket_owner=...)` and `PayloadFetch(bucket_owners={...})` (#328).
+- **payloads:** Clients that publish, consume or provision payloads look up their account with STS `GetCallerIdentity`, once. Where STS cannot be reached, such as in a private subnet without a route to it, set `Client(account_id=...)` (#328).
+- **payloads:** With `LargePayloads(create_bucket=True)`, provisioning fails when S3 denies both `HeadBucket` and `GetBucketLocation`, where it took the bucket to exist before: grant `s3:ListBucket` on it (#328).
+- **payloads:** Payloads over 64 MiB, which consumers refuse by default, raise `MessageTooLargeError` before the upload. For larger ones, raise `LargePayloads(max_bytes=...)` and `PayloadFetch(max_bytes=...)` together (#331).
+- **envelopes:** Compressed data of tomodachi and `MetadataProtobuf` messages may expand to 16 MiB, not 64 MiB; a message beyond that is dead-lettered (#315).
+
+#### Routing and handlers
+
+- **matchers:** Two texts compare as text, in ordering too: `"10" < "9"`. For numeric order compare with a number, `m.header("version") >= 2` rather than `>= "2"` (#414). A number on either side compares by value, equality included (`"1.0" == 1`), a boolean no longer equals 1 or 0, and a comparison that makes no sense does not match instead of raising (#344).
+- **routing:** A body is decoded into the type of its route when the handler takes a supertype: `route(A)` on a handler of `Message[A | B]` gives an `A`, where pydantic could pick `B` before, and on `Message[Any]` an `A` rather than JSON data (#393).
+- **codecs:** A handler of plain `int` or `float` refuses a JSON `true` or `false`, and one of `bool` a number (#343).
+
+#### Queues, consumers and redrives
+
+- **provisioning:** `DeadLetterQueue.max_receive_count` defaults to 20 on FIFO queues (still 5 on standard ones), so that messages behind a failing one are not dead-lettered without being handled. A FIFO queue declared without a value shows drift until it is updated (#323).
+- **consumer:** `visibility_timeout=0` is refused; it was ignored (#311).
+- Options of the wrong type raise `TypeError`, and unknown choices or values out of bounds `ConfigurationError`, where they are given. Before, some failed only later or did something else: `DeadLetterPolicy(on_exhausted="dead-letter")` left exhausted messages to SQS (#345).
+- **redrive:** `Queue.redrive()` moves a message that fanferro dead-lettered back only to a queue whose redrive policy names this dead-letter queue, since a sender could forge the recorded source; for other setups pass `to=`. It also needs `sqs:GetQueueAttributes` on the dead-letter queue and on the source queues (#313).
+- **redrive:** A redrive that a failed receive stops raises `RedriveError`, whose `result` says what was moved and whose `__cause__` is the AWS error that was raised before (#363).
+
+#### Health and metrics
+
+- **health:** `healthy()` and `problems()` are about liveness: they report only what a restart may fix, such as a blocked event loop, receives that hang or fail for good, or a consumer that stopped by itself. Consumers that are throttled, not started or stopped on request are healthy but not ready: `ready()` and the new `not_ready()` tell. A client without consumers is ready only once it is connected and provisioned (#435).
+- **consumer:** `messages_released` counts the releases that SQS confirmed; failed retries, releases and requeues have counters of their own. The unit of `fanferro.consumer.receive_errors` is `{request}`, and the `fanferro.client.*` instruments have units now (#324).
+- **telemetry:** The clients of one meter provider report their sums through one set of instruments. Before, an OpenTelemetry SDK reported only the first client (#403).
+
+#### Outbox and test helpers
+
+- **outbox:** Claims of `InMemoryOutbox` end after a lease of 60 seconds (`lease=`); they never ended before. A store of your own needs claims that end by themselves too, to pass the new check (#436).
+- **testing:** `drain()` hands over every message whatever its receive count, never dead-letters, and leaves no consumer behind on the client (#311).
+
+#### Types only
+
+Nothing changes at runtime, except the renamed aliases.
+
+- **routing:** Type checkers reject a handler whose parameter does not fit its route's type. A handler decorated with `route(OrderPlaced)` takes one positional argument to them, so tests call `on_order(order)`, not `on_order(order=order)` (#306).
+- **routing:** `fanferro.routing.Handler` and `BatchHandler`, the untyped aliases, are now `AnyHandler` and `AnyBatchHandler` (#417).
+- **lambda:** The Lambda handler's response is an `SqsBatchResponse`, not a `dict[str, Any]`: annotate it as that or as `Mapping[str, Any]` (#385).
+- **typing:** `TopicPublishOptions` and `QueuePublishOptions` are no longer subtypes of `PublishOptions` (#305).
+
+### Features
+
+- **health:** `fanferro.health.serve()` answers liveness and readiness probes over HTTP, and `fanferro.health.touch_file()` keeps a file fresh for the command health checks of ECS (#435)
+- **outbox:** `fanferro.outbox.SqliteOutbox`, a complete store for SQLite, and `fanferro.testing.check_outbox_store()`, which runs a store of your own through the whole contract on its real database and names the rule it breaks; give it a lease of about 5 seconds (#436, #437, #441)
+- **redrive:** Redrive or delete dead letters by message type or reason: `Queue.redrive(types=, reason=)`, `Queue.delete_messages()`, `fanferro dlq redrive --type` and `fanferro dlq delete`. `client.close()` now stops a running redrive, and one to a FIFO queue sends one message of each group per call (#424)
+- Messages carry up to 100 attributes, as SQS and SNS now allow, instead of 10 (#430)
+- **testing:** `MemoryBroker.fail()` makes calls of the memory broker fail with AWS's error codes (#405), and `create_bucket()`, `put_object()`, `get_object()` and `object_keys()` reach its S3 (#377)
+- **routing:** `fanferro.Handler[T]` and `fanferro.BatchHandler[T]` annotate handlers that factories and registries pass around (#417)
+- **aws:** `EcsTaskStateChange` has `cluster_name`, `failed_containers` and `container()` (#415)
+- **consumer:** `ConsumerStats` counts `retried` and `discarded` messages; `testing.peek()` shows each message's `id` and its body as bytes in `data` (#406)
+- **consumer:** A message whose visibility ran out while it was handled, and may be handled twice, is reported with a `lease.lapsed` event and counted in `leases_lapsed` (#322)
+- **telemetry:** Every statistic of a consumer is exported through OpenTelemetry; the new [metrics reference](https://github.com/kalaspuff/fanferro/blob/v0.11.0/docs/reference/metrics.md) lists them (#324, #329)
+- **typing:** The public API has precise types under pyright, mypy, ty and pyrefly, misspelt keyword options are reported by all four, and a `ThrottledError` or `TransportError` your tests create is `retryable` (#305)
+
+### Bug fixes
+
+Security and privacy:
+
+- **deps:** Update Rust dependencies with security advisories: rustls-webpki, webpki-root-certs, url and ctutils (#308)
+- **logging:** Decode errors, logs and reprs no longer show values of message bodies, and escape sequences in what messages hold cannot forge log lines or reach an operator's terminal (#318)
+- **codecs:** Whatever a crafted body holds fails with `DecodeError`, a negative `fanferro.attempt` no longer grants endless retries, and the default idempotency key of a message id over 200 characters is its hash (#319)
+
+Publishing:
+
+- **publish:** A FIFO batch no longer stores a message after later ones of its group: once one fails, the group's later messages are not sent and are reported as failed with it (#350)
+- **publish:** One slow batch call or upload no longer holds back the others (#326)
+- Empty bodies, header integers beyond 64 bits and text that UTF-8 cannot encode raise `ValidationError` before the network, or `EncodeError` in a body (#360, #362, #343)
+- A message too large even with its payload offloaded says to send fewer or smaller attributes (#364)
+- **envelopes:** `AwsNotifications` sends EventBridge event classes wrapped in their event, as EventBridge delivers them (#327), and without trace context, as AWS does (#381)
+
+Consuming:
+
+- **consumer:** A release or retry whose answer was lost is not sent again, which could hand a message to a second consumer while the first handled it (#334)
+- **consumer:** A handler's own `CancelledError`, or another `BaseException`, counts as a failure, with backoff and `max_attempts`, instead of bringing the message back at once (#375, #390)
+- **consumer:** Settling a message in a thread without an event loop raises `RuntimeError`; it did nothing, and the message stayed held (#376)
+- **codecs:** Dict keys of `NewType`, `Annotated`, alias and `Literal` types decode again, and whole numbers decode into `float` (#343)
+- **idempotency:** `InMemoryIdempotencyStore` forgets expired keys before live ones when it is full (#354)
+- Error messages and events say what kept `run_until_idle()` busy (#382), how many message tasks outlast `cancel_timeout` (#391) and what `dead_letter()` did without a dead-letter queue (#401)
+
+Starting and stopping:
+
+- **client:** Leaving a nested `async with client` no longer closes the client for the outer block (#378)
+- **consumer:** SIGINT and SIGTERM stop every run on the event loop, not only the one started last (#389)
+- **consumer:** A consumer whose event loop ends stops receiving and extending leases (#394)
+- **consumer:** A handler can stop its own consumer or close the client without waiting for itself (#386)
+- **client:** `close()` stops the consumers even when it is cancelled at once (#400)
+- **fork:** Brokers and consumer state inherited across `fork()` are refused instead of deadlocking or answering with the parent's state (#380)
+- **telemetry:** Closed clients are freed, with their connections, when OpenTelemetry is installed (#388)
+- Importing fanferro on a free-threaded build of CPython says that these are not supported (#387)
+
+Provisioning, redrive and stats:
+
+- **provisioning:** A client keeps every topic's permission on a queue when SQS answers with an outdated policy. Two processes that change one queue's policy within a minute of each other can still race: see the [provisioning guide](https://github.com/kalaspuff/fanferro/blob/v0.11.0/docs/guides/provisioning.md) (#425)
+- **provisioning:** `subscription.delete()` also removes the topic's permission from the queue's policy, and `queue.prune_topic_permissions()` cleans up what earlier deletions left (#330)
+- **stats:** `as_dict()` converts any `Mapping` (#348)
+
+The in-memory broker:
+
+- **memory:** It enforces a dead-letter queue's `RedriveAllowPolicy` (#426) and serves aborted long polls as SQS does with `orphaned_polls=True` (#365)
+- **testing:** `drain()` does not leave a long poll behind that takes the next message (#351), and `memory_client()` creates the claim-check buckets it declares (#323)
+
+### Performance
+
+- Queue batches are filled up to 1 MiB whatever the queue's maximum message size (#431)
+
+### Documentation
+
+- The usage guide, the skill and the guides were corrected wherever they misled agents that built applications from them (#310, #323, #374, #379)
+- SQS's own dead-letter redrive leaves the messages that fanferro dead-lettered where they are (#432)
+- **parity:** The run on AWS of 2026-12-22 is recorded, with what it settled, and the probes cover what the next run should answer (#433, #434)
+
+### Tests, build and CI
+
+- The Rust core and the Python layer have property-based tests and soaks under injected faults, which found many of the bugs above (#333, #342, #348, #353, #357, #365, #366), and mutation testing filled gaps in the tests (#367, #368, #371, #402, #404, #407, #408, #410, #412, #413)
+- Every pull request type-checks and runs the Python code of the docs, and checks `tests/typing` and the examples with four type checkers (#307, #312)
+- Release pull requests build and smoke-test every artifact, and only a commit whose CI passed is published (#341); the locked dependencies are audited for known vulnerabilities (#339)
+- The AWS SDK for Rust and the other dependencies are updated (#301, #304, #418, #420)
+
 ## [0.10.1] - 2026-11-03
 
 ### Features
