@@ -251,7 +251,9 @@ SQS can also answer `GetQueueAttributes` with attributes from before a recent `S
 (for up to a minute): `broker.lag_queue_attributes(seconds)` makes the broker answer with the
 attributes a queue had that long ago, message counts excepted, for tests of code that reads,
 changes and writes back an attribute such as a queue's `Policy`; `broker.lag_queue_attributes(0)`
-(or `broker.reset()`) turns it off, and reads then show every write at once.
+(or `broker.reset()`) turns it off, and reads then show every write at once. SQS's message counts
+(`queue.approximate_count()`) lag as well: `broker.lag_message_counts(seconds)` makes the broker report
+those a queue had that long ago, for tests of code that waits for a count or decides by one.
 
 Errors come from the broker as they would from AWS. Don't construct `AwsError`, `RedriveError` or
 other fanferro exceptions in tests to stand in for them: their constructors are not part of the API

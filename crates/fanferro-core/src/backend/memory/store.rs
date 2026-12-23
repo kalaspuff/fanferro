@@ -62,11 +62,60 @@ pub(super) struct Messages {
     /// In-flight messages per message group.
     groups_in_flight: HashMap<String, usize>,
     in_flight: usize,
+    /// How far [`Self::reported_counts`] lags behind.
+    count_lag: Duration,
+    /// With a lag: when each recent change was made, with the counts from before it, oldest first.
+    count_history: VecDeque<(Instant, Counts)>,
 }
 
+/// `(visible, in flight, delayed)` message counts.
+type Counts = (usize, usize, usize);
+
 impl Messages {
+    /// An empty queue whose reported counts lag by `count_lag`.
+    pub fn new(count_lag: Duration) -> Self {
+        Self { count_lag, ..Self::default() }
+    }
+
+    /// Makes [`Self::reported_counts`] say what the counts were `lag` ago (changes made before this
+    /// call are not delayed).
+    pub fn set_count_lag(&mut self, lag: Duration) {
+        self.count_lag = lag;
+        if lag.is_zero() {
+            self.count_history.clear();
+        }
+    }
+
+    /// Keeps the counts from before a change made `now`, if reads of them lag.
+    fn remember_counts(&mut self, now: Instant) {
+        if self.count_lag.is_zero() {
+            return;
+        }
+        while self.count_history.front().is_some_and(|(at, _)| !self.lags(*at, now)) {
+            self.count_history.pop_front();
+        }
+        self.count_history.push_back((now, self.counts()));
+    }
+
+    /// Whether the counts reported `now` do not show a change made `at` yet.
+    fn lags(&self, at: Instant, now: Instant) -> bool {
+        now.duration_since(at) < self.count_lag
+    }
+
+    /// The counts `GetQueueAttributes` reports: those from before the oldest change made less than
+    /// the lag ago.
+    pub fn reported_counts(&self, now: Instant) -> Counts {
+        self.count_history
+            .iter()
+            .find(|(at, _)| self.lags(*at, now))
+            .map_or_else(|| self.counts(), |(_, before)| *before)
+    }
+
     /// Makes hidden messages whose time has come visible (in-flight ones are released).
     pub fn promote(&mut self, now: Instant) {
+        if self.next_change().is_some_and(|at| at <= now) {
+            self.remember_counts(now);
+        }
         while let Some(&(at, sequence)) = self.hidden.first() {
             if at > now {
                 break;
@@ -87,6 +136,7 @@ impl Messages {
 
     /// Adds a message (hidden until its `available_at` if that is later than `now`).
     pub fn push(&mut self, message: StoredMessage, now: Instant) {
+        self.remember_counts(now);
         let sequence = self.next_sequence;
         self.next_sequence += 1;
         self.ids.insert(message.message_id.clone(), sequence);
@@ -104,6 +154,7 @@ impl Messages {
 
     /// Removes a message.
     pub fn remove(&mut self, sequence: u64) -> Option<StoredMessage> {
+        self.remember_counts(Instant::now());
         let message = self.by_sequence.remove(&sequence)?;
         self.visible.remove(&sequence);
         self.redelivered.remove(&sequence);
@@ -122,8 +173,13 @@ impl Messages {
 
     /// Removes every message.
     pub fn clear(&mut self) {
-        let next_sequence = self.next_sequence;
-        *self = Self { next_sequence, ..Self::default() };
+        self.remember_counts(Instant::now());
+        *self = Self {
+            next_sequence: self.next_sequence,
+            count_lag: self.count_lag,
+            count_history: std::mem::take(&mut self.count_history),
+            ..Self::default()
+        };
     }
 
     /// Every message, in send order.
@@ -151,6 +207,7 @@ impl Messages {
     /// Receives a visible message at `now`: counts the receive and hides it, in flight until
     /// `until`, with a new receipt handle; the handle it replaces joins `earlier_receipts`.
     pub fn receive(&mut self, sequence: u64, now: Instant, until: Instant) -> Option<&StoredMessage> {
+        self.remember_counts(now);
         let message = self.by_sequence.get_mut(&sequence)?;
         self.visible.remove(&sequence);
         self.redelivered.remove(&sequence);
@@ -194,6 +251,7 @@ impl Messages {
     /// Changes the visibility of a received message: visible again at `now + timeout` (released
     /// right away when `timeout` is zero). A visible message is hidden (in flight) again.
     pub fn change_visibility(&mut self, sequence: u64, now: Instant, timeout: Duration) {
+        self.remember_counts(now);
         let Some(message) = self.by_sequence.get_mut(&sequence) else { return };
         self.hidden.remove(&(message.available_at, sequence));
         self.visible.remove(&sequence);
@@ -225,8 +283,8 @@ impl Messages {
         self.hidden.first().map(|(at, _)| *at)
     }
 
-    /// `(visible, in flight, delayed)` message counts.
-    pub fn counts(&self) -> (usize, usize, usize) {
+    /// The message counts as they are.
+    pub fn counts(&self) -> Counts {
         (self.visible.len(), self.in_flight, self.hidden.len() - self.in_flight)
     }
 }

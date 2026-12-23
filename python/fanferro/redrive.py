@@ -153,6 +153,8 @@ class RedriveResult:
     """About how many messages of a FIFO queue were not looked at: SQS hands out no further messages
     of a group while an earlier one stays in the queue or is in flight, and none at all while too many
     messages are in flight. Whether they match is not known. ``None`` when SQS did not say how many.
+    An estimate by SQS's approximate counts, which lag for up to about a minute. The messages the run
+    holds are not in it, but some that it has just moved or deleted may be: run again to be sure.
     On a standard queue 0, unless the redrive stopped because the queue has as many messages in flight as
     SQS allows (a :class:`~fanferro.RedriveError`)."""
     unreleased: int = 0

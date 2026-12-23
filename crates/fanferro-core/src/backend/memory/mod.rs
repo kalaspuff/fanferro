@@ -354,6 +354,8 @@ struct State {
     sequence: u64,
     /// How far reads of queue attributes lag behind their writes ([`MemoryBroker::lag_queue_attributes`]).
     attribute_lag: Duration,
+    /// How far the message counts of `GetQueueAttributes` lag ([`MemoryBroker::lag_message_counts`]).
+    count_lag: Duration,
 }
 
 impl State {
@@ -681,7 +683,8 @@ impl MemoryBroker {
     /// Makes `GetQueueAttributes` answer with the attributes a queue had `lag` ago, as SQS may for
     /// up to 60 seconds after `SetQueueAttributes` ("the change can take up to 60 seconds for most
     /// of the attributes to propagate"): for tests of code that reads, changes and writes back an
-    /// attribute such as a queue's `Policy`. Message counts stay current. A zero `lag` turns it off
+    /// attribute such as a queue's `Policy`. Message counts stay current (see
+    /// [`lag_message_counts`](Self::lag_message_counts)). A zero `lag` turns it off
     /// (as does [`reset`](Self::reset)); writes made before it was turned on are not delayed.
     pub fn lag_queue_attributes(&self, lag: Duration) {
         let mut state = self.inner.state.lock();
@@ -690,6 +693,18 @@ impl MemoryBroker {
             for queue in state.queues.values_mut() {
                 queue.attribute_history.clear();
             }
+        }
+    }
+
+    /// Makes `GetQueueAttributes` answer with the message counts (`ApproximateNumberOfMessages` and
+    /// its two siblings) a queue had `lag` ago, as SQS may for about a minute (docs/parity M17): for
+    /// tests of code that waits for a count or decides by one. A zero `lag` turns it off (as does
+    /// [`reset`](Self::reset)); changes made before it was turned on are not delayed.
+    pub fn lag_message_counts(&self, lag: Duration) {
+        let mut state = self.inner.state.lock();
+        state.count_lag = lag;
+        for queue in state.queues.values_mut() {
+            queue.messages.set_count_lag(lag);
         }
     }
 }
@@ -1636,7 +1651,7 @@ impl SqsApi for MemorySqs {
             .then(|| queue.attribute_history.iter().find(|(at, _)| since.is_none_or(|since| *at > since)))
             .flatten()
             .map_or_else(|| queue.attributes.clone(), |(_, before)| before.clone());
-        let (visible, in_flight, delayed) = queue.messages.counts();
+        let (visible, in_flight, delayed) = queue.messages.reported_counts(now);
         attributes.insert("ApproximateNumberOfMessages".into(), visible.to_string());
         attributes.insert("ApproximateNumberOfMessagesNotVisible".into(), in_flight.to_string());
         attributes.insert("ApproximateNumberOfMessagesDelayed".into(), delayed.to_string());
@@ -1804,6 +1819,7 @@ impl Inner {
         }
         all.extend(attributes.clone());
         sse_follows_kms(&mut all, attributes);
+        let messages = Messages::new(state.count_lag);
         state.queues.insert(
             url.clone(),
             Queue {
@@ -1815,7 +1831,7 @@ impl Inner {
                 fifo: fifo_attribute,
                 attributes: all,
                 tags: tags.clone(),
-                messages: Messages::default(),
+                messages,
                 in_flight_limit: self.options.in_flight_limit,
                 dedup: Dedup::default(),
                 notify: Arc::new(Notify::new()),

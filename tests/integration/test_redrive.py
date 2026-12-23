@@ -348,6 +348,27 @@ async def test_filters_on_a_fifo_queue_keep_the_order_and_say_what_was_not_reach
         assert [order_id(message) for message in await dlq.peek()] == [2, 3]
 
 
+async def test_messages_a_run_holds_are_not_out_of_reach_when_counts_lag(name: Any) -> None:
+    # docs/parity M17: SQS still counts the messages of a run as visible when it ends. The in-memory
+    # broker plays that lag.
+    broker = fanferro.MemoryBroker()
+    async with fanferro.Client(broker=broker, provisioning=fanferro.Provisioning.ensure()) as client:
+        dlq = client.queue(f"{name('ledger-dlq')}.fifo")
+        target = client.queue(f"{name('ledger')}.fifo")
+        await target.resolve()
+        for number in range(12):  # one receive returns ten of them, and none while those are held
+            message = OrderCreated(order_id=number) if number == 0 else OrderCancelled(order_id=number)
+            await dlq.send(message, group_id="a", deduplication_id=str(number))
+        broker.lag_message_counts(1)
+        assert (await dlq.approximate_count()).visible == 12
+        result = await dlq.redrive(target, types=[OrderCreated])
+        assert (result.moved, result.skipped, result.unreached) == (1, 9, 2)
+        broker.lag_message_counts(0)
+        assert (await dlq.approximate_count()).visible == 11
+    with pytest.raises(ValueError, match="0 or more"):
+        broker.lag_message_counts(-1)
+
+
 async def test_a_filter_is_needed_and_checked(name: Any) -> None:
     client = memory_client()
     queue = queue_with_dlq(client, name("checked"))

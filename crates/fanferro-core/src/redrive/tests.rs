@@ -590,6 +590,59 @@ async fn a_message_behind_one_that_stays_is_not_moved_to_a_fifo_queue() {
     assert_eq!((report.moved, bodies(&broker, &standard)), (1, vec!["a2".to_string()]), "{report:?}");
 }
 
+/// A dead-letter queue like the one of the probe `redrive.filtered`: a group with a message further back
+/// than one receive reaches, of which a run for type x moves the first and skips the others.
+async fn filled_past_a_receive(client: &Client) -> (String, String) {
+    let requests = (0..13).map(|i| grouped(&format!("m{i:02}"), if i == 0 { "x" } else { "y" }, "g"));
+    filled(client, ".fifo", requests).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_that_lag_do_not_pass_for_messages_out_of_reach() {
+    // docs/parity M17: SQS counted all 12 messages of a queue as visible when a run ended that had
+    // moved 2 and still held 8.
+    for lag in [0, 2, 8] {
+        let (broker, client) = client();
+        broker.lag_message_counts(Duration::from_secs(lag));
+        let (dlq, target) = filled_past_a_receive(&client).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let options = RedriveOptions { to: Some(target), filter: only("x"), ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.skipped, report.unreached), (1, 9, Some(3)), "{lag} s: {report:?}");
+        assert_eq!(in_flight(&broker, &dlq), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_that_lag_for_long_do_not_count_what_the_run_holds() {
+    let (broker, client) = client();
+    broker.lag_message_counts(Duration::from_secs(60));
+    let (dlq, target) = filled_past_a_receive(&client).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let options = RedriveOptions { to: Some(target), filter: only("x"), ..options() };
+    let started = Instant::now();
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    // The one it moved may be among those SQS still counts, the nine it holds are not.
+    assert_eq!((report.moved, report.skipped, report.unreached), (1, 9, Some(4)), "{report:?}");
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_the_client_ends_the_wait_for_the_counts() {
+    let (broker, client) = client();
+    broker.lag_message_counts(Duration::from_secs(60));
+    let (dlq, target) = filled_past_a_receive(&client).await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let options = RedriveOptions { to: Some(target), filter: only("x"), ..options() };
+    let run = tokio::spawn(client.redrive(&dlq, &options));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let started = Instant::now();
+    client.stop_background().await;
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    let report = run.await.unwrap().unwrap();
+    assert_eq!((report.moved, report.unreached), (1, Some(4)), "{report:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_without_a_source_keeps_its_fifo_group_in_order() {
     let (broker, client) = client();
