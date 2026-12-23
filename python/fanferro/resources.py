@@ -786,11 +786,12 @@ class Queue(_Destination):
         self.dead_letter = dead_letter
         self._dead_letter_queue: Queue | None = None
         if dead_letter is not None:
-            if dead_letter.name.endswith(".fifo") != self.fifo:
+            declared = client._declared_queue(dead_letter.name, prefixed=dead_letter.prefixed)
+            if (dead_letter.name.endswith(".fifo") if declared is None else declared.fifo) != self.fifo:
                 raise ConfigurationError(
                     f"the dead-letter queue of {name!r} must be {'FIFO' if self.fifo else 'standard'}"
                 )
-            if client._declared_queue(dead_letter.name, prefixed=dead_letter.prefixed) is not None:
+            if declared is not None:
                 # Shared with another queue, or declared on its own: that declaration stands, and only
                 # what this one sets explicitly has to agree with it.
                 self._dead_letter_queue = client.queue(
@@ -843,7 +844,7 @@ class Queue(_Destination):
         if self.dead_letter is not None and self._dead_letter_queue is not None:
             spec["dead_letter"] = {
                 "queue": self._dead_letter_queue._spec(),
-                "max_receive_count": self.dead_letter.resolved_max_receive_count,
+                "max_receive_count": self.dead_letter._max_receive_count(fifo=self.fifo),
             }
         return spec
 

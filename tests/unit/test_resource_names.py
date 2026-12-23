@@ -345,3 +345,25 @@ def test_bucket_names_longer_than_s3_allows_are_rejected_at_declaration() -> Non
     with pytest.raises(fanferro.ConfigurationError, match="S3 allows 63"):
         client.topic("orders", large_payloads=long)
     assert memory_client(bucket_prefix="staging-", large_payloads=fanferro.LargePayloads("b" * 60, prefixed=False))
+
+
+async def test_a_dead_letter_queue_declared_with_a_url_is_fifo_when_the_url_says_so() -> None:
+    broker = fanferro.MemoryBroker()
+    async with memory_client(broker=broker) as owner:
+        urls = {
+            name: (await owner.queue(name).resolve()).url
+            for name in ("prod-orders.fifo", "prod-orders-dlq.fifo", "prod-audit-dlq")
+        }
+    client = memory_client(broker=broker)
+    client.queue("orders-dlq", url=urls["prod-orders-dlq.fifo"])
+    client.queue("audit-dlq", url=urls["prod-audit-dlq"])
+    orders_url = urls["prod-orders.fifo"]
+    with pytest.raises(fanferro.ConfigurationError, match="dead-letter queue of 'orders' must be FIFO"):
+        client.queue("orders", url=orders_url, dead_letter=fanferro.DeadLetterQueue("audit-dlq"))
+    orders = client.queue("orders", url=orders_url, dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    info = await orders.resolve()
+    assert info.redrive_policy is not None
+    # 20, the default of FIFO queues.
+    assert info.redrive_policy["maxReceiveCount"] == 20
+    assert info.redrive_policy["deadLetterTargetArn"].endswith(":prod-orders-dlq.fifo")
+    await client.close()
