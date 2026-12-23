@@ -92,3 +92,15 @@ One observation, without attributes: the sum over the clients of the meter provi
 
 `messages_published` and `publish_failures` are only on `client.metrics()`:
 `messaging.client.sent.messages` and `messaging.client.operation.duration` record publishing.
+
+## Outbox relays
+
+One observation per name of the relays that run, with the attribute `fanferro.relay`: the highest value
+of those of that name. The counter also has `messaging.destination.name`. `relay.health()` has the same.
+
+| Instrument | Kind | Unit | Description |
+| --- | --- | --- | --- |
+| `fanferro.outbox.oldest_pending_age` | gauge | `s` | Seconds since the oldest record that the relay could not publish was prepared; 0 when there is none. |
+| `fanferro.outbox.refusing` | gauge | `{destination}` | Destinations that refuse every message of the relay. |
+| `fanferro.outbox.store_failures` | gauge | `{round}` | Rounds in a row in which a call of the relay's store failed. |
+| `fanferro.outbox.abandoned` | counter | `{message}` | Records given up because they were refused for what they are. |

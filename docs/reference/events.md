@@ -57,6 +57,10 @@ available as `fanferro events`.
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
 | `sns.subscription_confirmed` | info | An SNS subscription confirmation was confirmed automatically. |
 | `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message is released and retried. Reported at most once a minute while it lasts. |
+| `outbox.record_abandoned` | error | An outbox relay gave up a record that was refused for what it is; the store keeps it, but it is not published. |
+| `outbox.destination_refused` | error | A destination refuses every message of an outbox relay (a missing permission, topic or key): its records wait. Reported once, until it is recovered. |
+| `outbox.destination_recovered` | info | A destination that refused every message of an outbox relay accepts them again, or no record waits for it any more (`reason`). |
+| `outbox.store_failed` | error | A call of an outbox relay's store failed; the relay backs off and tries again. Reported at most once a minute for each method of the store. |
 | `hook.failed` | error | An event hook or middleware raised an exception. |
 | `config.warning` | warning | A configuration combination is likely a mistake. |
 | `events.dropped` | warning | Events were dropped because the event buffer was full, or async hooks were skipped because too many were running. |

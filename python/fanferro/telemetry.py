@@ -32,6 +32,7 @@ import os
 import time
 import weakref
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -39,7 +40,7 @@ from fanferro._core import traceparent_from_xray, xray_from_traceparent
 from fanferro._fork import ForkSafeLock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping
     from contextlib import AbstractContextManager
 
     # opentelemetry-api is optional (the otel extra): without it, these read as unknown types.
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
     from fanferro.envelopes import Envelope
     from fanferro.messages import Message, OutgoingMessage
+    from fanferro.outbox import OutboxRelay
 
 __all__ = ["Carrier", "Propagation", "Telemetry", "TelemetryRuntime"]
 
@@ -235,6 +237,21 @@ _CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# The instruments of the outbox relays of the clients (fanferro.stats.RelayHealth): (name after "fanferro.outbox.",
+# "counter" or "gauge", unit, description).
+_RELAY_INSTRUMENTS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "oldest_pending_age",
+        "gauge",
+        "s",
+        "Seconds since the oldest record that the relay could not publish was prepared; 0 when there is none.",
+    ),
+    ("refusing", "gauge", "{destination}", "Destinations that refuse every message of the relay."),
+    ("store_failures", "gauge", "{round}", "Rounds in a row in which a call of the relay's store failed."),
+    ("abandoned", "counter", "{message}", "Records given up because they were refused for what they are."),
+)
+
+
 # The observable instruments of a meter provider, by provider (see _shared_metrics). Explicit
 # providers are held weakly; one that takes no weak references (or no hash) is held for good, by id.
 _SHARED_METRICS: weakref.WeakKeyDictionary[Any, _SharedMetrics] = weakref.WeakKeyDictionary()
@@ -363,6 +380,28 @@ class _SharedMetrics:
                 unit=unit,
                 description=description,
             )
+
+        for metric, kind, unit, description in _RELAY_INSTRUMENTS:
+            name = f"fanferro.outbox.{metric}"
+            if kind == "counter":
+                self.instruments[metric] = meter.create_counter(name, unit=unit, description=description)
+            else:
+                callbacks = [self._relay_callback(metric)]
+                meter.create_observable_gauge(name, callbacks=callbacks, unit=unit, description=description)
+
+    def _relay_callback(self, metric: str) -> Callable[[Any], list[Any]]:
+        """Observes the running relays: the worst of those of one name."""
+
+        def callback(_options: Any) -> list[Any]:
+            values: dict[str, float] = {}
+            with self.lock:
+                runtimes = list(self._runtimes)
+            for runtime in runtimes:
+                for name, value in runtime.relay_values(metric):
+                    values[name] = max(value, values.get(name, value))
+            return [self._observation(value, {"fanferro.relay": name}) for name, value in values.items()]
+
+        return callback
 
     def add(self, runtime: TelemetryRuntime) -> None:
         """Reports the consumers and client counters of ``runtime`` from now on."""
@@ -512,6 +551,7 @@ class TelemetryRuntime:
         self._attributes: dict[tuple[str, str], dict[str, str]] = {}
         self._consumers: weakref.WeakSet[Any] = weakref.WeakSet()
         self._client_metrics: Callable[[], Mapping[str, int]] | None = None
+        self._relays: Callable[[], Iterable[OutboxRelay]] | None = None
         self._tracer_provider: _GlobalProvider | None = None
         self._meter_provider: _GlobalProvider | None = None
         if self._otel is None:
@@ -589,6 +629,35 @@ class TelemetryRuntime:
     def watch_client(self, metrics: Callable[[], Mapping[str, int]]) -> None:
         """Exposes client statistics through observable instruments."""
         self._client_metrics = metrics
+
+    def watch_relays(self, relays: Callable[[], Iterable[OutboxRelay]]) -> None:
+        """Exposes the health of the client's outbox relays through observable instruments."""
+        self._relays = relays
+
+    def relay_values(self, metric: str) -> list[tuple[str, float]]:
+        """The value of a gauge for each running relay, with the relay's name."""
+        found: list[tuple[str, float]] = []
+        try:
+            for relay in self._relays() if self._relays is not None else ():
+                health = relay.health()
+                if health.state not in ("running", "stopping"):
+                    continue
+                if metric == "refusing":
+                    value: float = len(health.refusing)
+                elif metric == "store_failures":
+                    value = health.consecutive_store_failures
+                else:
+                    oldest = health.oldest_pending_at
+                    value = max(0.0, (datetime.now(UTC) - oldest).total_seconds()) if oldest is not None else 0.0
+                found.append((health.name, value))
+        except Exception:  # noqa: BLE001 - never break metric collection
+            return []
+        return found
+
+    def record_abandoned(self, relay: str, destination: str) -> None:
+        """Records an outbox record that a relay gave up."""
+        if self._instruments and not self._noop_metrics():
+            self._instruments["abandoned"].add(1, {"fanferro.relay": relay, "messaging.destination.name": destination})
 
     def consumer_stopped(self, consumer: Any) -> None:
         """Keeps the final counters of a stopped consumer in the instruments' totals."""

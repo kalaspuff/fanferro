@@ -354,6 +354,8 @@ class Client:
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
+        this = weakref.ref(self)  # telemetry outlives a client that is gone
+        self._telemetry.watch_relays(lambda: client.relays if (client := this()) is not None else ())
         """Outbox relays created with this client: held weakly those that the application drives itself."""
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
