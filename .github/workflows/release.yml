@@ -251,6 +251,7 @@ jobs:
       - name: Smoke test
         run: |
           for python in 3.12 3.15 $FREE_THREADED; do
+            uv python install "$python"  # or a 3.15t that is installed would do as 3.15
             uv venv --python "$python" "smoke-$python"
             uv pip install --python "smoke-$python" --no-index --find-links dist fanferro
             "smoke-$python/Scripts/python.exe" -I scripts/smoke_test.py
@@ -320,6 +321,7 @@ jobs:
         # By name and from dist alone, so that the installer picks the wheel for each interpreter.
         run: |
           for python in 3.12 3.15 $FREE_THREADED; do
+            uv python install "$python"  # or a 3.15t that is installed would do as 3.15
             uv venv --python "$python" "smoke-$python"
             uv pip install --python "smoke-$python" --no-index --find-links dist fanferro
             if [ -x "smoke-$python/bin/python" ]; then py="smoke-$python/bin/python"; else py="smoke-$python/Scripts/python.exe"; fi
