@@ -446,7 +446,8 @@ store's lease. A destination that accepts nothing is tried less and less often (
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
 kept. Everything else waits until it can be published, a missing permission or topic included.
 A record given up, a destination that refuses every message and a store that fails are events
-(`client.on("outbox.*")`) and logged. `relay.health()` tells: `not_ready()` why it does not
+(`client.on("outbox.*")`) and logged; OpenTelemetry gets `fanferro.outbox.oldest_pending_age`,
+`refusing`, `store_failures` and `abandoned`. `relay.health()` tells: `not_ready()` why it does not
 publish, `oldest_pending_at` since when a record waits; `client.health()` and the probes include it.
 
 ## Idempotency
