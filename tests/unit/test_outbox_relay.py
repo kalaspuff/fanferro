@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections.abc import Sequence
 from pathlib import Path
@@ -256,6 +257,87 @@ async def test_a_relay_that_ends_marks_again(end: str, memory_client: fanferro.C
         assert (store.published, store.marks) == ([record], 2)
 
 
+async def test_a_second_cancellation_ends_a_relay_whose_last_marking_hangs(memory_client: fanferro.Client) -> None:
+    class Store(_CountingStore):
+        marks = 0
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            await asyncio.Event().wait()
+
+    store = Store()
+    queue = memory_client.queue("outbox-hangs")
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, poll_interval=60)
+        task = asyncio.create_task(relay.run())
+        await wait_for(lambda: bool(relay._unmarked), timeout=5, interval=0.001)
+        task.cancel()
+        await _turns()
+        assert (store.marks, task.done()) == (2, False)
+        task.cancel()
+        await _turns()
+        assert task.cancelled()
+        for marking in relay._settling:
+            marking.cancel()
+
+
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
+    cancels: int, memory_client: fanferro.Client
+) -> None:
+    # It left the marking running: when that failed, nobody marked again, and with another marking that
+    # had failed the store got two calls at once.
+    class Store(_CountingStore):
+        calls = running = most = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.settling = asyncio.Event()
+            self.go = asyncio.Event()
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.calls += 1
+            call = self.calls
+            self.running += 1
+            self.most = max(self.most, self.running)
+            try:
+                if call == 1:
+                    raise ConnectionError("the database restarts")
+                await _turns()
+                await super().mark_published(ids)
+            finally:
+                self.running -= 1
+
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            self.running += 1
+            self.settling.set()
+            await self.go.wait()
+            self.running -= 1
+            await super().release(records)
+
+    store = Store()
+    queue, refusing = memory_client.queue("outbox-settles"), memory_client.queue("outbox-waits")
+    async with memory_client:
+        record = store.add(await queue.prepare({"n": 1}))
+        store.add(await refusing.prepare({"n": 2}))
+        relay = OutboxRelay(memory_client, store, batch_size=2, poll_interval=60)
+        relay._refusing[(await refusing.resolve()).url] = float("inf")  # its record is released, not tried
+        task = asyncio.create_task(relay.run())
+        await asyncio.wait_for(store.settling.wait(), 5)
+        for _ in range(cancels):
+            task.cancel()
+            await _turns()
+        assert task.done() == (cancels == 2), "a second cancellation does not wait"
+        store.go.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert store.most == 1, "one call at a time"
+        assert store.published == ([record] if cancels == 1 else [])
+
+
 async def test_the_relay_pauses_before_it_marks_again(memory_client: fanferro.Client) -> None:
     class Store(_CountingStore):
         async def mark_published(self, ids: Sequence[str]) -> None:
@@ -370,6 +452,58 @@ async def test_a_record_refused_for_itself_does_not_hide_that_its_destination_re
         assert sorted(outbox.published) == (others if fifo else [behind, *others])
         assert outbox.pending[0].id == too_large
     assert sum("cannot publish to" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_the_records_a_destination_refused_for_themselves_take_turns_trying_it() -> None:
+    # Each was refused once for what it is, the first still is: tried with that one alone, the
+    # destination never seemed to recover.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    queue = client.queue("outbox-turns")
+    outbox = InMemoryOutbox()
+    async with client:
+        records = [outbox.add(await queue.prepare({"n": n})) for n in range(3)]
+        relay = OutboxRelay(client, outbox, max_attempts=None)
+        with broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            assert await relay.run_once() == 0
+        with broker.fail("sqs:SendMessage", code="AccessDenied"):
+            for _ in range(3):
+                assert await relay.run_once() == 0
+        first = outbox._pending[records[0]]
+        too_large = dataclasses.replace(first.message, wire=fanferro.WireMessage("x" * 2_000_000))
+        outbox._pending[records[0]] = dataclasses.replace(first, message=too_large)
+        for _ in range(4):
+            await relay.run_once()
+        assert sorted(outbox.published) == records[1:]
+
+
+async def test_an_upload_that_sts_refuses_holds_up_no_small_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An upload looks its account up with STS first (without LargePayloads.bucket_owner). That
+    # refusal was taken for one of the queue.
+    client = make_client()
+    queue = client.queue("outbox-sts")
+    outbox = InMemoryOutbox()
+    async with client:
+        large, *small = [outbox.add(await queue.prepare({"n": n})) for n in range(3)]
+        send = client.publish_prepared_batch
+        message = outbox._pending[large].message
+        refused = fanferro.AwsError("not authorized to perform sts:GetCallerIdentity")
+        refused.kind, refused.service = "access_denied", "sts"
+
+        async def refuse(messages: Sequence[fanferro.PreparedMessage], **_: object) -> fanferro.BatchPublishResult:
+            sent = iter((await send([m for m in messages if m is not message])).results)
+            return fanferro.BatchPublishResult(
+                tuple(
+                    fanferro.BatchFailure(i, m, refused) if m is message else next(sent) for i, m in enumerate(messages)
+                )
+            )
+
+        monkeypatch.setattr(client, "publish_prepared_batch", refuse)
+        relay = OutboxRelay(client, outbox, batch_size=1)
+        for _ in range(4):
+            await relay.run_once()
+        assert outbox.published == small
+        assert [record.id for record in outbox.pending] == [large]
 
 
 async def test_records_that_wait_cost_a_store_without_release_no_writes() -> None:

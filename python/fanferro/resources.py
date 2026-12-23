@@ -25,7 +25,7 @@ from fanferro._core import (
     is_sqs_safe_text,
     validate_wire,
 )
-from fanferro._utils import Duration, LoopLocal, optional_seconds, seconds
+from fanferro._utils import Duration, LoopLocal, encodable, optional_seconds, seconds
 from fanferro.envelopes import default_envelopes
 from fanferro.envelopes.compat import _outgoing_metadata
 from fanferro.errors import (
@@ -1417,30 +1417,25 @@ _TEXT_FIELDS = (
 """The string fields of an outgoing message (besides attributes and headers)."""
 
 
-def _encodable(text: str) -> bool:
-    if text.isascii():
-        return True
-    try:
-        text.encode()
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def _refuse_unencodable_text(message: OutgoingMessage) -> None:
     """Raises ValidationError for a string UTF-8 cannot encode (a lone surrogate), naming where it is.
 
-    The native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
+    TypeError for a field that is no string at all: an outbox would store it, and never send it. The
+    native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
     The value is not quoted: it is the sender's.
     """
     problem = " is not valid text: it has a lone surrogate, which UTF-8 cannot encode"
     for field in _TEXT_FIELDS:
         value = getattr(message, field)
-        if isinstance(value, str) and not _encodable(value):
+        if value is None and field != "id":
+            continue
+        if not isinstance(value, str):
+            raise TypeError(f"the message's {field} must be a string, not {type(value).__name__}")
+        if not encodable(value):
             raise ValidationError(f"the message's {field}{problem}")
     for kind, article, items in (("attribute", "an", message.attributes), ("header", "a", message.headers)):
         for name, value in items.items():
-            if isinstance(name, str) and not _encodable(name):
+            if isinstance(name, str) and not encodable(name):
                 raise ValidationError(f"the name of {article} {kind}{problem}")
-            if isinstance(value, str) and not _encodable(value):
+            if isinstance(value, str) and not encodable(value):
                 raise ValidationError(f"{kind} {name!r}{problem}")
