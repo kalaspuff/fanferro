@@ -465,7 +465,10 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
                 await topic.publish({"n": 1}, type="t")
                 await queue.send_batch([b"y", b"z"], type="t")
 
-        memory_client()  # imports what is imported lazily: CPython's import locks do not survive fork()
+        # Locks of CPython do not survive fork() either: those of imports, so what fanferro imports
+        # lazily is imported here, and the one asyncio creates its event loop policy under.
+        memory_client()
+        asyncio.run(asyncio.sleep(0))
         thread = threading.Thread(target=lambda: asyncio.run(use()))
         thread.start()
         children = []
@@ -483,6 +486,62 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
     for round_ in range(ROUNDS):
         result = run_python(code, str((0.003, 0.0003, 0.012)[round_ % 3]))
         assert (result.returncode, result.stdout.strip()) == (0, "[0, 0, 0, 0, 0]"), result.stdout + result.stderr
+
+
+def test_importing_fanferro_creates_the_class_of_its_awaitables() -> None:
+    # Regression: it was created for the first awaitable, by PyO3's `Python::run()`, which lets go of the
+    # GIL while it fills a cell of its own. A thread that forked right then left a child that waited for
+    # that cell forever (one in 150 of the test above on Python 3.14, on a busy machine).
+    result = run_python("""
+        import asyncio
+        import fanferro
+
+        print("RustFuture" in [cls.__name__ for cls in asyncio.Future.__subclasses__()])
+    """)
+    assert (result.returncode, result.stdout.strip()) == (0, "True"), result.stdout + result.stderr
+
+
+@on_linux
+def test_nothing_is_signed_while_a_process_forks() -> None:
+    # Regression: aws-lc, which signs the SNS documents of the memory broker, locks its random
+    # generator at every draw, and never lets go in a child forked meanwhile.
+    result = run_python("""
+        import json, os, threading, time
+
+        hooks = []
+        register = os.register_at_fork
+        os.register_at_fork = lambda **kwargs: (hooks.append(kwargs), register(**kwargs))
+        from fanferro import MemoryBroker, _core
+
+        (hook,) = [hook for hook in hooks if hook.get("before") is _core._before_fork]
+        signed = threading.Event()
+
+        def sign():
+            MemoryBroker.sign_sns_document(json.dumps({"Type": "Notification", "Message": "x"}))
+            signed.set()
+
+        def go_on():  # signing would wait 2 seconds each time if a fork were still counted
+            signed.wait()
+            start = time.monotonic()
+            for _ in range(5):
+                sign()
+            return time.monotonic() - start < 6
+
+        hook["before"]()
+        threading.Thread(target=sign).start()
+        print(signed.wait(0.5))
+        hook["after_in_parent"]()
+        print(go_on())
+
+        hook["before"]()
+        pid = os.fork()  # the child is not held up by the fork its parent had begun
+        if pid == 0:
+            sign()
+            os._exit(0 if go_on() else 1)
+        print(os.waitpid(pid, 0)[1])
+        hook["after_in_parent"]()
+    """)
+    assert (result.returncode, result.stdout.split()) == (0, ["False", "True", "0"]), result.stdout + result.stderr
 
 
 @on_linux

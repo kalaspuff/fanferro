@@ -53,7 +53,6 @@ if TYPE_CHECKING:
 
 __all__ = ["Client"]
 
-_FORK_HOOK_REGISTERED = False
 
 _NAME_LIMITS = {"queue": ("SQS", 80), "topic": ("SNS", 256)}
 """Service and maximum length (``.fifo`` suffix included) of queue and topic names."""
@@ -77,11 +76,12 @@ type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
 """What provisioning is done with: resources by their ``id()``, buckets by name."""
 
 
-def _register_fork_hook() -> None:
-    global _FORK_HOOK_REGISTERED
-    if not _FORK_HOOK_REGISTERED and hasattr(os, "register_at_fork"):
-        os.register_at_fork(after_in_child=_core._reset_after_fork)
-        _FORK_HOOK_REGISTERED = True
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_core._before_fork,
+        after_in_parent=_core._after_fork_in_parent,
+        after_in_child=_core._reset_after_fork,
+    )
 
 
 def _checked_prefix(argument: str, kind: Literal["queue", "topic"], prefix: str) -> str:
@@ -241,7 +241,9 @@ class Client:
             raw message delivery) and subscription confirmations before consumers unwrap them, with
             the certificate SNS serves on the endpoint of the topic's region: whoever can send to a
             queue can write a document shaped like a notification of any topic. A message whose
-            signature does not verify fails to decode. On by default; turn it off for emulators that
+            signature does not verify fails to decode. SNS does not sign the notifications of FIFO
+            topics: they are unwrapped, with :attr:`Message.topic_verified
+            <fanferro.Message.topic_verified>` ``False``. On by default; turn it off for emulators that
             do not sign (MiniStack, LocalStack). The in-memory broker signs as SNS does.
         split_batches_by_trace_header: Send the entries of a batch publish to a topic in separate
             ``PublishBatch`` calls per X-Ray trace header, so that each message keeps its
@@ -302,7 +304,6 @@ class Client:
         self.bucket_prefix: str = _checked_bucket_prefix(bucket_prefix)
         if large_payloads is not None:
             large_payloads.bucket_name(self.bucket_prefix)  # fail fast on a name S3 rejects
-        _register_fork_hook()
         self.region = region
         self.endpoint_url = endpoint_url
         self.profile = profile
@@ -565,8 +566,27 @@ class Client:
         core = self._core_client
         if core is None or (self._pump_task is not None and not self._pump_task.done()):
             return
-        self._dispatch_core(core.drain_events())
+        self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
         self._report_dropped(core)
+
+    async def _flush_core_events(self) -> None:
+        """Dispatches every event the core emitted so far, also while an event pump is running."""
+        task, core = self._pump_task, self._core_client
+        if task is None or task.done():
+            self._drain_core_events()
+        elif task.get_loop() is asyncio.get_running_loop():
+            # A pump that is not the current one any more dispatches what its pending wait took, then
+            # all that is buffered, and ends.
+            self._pump_task = None
+            try:
+                if core is not None:
+                    core.wake_events()
+                await asyncio.wait({task}, timeout=5.0)
+            finally:
+                if self._pump_task is None:
+                    self._pump_task = task
+                    if self._pump_users > 0:
+                        self._start_pump()
 
     def _report_dropped(self, core: CoreClient) -> None:
         dropped = core.take_dropped_events()
@@ -576,7 +596,10 @@ class Client:
     def _acquire_pump(self) -> None:
         self._pump_users += 1
         if self._pump_task is None or self._pump_task.done():
-            self._pump_task = asyncio.get_running_loop().create_task(self._pump(), name="fanferro-events")
+            self._start_pump()
+
+    def _start_pump(self) -> None:
+        self._pump_task = asyncio.get_running_loop().create_task(self._pump(), name="fanferro-events")
 
     def _release_pump(self) -> None:
         self._pump_users = max(0, self._pump_users - 1)
@@ -608,6 +631,8 @@ class Client:
         except Exception:  # noqa: BLE001 - the operation that needs the connection raises the error
             return
         current = asyncio.current_task()
+        # Now and then, since log levels may change; and here, since a Lambda invocation starts a new pump.
+        self._update_event_filter()
         refreshed = monotonic()
         try:
             while self._pump_users > 0 and self._pump_task is current:
@@ -618,7 +643,8 @@ class Client:
                     refreshed = monotonic()
                     self._update_event_filter()
         finally:
-            self._dispatch_core(core.drain_events())
+            self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
+            self._report_dropped(core)
 
     # -- resources -------------------------------------------------------------------------
 

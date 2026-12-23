@@ -54,7 +54,7 @@ use super::{
 };
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::SQS_MAX_BATCH_SIZE;
-use crate::transport::sns_signature::SignedDocument;
+use crate::transport::sns_signature::{SignedDocument, is_fifo_topic};
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
     MAX_ATTRIBUTES, NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal,
@@ -113,7 +113,7 @@ fn access_denied(
         code,
         format!(
             "User: {} is not authorized to perform: {action} on resource: {resource} {because}",
-            access::root_arn(account)
+            access::client_arn(account)
         ),
     )
 }
@@ -539,15 +539,24 @@ impl MemoryBroker {
 
     /// Signs an SNS document (a notification or subscription confirmation, as JSON) as the broker
     /// signs those it delivers, so that consumers of its clients accept it: for tests that craft
-    /// SNS messages.
+    /// SNS messages. (Notifications of FIFO topics are accepted without: SNS does not sign them.)
     pub fn sign_sns_document(document: &str) -> Result<String> {
-        let mut document: serde_json::Value = serde_json::from_str(document)
-            .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
-        if !document.is_object() {
-            return Err(Error::validation("an SNS document must be a JSON object"));
+        Self::sns_document_signer()(document)
+    }
+
+    /// What [`Self::sign_sns_document`] signs with. Taking it is instant but locks, so a process
+    /// that forks takes it where no thread forks meanwhile; signing itself may happen anywhere.
+    pub fn sns_document_signer() -> impl Fn(&str) -> Result<String> + Send + Sync {
+        let signing = sns_signing::Signing::of_process();
+        move |document| {
+            let mut document: serde_json::Value = serde_json::from_str(document)
+                .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
+            if !document.is_object() {
+                return Err(Error::validation("an SNS document must be a JSON object"));
+            }
+            sns_signing::sign(&mut document, &signing);
+            Ok(document.to_string())
         }
-        sns_signing::sign(&mut document, &sns_signing::Signing::of_process());
-        Ok(document.to_string())
     }
 
     /// Creates a bucket, owned by `owner` (the broker's account when `None`), as infrastructure
@@ -1966,7 +1975,7 @@ fn format_timestamp(time: OffsetDateTime) -> String {
 
 /// What every notification of one publish shares: SNS gives them the same `MessageId` and
 /// `Timestamp`, and so the same signature, which the broker makes once (outside its lock when the
-/// topic had a subscription without raw delivery as the publish began).
+/// topic had a subscription without raw delivery as the publish began). Those of FIFO topics have none.
 struct Notification {
     message_id: String,
     timestamp: String,
@@ -1994,7 +2003,7 @@ impl Notification {
                 .values()
                 .any(|s| s.topic_arn == topic_arn && s.protocol == "sqs" && s.confirmed && !s.raw())
         };
-        if wrapped && !request.message.is_empty() {
+        if wrapped && !request.message.is_empty() && !is_fifo_topic(topic_arn) {
             notification.sign(topic_arn, request);
         }
         notification
@@ -2049,7 +2058,10 @@ fn notification_body(
     if !attributes.is_empty() {
         document["MessageAttributes"] = serde_json::Value::Object(attributes);
     }
-    notification.sign(topic_arn, request).add_to(&mut document);
+    // SNS does not sign these (docs/parity S12).
+    if !is_fifo_topic(topic_arn) {
+        notification.sign(topic_arn, request).add_to(&mut document);
+    }
     document.to_string()
 }
 

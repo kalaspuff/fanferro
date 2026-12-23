@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import faulthandler
 import gc
 import os
 import random
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -47,8 +49,17 @@ def _switch_threads_often() -> Iterator[None]:
     sys.setswitchinterval(before)
 
 
-def in_threads(work: Callable[[int], None], threads: int = THREADS, timeout: float = 60.0) -> None:
-    """Runs ``work(index)`` in ``threads`` threads that start together; raises what they raised."""
+def in_threads(
+    work: Callable[[int], None],
+    threads: int = THREADS,
+    progress: Callable[[], object] = lambda: None,
+    patience: float = 90.0,
+) -> None:
+    """Runs ``work(index)`` in ``threads`` threads that start together; raises what they raised.
+
+    A slow machine may take as long as it needs: the threads are stuck once none has ended, and what
+    ``progress()`` returns has not changed, for ``patience`` seconds. Their stacks are in the failure.
+    """
     barrier = threading.Barrier(threads)
     errors: list[BaseException] = []
 
@@ -63,13 +74,25 @@ def in_threads(work: Callable[[int], None], threads: int = THREADS, timeout: flo
     workers = [threading.Thread(target=run, args=(index,), daemon=True) for index in range(threads)]
     for worker in workers:
         worker.start()
-    deadline = time.monotonic() + timeout
-    for worker in workers:
-        worker.join(max(0.0, deadline - time.monotonic()))
-    stuck = sum(worker.is_alive() for worker in workers)
+    state, since = None, time.monotonic()
+    while (alive := [worker for worker in workers if worker.is_alive()]) and not errors:
+        alive[0].join(0.2)
+        if state != (state := (len(alive), progress())):
+            since = time.monotonic()
+        elif time.monotonic() - since > patience:
+            pytest.fail(f"{len(alive)} threads made no progress for {patience:.0f} s: {state}\n{stacks()}")
+    for worker in alive:  # one failed: the others have a while to end
+        worker.join(10)
     if errors:
         raise BaseExceptionGroup("threads failed", errors)
-    assert not stuck, f"{stuck} threads are stuck"
+
+
+def stacks() -> str:
+    """Where every thread is."""
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as file:
+        faulthandler.dump_traceback(file)
+        file.seek(0)
+        return file.read()
 
 
 @contextlib.contextmanager
@@ -151,10 +174,12 @@ def test_event_loops_in_threads_publish_and_consume_at_once(round_: int) -> None
                 half = messages // 2
                 await asyncio.gather(*(topic.publish(item) for item in items[:half]))
                 await topic.publish_batch(items[half:])
-                await asyncio.wait_for(done.wait(), 45)
+                await done.wait()
             assert consumer.stats().failed == 0
 
         asyncio.run(main())
+
+    gil = not sysconfig.get_config_var("Py_GIL_DISABLED")
 
     def observe() -> None:
         # Promised from any thread. Collecting garbage stops every thread attached to the
@@ -163,9 +188,19 @@ def test_event_loops_in_threads_publish_and_consume_at_once(round_: int) -> None
             client.health().as_dict()
             client.metrics()
         gc.collect()
+        # With the GIL, collections back to back leave the other threads next to no time: a round took
+        # 0.1 s of work and up to 70 s in a process with the whole suite's objects (Windows, Python 3.15).
+        # Without it, they are what finds a thread that waits for a lock while attached.
+        if gil:
+            time.sleep(0.001)
 
-    with background(observe):
-        in_threads(work)
+    if gil:
+        gc.freeze()  # what exists already has nothing to do with this test, and makes collections slow
+    try:
+        with background(observe):
+            in_threads(work, progress=lambda: (len(clients), [len(counter) for counter in received]))
+    finally:
+        gc.unfreeze()
     assert received == [Counter(range(messages))] * THREADS
 
 

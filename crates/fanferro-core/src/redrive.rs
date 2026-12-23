@@ -16,6 +16,10 @@
 //! source, a source that does not exist, a failed send) stay in the dead-letter queue and are
 //! listed in the report.
 //!
+//! A message that fails again while the redrive runs comes back to the dead-letter queue as a new
+//! message. The redrive knows those it moved ([`Moved`]) and leaves them there: moving them over and
+//! over would never end.
+//!
 //! A redrive can be limited to some messages with a [`MessageFilter`], and
 //! [`Client::delete_messages`] deletes those a filter takes. Both hold every message they receive
 //! hidden until they end ([`hold`]) and then release what is left, so each message is looked at
@@ -44,6 +48,7 @@ mod hold;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use time::OffsetDateTime;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -52,7 +57,8 @@ pub use self::filter::MessageFilter;
 use self::hold::Hold;
 use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
 use crate::client::Client;
-use crate::error::{Error, Result};
+use crate::consumer::settle::may_have_applied;
+use crate::error::{AwsErrorKind, Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
 use crate::retry::Backoff;
@@ -177,7 +183,8 @@ pub struct RedriveReport {
     pub moved: usize,
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
-    /// The messages that stay in the dead-letter queue.
+    /// The messages that stay in the dead-letter queue, those that came back after this run had moved
+    /// them included.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -191,8 +198,8 @@ pub struct RedriveReport {
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
     pub unreleased: usize,
-    /// The error that stopped the redrive before the queue was empty (a receive that failed, too
-    /// many messages held or in flight), if one did.
+    /// The error that stopped the redrive before the queue was empty (a receive that failed, sends or
+    /// deletes that SQS refuses for every message, too many messages held or in flight), if one did.
     pub error: Option<Error>,
 }
 
@@ -275,8 +282,9 @@ impl Client {
     /// Moves the messages of a dead-letter queue to their source queue or to `options.to`.
     ///
     /// Runs until the queue has no visible messages left, `options.limit` messages were moved,
-    /// or a receive fails: the report then holds that error in [`RedriveReport::error`], next to
-    /// what the redrive did until then (messages moved stay moved). Invalid options are an `Err`.
+    /// a receive fails, or SQS refuses every delete, or every send (a missing permission): the report then
+    /// holds that error in [`RedriveReport::error`], next to what the redrive did until then (messages
+    /// moved stay moved). Invalid options are an `Err`.
     ///
     /// Dropping the future stops the redrive after the batch it is moving. So does
     /// [`Client::stop_background`], from the moment this is called, before the future is polled.
@@ -529,6 +537,140 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Why SQS refuses a call whatever the messages are, if that is why each of them failed: a permission, a
+/// key or the queue is missing.
+fn refused<T>(results: &[Result<T>]) -> Option<Error> {
+    let refusal = |result: &Result<T>| {
+        let error = result.as_ref().err()?;
+        let kind = error.aws()?.kind;
+        matches!(kind, AwsErrorKind::AccessDenied | AwsErrorKind::NotFound | AwsErrorKind::Kms).then(|| error.clone())
+    };
+    results.iter().map(refusal).reduce(|first, next| next.and(first)).flatten()
+}
+
+/// The client's time, which goes on evenly from the start of a run when the system's clock is set.
+struct Clock {
+    started: OffsetDateTime,
+    since: std::time::Instant,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self { started: OffsetDateTime::now_utc(), since: std::time::Instant::now() }
+    }
+}
+
+impl Clock {
+    fn now(&self) -> OffsetDateTime {
+        self.started + self.since.elapsed()
+    }
+}
+
+/// The messages a redrive moved, to know those that come back. Hashes, as a run may move millions.
+#[derive(Default)]
+struct Moved {
+    clock: Clock,
+    /// The ids SQS gave the messages sent.
+    sent: HashSet<u64>,
+    /// What the messages say (see [`content`]): a consumer that retries with requeued copies dead-letters
+    /// one with an SQS id of its own, and a message need not have an id besides that.
+    contents: HashMap<u64, Sent>,
+    /// How far SQS's clock is ahead of the client's at least, by the times of the messages received.
+    ahead: Option<time::Duration>,
+    /// One of them was received for the first time, just then: that is how far it is ahead.
+    measured: bool,
+    /// How many receives returned messages.
+    receives: usize,
+}
+
+/// When messages of one content were sent first.
+struct Sent {
+    /// The client's time before the first was sent: a copy is not older.
+    at: OffsetDateTime,
+    /// [`Moved::receives`] then: what was received until then is no copy.
+    receives: usize,
+    /// SQS did not say whether it stored one of them, so its id is not known.
+    unanswered: bool,
+}
+
+impl Moved {
+    /// Takes note of the messages of a receive.
+    fn received(&mut self, messages: &[ReceivedMessage]) {
+        self.receives += 1;
+        let now = self.clock.now();
+        for system in messages.iter().map(|message| &message.system) {
+            let latest = system.sent_timestamp.max(system.approximate_first_receive_timestamp);
+            self.ahead = self.ahead.max(latest.map(|time| time - now));
+            self.measured |=
+                system.approximate_receive_count == 1 && system.approximate_first_receive_timestamp.is_some();
+        }
+    }
+
+    /// The time by SQS's clock when the client's says `time`. Until a message was received for the first
+    /// time, the client's is taken to be right, unless messages have later times.
+    fn sqs_time(&self, time: OffsetDateTime) -> OffsetDateTime {
+        let ahead = self.ahead.unwrap_or_default();
+        time.saturating_add(if self.measured { ahead } else { ahead.max(time::Duration::ZERO) })
+    }
+
+    /// Takes note of a message sent since `at`, which says `content`, as `id`, or without an answer of
+    /// SQS (`None`).
+    fn add(&mut self, content: u64, at: OffsetDateTime, id: Option<&str>) {
+        self.sent.extend(id.map(hash));
+        let first = Sent { at, receives: self.receives, unanswered: false };
+        self.contents.entry(content).or_insert(first).unanswered |= id.is_none();
+    }
+
+    /// Whether `message` is one that was sent, by its id: SQS's redrive policy keeps it, and fanferro
+    /// records it.
+    fn has_id(&self, message: &ReceivedMessage) -> bool {
+        self.sent.contains(&hash(message.message_id.as_str()))
+            || recorded(message, "sqs_message_id").is_some_and(|id| self.sent.contains(&hash(id.as_str())))
+    }
+
+    /// Whether `message`, which says `content`, is a copy of one that was sent. One that only says the
+    /// same as another can be told from a copy if it was there before the other was sent, or if no
+    /// consumer requeued it.
+    fn has_copy(&self, content: u64, message: &ReceivedMessage) -> bool {
+        self.contents.get(&content).is_some_and(|sent| {
+            let known_by_id = !sent.unanswered && !may_be_requeued(message);
+            let since = message.system.sent_timestamp.is_none_or(|time| time >= self.sqs_time(sent.at));
+            !known_by_id && self.receives > sent.receives && since
+        })
+    }
+}
+
+/// Whether a consumer may have dead-lettered `message` as a requeued copy, which has an SQS id of its
+/// own: those have an attempt, unless there was no room to say why it was dead-lettered. What SQS's
+/// redrive policy moved kept its id.
+fn may_be_requeued(message: &ReceivedMessage) -> bool {
+    let has = |name| message.attributes.contains_key(name);
+    has(reserved::ATTEMPT) || !has(reserved::DEAD_LETTER) && message.system.dead_letter_queue_source_arn.is_none()
+}
+
+fn hash(value: impl std::hash::Hash) -> u64 {
+    use std::hash::BuildHasher as _;
+    static STATE: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(std::hash::RandomState::new);
+    STATE.hash_one(value)
+}
+
+/// What every copy of a message sent to `url` has: its body and attributes, but for those that count its
+/// attempts and say why it was dead-lettered, and between FIFO queues its message group.
+fn content(url: &str, message: &ReceivedMessage, fifo: bool) -> u64 {
+    let mut attributes = message.attributes.clone();
+    attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::DEAD_LETTER].contains(&name.as_str()));
+    make_numbers_sendable(&mut attributes);
+    let group = message.system.message_group_id.as_ref().filter(|_| fifo && url.ends_with(".fifo"));
+    hash((url, &message.body, attributes, group))
+}
+
+/// A text of the `fanferro.dead-letter` attribute.
+fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
+    let text = message.attributes.get(reserved::DEAD_LETTER)?.as_text()?;
+    let info: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(info.get(name)?.as_str()?.to_owned())
+}
+
 struct Redrive<'a> {
     client: &'a Client,
     queue_url: &'a str,
@@ -542,8 +684,11 @@ struct Redrive<'a> {
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
+    /// Queues that refuse every message, by URL, and why: they are not asked again.
+    refusing: BTreeMap<String, Error>,
     /// When the next message may be sent (`max_per_second`).
     next_send: Instant,
+    moved: Moved,
 }
 
 impl<'a> Redrive<'a> {
@@ -557,7 +702,9 @@ impl<'a> Redrive<'a> {
             urls: HashMap::new(),
             arn: None,
             blocked_groups: HashSet::new(),
+            refusing: BTreeMap::new(),
             next_send: Instant::now(),
+            moved: Moved::default(),
         }
     }
 
@@ -578,25 +725,42 @@ impl<'a> Redrive<'a> {
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
-                received.extend(self.scan.next(max).await?);
+                let messages = self.scan.next(max).await?;
+                self.moved.received(&messages);
+                received.extend(messages);
                 if received.is_empty() {
-                    return Ok(());
+                    return self.all_refused().map_or(Ok(()), Err);
                 }
             }
             self.scan.check_cancelled()?;
-            self.move_batch(&mut received, wanted).await;
+            self.move_batch(&mut received, wanted).await?;
         }
     }
 
     /// Takes messages from the front of `received` until `wanted` of them can be moved, and moves
-    /// those. The messages that stay are held already.
-    async fn move_batch(&mut self, received: &mut VecDeque<ReceivedMessage>, wanted: usize) {
+    /// those. The messages that stay are held already. An error when SQS refuses to delete any message, or
+    /// when the only queue they go to (`options.to`) refuses all. One of several sources that does stops
+    /// nothing: its messages may be in front of those of the others each time.
+    async fn move_batch(&mut self, received: &mut VecDeque<ReceivedMessage>, wanted: usize) -> Result<()> {
         // Per destination, the messages to send, in the order they were received.
         let mut sends: BTreeMap<String, Vec<ReceivedMessage>> = BTreeMap::new();
         let mut count = 0;
         while count < wanted
             && let Some(message) = received.pop_front()
         {
+            // Before the filter: it may have failed for another reason this time.
+            if self.came_back(&message).await {
+                let destination = self.destination(&message).await.ok();
+                if self.scan.fifo() {
+                    self.block_group(destination.clone(), &message);
+                }
+                let error = Error::validation(
+                    "this redrive moved the message before, or one that says the same, and it failed again: fix its \
+                     cause, then redrive it",
+                );
+                self.not_moved(message, destination, error);
+                continue;
+            }
             if self.options.filter.as_ref().is_some_and(|filter| filter.matches(&message).is_none()) {
                 self.report.skipped += 1;
                 if self.scan.fifo() {
@@ -608,6 +772,10 @@ impl<'a> Redrive<'a> {
             match self.destination(&message).await {
                 Ok(url) if url == self.queue_url => {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
+                }
+                Ok(url) if self.refusing.contains_key(&url) => {
+                    let error = self.refusing[&url].clone();
+                    self.not_moved(message, Some(url), error);
                 }
                 Ok(url) if self.is_blocked(&url, &message) => {
                     self.behind(message, url);
@@ -625,14 +793,45 @@ impl<'a> Redrive<'a> {
             }
         }
         if count == 0 {
-            return;
+            return Ok(());
         }
         self.throttle(count).await;
         if self.scan.cancelled.is_cancelled() {
-            return;
+            return Ok(());
         }
         for (url, messages) in sends {
-            self.send(url, messages).await;
+            if let Some(error) = self.send(url.clone(), messages).await? {
+                if self.options.to.is_some() {
+                    return Err(error);
+                }
+                self.refusing.insert(url, error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Why a queue refuses every message, if all queues that messages were to be moved to do. Not when
+    /// some failed for a while only: another run may move those.
+    fn all_refused(&self) -> Option<Error> {
+        let accepting = self.report.destinations.keys().any(|url| !self.refusing.contains_key(url));
+        let others_failed = self.report.not_moved.iter().any(|failure| {
+            failure.error.is_retryable()
+                || failure.destination.as_ref().is_some_and(|url| !self.refusing.contains_key(url))
+        });
+        self.refusing.values().next().filter(|_| !accepting && !others_failed).cloned()
+    }
+
+    /// Whether this run moved the message before.
+    async fn came_back(&mut self, message: &ReceivedMessage) -> bool {
+        if self.moved.contents.is_empty() {
+            return false;
+        }
+        if self.moved.has_id(message) {
+            return true;
+        }
+        match self.destination(message).await {
+            Ok(url) => self.moved.has_copy(content(&url, message, self.scan.fifo()), message),
+            Err(_) => false,
         }
     }
 
@@ -750,13 +949,17 @@ impl<'a> Redrive<'a> {
     ///
     /// In as many calls as it takes: a call carries at most [`SQS_MAX_BATCH_SIZE`], and one message of each
     /// group of a FIFO queue, since SQS may fail an entry and store a later one of the same call.
-    async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) {
+    ///
+    /// Returns why the queue refuses every message, if the last call says it does. An error when the
+    /// dead-letter queue refuses every delete: going on would copy it whole.
+    async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) -> Result<Option<Error>> {
         let fifo = url.ends_with(".fifo");
         let mut sent = Vec::with_capacity(messages.len());
         let mut waiting = messages;
         // Groups with a message that was not sent. Not `blocked_groups`: those hold back the messages
         // behind the one that stays, and what is here may be in front of it.
         let mut failed = HashSet::new();
+        let mut refusal = None;
         while !waiting.is_empty() {
             let (mut batch, mut later) = (Vec::new(), Vec::new());
             let mut groups = HashSet::new();
@@ -777,15 +980,16 @@ impl<'a> Redrive<'a> {
             }
             waiting = later;
             if !batch.is_empty() {
-                self.send_batch(&url, batch, &mut sent, &mut failed).await;
+                refusal = self.send_batch(&url, batch, &mut sent, &mut failed).await;
             }
         }
         if sent.is_empty() {
-            return;
+            return Ok(refusal);
         }
         self.report.moved += sent.len();
         *self.report.destinations.entry(url.clone()).or_default() += sent.len();
         let results = self.scan.delete(&sent).await;
+        let deletes_refused = refused(&results);
         for (message, result) in sent.into_iter().zip(results) {
             if let Err(error) = result {
                 self.report.not_deleted.push(NotMoved {
@@ -795,30 +999,41 @@ impl<'a> Redrive<'a> {
                 });
             }
         }
+        deletes_refused.map_or(Ok(refusal), Err)
     }
 
     /// Sends the messages of one call and adds those that were sent to `sent`, and the FIFO groups of
-    /// the others to `failed`.
+    /// the others to `failed`. Returns why the queue refuses every message, if it does.
     async fn send_batch(
         &mut self,
         url: &str,
         messages: Vec<ReceivedMessage>,
         sent: &mut Vec<ReceivedMessage>,
         failed: &mut HashSet<Option<String>>,
-    ) {
+    ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
-        let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
+        let at = self.moved.clock.now();
+        let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
-                .map(|result| result.map(|_| ()).map_err(|e| entry_error("sqs", "SendMessageBatch", &e)))
+                .map(|result| {
+                    result.map(|output| output.message_id).map_err(|e| entry_error("sqs", "SendMessageBatch", &e))
+                })
                 .collect(),
             Err(error) => vec![Err(error); messages.len()],
         };
+        let refusal = refused(&results);
         for (message, result) in messages.into_iter().zip(results) {
             match result {
-                Ok(()) => sent.push(message),
+                Ok(id) => {
+                    self.moved.add(content(url, &message, self.scan.fifo()), at, Some(&id));
+                    sent.push(message);
+                }
                 Err(error) => {
+                    if error.is_retryable() && may_have_applied(&error) {
+                        self.moved.add(content(url, &message, self.scan.fifo()), at, None);
+                    }
                     if fifo {
                         self.block_group(Some(url.to_owned()), &message);
                         failed.insert(message.system.message_group_id.clone());
@@ -827,6 +1042,7 @@ impl<'a> Redrive<'a> {
                 }
             }
         }
+        refusal
     }
 
     /// Waits until sending `count` more messages keeps to `max_per_second`: time spent looking for

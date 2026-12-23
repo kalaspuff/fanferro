@@ -141,12 +141,13 @@ impl Client {
     }
 
     /// Verifies the signature of an SNS document when the client is configured to
-    /// ([`ClientConfig::verify_sns_signatures`]).
-    pub async fn verify_sns_signature(&self, document: &SignedDocument) -> Result<()> {
-        if !self.inner.config.verify_sns_signatures {
-            return Ok(());
+    /// ([`ClientConfig::verify_sns_signatures`]). Whether the document is proven to be SNS's: `false`
+    /// when signatures are not verified, and for notifications of FIFO topics, which SNS does not sign.
+    pub async fn verify_sns_signature(&self, document: &SignedDocument) -> Result<bool> {
+        if !self.inner.config.verify_sns_signatures || document.is_unsigned_fifo_notification() {
+            return Ok(false);
         }
-        sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await
+        sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await.map(|()| true)
     }
 
     /// Stops the redrives and deletes in progress and waits until they, and those whose caller went

@@ -624,7 +624,7 @@ impl EngineInner {
                 "the visibility of a message ran out before it was settled; another consumer may have \
                  received it, so it may be processed twice",
             )
-            .field("queue", self.queue())
+            .field("queue", self.settings.queue_name())
             .field("sqs_message_id", &message.message_id)
             .field("overdue_seconds", overdue.as_secs_f64())
             .field("receive_count", message.system.approximate_receive_count)
@@ -639,7 +639,7 @@ impl EngineInner {
             let message = lease.message();
             self.client.events().emit(EventKind::MessageReceived, || {
                 Event::new(EventKind::MessageReceived, "message received")
-                    .field("queue", self.queue())
+                    .field("queue", self.settings.queue_name())
                     .field("sqs_message_id", &message.message_id)
                     .field("receive_count", message.system.approximate_receive_count)
                     .field_opt("group_id", message.system.message_group_id.clone())
@@ -675,11 +675,17 @@ impl EngineInner {
             Ok(None)
         };
         // Whoever can send to the queue can write a notification of any topic: only one SNS
-        // signed is unwrapped (or confirmed); any other fails to decode. A signature that cannot be
+        // signed is unwrapped (or confirmed); any other fails to decode. Those of FIFO topics, which
+        // SNS does not sign, are unwrapped as not verified. A signature that cannot be
         // checked for now (the certificate cannot be fetched) is no reason to fail the message.
-        if let Ok(Some(document)) = &unwrapped {
+        if let Ok(Some(document)) = &mut unwrapped {
             match self.client.verify_sns_signature(&document.signed).await {
-                Ok(()) => self.sns_certificate_fetched(),
+                Ok(verified) => {
+                    document.info.verified = verified;
+                    if verified {
+                        self.sns_certificate_fetched();
+                    }
+                }
                 Err(error) if error.is_retryable() => {
                     let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
                     self.sns_certificate_unavailable(lease, &host, error).await;
@@ -712,11 +718,13 @@ impl EngineInner {
         };
         if sns.is_some() {
             // Attributes added at the SQS level by fanferro (retries, dead-lettering) survive
-            // re-enqueueing of SNS-wrapped messages.
+            // re-enqueueing of SNS-wrapped messages. Those in the notification are its publisher's:
+            // an attempt there would count for every copy, and the message be retried forever.
             for name in [reserved::ATTEMPT, reserved::DEAD_LETTER] {
-                if let Some(value) = message.attributes.get(name) {
-                    attributes.entry(name.to_string()).or_insert_with(|| value.clone());
-                }
+                match message.attributes.get(name) {
+                    Some(value) => attributes.insert(name.to_string(), value.clone()),
+                    None => attributes.remove(name),
+                };
             }
         }
         let decoded = self.client.transport().decode(body, attributes).await;
@@ -725,7 +733,7 @@ impl EngineInner {
                 self.metrics.payloads_fetched.inc();
                 self.client.events().emit(EventKind::PayloadFetched, || {
                     Event::new(EventKind::PayloadFetched, "offloaded payload fetched")
-                        .field("queue", self.queue())
+                        .field("queue", self.settings.queue_name())
                         .field("sqs_message_id", &message.message_id)
                         .field("size", wire.body.len())
                         .field_opt("bucket", pointer.bucket.clone())
@@ -802,7 +810,7 @@ impl EngineInner {
                         delay.as_secs()
                     ),
                 )
-                .field("queue", self.queue())
+                .field("queue", self.settings.queue_name())
                 .field("sqs_message_id", &message.message_id)
                 .field("host", host)
                 .field("messages", failures)
@@ -824,14 +832,14 @@ impl EngineInner {
             match self.client.backend().sns.confirm_subscription(&info.topic_arn, token).await {
                 Ok(subscription_arn) => self.client.events().emit(EventKind::SubscriptionConfirmed, || {
                     Event::new(EventKind::SubscriptionConfirmed, "SNS subscription confirmed")
-                        .field("queue", self.queue())
+                        .field("queue", self.settings.queue_name())
                         .field("topic_arn", &info.topic_arn)
                         .field("subscription_arn", subscription_arn)
                 }),
                 Err(error) => {
                     self.client.events().emit(EventKind::ConfigWarning, || {
                         Event::new(EventKind::ConfigWarning, "failed to confirm SNS subscription; it will be retried")
-                            .field("queue", self.queue())
+                            .field("queue", self.settings.queue_name())
                             .field("topic_arn", &info.topic_arn)
                             .error(&error)
                     });
@@ -856,7 +864,7 @@ impl EngineInner {
             };
             self.client.events().emit(EventKind::ConfigWarning, || {
                 Event::new(EventKind::ConfigWarning, message)
-                    .field("queue", self.queue())
+                    .field("queue", self.settings.queue_name())
                     .field("topic_arn", &info.topic_arn)
                     .field("sns_type", format!("{:?}", info.kind))
             });
@@ -916,7 +924,7 @@ impl EngineInner {
             Ok(Ok(Some(counts))) if counts.at_limit() => {
                 self.client.events().emit(EventKind::ReceiveInFlightLimit, || {
                     Event::new(EventKind::ReceiveInFlightLimit, counts.describe())
-                        .field("queue", self.queue())
+                        .field("queue", self.settings.queue_name())
                         .field("visible", counts.visible)
                         .field("in_flight", counts.in_flight)
                 });
@@ -993,7 +1001,7 @@ impl ConsumerEngine {
                         settings.min_receive_batch
                     ),
                 )
-                .field("queue", settings.queue_url.as_str())
+                .field("queue", settings.queue_name())
                 .field("min_receive_batch", settings.min_receive_batch)
                 .field("max_in_flight", settings.max_in_flight)
             });
@@ -1015,7 +1023,7 @@ impl ConsumerEngine {
                         (extended_for / 2).as_secs_f64(),
                     ),
                 )
-                .field("queue", settings.queue_url.as_str())
+                .field("queue", settings.queue_name())
                 .field("heartbeat_interval", settings.heartbeat_interval.as_secs_f64())
                 .field("visibility_seconds", extended_for.as_secs_f64())
             });
@@ -1112,7 +1120,7 @@ impl ConsumerEngine {
         }
         inner.client.events().emit(EventKind::ConsumerStarted, || {
             Event::new(EventKind::ConsumerStarted, "consumer started")
-                .field("queue", inner.queue())
+                .field("queue", inner.settings.queue_name())
                 .field("max_in_flight", inner.settings.max_in_flight)
                 .field("min_receive_batch", inner.settings.min_receive_batch)
                 .field("pollers", inner.settings.pollers)
@@ -1216,7 +1224,8 @@ impl ConsumerEngine {
     pub fn pause(&self) {
         if !self.inner.paused.send_replace(true) {
             self.inner.client.events().emit(EventKind::ConsumerPaused, || {
-                Event::new(EventKind::ConsumerPaused, "consumer paused").field("queue", self.inner.queue())
+                Event::new(EventKind::ConsumerPaused, "consumer paused")
+                    .field("queue", self.inner.settings.queue_name())
             });
         }
     }
@@ -1225,7 +1234,8 @@ impl ConsumerEngine {
     pub fn resume(&self) {
         if self.inner.paused.send_replace(false) {
             self.inner.client.events().emit(EventKind::ConsumerResumed, || {
-                Event::new(EventKind::ConsumerResumed, "consumer resumed").field("queue", self.inner.queue())
+                Event::new(EventKind::ConsumerResumed, "consumer resumed")
+                    .field("queue", self.inner.settings.queue_name())
             });
         }
     }
@@ -1339,7 +1349,8 @@ impl ConsumerEngine {
         let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
         if was != EngineState::Stopped {
             self.inner.client.events().emit(EventKind::ConsumerStopped, || {
-                Event::new(EventKind::ConsumerStopped, "consumer stopped").field("queue", self.inner.queue())
+                Event::new(EventKind::ConsumerStopped, "consumer stopped")
+                    .field("queue", self.inner.settings.queue_name())
             });
         }
     }

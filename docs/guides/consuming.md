@@ -36,7 +36,7 @@ of that one argument: call it positionally (`await on_order(order)`). See
 `Message` exposes the decoded `body`, envelope metadata (`id`, `type`, `time`, `source`,
 `subject`, `headers`, `content_type`), user `attributes` (`message.attribute("tenant")` returns
 `str`/`int`/`float`/`Decimal`/`bytes`, or `None` or the given default when it is missing), transport metadata (`receive_count`, `attempt`, `group_id`,
-`sent_at`, `topic_arn`, `trace_header`, `pointer`) and settlement methods.
+`sent_at`, `topic_arn`, `topic_verified`, `trace_header`, `pointer`) and settlement methods.
 
 Return normally to **ack** (delete) the message. Raise to apply the [retry policy](failure-handling.md).
 Automatic acks are not awaited: the delete is batched with others and completes in the background
@@ -82,8 +82,8 @@ with a single handler uses it as the default route, so it receives everything.
 Matchers (all in `fanferro.matchers`): `attribute(name)`, `header(name)` (falls back to attributes),
 `body("dotted.path.0.field")` (JSON bodies), `message_type()`, `content_type()`, `source()`,
 `subject()`, `envelope()`, `topic()` (ARN, or the AWS name with `==`, `!=` and `.is_in()`: `== orders.name`
-when the client has a `topic_prefix`; only wrapped SNS deliveries carry the topic, see
-[SNS subscriptions](#sns-subscriptions)), `group_id()`; comparisons `==`, `!=`, `<`, `<=`, `>`,
+when the client has a `topic_prefix`; only wrapped SNS deliveries carry the topic, and that of a FIFO
+topic is not proven, see [SNS subscriptions](#sns-subscriptions)), `group_id()`; comparisons `==`, `!=`, `<`, `<=`, `>`,
 `>=`, `.is_in()`, `.exists()`, `.missing()`, `.startswith()`, `.endswith()`, `.contains()`,
 `.matches(regex)`, `.test(fn)`; combine with `&`, `|`, `~` (parenthesize comparisons:
 `(m.topic() == "orders") | ...`). Python's `and`, `or` and `not` raise `TypeError` on matchers
@@ -280,7 +280,8 @@ the dead-letter queue without their handler ever running.
 
 Messages from SNS arrive raw (default for subscriptions declared with fanferro) or wrapped in
 SNS notification JSON; fanferro unwraps both, so handlers see the original body and attributes.
-`message.topic_arn` is set for wrapped deliveries. A subscription made by
+`message.topic_arn` is set for wrapped deliveries, and `message.topic_verified` says whether SNS's
+signature proves it (not for FIFO topics, see below). A subscription made by
 another account than the queue's sends a confirmation message to the queue: with `auto_confirm_subscriptions=True` a consumer confirms it
 when the client declares the subscription of the queue to that topic (`client.subscription(topic,
 queue)`, a topic declared by ARN for one of another account; with `Provisioning.assume()` when the
@@ -297,8 +298,8 @@ they unwrap one:
   with attributes of its own (other than `fanferro.attempt` and `fanferro.dead-letter`, which
   fanferro adds to the copies it sends on) is not unwrapped: it was sent as it is, and unwrapping
   it would replace the attributes SNS filter policies matched.
-* Its signature (`Client(verify_sns_signatures=True)`, the default): SNS signs every notification
-  and confirmation with the key of a certificate it serves at `SigningCertURL`. fanferro fetches the
+* Its signature (`Client(verify_sns_signatures=True)`, the default): SNS signs every notification of a
+  standard topic, and every confirmation, with the key of a certificate it serves at `SigningCertURL`. fanferro fetches the
   certificate only over HTTPS from the SNS endpoint of the topic's region
   (`sns.<region>.amazonaws.com`, `.amazonaws.com.cn` in China), caches it, and checks the signature
   (`SignatureVersion` 1, SHA1withRSA, and 2, SHA256withRSA) over the fields SNS signs. A document
@@ -310,14 +311,41 @@ they unwrap one:
   failure, with an `sns.certificate_unavailable` event and in `consumer.health()` (see
   [deployment → network access](deployment.md#network-access)).
 
-So `message.topic_arn` and `m.topic()` of an unwrapped notification name the topic that published
-it. The rest of a message is still what its sender wrote (types, ids, an `aws.s3.event` type or a
+So `message.topic_arn` and `m.topic()` of an unwrapped notification of a standard topic name the topic
+that published it, and `message.topic_verified` is `True`.
+
+**FIFO topics are different: SNS does not sign their notifications.** fanferro unwraps a notification
+without a signature when its `TopicArn` is that of a FIFO topic (its name ends in `.fifo`), and
+`message.topic_verified` is `False` then. (One that has any part of a signature must verify, and an
+unsigned confirmation is refused, for FIFO topics too.) So whoever can send to the queue directly, or
+publish to a topic it subscribes to with raw delivery, can write a message that names any FIFO topic,
+also on a standard queue: `message.topic_arn` and `m.topic() == "orders.fifo"` are then only what the
+sender says, like a message's type. A forged notification also has a body and attributes of its own
+inside, while a filter policy on the body of a subscription with raw delivery saw the document around
+them. (A policy on attributes lets no such document through, unless it asks for attributes to be absent:
+one that arrives with attributes is not unwrapped.) Where that matters:
+
+* let nobody but your topics send to the queue (its queue policy, and the IAM policies of the account);
+* set `sns_unwrap=False` on consumers of queues that only get raw deliveries, the default of fanferro's
+  subscriptions: they unwrap nothing. Nor do they confirm subscriptions then
+  (`auto_confirm_subscriptions`): a confirmation request of another account's topic reaches the handler
+  like any message, so confirm such a subscription before, or by other means;
+* do not decide what a sender may do by the topic of a message with `topic_verified` `False`.
+
+**What a verified topic proves:** that the topic with this ARN published this body, once. Anyone can
+create a topic of the same name in an account of their own and send its signed notifications to a queue
+they can send to, and `m.topic() == "orders"` compares only the name: compare the whole ARN
+(`m.topic() == "arn:aws:sns:eu-west-1:123456789012:orders"`) where it matters. SNS does not sign the
+message attributes, so fanferro's headers, and the type and id of envelopes that keep them in
+attributes, are not proven either.
+
+The rest of a message is always what its sender wrote (types, ids, an `aws.s3.event` type or a
 CloudEvents `source`), with the queue policy (which senders and topics may send to the queue) as the
 trust boundary. Emulators do not sign the way SNS does (MiniStack writes `"FAKE"`, LocalStack serves
 its certificate from its own endpoint): turn verification off for clients of an emulator, which
-then unwraps any notification document. The in-memory broker signs as SNS does, and
-`fanferro.MemoryBroker.sign_sns_document(json)` signs a document a test crafts. Use
-`sns_unwrap=False` for queues that only get raw deliveries.
+then unwraps any notification document, with `topic_verified` `False`. The in-memory broker signs as
+SNS does (nothing of a FIFO topic but confirmations), and
+`fanferro.MemoryBroker.sign_sns_document(json)` signs a document a test crafts.
 
 ## Lifecycle
 

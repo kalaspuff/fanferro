@@ -36,8 +36,9 @@ class JsonCodec(SettingsEquality):
     """Encodes plain data as JSON and decodes JSON into plain data.
 
     Args:
-        dumps: Custom serializer returning ``bytes`` or ``str`` (e.g. ``orjson.dumps``).
-        loads: Custom parser accepting ``bytes`` (e.g. ``orjson.loads``).
+        dumps: Custom serializer returning ``bytes`` or ``str`` (e.g. ``msgspec.json.encode``).
+        loads: Custom parser accepting ``bytes`` (e.g. ``msgspec.json.decode``). It reads what senders
+            wrote: choose one that is safe with untrusted data.
         content_type: Content type written for encoded values.
     """
 
@@ -62,7 +63,7 @@ class JsonCodec(SettingsEquality):
             data = self._dumps(value)
         except UnicodeEncodeError as error:  # a lone surrogate: not quoted, the text may be personal data
             raise EncodeError(f"cannot encode {type(value).__name__} as UTF-8: {error.reason}") from None
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, RecursionError) as error:
             raise EncodeError(f"cannot encode {type(value).__name__} as JSON: {error}") from error
         return EncodedBody(data.encode() if isinstance(data, str) else data, self.content_type)
 
@@ -83,7 +84,7 @@ class JsonCodec(SettingsEquality):
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
         try:
             value = self._loads(data)
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, RecursionError) as error:  # a custom parser may raise the last
             raise DecodeError(f"message body is not valid JSON: {error}") from error
         expected = typing.get_origin(target) or target
         if expected in (dict, Mapping) and not isinstance(value, dict):

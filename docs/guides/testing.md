@@ -17,7 +17,8 @@ recorded: `message.outcome` and `settler.calls` (pass `settler=RecordingSettler(
 
 The message looks received, with the transport metadata a handler may depend on: `attempt=`,
 `receive_count=`, `group_id=`, `deduplication_id=`, `sequence_number=`, `topic=` (a name or an
-ARN, so that `m.topic() == "orders"` matches) and `sent_at=`. `attempt=4` alone means the fourth
+ARN, so that `m.topic() == "orders"` matches; `message.topic_verified` is `False` for a FIFO topic, as on
+AWS) and `sent_at=`. `attempt=4` alone means the fourth
 receive (`receive_count == 4`, as visibility retries give); with `receive_count=` the earlier
 attempts were requeued copies.
 
@@ -189,7 +190,8 @@ string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over 
 (a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
 their users and roles, so an account may do anything with its own queues and topics, and a client is
 the role that a statement about its account means (whom it allows, in `Principal` or
-`aws:PrincipalArn`, or whom a `Deny` leaves out); IAM policies and the policies of KMS keys are not
+`aws:PrincipalArn`, or whom a `Deny` leaves out; an account's root ARN is the whole account in
+`Principal`, but only its root user in `aws:PrincipalArn`, which no client is); IAM policies and the policies of KMS keys are not
 modelled; policy variables (`${aws:PrincipalAccount}`) are compared as written; and a condition on
 something it does not know (`aws:PrincipalOrgID`, `aws:SourceIp`, `aws:PrincipalType`) is evaluated as
 on a request without it.

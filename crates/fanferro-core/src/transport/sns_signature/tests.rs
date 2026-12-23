@@ -200,15 +200,21 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
     assert!(emulated.contains("verify_sns_signatures=False"), "{emulated}");
     assert!(check(CERT_URL, "arn:aws:sns:us-west-2.evil:1:t").is_err(), "a region that is not a DNS label");
     // Not even on the endpoint its region names: a region that is not a DNS label is no region.
+    let evil = check("https://sns.us-west-2.evil.amazonaws.com/a.pem", "arn:aws:sns:us-west-2.evil:1:t").unwrap_err();
+    assert!(evil.contains("its TopicArn is not the ARN of an SNS topic"), "{evil}");
     for (region, url) in [
-        ("us-west-2.evil", "https://sns.us-west-2.evil.amazonaws.com/a.pem"),
         ("EU-WEST-1", "https://sns.EU-WEST-1.amazonaws.com/a.pem"),
         ("eu_west_1", "https://sns.eu_west_1.amazonaws.com/a.pem"),
     ] {
         let error = check(url, &format!("arn:aws:sns:{region}:1:t")).unwrap_err();
         assert!(error.contains("the SNS endpoint of the topic's region"), "{region}: {error}");
     }
-    assert!(check(CERT_URL, "not an arn").is_err());
+    for topic in
+        ["not an arn", "arn:aws:sqs:us-west-2:1:t", "arn:aws:sns:us-west-2:1:t:id", "arn:aws:sns:us-west-2:1:t\nx"]
+    {
+        let error = check(CERT_URL, topic).unwrap_err();
+        assert!(error.contains("its TopicArn is not the ARN of an SNS topic"), "{topic}: {error}");
+    }
 }
 
 /// Fails the first fetch as the network would, then serves [`CERTIFICATE`].
@@ -414,5 +420,44 @@ async fn verification_cost() {
         }
         let version = document.signature_version.unwrap_or_default();
         eprintln!("SignatureVersion {version}: {:.1} µs", start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));
+    }
+}
+
+#[test]
+fn only_notifications_of_fifo_topics_may_lack_a_signature() {
+    let arn = "arn:aws:sns:us-east-1:123456789012:orders.fifo";
+    let unsigned = |topic_arn: &str| SignedDocument {
+        kind: "Notification".into(),
+        message: Some("m".into()),
+        message_id: "1".into(),
+        topic_arn: topic_arn.into(),
+        ..SignedDocument::default()
+    };
+    assert!(unsigned(arn).is_unsigned_fifo_notification());
+    assert!(unsigned("arn:aws-cn:sns:cn-north-1:123456789012:a_b-C.fifo").is_unsigned_fifo_notification());
+    for other in [
+        "arn:aws:sns:us-east-1:123456789012:orders",
+        "arn:aws:sns:us-east-1:123456789012:.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders.FIFO",
+        "arn:aws:sns:us-east-1:123456789012:orders.fifo ",
+        "arn:aws:sns:us-east-1:123456789012:orders:x.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders/x.fifo",
+        "arn:aws:sns:us-east-1:123456789012:orders.fifo:8a21d249-4329-4871-acc6-7be709c6ea7f",
+        "arn:aws:sns:us-east-1::orders.fifo",
+        "arn:aws:sns:us-east-1:1\n2:orders.fifo",
+        "arn:aws:sqs:us-east-1:123456789012:orders.fifo",
+        "orders.fifo",
+    ] {
+        assert!(!unsigned(other).is_unsigned_fifo_notification(), "{other}");
+    }
+    // What has a part of a signature must verify, and confirmations are signed.
+    for document in [
+        SignedDocument { signature: Some(String::new()), ..unsigned(arn) },
+        SignedDocument { signature_version: Some("1".into()), ..unsigned(arn) },
+        SignedDocument { signing_cert_url: Some("https://x".into()), ..unsigned(arn) },
+        SignedDocument { kind: "SubscriptionConfirmation".into(), ..unsigned(arn) },
+        SignedDocument { kind: "UnsubscribeConfirmation".into(), ..unsigned(arn) },
+    ] {
+        assert!(!document.is_unsigned_fifo_notification(), "{document:?}");
     }
 }

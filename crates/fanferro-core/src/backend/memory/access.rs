@@ -61,7 +61,7 @@ impl Request<'_> {
             Caller::Account(account) => match key {
                 // SNS's own key for the account of the caller, which its default policy uses.
                 "aws:principalaccount" | "aws:sourceowner" => Some(account.into()),
-                "aws:principalarn" => Some(root_arn(account).into()),
+                "aws:principalarn" => Some(unnamed_identity(account).into()),
                 "aws:principalisawsservice" => Some("false".into()),
                 _ => None,
             },
@@ -80,6 +80,18 @@ impl Request<'_> {
 /// The ARN by which policies and errors name an account as a whole.
 pub(super) fn root_arn(account: &str) -> String {
     format!("arn:aws:iam::{account}:root")
+}
+
+/// How a refusal calls a client: as a user of its account, whom a policy that names them allows
+/// ([`names_identity`](Condition::names_identity)), unlike the root user.
+pub(super) fn client_arn(account: &str) -> String {
+    format!("arn:aws:iam::{account}:user/any")
+}
+
+/// The ARN of a user or role of an account that no policy names: a pattern of all of them matches it,
+/// while the ARN of the root user or a pattern of some roles does not.
+fn unnamed_identity(account: &str) -> String {
+    format!("arn:aws:iam::{account}:-")
 }
 
 /// What a policy says about a request.
@@ -448,10 +460,22 @@ impl Condition {
                     _ => None,
                 };
                 self.values.iter().any(|expected| {
-                    self.matches(expected, &value) || identity.is_some_and(|account| names_identity(expected, account))
+                    self.matches(expected, &value)
+                        || identity.is_some_and(|account| self.names_identity(expected, account))
                 }) != self.negated
             }
         }
+    }
+
+    /// Whether `expected` is the ARN (or a pattern of ARNs) of users or roles of `account`, as
+    /// `aws:PrincipalArn` holds them: the root ARN is the root user's there, not the account's, and a
+    /// role is itself, not a session of it.
+    fn names_identity(&self, expected: &str, account: &str) -> bool {
+        let wildcards = matches!(self.comparison, Comparison::Like | Comparison::Arn);
+        (wildcards || !expected.contains(['*', '?']))
+            && principal_of(expected).is_some_and(|(owner, identity)| {
+                wildcard_match(owner, account) && identity != "root" && !identity.starts_with("assumed-role/")
+            })
     }
 
     fn matches(&self, expected: &str, value: &str) -> bool {
@@ -473,11 +497,6 @@ impl Condition {
             Comparison::Null | Comparison::Other => false,
         }
     }
-}
-
-/// Whether `pattern` is the ARN (or a pattern of ARNs) of users or roles of `account`.
-fn names_identity(pattern: &str, account: &str) -> bool {
-    principal_of(pattern).is_some_and(|(owner, identity)| wildcard_match(owner, account) && identity != "root")
 }
 
 /// A date as IAM reads it: ISO 8601 (to the day, minute, second or less), or seconds since the epoch.
@@ -702,13 +721,26 @@ mod tests {
     fn a_role_named_by_a_condition_is_the_caller_as_in_a_principal() {
         let role = "arn:aws:iam::222222222222:role/publisher";
         let anyone = |effect: &str, condition: Value| json!({"Effect": effect, "Principal": "*", "Action": "sqs:*", "Resource": "*", "Condition": condition});
+        let client = client_arn("222222222222");
         for (operator, arn, allowed) in [
             ("ArnEquals", role, true),
+            // What a refusal calls the client, copied from there.
+            ("ArnEquals", client.as_str(), true),
             ("ArnLike", "arn:aws:iam::222222222222:role/*", true),
-            ("StringLike", "arn:aws:iam::222222222222:root", true),
+            ("StringLike", "arn:aws:iam::222222222222:*", true),
+            ("ArnEquals", "arn:aws:sts::222222222222:federated-user/ann", true),
             ("ArnEquals", "arn:aws:iam::333333333333:role/publisher", false),
             // All but one role: the client is another.
             ("ArnNotEquals", role, true),
+            // Here, unlike in a Principal, the root ARN means the root user alone, and no user or role.
+            ("ArnEquals", "arn:aws:iam::222222222222:root", false),
+            ("StringLike", "arn:aws:iam::222222222222:root", false),
+            ("ArnNotEquals", "arn:aws:iam::222222222222:root", true),
+            // The key holds the ARN of the role, not that of a session of it.
+            ("ArnLike", "arn:aws:sts::222222222222:assumed-role/publisher/*", false),
+            // StringEquals takes no wildcards.
+            ("StringEquals", role, true),
+            ("StringEquals", "arn:aws:iam::222222222222:role/*", false),
         ] {
             let decision = if allowed { Decision::Allowed } else { Decision::NotAllowed };
             let statement = anyone("Allow", json!({operator: {"aws:PrincipalArn": arn}}));
@@ -721,6 +753,10 @@ mod tests {
             ("ArnNotEquals", role, false),
             ("ArnNotEquals", "arn:aws:iam::333333333333:role/publisher", true),
             ("ArnEquals", role, false),
+            ("ArnLike", "arn:aws:iam::222222222222:*", true),
+            // Users and roles are not the root user: spared by the one, denied by the other.
+            ("ArnEquals", "arn:aws:iam::222222222222:root", false),
+            ("ArnNotEquals", "arn:aws:iam::222222222222:root", true),
         ] {
             let statement = anyone("Deny", json!({operator: {"aws:PrincipalArn": arn}}));
             let decision = if denied { Decision::Denied } else { Decision::Allowed };
@@ -892,6 +928,109 @@ mod tests {
             ("a**", "a", true),
         ] {
             assert_eq!(wildcard_match(pattern, value), matches, "{pattern} {value}");
+        }
+    }
+
+    /// Statements built of the parts a queue's policy may have, right and wrong ones for `DELIVERY`.
+    fn statements() -> impl proptest::strategy::Strategy<Value = Value> {
+        use proptest::prelude::*;
+        let part = |options: &[Value]| proptest::sample::select(options.to_vec());
+        let sns = "sns.amazonaws.com";
+        let principals = part(&[
+            json!("*"),
+            json!({"AWS": "*"}),
+            json!({"Service": sns}),
+            json!({"Service": ["events.amazonaws.com", sns]}),
+            json!({"Service": "events.amazonaws.com"}),
+            json!({"AWS": "222222222222"}),
+            json!({"AWS": "arn:aws:iam::222222222222:root"}),
+        ]);
+        let actions = part(&[
+            json!("*"),
+            json!("sqs:*"),
+            json!("SQS:SendMessage"),
+            json!("sqs:Send*"),
+            json!("sqs:ReceiveMessage"),
+            json!(["sqs:ReceiveMessage", "sqs:SendMessage"]),
+        ]);
+        let resources = part(&[
+            json!("*"),
+            json!(QUEUE),
+            json!("arn:aws:sqs:*:111111111111:*"),
+            json!("arn:aws:sqs:us-east-1:111111111111:wor?"),
+            json!("arn:aws:sqs:us-east-1:111111111111:other"),
+            json!(["arn:aws:sqs:us-east-1:111111111111:other", QUEUE]),
+        ]);
+        let operators = proptest::sample::select(vec![
+            "StringEquals",
+            "StringNotEquals",
+            "StringEqualsIgnoreCase",
+            "StringLike",
+            "StringNotLike",
+            "ArnEquals",
+            "ArnLike",
+            "ArnNotEquals",
+            "ArnNotLike",
+            "ArnEqualsIfExists",
+            "StringNotLikeIfExists",
+            "Null",
+            "Bool",
+            "ForAnyValue:ArnLike",
+            "ForAllValues:StringEquals",
+        ]);
+        let keys = proptest::sample::select(vec![
+            "aws:SourceArn",
+            "AWS:SourceArn",
+            "aws:sourceaccount",
+            "aws:SourceOwner",
+            "aws:PrincipalArn",
+            "aws:SecureTransport",
+            "aws:SourceOrgID",
+        ]);
+        let values = part(&[
+            json!(TOPIC),
+            json!("*"),
+            json!("arn:aws:sns:*:222222222222:*"),
+            json!("arn:aws:sns:*"),
+            json!("arn:aws:sns:us-east-1:222222222222:order?"),
+            json!("arn:aws:sns:us-east-1:222222222222:other"),
+            json!("222222222222"),
+            json!(222_222_222_222_u64),
+            json!("111111111111"),
+            json!("true"),
+            json!(false),
+            json!([]),
+            json!(["111111111111", "222222222222"]),
+            json!(["arn:aws:sns:us-east-1:222222222222:other", TOPIC]),
+        ]);
+        let conditions = proptest::collection::vec((operators, keys, values), 0..3);
+        let nots = (proptest::bool::weighted(0.1), proptest::bool::weighted(0.1));
+        (principals, actions, resources, conditions, nots).prop_map(
+            |(principal, action, resource, conditions, (not_action, not_resource))| {
+                let mut statement = json!({"Effect": "Allow", "Principal": principal});
+                statement[if not_action { "NotAction" } else { "Action" }] = action;
+                statement[if not_resource { "NotResource" } else { "Resource" }] = resource;
+                for (operator, key, value) in conditions {
+                    statement["Condition"][operator][key] = value;
+                }
+                statement
+            },
+        )
+    }
+
+    proptest::proptest! {
+        /// Provisioning adds no statement for a topic that it takes a queue's policy to allow, so what
+        /// it takes for allowed must be: SNS drops the messages of a topic that is not.
+        #[test]
+        fn provisioning_takes_no_topic_for_allowed_that_is_not(
+            statements in proptest::collection::vec(statements(), 1..3),
+        ) {
+            use crate::provision::policy_doc::allows_topic;
+            let document = json!({"Version": "2012-10-17", "Statement": statements});
+            let policy = Policy::parse(&document.to_string()).unwrap();
+            if allows_topic(&document, QUEUE, TOPIC) {
+                proptest::prop_assert_eq!(policy.decide(&DELIVERY), Decision::Allowed);
+            }
         }
     }
 }

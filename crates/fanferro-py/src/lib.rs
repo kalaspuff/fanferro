@@ -74,9 +74,23 @@ fn reserved_attributes() -> Vec<&'static str> {
     fanferro_core::types::reserved::ALL.to_vec()
 }
 
+/// Waits until no thread is where a forked child would find a lock taken (registered with
+/// `os.register_at_fork`). Attached to the interpreter all along: what it waits for never needs it.
+#[pyfunction]
+fn _before_fork() {
+    fanferro_core::fork::before();
+}
+
+/// Lets other threads go on after a `fork()` (registered with `os.register_at_fork`).
+#[pyfunction]
+fn _after_fork_in_parent() {
+    fanferro_core::fork::after(false);
+}
+
 /// Forgets the runtime inherited from a parent process (registered with `os.register_at_fork`).
 #[pyfunction]
 fn _reset_after_fork() {
+    fanferro_core::fork::after(true);
     runtime::reset_after_fork();
 }
 
@@ -93,7 +107,6 @@ fn _shutdown(py: Python<'_>) {
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     errors::register(m)?;
-    runtime::prepare(m.py())?;
     m.add_class::<types::PyAttributeValue>()?;
     m.add_class::<types::PyPayload>()?;
     m.add_class::<types::PyWireMessage>()?;
@@ -118,7 +131,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_wire, m)?)?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(reserved_attributes, m)?)?;
+    m.add_function(wrap_pyfunction!(_before_fork, m)?)?;
+    m.add_function(wrap_pyfunction!(_after_fork_in_parent, m)?)?;
     m.add_function(wrap_pyfunction!(_reset_after_fork, m)?)?;
+    runtime::prepare(m)?;
     let shutdown = wrap_pyfunction!(_shutdown, m)?;
     m.add_function(shutdown.clone())?;
     // Runs before the interpreter finalizes (and after atexit hooks registered later, which
