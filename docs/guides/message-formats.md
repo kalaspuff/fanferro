@@ -13,9 +13,9 @@ alias or `PydanticCodec(by_alias=True)`, and decoding accepts names and aliases 
 or later), `msgspec.Struct`, the notifications and events of AWS services in `fanferro.aws` (S3,
 SES, CloudWatch, Auto Scaling, Lambda, EventBridge; [AWS notifications](aws-notifications.md)),
 dataclasses (nested, typed: enums, datetimes, UUIDs, Decimals, optionals, literals of values or
-enum members, `type` aliases, generic dataclasses, named tuples from objects or arrays, `TypedDict`
-fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...), `bytes`, `str`, JSON
-data. Library codecs only activate when the library is imported by your application.
+enum members, `type` aliases, pydantic models, generic dataclasses, named tuples from objects or
+arrays, `TypedDict` fields, bare `tuple` and `set`, dicts with int, float, bool or enum keys...),
+`bytes`, `str`, JSON data. Library codecs only activate when the library is imported by your application.
 
 The dataclass codec writes datetimes, dates and times in ISO 8601, UUIDs and Decimals as strings
 (Decimals keep their precision), and timedeltas as ISO 8601 durations of days and seconds, exact to

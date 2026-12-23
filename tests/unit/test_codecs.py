@@ -122,6 +122,34 @@ def test_pydantic(registry: CodecRegistry) -> None:
     assert isinstance(registry.decoder_for(Model, None), PydanticCodec)
 
 
+class Appointment(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True, alias_generator=to_camel)
+
+    starts_at: datetime.datetime
+    room: str | None = None
+
+
+@dataclasses.dataclass
+class Schedule:
+    first: Appointment
+    others: list[Appointment]
+    by_room: dict[str, Appointment]
+    last: Appointment | None = None
+
+
+def test_models_in_a_dataclass_are_read_as_they_are_written(registry: CodecRegistry) -> None:
+    # They were written but not read: every such message ended in the dead-letter queue.
+    at = Appointment.model_validate_json('{"startsAt": "2026-12-01T09:00:00Z"}')
+    schedule = Schedule(first=at, others=[at], by_room={"a": at}, last=at)
+    encoded = registry.encode(schedule)
+    assert registry.decode(encoded.data, Schedule, encoded.content_type) == schedule
+    assert registry.decode(encoded.data, Schedule | None, encoded.content_type) == schedule
+    with pytest.raises(fanferro.DecodeError) as raised:
+        registry.decode(b'{"first": {"startsAt": "secret"}, "others": [], "by_room": {}}', Schedule, None)
+    assert str(raised.value).startswith("$.first: validation failed for Appointment: startsAt: ")
+    assert "secret" not in str(raised.value)
+
+
 class Account(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(alias_generator=to_camel)
 

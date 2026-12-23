@@ -450,7 +450,25 @@ _PARSERS: dict[type, Callable[[Any], Any]] = {
 }
 
 
+def _model_converter(target: Any) -> _Converter:
+    """The converter of a pydantic model in a dataclass, which ``to_jsonable`` writes as a model's body."""
+    from fanferro.codecs._pydantic import validate_model
+
+    def convert_model(value: Any, path: _Path) -> Any:
+        if isinstance(value, target):  # a default, or converted before
+            return value
+        try:
+            # As JSON: strict models take text for a datetime or a UUID only there.
+            return validate_model(target, json.dumps(value))
+        except DecodeError as error:
+            raise DecodeError(f"{_render(path)}: {error}") from None
+
+    return convert_model
+
+
 def _class_converter(target: type) -> _Converter:
+    if callable(getattr(target, "model_validate_json", None)):
+        return _model_converter(target)
     if issubclass(target, enum.Enum):
 
         def convert_enum(value: Any, path: _Path) -> Any:
@@ -545,7 +563,7 @@ class DataclassCodec(SettingsEquality):
     Nested dataclasses (generic ones too), lists, dicts (with int, float, bool or enum keys too),
     tuples, named tuples, sets, TypedDicts, optionals/unions, literals (of enum members too),
     enums, datetimes, dates, timedeltas (ISO 8601 durations; seconds are read too), UUIDs,
-    Decimals, ``NewType`` and ``type`` aliases are converted according to the field type hints.
+    Decimals, pydantic models, ``NewType`` and ``type`` aliases are converted according to the field type hints.
     """
 
     name = "dataclass"

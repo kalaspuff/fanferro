@@ -47,6 +47,20 @@ def _names_and_aliases() -> dict[str, Any]:
     return {"by_alias": True, "by_name": True} if (major, minor) >= (2, 11) else {}
 
 
+def validate_model(model: Any, data: str | bytes, *, strict: bool | None = None) -> Any:
+    """``data`` (JSON) as an instance of ``model``.
+
+    Raises:
+        DecodeError: It is not valid; the error quotes no values.
+    """
+    import pydantic
+
+    try:
+        return model.model_validate_json(data, strict=strict, **_names_and_aliases())
+    except pydantic.ValidationError as error:
+        raise DecodeError(f"validation failed for {model.__name__}: {_errors(error)}") from None
+
+
 def _other_codec(target: Any) -> bool:
     """Whether ``target`` is a dataclass or a msgspec struct (not one of pydantic's own)."""
     if not isinstance(target, type):
@@ -124,11 +138,10 @@ class PydanticCodec(SettingsEquality):
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
         import pydantic
 
-        options = _names_and_aliases()
+        if isinstance(target, type) and issubclass(target, pydantic.BaseModel):
+            return validate_model(target, data, strict=self.strict)
         try:
-            if isinstance(target, type) and issubclass(target, pydantic.BaseModel):
-                return target.model_validate_json(data, strict=self.strict, **options)
-            return _adapter(target).validate_json(data, strict=self.strict, **options)
+            return _adapter(target).validate_json(data, strict=self.strict, **_names_and_aliases())
         except pydantic.ValidationError as error:
             name = getattr(target, "__name__", target)
             raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
