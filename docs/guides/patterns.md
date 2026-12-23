@@ -174,12 +174,22 @@ stable: FIFO destinations deduplicate it; standard destinations need idempotent 
 (below). Rows for standard destinations go out in one batch per destination, the destinations at
 once. FIFO rows are relayed one by one in order within their message group, up to eight groups at
 once, and a failure holds back the rest of its group. The relay calls the store one call at a time.
-A row that cannot be published (its topic was deleted, the destination refuses it) is given up
-after `OutboxRelay(max_attempts=10)` attempts that failed for good, with `mark_abandoned`, so that
-it does not hold back the rows behind it; a FIFO group then continues with its next row. Errors
-that may pass (throttling, timeouts, network errors) and rounds spent behind an earlier row of a
-FIFO group do not count. Inspect given-up rows, and reset
-`abandoned_at` (and `attempts`) to relay them again. Runnable version: `examples/transactional_outbox.py`.
+
+A row that is refused for what it is (an invalid attribute, too large) is given up after
+`OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`, so that it does not hold back
+the rows behind it; a FIFO group then continues with its next row. Inspect given-up rows, and reset
+`abandoned_at` (and `attempts`) to relay them again.
+
+Every other row waits until it is published, however long that takes. Throttling, timeouts, network
+errors and rounds spent behind an earlier row of a FIFO group do not count as attempts, and neither
+do errors that would refuse any message: a missing permission, expired credentials, a KMS key, a
+topic or queue that does not exist. The relay logs such a destination once as an error
+(`fanferro.outbox`), tries it with one row every `poll_interval`, and publishes to the other
+destinations meanwhile, looking past up to 1,000 rows that wait. Alert on the age of the oldest
+pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
+them abandoned yourself.
+
+Runnable version: `examples/transactional_outbox.py`.
 
 ## Idempotent consumer (inbox)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 import fanferro
 from fanferro import outbox as outbox_module
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
-from fanferro.testing import wait_for
+from fanferro.testing import drain, wait_for
+from fanferro.testing import memory_client as make_client
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -180,6 +182,87 @@ async def test_the_relay_does_not_pause_after_a_round_that_published(memory_clie
             await _turns()
             assert store.claims == 4
         finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("code", ["AuthorizationError", "ExpiredToken", "RequestExpired", "KMSDisabled", "NotFound"])
+async def test_a_mistake_that_refuses_every_message_gives_no_record_up(
+    code: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A missing permission used to give the whole backlog up after ten rounds, about ten seconds.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    topic, queue = client.topic("refused.fifo"), client.queue("refused-worker.fifo")
+    client.subscription(topic, queue)
+    outbox = InMemoryOutbox()
+    caplog.set_level(logging.INFO, "fanferro.outbox")
+    async with client:
+        for n in range(12):
+            outbox.add(await topic.prepare({"n": n}, group_id=f"g{n % 3}"))
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        with broker.fail("sns:Publish", code=code):
+            for _ in range(5):
+                assert await relay.run_once() == 0
+        assert (len(outbox.pending), outbox.abandoned, outbox.claimed) == (12, [], [])
+        while outbox.pending:
+            assert await relay.run_once() > 0
+        received = [message.json()["n"] for message in await drain(queue)]
+    for group in range(3):
+        assert [n for n in received if n % 3 == group] == list(range(group, 12, 3))
+    records = [r.getMessage() for r in caplog.records if r.name == "fanferro.outbox"]
+    assert [("cannot publish to refused.fifo" in r, "to refused.fifo again" in r) for r in records] == [
+        (True, False),
+        (False, True),
+    ], "one error when it starts, and a line when it ends"
+
+
+async def test_a_refusing_destination_is_tried_with_one_record_and_looked_past(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    refusing, other = client.queue("outbox-refusing"), client.queue("outbox-other")
+    outbox = InMemoryOutbox()
+    async with client:
+        waiting = [outbox.add(await refusing.prepare({"n": n})) for n in range(7)]
+        others = [outbox.add(await other.prepare({"n": n})) for n in range(3)]
+        relay = OutboxRelay(client, outbox, batch_size=2)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            for _ in range(8):
+                await relay.run_once()
+        assert outbox.published == others
+        attempts = [record.attempts for record in outbox.pending]
+        assert [record.id for record in outbox.pending] == waiting
+        assert sum(attempts) == 2 + 7, "the first batch of two, then one record a round"
+        for _ in range(6):
+            await relay.run_once()
+        assert outbox.published == [*others, *waiting]
+
+        # No further than the limit, so that a round never claims a whole backlog.
+        monkeypatch.setattr(outbox_module, "_MAX_LOOKED_PAST", 3)
+        for n in range(7):
+            outbox.add(await refusing.prepare({"n": n}))
+        behind = outbox.add(await other.prepare({"n": 0}))
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            for _ in range(8):
+                await relay.run_once()
+                assert relay._waiting <= 3
+        assert behind not in outbox.published
+
+
+async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interval() -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    refusing, other = client.queue("outbox-refusing"), client.queue("outbox-other")
+    outbox = InMemoryOutbox()
+    async with client:
+        first = outbox.add(await refusing.prepare({"n": 0}))
+        for n in range(20):
+            outbox.add(await other.prepare({"n": n}))
+        relay = OutboxRelay(client, outbox, batch_size=2, poll_interval=60)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            task = asyncio.create_task(relay.run())
+            await wait_for(lambda: len(outbox.published) == 20, timeout=5)
+            assert [(r.id, r.attempts) for r in outbox.pending] == [(first, 1)]
             relay.stop()
             await asyncio.wait_for(task, 5)
 
