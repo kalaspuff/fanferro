@@ -10,6 +10,7 @@ import os
 import random
 import re
 import signal
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
@@ -352,7 +353,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
-        self._relays: list[OutboxRelay] = []
+        self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
+        """Outbox relays created with this client: held weakly those that the application drives itself."""
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
         self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
@@ -1154,8 +1156,25 @@ class Client:
 
     @property
     def relays(self) -> list[OutboxRelay]:
-        """Outbox relays created with this client."""
-        return list(self._relays)
+        """Outbox relays created with this client.
+
+        One that ended is replaced by the next of its name. One that the application drives with
+        :meth:`OutboxRelay.run_once() <fanferro.outbox.OutboxRelay.run_once>` is listed while the application
+        keeps it.
+        """
+        known = [relay() if isinstance(relay, weakref.ref) else relay for relay in list(self._relays)]
+        return [relay for relay in known if relay is not None]
+
+    def _register_relay(self, relay: OutboxRelay) -> None:
+        """Lists ``relay``, without those of its name that ended."""
+        listed = [
+            other
+            for other in self.relays
+            if other is relay or not (other.name == relay.name and other.state == "stopped")
+        ]
+        if relay not in listed:
+            listed.append(relay)
+        self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
         """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
@@ -1414,7 +1433,7 @@ class Client:
         orchestrators' probes.
         """
         consumers = _by_name([(consumer.name, consumer.health()) for consumer in list(self._consumers)])
-        relays = _by_name([(relay.name, relay.health()) for relay in list(self._relays)])
+        relays = _by_name([(relay.name, relay.health()) for relay in self.relays if not relay._driven])
         connected = self._core_client is not None and not self._entering and not self._closed
         return ClientHealth(consumers=consumers, relays=relays, connected=connected)
 

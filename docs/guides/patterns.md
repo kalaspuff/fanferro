@@ -253,11 +253,14 @@ them abandoned yourself.
 client, and so do the probes of [`fanferro.health`](deployment.md#health-checks). The split is that of
 consumers:
 
-* **not live** (`problems()`): a round is stuck, waiting for one answer of the store or AWS for more than a
-  minute. A restart helps.
+* **not live** (`problems()`): a round is stuck, waiting for one answer for more than a minute, which a
+  restart ends. This is mostly a database that hangs while the relay marks what it published: the relay
+  gives up a claim or a publish by itself after `round_timeout`, and tries again.
 * **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every
-  message (`refusing`), or nothing of what waits could be published for a minute. A restart does not
+  message (`refusing`), or nothing of what it tried could be published for a minute. A restart does not
   help, so the relay stays live and goes on trying.
+
+A relay that you drive with `run_once()` yourself is not part of `client.health()`.
 
 ```python
 health = relay.health()                  # fanferro.RelayHealth

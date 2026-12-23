@@ -119,7 +119,8 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
 * a consumer stopped by itself: its start raised an error (a missing queue), or its receives kept
   failing (`max_receive_failures`, below);
 * an [outbox relay](patterns.md#transactional-outbox) has waited for one answer of its store or AWS for
-  `max_relay_gap` (60 s by default, and at least twice the relay's `round_timeout`).
+  `max_relay_gap` (60 s by default, and at least twice the relay's `round_timeout` and the `timeout` of a
+  `SqliteOutbox`).
 
 **Ready** means that every consumer of the client is running, not paused, and receives, and that every
 outbox relay is running and publishes what there is. A client

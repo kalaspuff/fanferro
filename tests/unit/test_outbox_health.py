@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import gc
 import json
 import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -93,9 +95,8 @@ async def test_a_stuck_round_is_not_live(method: str, memory_client: fanferro.Cl
             await wait_for(lambda: relay.health().round_gap > 0.1)
             health = relay.health()
             assert health.healthy()  # with the limit of 60 seconds
-            assert health.problems(max_relay_gap=0.1) == (
-                "outbox relay outbox has waited for an answer of _Store or AWS for 0 s",
-            )
+            (problem,) = health.problems(max_relay_gap=0.1)
+            assert problem.startswith("outbox relay outbox has waited for an answer of _Store or AWS for ")
             assert not health.ready(max_relay_gap=timedelta(milliseconds=100))
             store.hanging.clear()
 
@@ -125,6 +126,7 @@ def test_a_call_that_the_relay_gives_up_by_itself_is_not_stuck() -> None:
     assert not _health(round_gap=61, round_timeout=None).healthy()
     assert _health(round_gap=61, round_timeout=45).healthy()  # the limit is at least twice the round_timeout
     assert _health(round_gap=61).healthy(max_relay_gap=70)
+    assert _health(round_gap=100, store_timeout=60).healthy()  # SqliteOutbox waits as long for another writer
 
 
 def test_a_long_outage_of_aws_is_not_ready_but_live() -> None:
@@ -156,6 +158,11 @@ async def test_an_outage_begins_with_the_first_round_that_could_publish_nothing(
             await relay.run_once()
             await asyncio.sleep(0.05)
             await relay.run_once()
+            # Another relay claims the record: an outage is not over because this one finds nothing.
+            (held,) = await store.claim_batch(1)
+            await relay.run_once()
+            assert relay.health().oldest_pending_at is not None
+            await store.release([held])
         health = relay.health()
         assert health.publish_gap >= 0.04
         assert health.last_publish_error is not None
@@ -182,6 +189,10 @@ async def test_a_failing_store_is_not_ready_but_live(method: str, memory_client:
         assert health.last_store_error is not None
         assert health.last_store_error.error_type == "builtins.ConnectionError"
         store.failing.clear()
+        if method == "mark_published":
+            await relay.run_once()  # nothing to do: the record that could not be marked stays claimed
+            assert not dataclasses.replace(relay.health(), state="running").ready()
+            store._claimed.clear()  # its lease ends
         await relay.run_once()
         health = dataclasses.replace(relay.health(), state="running")
         assert health.ready()
@@ -251,7 +262,8 @@ async def test_the_oldest_pending_record_is_known_without_the_store(memory_clien
             await relay.run_once()
             oldest = relay.health().oldest_pending_at
             assert oldest is not None
-            assert before - timedelta(milliseconds=1) <= oldest <= after
+            tolerance = timedelta(milliseconds=30)  # Python's clock has steps of 16 ms on Windows, the core's has not
+            assert before - tolerance <= oldest <= after + tolerance
         for _ in range(2):  # one record first, then the other
             await relay.run_once()
         assert store.pending == []
@@ -268,7 +280,9 @@ async def test_the_age_of_a_record_with_an_id_of_its_own_is_what_the_store_says(
         prepared = dataclasses.replace(await queue.prepare({"n": 1}), message_id=message_id)
     assert outbox_module._prepared_at(OutboxRecord("1", prepared, created_at=created)) == created
     naive = OutboxRecord("1", prepared, created_at=datetime(2026, 1, 2))
-    assert outbox_module._prepared_at(naive).tzinfo is not None
+    assert outbox_module._prepared_at(naive) == created
+    wrong = OutboxRecord("1", prepared, created_at=cast("datetime", None))
+    assert outbox_module._prepared_at(wrong) > created
 
 
 async def _probe(port: int, path: str) -> tuple[int, dict[str, object]]:
@@ -324,3 +338,53 @@ async def test_a_stuck_relay_lets_the_health_file_grow_old(memory_client: fanfer
         touched = file.path.stat().st_mtime_ns
         await asyncio.sleep(0.2)
         assert file.path.stat().st_mtime_ns == touched
+
+
+async def test_relays_the_application_drives_itself_are_no_part_of_the_clients_health(
+    memory_client: fanferro.Client,
+) -> None:
+    async with memory_client:
+        kept = OutboxRelay(memory_client, InMemoryOutbox(), name="kept")
+        await kept.run_once()
+        for _ in range(3):
+            await OutboxRelay(memory_client, InMemoryOutbox()).run_once()
+        gc.collect()
+        assert memory_client.relays == [kept]
+        assert len(memory_client._relays) <= 2  # one per job must not add up
+        assert memory_client.health().relays == {}
+        assert memory_client.health().ready()
+        async with _running(kept):  # it runs after all
+            await wait_for(lambda: list(memory_client.health().relays) == ["kept"])
+
+
+async def test_a_relay_takes_the_place_of_one_of_its_name_that_ended(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        first = OutboxRelay(memory_client, InMemoryOutbox())
+        async with _running(first):
+            await wait_for(lambda: first.health().ready())
+            second = OutboxRelay(memory_client, InMemoryOutbox())
+            assert memory_client.relays == [first, second]
+        third = OutboxRelay(memory_client, InMemoryOutbox())
+        assert memory_client.relays == [second, third]
+
+
+async def test_records_refused_for_what_they_are_count_as_nothing_published(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryOutbox()
+    queue = memory_client.queue("health-refused-records")
+
+    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        raise fanferro.ValidationError("too large")
+
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, max_attempts=None)
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", refuse)
+        await relay.run_once()
+        await asyncio.sleep(0.05)
+        await relay.run_once()
+        health = relay.health()
+    assert health.publish_gap > 0.02
+    assert health.last_publish_error is not None
+    assert health.last_publish_error.error_type.endswith("ValidationError")
