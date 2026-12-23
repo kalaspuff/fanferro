@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import io
 import json
 import sys
 from importlib import resources
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fanferro import __version__
@@ -25,6 +27,15 @@ _PREVIEW = 200
 
 def _guide() -> str:
     return resources.files("fanferro").joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
+
+
+def _guides() -> dict[str, Path]:
+    """The guides on single topics by name: files of the wheel, or of docs/guides in a checkout."""
+    package = Path(__file__).resolve().parent
+    checkout = package.parents[1]
+    in_checkout = (checkout / "crates" / "fanferro-py").is_dir()
+    directory = checkout / "docs" / "guides" if in_checkout else package / "guides"
+    return {path.stem: path for path in sorted(directory.glob("*.md"))}
 
 
 def _add_dlq_commands(commands: Any) -> None:
@@ -282,14 +293,23 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point of the ``fanferro`` command."""
     parser = argparse.ArgumentParser(prog="fanferro", description="fanferro: SNS + SQS messaging for Python.")
     commands = parser.add_subparsers(dest="command")
-    commands.add_parser("guide", help="print the usage guide (written for developers and AI agents)")
+    guides = _guides()
+    guide = commands.add_parser(
+        "guide",
+        help="print the usage guide (written for developers and AI agents), or the guide on one topic",
+        description="Print the usage guide, or with a TOPIC the guide that goes into its details: " + ", ".join(guides),
+    )
+    guide.add_argument("topic", nargs="?", choices=list(guides), metavar="TOPIC", help="such as patterns or deployment")
     commands.add_parser("version", help="print the installed version")
     commands.add_parser("events", help="list event kinds with their default log levels")
     commands.add_parser("attributes", help="list message attributes fanferro reads or writes")
     _add_dlq_commands(commands)
     args = parser.parse_args(argv)
     if args.command == "guide":
-        sys.stdout.write(_guide())
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            # Into a pipe or a file Windows writes its ANSI code page, which has no arrows or check marks.
+            sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.write(guides[args.topic].read_text(encoding="utf-8") if args.topic else _guide())
     elif args.command == "version":
         print(__version__)
     elif args.command == "events":
