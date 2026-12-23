@@ -400,6 +400,8 @@ and the database, and marks the last round before the client closes. A web appli
 relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`
 and calls `client.stop()` before it awaits that task (once the task has begun: `stop()` does nothing before).
 Its readiness is `client.health().connected`, not that of the relay.
+A process that only relays creates its client like the application's (`large_payloads=`, prefixes), with
+`auto_provision=False`, so that it starts while AWS is away.
 
 Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
 (`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
