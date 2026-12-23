@@ -109,21 +109,28 @@ impl QueuePolicies {
         queue.policy = Some((now, spec));
     }
 
-    /// Leaves out of `attributes` (as read) the statements this client removed recently: a read
-    /// that still shows one is stale, or the statement came back from another process.
+    /// Leaves out of `attributes` (as read) the statements this client removed recently, its own
+    /// and those its writes of the queue spec's policy replaced: a read that still shows one is
+    /// stale, or the statement came back from another process.
     pub(crate) fn without_removed(&self, queue_arn: &str, attributes: &mut StringMap) {
         let written = self.written.lock();
         let Some(queue) = written.get(queue_arn) else { return };
         let now = Instant::now();
-        let removed: Vec<&str> = queue
-            .removed
-            .iter()
-            .filter(|(at, _)| now.saturating_duration_since(*at) < PROPAGATION)
-            .map(|(_, sid)| sid.as_str())
-            .collect();
-        if let Some(policy) =
-            policy_doc::with_recent_writes(attributes.get("Policy").map(String::as_str), None, &[], &removed)
-        {
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < PROPAGATION;
+        let removed: Vec<&str> =
+            queue.removed.iter().filter(|(at, _)| fresh(at)).map(|(_, sid)| sid.as_str()).collect();
+        // Only what the spec's writes removed, not what they added.
+        let spec_removed = queue
+            .policy
+            .as_ref()
+            .filter(|(at, _)| fresh(at))
+            .map(|(_, spec)| policy_doc::SpecStatements { kept: Vec::new(), removed: spec.removed.clone() });
+        if let Some(policy) = policy_doc::with_recent_writes(
+            attributes.get("Policy").map(String::as_str),
+            spec_removed.as_ref(),
+            &[],
+            &removed,
+        ) {
             attributes.insert("Policy".into(), policy);
         }
     }

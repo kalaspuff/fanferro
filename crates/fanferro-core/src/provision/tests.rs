@@ -1039,6 +1039,30 @@ mod stale_reads {
         assert!(policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "{policy}");
         assert!(policy_doc::allows_topic(&policy, &queue.arn, &audit.arn), "{policy}");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_topic_the_queue_policy_no_longer_allows_is_granted() {
+        // The queue's own policy allowed SNS; an update removes that statement, and a topic is
+        // subscribed while reads still show it.
+        let client = lagging_client();
+        let (events, _) = topic_and_queue(&client, "events", "unused").await;
+        let allow_sns = r#"{"Version":"2012-10-17","Statement":[{"Sid":"sns","Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage","Resource":"*"}]}"#;
+        let narrow = r#"{"Version":"2012-10-17","Statement":[{"Sid":"auditor","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::111111111111:root"},"Action":"sqs:GetQueueAttributes","Resource":"*"}]}"#;
+        let queue_spec = |policy: &str| QueueSpec {
+            name: Some("listener".into()),
+            attributes: attrs(&[("Policy", policy)]),
+            policy: ensure(),
+            ..QueueSpec::default()
+        };
+        let queue = client.ensure_queue(&queue_spec(allow_sns)).await.unwrap().resource.unwrap();
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
+        client.ensure_queue(&queue_spec(narrow)).await.unwrap();
+        let report = client.ensure_subscription(&spec(&events, &queue, None)).await.unwrap();
+        assert_eq!(grants(&report), 1, "{:?}", report.actions);
+        let policy = settled_policy(&client, &queue).await;
+        assert!(policy_doc::allows_topic(&policy, &queue.arn, &events.arn), "{policy}");
+        assert!(!policy.to_string().contains(r#""Sid":"sns""#), "{policy}");
+    }
 }
 
 #[tokio::test]
