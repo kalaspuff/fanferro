@@ -67,7 +67,7 @@ proptest! {
     fn sendable_numbers_keep_their_value_and_are_accepted(
         sign in "[-+]?",
         whole in "0{0,3}[0-9]{0,45}",
-        fraction in "[0-9]{0,45}0{0,45}",
+        fraction in "(0{0,140})?[0-9]{0,45}0{0,45}",
         exponent in proptest::option::of(-200i64..200),
     ) {
         prop_assume!(!whole.is_empty() || !fraction.is_empty());
@@ -90,7 +90,7 @@ proptest! {
                 let (_, digits, scale) = exact(&text);
                 prop_assert!(number_refusal(&text).is_some(), "{}", text);
                 prop_assert!(
-                    digits.len() > 38 || scale > 128 || digits.len() as i64 - scale > 126,
+                    digits.len() > 38 || !(-128..126).contains(&(digits.len() as i64 - scale - 1)),
                     "{} refused", text
                 );
             }
