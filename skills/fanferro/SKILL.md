@@ -21,7 +21,8 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
 
 ## Non-negotiables
 
-1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`.
+1. One `fanferro.Client` per process, created after `fork()`, used as `async with client:`. With event loops in
+   several threads, one per loop; from another thread, `asyncio.run_coroutine_threadsafe(..., loop)`.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,

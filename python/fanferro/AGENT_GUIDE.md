@@ -6,7 +6,8 @@ compact reference for writing applications with it. Print it with `fanferro guid
 
 ## Rules of thumb
 
-1. **One `fanferro.Client` per process**, created after any `fork()`, used as `async with client:`.
+1. **One `fanferro.Client` per process** (per event loop, if threads run several: rule 8), created
+   after any `fork()`, used as `async with client:`.
 2. **Declare resources once** (`client.topic`, `client.queue`, `client.subscription`) next to the
    client, with an explicit `Provisioning` policy. Use `Provisioning.ensure()` only where the
    application owns the infrastructure (dev, tests, self-contained services); otherwise

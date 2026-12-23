@@ -44,7 +44,8 @@ result = future.result()   # blocks this thread, not the loop
 `run()` handles signals only on the main thread: stop the consumers of other threads yourself
 (`loop.call_soon_threadsafe(client.stop)`) and join the threads before the process exits. Daemon
 threads end wherever they are: the messages they hold come back once their visibility timeout runs
-out.
+out, and CPython itself may then hang or abort as it exits, since a thread it stops keeps the locks
+it holds (rare, less so on free-threaded builds).
 
 ## Graceful shutdown
 
