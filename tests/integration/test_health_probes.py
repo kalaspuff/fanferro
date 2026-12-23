@@ -161,6 +161,35 @@ async def test_a_consumer_that_gave_up_is_not_live() -> None:
         assert await status(server, "/livez") == 503
 
 
+async def test_a_consumer_that_could_not_start_is_not_live(client_factory: ClientFactory, name: Any) -> None:
+    client = client_factory(provisioning=fanferro.Provisioning.existing(), auto_provision=False)
+    consumer = client.consumer(client.queue(name("missing")), _ignore, wait_time=1)
+    async with health.serve(client, port=0, details=True) as server, client:
+        # As a web application would run it: next to the server, which goes on without it.
+        background = asyncio.ensure_future(client.run(install_signal_handlers=False))
+        await asyncio.wait([background], timeout=20)
+        assert isinstance(background.exception(), fanferro.FanferroError)
+        assert consumer.state == "stopped"
+        reasons = [f"consumer {consumer.name} failed to start"]
+        assert await get(server, "/livez") == (503, {"status": "not live", "reasons": reasons})
+
+
+async def test_a_cancelled_start_is_not_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = testing.memory_client()
+    consumer = client.consumer(client.queue("cancelled-start"), _ignore, wait_time=1)
+    async with client:
+        with monkeypatch.context() as patched:
+            patched.setattr(consumer, "_start", asyncio.Event().wait)
+            starting = asyncio.ensure_future(consumer.start())
+            await asyncio.sleep(0)
+            assert consumer.state == "starting"
+            starting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await starting
+        assert consumer.state == "stopped"
+        assert consumer.health().healthy(), "it was asked to end"
+
+
 async def test_a_stuck_dispatcher_is_not_live(caplog: pytest.LogCaptureFixture) -> None:
     client = testing.memory_client()
     consumer = client.consumer(client.queue("stuck"), _ignore, wait_time=1)

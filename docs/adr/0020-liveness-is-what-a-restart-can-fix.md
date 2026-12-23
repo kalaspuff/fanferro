@@ -18,7 +18,8 @@ it to probes that kill the container. It was false for every consumer that had r
 * **Live** (`healthy()`, reasons in `problems()`) is false only when a restart may help: the event
   loop or the dispatcher is stuck, receives hang (no answer, not even an error, for
   `max_receive_gap`), they fail with an error that is not retryable, or the consumer stopped by
-  itself. Restarting does not bring back a deleted queue, but it does reload credentials, and a
+  itself (a failed start included, which a process that runs consumers in a background task may
+  outlive). Restarting does not bring back a deleted queue, but it does reload credentials, and a
   crash loop is what operators notice.
 * **Ready** (`ready()`, reasons in `not_ready()`) is false whenever the client does not do its
   work: not started or connected, provisioning, paused, stopping, backing off, or failing its very

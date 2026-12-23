@@ -258,7 +258,7 @@ def test_client_health_aggregates_consumers() -> None:
     assert health.not_ready() == ("consumer b is paused",)
     consumers = {"a": _health(name="a", state="stopped", failed=True), "b": _health(name="b")}
     broken = fanferro.ClientHealth(consumers=consumers, connected=True)
-    assert broken.problems() == ("consumer a is stopped after 0 failed receives (no error recorded)",)
+    assert broken.problems() == ("consumer a failed to start",)
     assert not broken.healthy()
     assert json.loads(json.dumps(broken.as_dict()))["consumers"]["a"]["state"] == "stopped"
 

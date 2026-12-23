@@ -347,7 +347,8 @@ class ConsumerHealth(_HealthSnapshot):
 
     :meth:`healthy` is the liveness verdict: ``False`` when only a restart may help, because the
     consumer is stuck (its event loop is blocked, its receives get no answer), receives fail with
-    an error that retrying cannot fix, or it stopped by itself (``max_receive_failures``).
+    an error that retrying cannot fix, or it stopped by itself (its start failed, or
+    ``max_receive_failures`` receives did).
     :meth:`problems` says why. :meth:`ready` is the readiness verdict: ``True`` while the consumer
     does its work. :meth:`not_ready` says why it does not: it has not started yet, its first
     receives failed, it is paused or stopping, or it backs off because AWS throttles it or the
@@ -381,7 +382,8 @@ class ConsumerHealth(_HealthSnapshot):
             at least twice a second while the event loop is responsive.
         active: Messages being processed by handlers right now.
         in_flight: Messages received and not yet settled (buffered, processing or settling).
-        failed: Whether the consumer stopped by itself, after ``max_receive_failures`` failed receives.
+        failed: Whether the consumer stopped by itself: its start failed, or ``max_receive_failures``
+            receives did.
     """
 
     name: str
@@ -434,6 +436,8 @@ class ConsumerHealth(_HealthSnapshot):
         """What keeps the consumer from being ready, and whether it makes it unhealthy too."""
         receive_limit = seconds(max_receive_gap, "max_receive_gap")
         dispatch_limit = seconds(max_dispatch_gap, "max_dispatch_gap")
+        if self.failed and self.state == "stopped" and not self.consecutive_receive_failures:
+            return [(f"consumer {self.name} failed to start", True)]
         if self.failed:
             return [
                 (

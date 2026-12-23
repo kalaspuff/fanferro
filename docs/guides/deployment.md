@@ -53,7 +53,8 @@ the network fails: restarting every worker then makes things worse. `/livez` fai
   counts as a receive), and receives hang or fail with an error that retrying cannot fix (a
   deleted queue, revoked credentials, a missing `sqs:ReceiveMessage` permission). The time a
   consumer waits for free in-flight slots, the rate limiter or a resume does not count;
-* a consumer stopped by itself (`max_receive_failures`, below).
+* a consumer stopped by itself: its start raised an error (a missing queue), or its receives kept
+  failing (`max_receive_failures`, below).
 
 **Ready** means that every consumer of the client is running, not paused, and receives. A client
 without consumers is ready once it is connected and provisioned. `/readyz` turns to 503
