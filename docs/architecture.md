@@ -152,7 +152,7 @@ These are relied upon across layers; tests cover each of them.
     (`runtime::prepare`), so a `fork()` meanwhile leaves none half-made. A fork waits until fanferro
     draws no random bytes from aws-lc (`fanferro_core::fork`), whose lock a child would otherwise find
     taken; those of TLS handshakes are out of its reach.
-11. **Clean interpreter exit.** An `atexit` hook stops the runtime (GIL released, bounded wait)
+11. **Clean interpreter exit.** An `atexit` hook stops the runtime (detached from the interpreter, bounded wait)
     before the interpreter finalizes, so no Rust thread touches Python during finalization
     (CPython 3.12 kills such threads, which crashes the process). Runtime threads hand results to
     the event loop without attaching to the interpreter at all, except on loops that cannot watch
@@ -169,11 +169,16 @@ These are relied upon across layers; tests cover each of them.
   point. Outcomes are converted into Python objects on the event loop's thread, in batches: a
   finished task queues its outcome on the bridge of its loop, and the first outcome of a batch
   wakes the loop by writing a byte to a socket the loop watches (`loop.add_reader`), so runtime
-  threads never wait for the GIL. Loops that cannot watch file descriptors (the proactor loop on
+  threads never wait for the GIL (nor hold up a garbage collection on free-threaded builds). Loops that cannot watch file descriptors (the proactor loop on
   Windows) get one `call_soon_threadsafe` per batch from a blocking task instead
   ([ADR 0009](adr/0009-results-reach-asyncio-in-batches.md)). Settlements (`delivery.ack()`,
   `nack()`...) run as tasks the engine tracks (`close()` waits for them; cancelling their
   awaitable does not stop a started delete).
+* Nothing relies on the GIL for exclusion ([ADR 0023](adr/0023-free-threaded-cpython.md)): clients of
+  several event loops in threads share the runtime, module-level caches and what the application
+  hands to each (a memory broker, an in-memory store, a meter provider), which are locked or written
+  once. The rules for locks in the binding are in `crates/fanferro-py/src/lib.rs`. Everything else of a
+  client is touched by its event loop's thread only.
 * Per consumer engine: `pollers` receive loops (plus up to `max_pollers - pollers` extra ones
   while receives come back full, see ADR 0012), one heartbeat loop, one settle loop and one
   decode task per received batch (decoded and unwrapped concurrently, handed out together and in

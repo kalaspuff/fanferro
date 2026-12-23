@@ -158,6 +158,9 @@ jobs:
           # the runner has another 3.12; the job keeps its name, which the ruleset may require.
           - python: "3.12"
             python-version: "3.12.3"
+          # Without the GIL, on one platform: the extension is built for this version alone.
+          - python: "3.14t"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -167,7 +170,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The entries of a platform share a key: keep the cache of the build most of them make.
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.python != '3.14t' }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version || matrix.python }}

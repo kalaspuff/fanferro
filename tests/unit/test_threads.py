@@ -121,11 +121,16 @@ def background(work: Callable[[], object]) -> Iterator[None]:
         raise errors[0]
 
 
-def test_the_gil_stays_off_on_free_threaded_builds() -> None:
-    # An extension module that does not declare that it works without the GIL turns it back on.
-    if not sysconfig.get_config_var("Py_GIL_DISABLED"):
-        pytest.skip("not a free-threaded build")
-    code = "import sys, fanferro, fanferro.testing; print(sys._is_gil_enabled())"
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build")
+@pytest.mark.parametrize(
+    "module",
+    ["fanferro.testing", "pydantic", "msgspec", "google.protobuf.message", "opentelemetry.sdk.metrics", "uvloop"],
+)
+def test_the_gil_stays_off_on_free_threaded_builds(module: str) -> None:
+    # An extension module that does not declare that it works without the GIL turns it back on for
+    # the whole process: fanferro's, or one of a library it integrates with.
+    pytest.importorskip(module)
+    code = f"import sys, fanferro, {module}; print(sys._is_gil_enabled())"
     env = {name: value for name, value in os.environ.items() if name != "PYTHON_GIL"}
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8", env=env, check=False)
     assert (result.returncode, result.stdout.strip()) == (0, "False"), result.stderr
@@ -373,3 +378,47 @@ def test_a_meter_provider_collects_while_clients_of_threads_come_and_go() -> Non
         assert acked() == THREADS * turns * sent
     finally:
         provider.shutdown()
+
+
+def test_dicts_may_change_while_messages_are_built_from_them() -> None:
+    # Regression: PyO3's dict iterator panics if the dict changes meanwhile, with an exception that
+    # `except Exception` does not catch. Without the GIL another thread can do that at any moment.
+    values: dict[str, str] = {f"k{n}": "v" for n in range(20)}
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            values["more"] = "v"
+            values.pop("more")
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        for _ in range(ROUNDS * 3000):
+            assert len(fanferro.Payload(b"", headers=values).headers) in (20, 21)
+            assert len(fanferro.WireMessage("", values).attributes) in (20, 21)
+    finally:
+        stop.set()
+        thread.join()
+
+
+def test_dicts_of_queue_and_topic_attributes_may_change_while_they_are_read() -> None:
+    # Regression: as above, for the arguments that PyO3 itself would convert.
+    broker = fanferro.MemoryBroker()
+    values: dict[str, str] = {}
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            values["VisibilityTimeout"] = "5"
+            values.pop("VisibilityTimeout")
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        for number in range(ROUNDS * 1000):
+            broker.create_queue(f"queue-{number}", attributes=values)
+            broker.create_topic(f"topic-{number}", attributes=values)
+    finally:
+        stop.set()
+        thread.join()

@@ -29,7 +29,7 @@ or hand-over in that path. Only an agent that cannot push hands its work over as
 - **CI** (`ci.yml`) runs on every pull request, also on one based on another branch: lint, types
   and docs consistency (`scripts/check_consistency.py`, actionlint); Rust tests and the Rust
   end-to-end tests on MiniStack; `cargo check` with the minimum Rust version (`rust-version` in
-  `Cargo.toml`, its `.0` release: raise it when a dependency needs a newer one); Python 3.12-3.15 on Linux x86_64 and arm64, with the integration
+  `Cargo.toml`, its `.0` release: raise it when a dependency needs a newer one); Python 3.12-3.15 on Linux x86_64 and arm64 (free-threaded 3.14t on x86_64), with the integration
   tests on both backends and the e2e tests; macOS and Windows on 3.12 and 3.15 without the
   emulator (`-m "not e2e" -k "not ministack"`); packaging (sdist and a zig cross-built wheel).
   CodeQL runs too. The `ci-ok` job fails unless every other job of `ci.yml` succeeded: with the
