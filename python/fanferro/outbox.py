@@ -31,7 +31,7 @@ import itertools
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -67,6 +67,8 @@ class OutboxRecord:
     attempts: int = 0
     """Previous publish attempts."""
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    _claimed_until: float | None = field(default=None, repr=False, compare=False, kw_only=True)
+    """When the claim that returned it ends, by which fanferro's own stores tell it from later claims."""
 
 
 class OutboxStore(Protocol):
@@ -106,10 +108,12 @@ class OutboxStore(Protocol):
     * **published for good**, and **marking twice is harmless**: a relay marks again what it is not
       sure was marked, possibly together with new ids.
     * **failed attempts are released and counted**: :meth:`mark_failed` ends the claim at once, and
-      the record keeps its place in the order.
+      the record keeps its place in the order, however often it fails: throttling may last long. The
+      relay decides when a record is given up, not the query (``WHERE attempts < 5``).
     * **given up for good**: after :meth:`mark_abandoned` a record is never claimed again, and the
       next one of its group can be.
-    * **releases are not attempts**: see ``release`` below.
+    * **releases are not attempts**: see ``release`` below. It ends the claims of the records it is
+      given, and no others.
     * **calls succeed** while several relays make them at the same time.
 
     A store may also define ``async def release(self, records: Sequence[OutboxRecord]) -> None``
@@ -492,8 +496,17 @@ class InMemoryOutbox:
                     break
                 if key not in self._claimed and record.message.fifo_group not in busy:
                     records.append(record)
-            self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
-            return records
+            until = now + self.lease
+            self._claimed.update(dict.fromkeys((r.id for r in records), until))
+            return [replace(record, _claimed_until=until) for record in records]
+
+    def _let_go(self, record: OutboxRecord) -> bool:
+        """Ends the claim that returned ``record``; False if it ran out and another relay holds the record."""
+        claim = record._claimed_until
+        if claim is not None and self._claimed.get(record.id, claim) != claim:
+            return False
+        self._claimed.pop(record.id, None)
+        return True
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         """Removes published records."""
@@ -506,8 +519,7 @@ class InMemoryOutbox:
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         """Releases the claim and counts the attempt."""
         with self._lock:
-            self._claimed.pop(record.id, None)
-            if record.id in self._pending:
+            if self._let_go(record) and record.id in self._pending:
                 current = self._pending[record.id]
                 self._pending[record.id] = OutboxRecord(
                     current.id, current.message, current.attempts + 1, current.created_at
@@ -516,8 +528,7 @@ class InMemoryOutbox:
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         """Moves the record to :attr:`abandoned`."""
         with self._lock:
-            self._claimed.pop(record.id, None)
-            current = self._pending.pop(record.id, None)
+            current = self._pending.pop(record.id, None) if self._let_go(record) else None
             if current is not None:
                 self.abandoned.append(
                     OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at)
@@ -527,7 +538,7 @@ class InMemoryOutbox:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
         with self._lock:
             for record in records:
-                self._claimed.pop(record.id, None)
+                self._let_go(record)
 
     @property
     def claimed(self) -> list[str]:
@@ -550,6 +561,9 @@ def _lease(lease: Duration) -> float:
 
 
 # ruff: disable[S608] - the table's name is checked, everything else is a parameter
+
+_ITS_CLAIM = "id = ? AND claimed_until = ifnull(?, claimed_until)"
+"""The row of a record, unless the claim that returned the record ran out and another relay has it, or had it."""
 
 
 class SqliteOutbox:
@@ -642,6 +656,7 @@ class SqliteOutbox:
         def claim(db: sqlite3.Connection) -> None:
             nonlocal rows
             now = time.time()
+            until = now + self.lease
             rows = db.execute(
                 f"SELECT seq, id, message, attempts, fifo_group FROM {self.table}"
                 " WHERE abandoned = 0 AND claimed_until <= ? AND (fifo_group IS NULL OR fifo_group NOT IN"
@@ -650,14 +665,15 @@ class SqliteOutbox:
                 (now, now, limit),
             ).fetchall()
             db.executemany(
-                f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(now + self.lease, row[0]) for row in rows]
+                f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(until, row[0]) for row in rows]
             )
             held: set[str] = set()
             for _seq, identifier, message, attempts, group in rows:
                 if group in held:
                     continue
                 try:
-                    claimed.append(OutboxRecord(identifier, PreparedMessage.from_json(message), attempts))
+                    prepared = PreparedMessage.from_json(message)
+                    claimed.append(OutboxRecord(identifier, prepared, attempts, _claimed_until=until))
                 except ValueError:  # the others go out
                     # Its claim and those behind it in its group run out: then a relay tries it again.
                     _LOGGER.exception(
@@ -670,7 +686,7 @@ class SqliteOutbox:
                     if group is not None:
                         held.add(group)
 
-        until = time.monotonic() + min(self.lease / 2, 5.0)
+        give_up = time.monotonic() + min(self.lease / 2, 5.0)
         while True:
             try:
                 await self._run(claim)
@@ -683,7 +699,7 @@ class SqliteOutbox:
                 raise
             # When no row could be read, it looks behind them at once: the relay pauses after an empty claim, and
             # behind enough such rows the others were never reached before the first claims ran out.
-            if claimed or not rows or time.monotonic() >= until:
+            if claimed or not rows or time.monotonic() >= give_up:
                 return claimed
 
     async def mark_published(self, ids: Sequence[str]) -> None:
@@ -700,16 +716,18 @@ class SqliteOutbox:
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
-        await self._write(f"UPDATE {self.table} SET claimed_until = 0 WHERE id = ?", [(r.id,) for r in records])
+        await self._write(
+            f"UPDATE {self.table} SET claimed_until = 0 WHERE {_ITS_CLAIM}", [(r.id, r._claimed_until) for r in records]
+        )
 
     async def _failed(self, record: OutboxRecord, error: BaseException, *, abandoned: int) -> None:
         await self._write(
-            f"UPDATE {self.table} SET claimed_until = 0, attempts = attempts + 1, abandoned = ?, error = ?"
-            " WHERE id = ?",
-            [(abandoned, f"{type(error).__name__}: {error}", record.id)],
+            f"UPDATE {self.table} SET claimed_until = 0, attempts = attempts + 1, abandoned = max(abandoned, ?),"
+            f" error = ? WHERE {_ITS_CLAIM}",
+            [(abandoned, f"{type(error).__name__}: {error}", record.id, record._claimed_until)],
         )
 
-    async def _write(self, statement: str, rows: list[tuple[str | int, ...]]) -> None:
+    async def _write(self, statement: str, rows: list[tuple[str | float | None, ...]]) -> None:
         await self._run(lambda db: db.executemany(statement, rows))
 
     def _begin(self, db: sqlite3.Connection) -> None:

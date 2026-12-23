@@ -163,14 +163,14 @@ the outbox store breaks the rule "one relay per FIFO group": relay 2 claimed a-2
 | --- | --- |
 | messages come back unchanged | a message rebuilt from columns rather than `PreparedMessage.from_json(...)` |
 | oldest first | ordering by a timestamp, by a number as text, by nothing (`UPDATE ... RETURNING`), or moving a failed row to the end |
-| exclusive claims | `FOR UPDATE SKIP LOCKED` in a transaction that ends with `claim_batch`, no lock around the claim, or a relay that gets its own claims again |
+| exclusive claims | `FOR UPDATE SKIP LOCKED` in a transaction that ends with `claim_batch`, no lock around the claim, a relay that gets its own claims again, or a `release` that ends the claims of other rows |
 | one relay per FIFO group | no `fifo_group` condition, or one that two claims at once both pass |
 | a busy group holds up no other | a `LIMIT` applied before that condition |
 | an unreadable record stops no other | `PreparedMessage.from_json(...)` that raises out of `claim_batch`, or such a row skipped without a claim |
 | claims end | a claim without an expiry: the rows of a relay that died are never published |
 | published for good | a mark that only ends the claim |
 | marking twice is harmless | an error, or a rollback, for an id that is marked already |
-| failed attempts are released and counted | a `mark_failed` that leaves the lease running |
+| failed attempts are released and counted | a `mark_failed` that leaves the lease running, or a claim that skips rows after some attempts (`WHERE attempts < 5`) |
 | given up for good | an abandoned row that is claimed again, or still blocks its group |
 | releases are not attempts | a `release` that does nothing, or counts an attempt |
 | calls succeed | errors such as "database is locked" once several relays call the store |
@@ -182,7 +182,9 @@ most runs, not in every one, and less often on a busy machine (`relays=6` finds 
 The check cannot see three things: records of one transaction that share a timestamp (order by a
 sequence); transactions that add to one FIFO group at the same time ([above](#postgresql)); and a
 lease shorter than a round, whose records another relay publishes too (a round of 50 records takes
-well under a minute, unless AWS throttles it).
+well under a minute, unless AWS throttles it). When the first of the two relays then fails or releases a
+record, the PostgreSQL store above ends the claim of the second as well, and a third may send a FIFO group
+at the same time, so give that lease room. `SqliteOutbox` leaves a claim that another relay took over alone.
 
 ### What the relay does
 
