@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import os
 import random
 import re
@@ -35,6 +36,7 @@ from fanferro.provisioning import (
     ProvisioningFailure,
     ProvisioningReport,
     QueueAttributes,
+    QueueInfo,
     TopicAttributes,
     attributes_to_aws,
 )
@@ -1035,8 +1037,13 @@ class Client:
         self._drain_core_events()
         return ProvisioningReport.from_core(raw)
 
-    async def _settle_report(self, report: ProvisioningReport, policy: Provisioning) -> Any:
-        """Applies the policy's failure modes to a provisioning report; returns the resource info."""
+    async def _settle_report(
+        self, report: ProvisioningReport, policy: Provisioning, *, queue_url: str | None = None
+    ) -> Any:
+        """Applies the policy's failure modes to a provisioning report; returns the resource info.
+
+        ``queue_url`` is the URL a queue was declared with.
+        """
         if report.status == "failed":
             mode, reason, kind = policy.on_error, "error", EventKind.RESOURCE_FAILED
         elif report.status == "missing":
@@ -1045,7 +1052,7 @@ class Client:
             mode, reason, kind = policy.on_drift, "drift", EventKind.RESOURCE_DRIFT
         else:
             return report.resource
-        description = self._describe_failure(report, reason)
+        description = self._describe_failure(report, reason, queue_url)
         if mode != "ignore":
             self.events.emit(
                 kind,
@@ -1073,7 +1080,7 @@ class Client:
         return report.resource if reason == "drift" else None
 
     @staticmethod
-    def _describe_failure(report: ProvisioningReport, reason: str) -> str:
+    def _describe_failure(report: ProvisioningReport, reason: str, queue_url: str | None = None) -> str:
         if reason == "missing":
             return f"{report.kind} {report.name} does not exist (enable Provisioning(create=True) to create it)"
         if reason == "drift":
@@ -1088,7 +1095,27 @@ class Client:
                 f"{report.kind} {report.name} differs from its spec ({details}); "
                 "enable Provisioning(update=True) to fix it"
             )
-        return f"provisioning {report.kind} {report.name} failed: {report.error}"
+        description = f"provisioning {report.kind} {report.name} failed: {report.error}"
+        dead_letter = report.dead_letter
+        if (
+            dead_letter is None
+            or not isinstance(dead_letter.resource, QueueInfo)
+            or "RedriveAllowPolicy attribute prevents" not in str(report.error)
+        ):
+            return description
+        # A queue given by its URL may have another name here.
+        name = queue_url.rpartition("/")[2] if queue_url else report.name
+        arn = f"{dead_letter.resource.arn.rpartition(':')[0]}:{name}"
+        declared = next((d.expected for d in dead_letter.drift if d.attribute == "RedriveAllowPolicy"), None)
+        if declared is not None and _allows_source(declared, arn):
+            return (
+                f"{description}; the redrive_allow_policy of {dead_letter.name} differs from its spec, which allows "
+                "this queue: enable Provisioning(update=True) to apply it"
+            )
+        return (
+            f"{description}; the redrive_allow_policy of {dead_letter.name} must allow this queue: add {arn} to its "
+            "sourceQueueArns (byQueue, at most 10), or set it to allowAll"
+        )
 
     # -- consumers -------------------------------------------------------------------------
 
@@ -1436,3 +1463,14 @@ def _sharing_queues(subscriptions: list[Subscription]) -> list[list[Subscription
         group_of.update(dict.fromkeys(queues, key))
     order = {id(subscription): index for index, subscription in enumerate(subscriptions)}
     return [sorted(group, key=lambda s: order[id(s)]) for group in groups.values()]
+
+
+def _allows_source(redrive_allow_policy: str, arn: str) -> bool:
+    """Whether a ``RedriveAllowPolicy`` lets the queue ``arn`` use the queue as its dead-letter queue."""
+    try:
+        policy = json.loads(redrive_allow_policy)
+    except ValueError:
+        return False
+    if not isinstance(policy, dict):
+        return False
+    return policy.get("redrivePermission") == "allowAll" or arn in (policy.get("sourceQueueArns") or ())

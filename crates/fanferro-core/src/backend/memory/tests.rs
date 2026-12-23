@@ -380,12 +380,23 @@ async fn dead_letter_queues_let_only_the_source_queues_their_redrive_allow_polic
         sqs.set_queue_attributes(&other, &redrive_policy(target, "3")).await.unwrap();
     }
 
-    // A policy tightened after a source queue named the dead-letter queue: SQS documents nothing
-    // about the queues that name it already, so they keep their policy and their messages move.
+    // A policy tightened after a source queue named the dead-letter queue: the source keeps its
+    // policy, and creating it again or setting the same one is refused (docs/parity Q11).
     let allow_all_url = sqs.get_queue_url("allow-all", None).await.unwrap();
     sqs.set_queue_attributes(&allow_all_url, &allow_policy(r#"{"redrivePermission":"denyAll"}"#)).await.unwrap();
     let redrive = sqs.get_queue_attributes(&other).await.unwrap()["RedrivePolicy"].clone();
     assert!(redrive.contains(&plain));
+    let plain_url = sqs.get_queue_url("plain", None).await.unwrap();
+    sqs.set_queue_attributes(&plain_url, &allow_policy(r#"{"redrivePermission":"denyAll"}"#)).await.unwrap();
+    assert_eq!(sqs.get_queue_attributes(&other).await.unwrap()["RedrivePolicy"], redrive);
+    let same = StringMap::from([("RedrivePolicy".to_string(), redrive)]);
+    for again in [
+        sqs.create_queue("other", &same, &StringMap::new()).await.map(|_| ()),
+        sqs.set_queue_attributes(&other, &same).await,
+    ] {
+        let err = again.unwrap_err();
+        assert!(err.to_string().contains(refused), "{err}");
+    }
     // Removing a RedrivePolicy is not refused.
     sqs.set_queue_attributes(&other, &StringMap::from([("RedrivePolicy".to_string(), String::new())])).await.unwrap();
 }

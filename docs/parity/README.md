@@ -60,15 +60,14 @@ fail in their own way too), S5 (the parser's position), M10 and R2. Its file has
 
 It does not answer two questions: whether signatures of wrapped notifications of FIFO topics verify
 (`sns.fifo` subscribes with raw delivery; the fifth run answered it), and whether S3 events that arrive through EventBridge carry
-object keys that are not URL-encoded, as fanferro assumes (no probe covers EventBridge).
+object keys that are not URL-encoded, as fanferro assumes (`s3.object_keys` asks, in the next run).
 
-The fifth run (2026-12-23) asked AWS the open questions below. It showed that SNS does not sign the
+The fifth run (2026-12-23) asked AWS what the earlier ones had left open. It showed that SNS does not sign the
 notifications of FIFO topics (S12), and that `Queue.redrive()` and `Queue.delete_messages()` by type and reason
 leave what they skip visible at once, and in order on FIFO queues, with a wrong count of what was out of reach
 (M17). It answered most questions about the policies of queues and topics (Q11, S1, X1, X3, X4, X7), and
 those about the limits of attributes, batches and numbers (M12-M14) and what SQS's own redrive does with the
-messages fanferro dead-letters (M15). Its answer about a `RedriveAllowPolicy` that is tightened is not worked
-into the tables yet.
+messages fanferro dead-letters (M15). What it left open is among the questions below.
 
 Each directory holds `probe-<target>.json` (scenarios through fanferro) and
 `probe-cli-<target>.txt` (raw AWS CLI calls). Names, account ids, ids, receipt handles and times are
@@ -95,7 +94,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | Q8 | A second `PurgeQueue` within 60 seconds fails: `AWS.SimpleQueueService.PurgeQueueInProgress` (403) "Only one PurgeQueue operation on `<queue name>` is allowed every 60 seconds." | memory, MiniStack, LocalStack purge again | **Fixed** (#148): memory refuses for 60 seconds; fanferro classifies the error as throttling (retryable) |
 | Q9 | A missing queue is `AWS.SimpleQueueService.NonExistentQueue` with status 400 "The specified queue does not exist." | memory reports status 404; MiniStack 1.5.27 added "for this wsdl version" (1.6.2 and later do not) | **Fixed** (#150): memory reports 400 |
 | Q10 | A queue URL or owner id of an account that does not exist (`123456789012`): `InvalidAddress` (404) "The address https://sqs.`<region>`.amazonaws.com/ is not valid for this endpoint." | memory, emulators: `NonExistentQueue` | No change: an artefact of the made-up account; queues of real accounts answer `NonExistentQueue` or access denied |
-| Q11 | A dead-letter queue's `RedriveAllowPolicy` (2026-12-23): a source it does not allow (`denyAll`, or `byQueue` without its ARN) is refused, on `CreateQueue` and `SetQueueAttributes`, with `InvalidParameterValue` "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=`<arn>`) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.", SQS's own rendering of the policy, not the JSON it was sent. `byQueue` may name queues that do not exist, 10 at most. What is no such policy (no JSON object, `{}`, an unknown key or permission, `sourceQueueArns` that are no list) is `InvalidAttributeValue` "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format."; one that breaks a rule is `InvalidParameterValue` "Value `<policy>` for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. `<reason>`": ARNs with another permission, `byQueue` without ARNs or with an empty list, 11 ARNs, a name that is no ARN, a queue of another account or Region. SNS may use a queue with `denyAll` as a subscription's dead-letter queue | MiniStack 1.6.4 refuses a source that a `byQueue` policy does not list, as AWS does, but accepts sources under `denyAll` and every malformed policy. memory (#426) took `{}`, unknown keys, `byQueue` without ARNs and ARNs of anything, and had one error for the others | **Fixed**: memory refuses the same policies with the same codes and texts; it also takes an ARN of another service for no ARN, and `null` for no list |
+| Q11 | A dead-letter queue's `RedriveAllowPolicy` (2026-12-23): a source it does not allow (`denyAll`, or `byQueue` without its ARN) is refused, on `CreateQueue` and `SetQueueAttributes`, with `InvalidParameterValue` "Value RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=`<arn>`) for parameter RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.", SQS's own rendering of the policy, not the JSON it was sent. `byQueue` may name queues that do not exist, 10 at most. What is no such policy (no JSON object, `{}`, an unknown key or permission, `sourceQueueArns` that are no list) is `InvalidAttributeValue` "Invalid value for the parameter RedriveAllowPolicy. Reason: Amazon SQS can't create the redrive allow policy, as it’s in an unsupported format."; one that breaks a rule is `InvalidParameterValue` "Value `<policy>` for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. `<reason>`": ARNs with another permission, `byQueue` without ARNs or with an empty list, 11 ARNs, a name that is no ARN, a queue of another account or Region. SNS may use a queue with `denyAll` as a subscription's dead-letter queue. A source that named the queue before its policy became `denyAll` keeps its `RedrivePolicy` and is still among `ListDeadLetterSourceQueues`, but creating it again and setting its `RedrivePolicy`, even to what it is, are refused as above; a move task brings back to it what SQS moved before | MiniStack 1.6.4 refuses a source that a `byQueue` policy does not list, as AWS does, but accepts sources under `denyAll` and every malformed policy. memory (#426) took `{}`, unknown keys, `byQueue` without ARNs and ARNs of anything, and had one error for the others | **Fixed**: memory refuses the same policies with the same codes and texts; it also takes an ARN of another service for no ARN, and `null` for no list |
 
 ### SQS messages and receipt handles
 
@@ -224,17 +223,25 @@ None of the first run's questions is still open; the findings they led to are in
 
 ## Questions for the next run
 
-These scenarios ask real AWS what no recorded run has answered. To run them, some at a time side by side:
+These scenarios ask real AWS what no recorded run has answered. They take about 12 minutes side by side,
+most of it waiting for S3 to turn on a new bucket's events, and a few hundred requests. Print the
+`iam-policy` again first: `s3.object_keys` needs rules of EventBridge, which earlier policies did not allow.
+Use credentials of a role (as AWS IAM Identity Center and `aws sts assume-role` give) if you can, since
+`sqs.principal_arn` has questions about sessions that an IAM user cannot answer:
 
 ```bash
-uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 4 \
-  --only '^redrive\.allow_policy_tightened$' --only '^sns\.queue_policies$'
+uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 5 \
+  --only '^s3\.object_keys$' --only '^sqs\.principal_arn$' --only '^sns\.(source_account|queue_policies)$' \
+  --only '^redrive\.allow_policy_tightened$'
 ```
 
 | Scenario | Question |
 | --- | --- |
-| `redrive.allow_policy_tightened` | When a policy becomes `denyAll` while a source uses the queue: does the source keep its redrive policy, do SQS and a move task still move messages, and does `CreateQueue` of the source still succeed? |
-| `sns.queue_policies` | Does a message that a queue's policy refuses reach the subscription's dead-letter queue, and in which form (X3)? The fifth run found none there about 3 s after the last delivery to the other queues |
+| `s3.object_keys` | Are object keys in the S3 events that EventBridge delivers written as they are, and not URL-encoded as in S3's own notifications? fanferro decodes only the latter |
+| `sqs.principal_arn` | In a queue policy's condition on `aws:PrincipalArn`, does the account's root ARN match only the root user, and does the key hold the ARN of a role rather than that of its session? The memory broker assumes both (#489) |
+| `sns.source_account` | Does a queue policy's condition on `aws:SourceAccount` match an account id written as a number, and what do ARN operators make of an account id? Provisioning assumes that such statements may not allow the topic, and adds its own (#488) |
+| `redrive.allow_policy_tightened` | When a dead-letter queue's policy becomes `denyAll`, does SQS still move the messages of a queue that names it already (Q11)? The memory broker does. In the fifth run, 45 seconds of receives did not raise the queue's count for the second message, nor was it received from its source in the 48 seconds after; at the end the queue counted 1 message, which may be that one or a count that lagged |
+| `sns.queue_policies` | Does a message that a queue's policy refuses, or that is longer than the queue takes, reach the subscription's dead-letter queue, and in which form (X3)? The fifth run found none there about 3 s after the last delivery to the other queues; this one waits for three minutes. Which text refuses a policy with one part missing or two statements of one id, and which actions may a topic's policy name (X7)? |
 | none yet | Does SNS sign the confirmation it sends to a queue of another account for a FIFO topic (S12)? It takes two accounts. fanferro refuses one that is not signed, so `auto_confirm_subscriptions` would not confirm it |
 
 ## Emulator differences fanferro's tests must not rely on

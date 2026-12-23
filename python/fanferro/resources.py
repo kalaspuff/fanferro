@@ -840,7 +840,7 @@ class Queue(_Destination):
         self._record(report)
         if report.dead_letter is not None and self._dead_letter_queue is not None:
             await self._dead_letter_queue._adopt(report.dead_letter)
-        return await self._client._settle_report(report, self.provisioning)  # type: ignore[return-value]
+        return await self._client._settle_report(report, self.provisioning, queue_url=self._url)  # type: ignore[return-value]
 
     async def _adopt(self, report: ProvisioningReport) -> None:
         """Settles the report of this queue that the queue it is the dead-letter queue of got.
@@ -853,7 +853,7 @@ class Queue(_Destination):
             await self._dead_letter_queue._adopt(report.dead_letter)
         # A failure leaves this queue's own retry back-off alone: the next use of it looks it up again.
         try:
-            info = await self._client._settle_report(report, self.provisioning)
+            info = await self._client._settle_report(report, self.provisioning, queue_url=self._url)
         except Exception as error:
             self._adopted = error
             raise
