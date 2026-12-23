@@ -188,10 +188,11 @@ Every other row waits until it is published, however long that takes. Throttling
 errors and rounds spent behind an earlier row of a FIFO group do not count as attempts, and neither
 do errors that would refuse any message: a missing permission, expired credentials, a KMS key, a
 topic or queue that does not exist. The relay logs such a destination once as an error
-(`fanferro.outbox`), tries it with one row every `poll_interval` (once per lease with a store that
-has no `release`, whose waiting rows stay claimed), and publishes to the other destinations
-meanwhile, looking past up to 1,000 rows that wait. While nothing can be published at all, the
-pauses between rounds grow from `poll_interval` to 10 seconds. Alert on the age of the oldest
+(`fanferro.outbox`), tries it with one row every `poll_interval` (with a store that has no
+`release`, a FIFO group may have to wait for its lease), and publishes to the other destinations
+meanwhile, looking past up to 1,000 rows that wait. While nothing can be published at all, or
+published rows cannot be marked, the pauses between rounds grow from `poll_interval` to 10 seconds.
+Alert on the age of the oldest
 pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
 

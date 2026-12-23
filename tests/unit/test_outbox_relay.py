@@ -394,6 +394,31 @@ async def test_pauses_grow_while_nothing_can_be_published(
         await asyncio.wait_for(task, 5)
 
 
+async def test_the_relay_pauses_while_published_records_cannot_be_marked(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It published them again at once, round after round: a thousand copies in 5 seconds (issue #463).
+    async def refuse(ids: Sequence[str]) -> None:
+        raise PermissionError("permission denied for table outbox")
+
+    store = _CountingStore()
+    queue = memory_client.queue("outbox-unmarked")
+    async with memory_client:
+        store.add(await queue.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, store, poll_interval=0.1)
+        with monkeypatch.context() as patched:
+            patched.setattr(store, "mark_published", refuse)
+            task = asyncio.create_task(relay.run())
+            await asyncio.sleep(1)
+            # Pauses of 0.1, 0.2, 0.4 and 0.8 s.
+            copies = (await queue.approximate_count()).visible
+            assert 1 <= copies <= 4
+        await wait_for(lambda: len(store.published) == 1, timeout=5)
+        relay.stop()
+        await asyncio.wait_for(task, 5)
+        assert (await queue.approximate_count()).visible == copies + 1
+
+
 def test_the_relay_defaults_are_the_documented_ones() -> None:
     relay = OutboxRelay(fanferro.testing.memory_client(), InMemoryOutbox())
     assert (relay.batch_size, relay.poll_interval, relay.round_timeout, relay.max_attempts) == (50, 1.0, 30.0, 10)

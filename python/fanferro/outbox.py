@@ -111,7 +111,7 @@ class OutboxStore(Protocol):
     to end their claims; they stay pending and are not counted as attempts. It is also called for
     records that wait for a destination that refuses every message (see :class:`OutboxRelay`).
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
-    that wait to run out, so that it tries such a destination once per lease.
+    that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
     A relay calls its store one call at a time. Delivery stays at least once whatever the store
     does: a relay that dies between publishing and marking has its records published again.
@@ -227,6 +227,8 @@ class _Round:
         """Ids of the records published this round."""
         self._marked = 0
         """How many of :attr:`published` were passed to ``mark_published``."""
+        self.unmarked = False
+        """Whether the store failed to mark some of them."""
         self._records = {r.id: r for r in records}
         self._unsettled = dict(self._records)
         """Claimed records whose claims the store has not released yet."""
@@ -351,6 +353,7 @@ class _Round:
                 "outbox store failed to mark %d published records (%s): they will be published again", len(ids), ids[0]
             )
             self._marked += len(ids)
+            self.unmarked = True
             # Released by settle(), so that a store that keeps claims does not hold them forever.
             self._unsettled.update((identifier, self._records[identifier]) for identifier in ids)
             return
@@ -729,8 +732,8 @@ class OutboxRelay:
         store: The outbox store.
         batch_size: Records claimed per round (default 50).
         poll_interval: Pause after an empty or failed round, in seconds or a ``timedelta``
-            (default 1 second). While records wait and none can be published, the pauses double up to
-            10 seconds.
+            (default 1 second). While records wait and none can be published, or the store cannot mark
+            the published ones, the pauses double up to 10 seconds.
         round_timeout: How long a round may take from its claim on, in seconds or a ``timedelta`` (default
             30 seconds; ``None``: no limit). One that takes longer, because AWS does not answer, ends
             and releases what it has not published, which a later round publishes. Keep it well below the
@@ -811,7 +814,8 @@ class OutboxRelay:
             self._settling.add(settle)
             settle.add_done_callback(self._settling.discard)
             await asyncio.shield(settle)
-        self._stuck = not round_.published
+        # Published records that stay pending would go out again at once, round after round.
+        self._stuck = round_.unmarked or not round_.published
         return len(round_.published)
 
     async def _failed(self, record: OutboxRecord, error: BaseException) -> None:
@@ -858,7 +862,7 @@ class OutboxRelay:
             except Exception:
                 _LOGGER.exception("outbox relay round failed")
                 count, self._stuck = 0, True
-            if count == 0:
+            if count == 0 or self._stuck:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stopped.wait(), timeout=pause)
             pause = min(pause * 2, max(_LONGEST_PAUSE, self.poll_interval)) if self._stuck else self.poll_interval
