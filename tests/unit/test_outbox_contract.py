@@ -495,6 +495,29 @@ async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None
     assert "raised OperationalError: database is locked" in str(error)
     assert isinstance(error.__cause__, sqlite3.OperationalError)
 
+    class Collapses(InMemoryOutbox):
+        """Fails one of two calls at the same time, and then the other with an error of its own."""
+
+        waiting = False
+        failed = asyncio.Event()
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            if self.waiting:
+                self.failed.set()
+                raise sqlite3.OperationalError("disk I/O error")
+            self.waiting = True
+            try:
+                await asyncio.wait_for(self.failed.wait(), 0.05)
+            except TimeoutError:  # no other call came
+                return await super().mark_published(ids)
+            finally:
+                self.waiting = False
+            raise ConnectionError("the server is gone")
+
+    error = await broken(Collapses(lease=LEASE))
+    assert "raised OperationalError: disk I/O error" in str(error)
+    assert isinstance(error.__cause__, sqlite3.OperationalError), "the error that broke the rule, not the last one"
+
     class Waits(InMemoryOutbox):
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
             if self.claimed:  # FOR UPDATE without SKIP LOCKED
