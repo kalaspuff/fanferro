@@ -28,66 +28,134 @@ Kubernetes: set the grace period above that, and avoid sending traffic during te
 
 ## Health checks
 
-`consumer.health()` and `client.health()` (every consumer of the client) tell liveness and readiness
-probes, and dashboards, how consumers are doing, without an AWS call:
+`fanferro.health` answers the probes of Kubernetes, ECS and load balancers, with an HTTP server or
+a file. Both run on the event loop, without a dependency or a thread. Put them **around** the
+client: they then answer while it provisions, and until its consumers have stopped.
 
 ```python
-health = client.health()            # fanferro.ClientHealth; consumer.health() is a ConsumerHealth
-health.healthy()                    # liveness: restart the process while this stays False
-health.ready()                      # readiness: running, not paused, healthy
-health.problems()                   # why not, e.g. ("consumer orders has received nothing from queue orders for 75 s: 9 receives failed (last: ResourceNotFoundError AWS.SimpleQueueService.NonExistentQueue)",)
+async with fanferro.health.serve(client, port=8080), client:
+    await client.run()
+```
+
+| Request | 200 | 503 |
+| --- | --- | --- |
+| `GET /livez` (or `/healthz`) | no restart is needed: `client.health().healthy()` | something is stuck: restart the process |
+| `GET /readyz` | the client does its work: `client.health().ready()` | it is starting, paused, backing off or stopping |
+
+**Live** means that a restart would not help. A process that is still provisioning is live, so no
+startup probe is needed; so is one that drains, and one that backs off because SQS throttles it or
+the network fails: restarting every worker then makes things worse. `/livez` fails when
+
+* the event loop is blocked: the server cannot answer, so the probe times out;
+* a consumer's dispatcher, which hands messages to handlers, has not run for `max_dispatch_gap`
+  (30 s by default; it runs at least twice a second);
+* a consumer has received nothing for `max_receive_gap` (60 s by default; an empty long poll
+  counts as a receive), and receives hang or fail with an error that retrying cannot fix (a
+  deleted queue, revoked credentials, a missing `sqs:ReceiveMessage` permission). The time a
+  consumer waits for free in-flight slots, the rate limiter or a resume does not count;
+* a consumer stopped by itself (`max_receive_failures`, below).
+
+**Ready** means that every consumer of the client is running, not paused, and receives. A client
+without consumers is ready once it is connected and provisioned. `/readyz` turns to 503
+
+* before the consumers run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
+  the server goes on answering until handlers have drained;
+* when the first receives fail, so that a rollout with a wrong queue or permission stops there;
+* when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
+  notifications with could not be fetched for that long (see [Network access](#network-access)).
+
+The server listens on every interface (IPv4 and IPv6), since probes come from outside the
+container; `host="127.0.0.1"` keeps it inside. Answers say only `{"status": "not ready"}`:
+the reasons, which name queues and consumers, go to the log (`fanferro.health`: a warning when the
+process stops being live, information when it gets ready or stops being so), and into the answers
+too with `details=True`. The server closes each connection after one answer or 5 seconds, reads at
+most 8 KiB of a request and keeps at most 64 connections. A port that is taken raises
+`ConfigurationError` before the client provisions. In tests, `port=0` takes a free port, which
+`server.port` tells (`async with fanferro.health.serve(client, port=0) as server, client:`).
+
+Several clients or single consumers go into one server: `fanferro.health.serve(orders, billing)`.
+A client counts with all its consumers, those created later included: when the process runs only
+some of them (`client.run(consumer)`), pass these consumers instead of the client. A web application
+can answer from `client.health()` in a route of its own.
+
+### Kubernetes
+
+```yaml
+terminationGracePeriodSeconds: 45     # above drain_timeout + cancel_timeout
+containers:
+  - name: worker
+    ports: [{name: health, containerPort: 8080}]
+    livenessProbe:
+      httpGet: {path: /livez, port: health}
+      periodSeconds: 10
+      timeoutSeconds: 5               # how long a handler may block the event loop
+      failureThreshold: 3
+    readinessProbe:
+      httpGet: {path: /readyz, port: health}
+      periodSeconds: 5
+      timeoutSeconds: 5
+```
+
+### ECS
+
+ECS runs a command inside the container, and replaces the task once it has failed `retries` times.
+`touch_file` touches a file every 5 seconds while the process is live (as for `/livez`), and the
+command checks that the file is less than 30 seconds old. A blocked event loop, a stuck consumer and
+a file left by an earlier process all show as an old file; the file is removed at the end.
+
+```python
+async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client:
+    await client.run()
+```
+
+```json
+"healthCheck": {
+  "command": ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/fanferro-live || echo 0) )) -lt 30"],
+  "interval": 10,
+  "timeout": 5,
+  "retries": 3,
+  "startPeriod": 30
+}
+```
+
+In an image without a shell (distroless), let Python check it, without importing fanferro:
+
+```json
+"command": ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.stat('/tmp/fanferro-live').st_mtime >= 30)"]
+```
+
+With `readonlyRootFilesystem`, `/tmp` cannot be written and the client does not start
+(`ConfigurationError`): add an empty volume (`"volumes": [{"name": "run"}]`), mount it
+(`"mountPoints": [{"sourceVolume": "run", "containerPath": "/run/worker"}]`; it must be writable by
+the container's user) and use a path in it. Or serve HTTP and ask it from the command, which needs
+no file (images such as `python:slim` have no `curl`):
+
+```json
+"command": ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/livez', timeout=4)"]
+```
+
+### In code
+
+`consumer.health()` and `client.health()` (the client and every consumer of it) tell the same to
+dashboards and your own endpoints, without an AWS call and from any thread:
+
+```python
+health = client.health()                # fanferro.ClientHealth; consumer.health() is a ConsumerHealth
+health.healthy()                        # live: no restart needed
+health.problems()                       # why not, e.g. ("consumer orders has received nothing from queue orders for 75 s: 9 receives failed (last: ResourceNotFoundError AWS.SimpleQueueService.NonExistentQueue)",)
+health.ready()                          # every consumer is running, not paused, and receives
+health.not_ready()                      # why not, e.g. ("consumer orders is paused",)
 health.consumers["orders"].last_error   # fanferro.ReceiveFailure: error_type, category, code, message, retryable, at
-json.dumps(health.as_dict())        # times as ISO 8601 strings
+json.dumps(health.as_dict())            # times as ISO 8601 strings
 ```
 
-A consumer is **healthy** while it is starting, running or stopping and, while it runs:
+`max_receive_gap` and `max_dispatch_gap` are arguments of all four, and of `serve` and `touch_file`.
+The certificate of SNS signatures has its own figures: `sns_certificate_failures`, since
+`sns_certificate_failing_since`, and `last_sns_certificate_error`. That run of failures ends when a
+signature is checked again, or when no fetch failed for 6 minutes (the released messages were
+dead-lettered or deleted).
 
-* a receive succeeded (an empty long poll counts) within `max_receive_gap` (60 s by default). The
-  time it waits for free in-flight slots (handlers keep it busy), the rate limiter or a resume does
-  not count, so busy and paused consumers stay healthy. Receives that keep failing (a deleted
-  queue, revoked credentials, a missing `sqs:ReceiveMessage` permission) make it unhealthy.
-* its dispatcher, which hands messages to handlers on the event loop, ran within `max_dispatch_gap`
-  (30 s by default). It runs at least twice a second while the loop is responsive; a blocking or
-  CPU-bound handler holds it up.
-* it could fetch the certificate SNS signs notifications with within `max_receive_gap`, while
-  messages wrapped by SNS arrive (see [Network access](#network-access)); the run of failures is
-  `sns_certificate_failures`, since `sns_certificate_failing_since`, and the latest failure
-  `last_sns_certificate_error`. The run ends when a signature is checked again, or when no fetch
-  failed for 6 minutes (the released messages were dead-lettered or deleted).
-
-A consumer that was never started, or has stopped, is not healthy. A paused or stopping consumer is
-healthy but not **ready**. Both limits are arguments of `healthy()`, `ready()` and `problems()`.
-
-An HTTP endpoint for Kubernetes or ECS probes needs no web framework:
-
-```python
-async def serve_health(client: fanferro.Client, port: int = 8080) -> asyncio.Server:
-    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        request = await reader.readline()                      # b"GET /livez HTTP/1.1"
-        health = client.health()
-        ok = health.ready() if b" /readyz" in request else health.healthy()
-        body = json.dumps({"ok": ok, "problems": health.problems()}).encode()
-        status = b"200 OK" if ok else b"503 Service Unavailable"
-        writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\nContent-Length: %d"
-                     b"\r\nConnection: close\r\n\r\n" % len(body) + body)
-        await writer.drain()
-        writer.close()
-
-    return await asyncio.start_server(respond, "0.0.0.0", port)
-```
-
-It answers on the event loop, so a loop blocked for longer than the probe's timeout fails the probe
-by not answering. Where probes run a command instead (ECS container health checks), touch a file
-from a thread while the client is healthy and check its age: `health()` is safe to call from
-another thread, and a thread notices a blocked loop through the dispatch gap.
-
-```python
-def touch_while_healthy(client: fanferro.Client, path: str, stop: threading.Event) -> None:
-    while not stop.wait(5):
-        if client.health().healthy():
-            pathlib.Path(path).touch()
-# healthCheck: ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/healthy) )) -lt 30"]
-```
+### Consumers that give up
 
 By default a consumer whose receives fail keeps retrying (with backoff up to 30 s), since a queue
 may be recreated or a permission granted, and a probe decides when to restart. To have the process

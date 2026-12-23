@@ -807,7 +807,7 @@ class Consumer:
         """Liveness and readiness: receive failures, the receive and dispatch gaps, the state.
 
         ``consumer.health().healthy()`` is the liveness verdict, ``ready()`` the readiness verdict
-        and ``problems()`` says what is wrong (see :class:`~fanferro.stats.ConsumerHealth`). Cheap:
+        and ``problems()`` and ``not_ready()`` say why not (see :class:`~fanferro.stats.ConsumerHealth`). Cheap:
         no AWS call; safe to call from another thread.
         """
         engine = self._engine
@@ -840,6 +840,7 @@ class Consumer:
             dispatch_gap=round(time.monotonic() - dispatched[0], 6) if dispatched is not None else None,
             active=self._active,
             in_flight=in_flight,
+            failed=self._failure is not None,
         )
 
     def pause(self) -> None:

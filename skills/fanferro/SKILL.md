@@ -77,10 +77,11 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
     handler's parameter as the route's type or `fanferro.Message[T]` (checkers reject a handler of
     another type), call decorated typed handlers positionally, and install stubs of message
     classes' packages (`types-protobuf`).
-12. Long-running consumers get liveness/readiness probes from `client.health().healthy()` / `.ready()`
-    (`.problems()` says why not; see the deployment guide's health checks), or
-    `client.consumer(..., max_receive_failures=N)` so `run()` raises once receives keep failing with an
-    error that is not retryable (deleted queue, denied access) and the orchestrator restarts the task.
+12. Long-running consumers get liveness/readiness probes with
+    `async with fanferro.health.serve(client, port=8080), client:` (`/livez`, `/readyz`), or
+    `fanferro.health.touch_file(client, path=...)` for ECS command health checks (see the deployment
+    guide's health checks). `client.consumer(..., max_receive_failures=N)` makes `run()` raise once
+    receives keep failing with an error that is not retryable (deleted queue, denied access).
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
     private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
     released and retried (`sns.certificate_unavailable`, `consumer.health()`).

@@ -140,6 +140,31 @@ records Lambda received: `name`, `concurrency`, `retry`, `dead_letter`, `handler
 | `report_batch_item_failures` | `True` | Return failed records as `batchItemFailures` (the mapping must report them); `False` raises `BatchItemFailuresError` when records failed, so the whole batch comes back |
 | `timeout_margin` | `1.0` | Seconds before the invocation times out at which running handlers are cancelled and their records reported as failed (0-60) |
 
+## `fanferro.health.serve(client, ...)`
+
+An HTTP server that answers liveness and readiness probes (see
+[health checks](../guides/deployment.md#health-checks)). Takes one or more clients or consumers.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `port` | `8080` | Port to listen on; `0` takes any free one (`server.port` tells which) |
+| `host` | `None` | Address to listen on; `None` is every interface, IPv4 and IPv6 |
+| `details` | `False` | Put the reasons into failing answers (they name consumers, queues and AWS error codes) |
+| `max_receive_gap` | `60.0` | Longest time a live consumer may receive nothing (seconds or a `timedelta`), unless it backs off from a retryable error |
+| `max_dispatch_gap` | `30.0` | Longest time a live consumer's dispatcher may not run (seconds or a `timedelta`) |
+
+## `fanferro.health.touch_file(client, ...)`
+
+A file that is touched while the process is live, for probes that run a command (see
+[ECS](../guides/deployment.md#ecs)). Takes one or more clients or consumers.
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `path` | required | The file; its directory must exist and be writable |
+| `interval` | `5.0` | How often to touch it (seconds or a `timedelta`) |
+| `max_receive_gap` | `60.0` | As for `serve` |
+| `max_dispatch_gap` | `30.0` | As for `serve` |
+
 ## Policies
 
 `RetryPolicy`: `max_attempts` (5), `backoff` (`Backoff()`), `strategy` (`"visibility"`),

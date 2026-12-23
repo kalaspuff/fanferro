@@ -168,5 +168,5 @@ complete them; `as_dict()` gives the plain dictionary, e.g. to log it as JSON
 (`json.dumps(client.metrics().as_dict())`). Their docstrings describe every counter.
 
 For liveness and readiness (when a receive last succeeded, the failures since, whether the event
-loop still dispatches), use `client.health()` and `consumer.health()`; see
-[health checks](deployment.md#health-checks).
+loop still dispatches), use `client.health()` and `consumer.health()`, or serve them to probes with
+`fanferro.health`; see [health checks](deployment.md#health-checks).

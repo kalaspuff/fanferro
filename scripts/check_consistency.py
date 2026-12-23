@@ -171,6 +171,8 @@ def configuration_reference() -> Iterator[str]:
         "`client.consumer(queue, handler_or_router, ...)`": parameters(
             Consumer.__init__, {"client", "queue", "router"}
         ),
+        "`fanferro.health.serve(client, ...)`": parameters(fanferro.health.serve, {"targets"}),
+        "`fanferro.health.touch_file(client, ...)`": parameters(fanferro.health.touch_file, {"targets"}),
     }
     for section, names in expectations.items():
         text = docs.get(section)

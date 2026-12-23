@@ -37,7 +37,7 @@ from fanferro import aws as aws
 from fanferro import aws_lambda as aws_lambda
 from fanferro import batching as batching
 from fanferro import client as client
-from fanferro import codecs, envelopes, idempotency, matchers, outbox, testing
+from fanferro import codecs, envelopes, health, idempotency, matchers, outbox, testing
 from fanferro import config as config
 from fanferro import consumer as consumer
 from fanferro import errors as errors
@@ -275,6 +275,7 @@ __all__ = [
     "__version__",
     "codecs",
     "envelopes",
+    "health",
     "idempotency",
     "matchers",
     "message_type",
