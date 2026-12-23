@@ -113,7 +113,7 @@ fn access_denied(
         code,
         format!(
             "User: {} is not authorized to perform: {action} on resource: {resource} {because}",
-            access::root_arn(account)
+            access::client_arn(account)
         ),
     )
 }
