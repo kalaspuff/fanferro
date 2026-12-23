@@ -133,7 +133,9 @@ def ministack(executable: Path, directory: Path) -> Iterator[str]:
                     break
             except OSError:
                 if process.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError(f"MiniStack did not start: {(directory / 'ministack.log').read_text()}") from None
+                    raise RuntimeError(
+                        f"MiniStack did not start: {(directory / 'ministack.log').read_text()}"
+                    ) from None
                 time.sleep(0.1)
         yield url
     finally:
@@ -219,9 +221,7 @@ def main(arguments: Sequence[str] | None = None) -> None:
     parser.add_argument("--against", action="append", default=[], help="another version or a wheel (repeatable)")
     parser.add_argument("--runs", type=int, default=10, help="rounds to take the medians of (default 10)")
     parser.add_argument("--only", help="compare only the scenarios whose name contains this; leaves the page alone")
-    parser.add_argument(
-        "--machine", default=f"{os.process_cpu_count()} CPUs", help="what the page says about the machine"
-    )
+    parser.add_argument("--machine", default=f"{os.cpu_count()} CPUs", help="what the page says about the machine")
     args = parser.parse_args(arguments)
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -234,6 +234,7 @@ def main(arguments: Sequence[str] | None = None) -> None:
         emulator = locked_ministack()
         emulator_bin = install(directory / "ministack", f"ministack=={emulator}")
         pythons: dict[str, Path] = {}
+        python_version = ""
         for number, build in enumerate(dict.fromkeys([args.version, *args.against])):
             requirement = str(Path(build).resolve()) if build.endswith(".whl") else f"fanferro=={build}"
             pythons[build] = install(directory / str(number), requirement, "opentelemetry-api") / "python"
