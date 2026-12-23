@@ -762,6 +762,27 @@ async fn a_message_that_sns_refuses_holds_back_the_rest_of_its_fifo_group_only()
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_held_back_in_a_refused_batch_get_the_error_of_their_group() {
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let (destination, _) = small_topic(&client, true).await;
+    // The call for the batch and that for a0 go through (SNS refuses both), then SNS throttles.
+    let fault = crate::backend::memory::faults::Fault {
+        after: 2,
+        ..crate::backend::memory::faults::Fault::new("sns:Publish", "Throttling")
+    };
+    broker.fail(fault).unwrap();
+    let messages = ["a", "b", "a", "b"].iter().enumerate().map(|(i, group)| OutgoingMessage {
+        group_id: Some((*group).to_string()),
+        ..message(&format!("{group}{i}"), &"x".repeat(if i == 0 { 1100 } else { 10 }))
+    });
+    let results = client.publish_batch(&destination, messages.collect()).await.unwrap();
+    let codes: Vec<_> =
+        results.iter().map(|result| result.as_ref().unwrap_err().aws().unwrap().code.clone().unwrap()).collect();
+    assert_eq!(codes, ["BatchRequestTooLong", "Throttling", "BatchRequestTooLong", "Throttling"]);
+    assert_eq!(client.metrics().publish_retries.get(), 2, "those sent again, not those held back");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_batch_to_a_topic_arn_sns_does_not_take_is_not_sent_one_by_one() {
     let (_, client) = setup(ClientConfig::default()).await;
     let arn = "arn:aws:sns:eu-west-1:000000000000:t".to_string();

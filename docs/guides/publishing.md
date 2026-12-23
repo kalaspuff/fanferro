@@ -90,7 +90,7 @@ messages are not sent: they fail with its error. Send a group's failed messages 
 A call that fails as a whole (throttling, a timeout, a 5xx) has been retried by the AWS SDK already
 (`aws_retry`) and is not retried again: its error becomes the result of each of its entries, as
 `publish()` raises it. A call that SNS refuses as invalid is the exception: SNS refuses all of a call for
-one entry it finds invalid (a subject with a line break, say), where SQS fails that entry. Its
+one entry it finds invalid, where SQS fails that entry. Its
 entries are sent again one by one, so that only those SNS refuses fail. If some entries still fail, `BatchPublishError` is raised after the others
 were sent (`error.result.failed` lists them).
 Pass `raise_on_failure=False` to inspect `result.failed`. Cancelling a `send()`, `publish()` or batch

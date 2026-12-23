@@ -658,10 +658,8 @@ impl Client {
                     Event::new(EventKind::PublishRetried, "sending the entries of a refused batch call one by one")
                         .field("destination", destination.address())
                         .field("entries", sent.len())
-                        .field("attempt", 1u64)
                         .error(error)
                 });
-                self.inner.metrics.publish_retries.add(sent.len() as u64);
                 self.send_apart(destination, sent.into_iter().map(|(index, prepared, _)| (index, prepared))).await
             }
             _ => sent,
@@ -680,14 +678,15 @@ impl Client {
         let mut failed_groups: HashMap<Option<String>, Outcome> = HashMap::new();
         let mut stopped: Option<Error> = None;
         for (index, prepared) in entries {
-            if let Some(error) = &stopped {
-                outcomes.push((index, prepared, Outcome::CallFailed(error.clone())));
-                continue;
-            }
             if let Some(failure) = failed_groups.get(&prepared.group_id) {
                 outcomes.push((index, prepared, failure.clone()));
                 continue;
             }
+            if let Some(error) = &stopped {
+                outcomes.push((index, prepared, Outcome::CallFailed(error.clone())));
+                continue;
+            }
+            self.inner.metrics.publish_retries.inc();
             for (index, prepared, outcome) in self.send_call(destination, vec![(index, prepared)]).await {
                 if let Outcome::CallFailed(error) = &outcome
                     && !refused_for_an_entry(destination, error)
