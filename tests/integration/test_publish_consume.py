@@ -961,11 +961,14 @@ async def test_numbers_of_more_than_38_digits_are_refused_before_sending(
     assert [message.attribute("n") for message in messages] == [int("1" * 38)]
 
 
-@pytest.mark.parametrize("value", [decimal.Decimal("1E+127"), 10**130, 1e300, decimal.Decimal("-1E-129"), 1e-300])
-async def test_numbers_outside_the_documented_range_are_refused_before_sending(
+@pytest.mark.parametrize(
+    "value",
+    [decimal.Decimal("1E+126"), 10**126, 1e300, decimal.Decimal("-1E-129"), decimal.Decimal("1.5E-128"), 1e-300],
+)
+async def test_numbers_out_of_range_are_refused_before_sending(
     client_factory: ClientFactory, name: Any, value: float | decimal.Decimal
 ) -> None:
-    # #361: SQS documents Number values from 10^-128 to 10^+126 in absolute value, or zero.
+    # docs/parity M12: AWS refuses 10^126 and beyond, and more than 128 decimal places.
     client = client_factory()
     queue = client.queue(name("range"))
     topic = client.topic(name("range-topic"))
@@ -974,14 +977,42 @@ async def test_numbers_outside_the_documented_range_are_refused_before_sending(
             await queue.send({"x": 1}, attributes={"n": value})
         with pytest.raises(fanferro.ValidationError, match="send it as a String attribute"):
             await topic.publish({"x": 1}, attributes={"n": value})
+        with pytest.raises(fanferro.ValidationError, match="send it as a String attribute"):
+            await queue.prepare({"x": 1}, attributes={"n": value})
         await queue.send({"x": 1}, attributes={"n": str(value)})
-        await queue.send({"x": 2}, attributes={"n": decimal.Decimal("1E+126"), "m": decimal.Decimal("-1E-128")})
         messages = await drain(queue)
-    by_body = {message.json()["x"]: message for message in messages}
-    assert by_body[1].attribute("n") == str(value)
-    # SQS returns numbers without their exponent (docs/parity M1).
-    assert decimal.Decimal(str(by_body[2].attribute("n"))) == decimal.Decimal("1E+126")
-    assert decimal.Decimal(str(by_body[2].attribute("m"))) == decimal.Decimal("-1E-128")
+    assert [message.attribute("n") for message in messages] == [str(value)]
+
+
+async def test_numbers_are_sent_in_a_form_that_aws_takes(client_factory: ClientFactory, name: Any) -> None:
+    # docs/parity M11, M12: AWS counts trailing zeros as digits (at most 38) and refuses a zero with a
+    # large exponent, so 10**40 and Decimal("0E-200") were refused after the network. The memory
+    # broker refuses them like AWS; MiniStack takes everything.
+    values: dict[str, Any] = {
+        "power": 10**40,
+        "largest": decimal.Decimal("9.9E+125"),
+        "smallest": decimal.Decimal("-1E-128"),
+        "zero": decimal.Decimal("0E-200"),
+        "padded": decimal.Decimal("1.5" + "0" * 40),
+        "float": 1e40,
+    }
+    client = client_factory()
+    topic = client.topic(name("forms-topic"))
+    queues = [client.queue(name("forms-raw")), client.queue(name("forms-wrapped"))]
+    client.subscription(topic, queues[0], raw_message_delivery=True)
+    client.subscription(topic, queues[1], raw_message_delivery=False)
+    async with client:
+        await client.provision()
+        await topic.publish({"x": 1}, attributes=values)
+        await topic.publish_batch([fanferro.OutgoingMessage({"x": 2}, attributes=values)])
+        await queues[0].send({"x": 3}, attributes=values)
+        prepared = await queues[0].prepare({"x": 4}, attributes=values)
+        await client.publish_prepared(prepared)
+        received = [await drain(queue) for queue in queues]
+    assert [len(messages) for messages in received] == [4, 2]
+    for message in received[0] + received[1]:
+        numbers = {key: decimal.Decimal(str(message.attribute(key))) for key in values}
+        assert numbers == {key: decimal.Decimal(str(value)) for key, value in values.items()}
 
 
 class LegacyEnvelope:

@@ -24,7 +24,7 @@ use bytes::Bytes;
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
-use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, validate_attributes};
+use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable, validate_attributes};
 use crate::types::text::as_sqs_safe_text;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage, reserved};
 pub use claim_check::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat};
@@ -163,6 +163,7 @@ impl Transport {
     pub async fn encode(&self, wire: WireMessage, message_id: &str, limit: usize) -> Result<OutgoingBody> {
         let WireMessage { body, mut attributes } = wire;
         refuse_transport_attributes(&attributes)?;
+        make_numbers_sendable(&mut attributes);
         let is_text = as_sqs_safe_text(&body).is_some();
         let inline_body_len = if is_text { body.len() } else { base64_len(body.len()) };
         if !is_text {

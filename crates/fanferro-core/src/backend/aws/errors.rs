@@ -123,6 +123,8 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         "InvalidParameter"
         | "InvalidParameterValue"
         | "InvalidParameterException"
+        // SNS, for message attributes (docs/parity M12); batch entries carry no status to go by.
+        | "ParameterValueInvalid"
         | "InvalidAttributeName"
         | "InvalidAttributeValue"
         | "InvalidMessageContents"
@@ -241,6 +243,14 @@ mod tests {
             AwsErrorKind::ReceiptHandleInvalid
         );
         assert_eq!(classify(Some("InvalidParameterValue"), Some("bad"), Some(400)), AwsErrorKind::InvalidRequest);
+        assert_eq!(
+            classify(
+                Some("ParameterValueInvalid"),
+                Some("Message attribute 'n' number value [1E+126] scale must be 10^-128 and 10^126."),
+                None
+            ),
+            AwsErrorKind::InvalidRequest
+        );
         // Refused for 60 seconds after a delete or a purge (docs/parity Q7, Q8): retrying later helps.
         assert_eq!(
             classify(Some("AWS.SimpleQueueService.QueueDeletedRecently"), None, Some(400)),

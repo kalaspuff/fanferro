@@ -81,8 +81,8 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | M8 | FIFO `MessageGroupId` and `MessageDeduplicationId`: 1-128 alphanumeric or punctuation characters, else `InvalidParameterValue` "Value `<v>` for parameter MessageGroupId is invalid. Reason: MessageGroupId can only include alphanumeric and punctuation characters. 1 to 128 in length." | fanferro sends them unchecked; memory, MiniStack accept them | **Fixed** (#151): fanferro validates them before sending (architecture invariant 6); memory refuses them like SQS |
 | M9 | Batch entry errors carry only the service's text, e.g. `EmptyValue` "No Value Found for SendMessageBatchRequestEntry.2.MessageBody."; a too large message: "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes." | memory's entry texts include fanferro's own error formatting; its size text lacks the first sentence | **Fixed** (#150): memory uses the AWS texts. Attribute names, numbers and receive parameters SQS refuses keep the broker's texts: fanferro refuses them before the network with its own |
 | M10 | A long poll that is aborted on the client goes on on the server until its wait time ends, and a message sent meanwhile goes to it: it comes back after its visibility timeout, with a receive count of 2 (ADR 0007; the receive count is from the second run) | memory: the poll ends with the connection; MiniStack (seen with 1.6.1) and LocalStack like AWS | **Fixed** (#155) as an option: `MemoryBroker(orphaned_polls=True)` serves aborted polls like SQS, and the engine protects released messages on any backend that does. Off by default, so that tests that stop a consumer and go on at once do not wait for visibility timeouts |
-| M11 | A `Number` value with more than 38 significant digits fails: `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits." (39 digits; 38 pass; second run) | fanferro sends it; memory, emulators accept it | **Fixed** (#160): fanferro refuses it before sending (architecture invariant 6); memory refuses it with the AWS text |
-| M12 | Not yet probed: the SQS developer guide documents `Number` values from 10^-128 to 10^+126 (taken as zero, or an absolute value within those bounds, inclusive); whether SQS refuses values beyond them, what it answers, and what SNS does with them are open. Exponent notation is accepted (`1.0E2`, `1e-3`, second run); a signed exponent (`1e+16`, as fanferro writes floats from 10^16) is not yet confirmed. `scripts/probe_backends.py` (`sqs.number_range`) and `scripts/probe_aws_cli.sh` send the values | memory, MiniStack accept them all | **Following the documentation** (#361): fanferro refuses values beyond the bounds before sending (architecture invariant 6), and memory refuses them with `InvalidParameterValue` and a text modelled on M11's. Revisit both, and the text, after the probe on AWS |
+| M11 | A `Number` value of more than 38 digits fails: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] must have less than 38 precision digits." 38 digits pass (second run). Trailing zeros count: 10^126 written as a 1 and 126 zeros fails with this error (2026-12-22) | memory counted significant digits only; emulators accept them all | **Fixed** (#160, #429): fanferro sends such a number without its trailing zeros (10^40 as `1E+40`) and refuses more than 38 significant digits before sending (architecture invariant 6); memory refuses what AWS refuses, with its texts |
+| M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22) | memory, MiniStack accept them all | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
 
 ### SNS
 
@@ -120,6 +120,29 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | ID | Real AWS | Differences | Status |
 | --- | --- | --- | --- |
 | C1 | Unknown credentials: `InvalidClientTokenId` (403) "The security token included in the request is invalid." from STS, SQS and SNS, `InvalidAccessKeyId` (403) from S3; fanferro reports access denied | emulators accept any credentials; memory has none | No change |
+
+## The rule for `Number` values
+
+AWS's texts speak of precision and scale, the two parts of a Java `BigDecimal`: an integer
+(`precision` is its number of digits, trailing zeros included, at least 1) times 10^-`scale`. One
+rule on them fits every value the probes sent (M1, M11, M12):
+
+* `precision` is at most 38, or the "precision digits" error follows;
+* `scale` is at most 128, and `precision - scale` is at most 126 (the value is below 10^126), or the
+  "between 10^-128 and 10^126" error follows.
+
+The memory broker refuses by this rule. fanferro sends a number that passes as it is written, and
+another in an equal form that passes: without trailing zeros, with an exponent when it is longer than
+38 digits without one, and any zero as `0`. A number without such a form is refused before the
+network.
+
+Where the probes leave a case open, fanferro takes the safe side:
+
+* `1.5E-128` lies within the documented range but has a scale of 129. Whether AWS checks the scale or
+  the value is not known, so it is refused.
+* Zeros with an exponent, and numbers whose leading zeros take them past 38 written digits
+  (`0.<38 zeros>1`), are rewritten rather than sent as they are.
+* `1E+40` itself was not probed; `1e+16` and `1E-128` were, and the documentation covers it.
 
 ## Questions the second run answered
 

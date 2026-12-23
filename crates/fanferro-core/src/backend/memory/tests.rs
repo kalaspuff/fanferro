@@ -1515,55 +1515,62 @@ async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn numbers_of_more_than_38_digits_are_refused_like_sqs() {
-    // docs/parity M11: the broker accepted Number values SQS refuses.
+async fn numbers_are_refused_with_the_texts_of_sqs_and_sns() {
+    // docs/parity M11, M12: as probed on AWS on 2026-12-22.
     let (_, backend) = broker();
     let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
-    let with_number = |digits: &str| {
-        let mut attributes = MessageAttributes::new();
-        attributes.insert("n".into(), AttributeValue::number(digits));
-        SendRequest { attributes, ..send("x") }
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let with_number = |number: &str| MessageAttributes::from([("n".to_string(), AttributeValue::number(number))]);
+    let to_topic = |number: &str| PublishRequest {
+        message: "x".into(),
+        attributes: with_number(number),
+        ..PublishRequest::default()
     };
-    backend.sqs.send_message(&url, with_number(&"1".repeat(38))).await.unwrap();
-    let err = backend.sqs.send_message(&url, with_number(&"1".repeat(39))).await.unwrap_err();
-    assert_eq!(
-        code_and_message(&err),
-        (
-            "InvalidParameterValue".to_string(),
-            format!(
-                "Message (user) attribute 'n' number value [{}] must contain fewer than 38 precision digits.",
-                "1".repeat(39)
-            )
-        )
-    );
+    let ones = "1".repeat(38);
+    for number in ["1E-128", "-1E-128", "1e+16", "0.000", ones.as_str()] {
+        backend.sqs.send_message(&url, SendRequest { attributes: with_number(number), ..send("x") }).await.unwrap();
+        backend.sns.publish(&topic, to_topic(number)).await.unwrap();
+    }
+    let range = ("must be between 10^-128 and 10^126.", "scale must be 10^-128 and 10^126.");
+    let precision = ("must contain fewer than 38 precision digits.", "must have less than 38 precision digits.");
+    let ones = "1".repeat(39);
+    let power = format!("1{}", "0".repeat(126));
+    for (number, (sqs, sns)) in [
+        ("1E+126", range),
+        ("-1E+126", range),
+        ("1E-129", range),
+        ("0E-200", range),
+        ("1e+300", range),
+        (ones.as_str(), precision),
+        (power.as_str(), precision),
+    ] {
+        let request = SendRequest { attributes: with_number(number), ..send("x") };
+        let err = backend.sqs.send_message(&url, request).await.unwrap_err();
+        let text = format!("Message (user) attribute 'n' number value [{number}] {sqs}");
+        assert_eq!(code_and_message(&err), ("InvalidParameterValue".to_string(), text));
+        let err = backend.sns.publish(&topic, to_topic(number)).await.unwrap_err();
+        let text = format!("Message attribute 'n' number value [{number}] {sns}");
+        assert_eq!(code_and_message(&err), ("ParameterValueInvalid".to_string(), text));
+        assert!(!err.is_retryable());
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn numbers_outside_the_documented_range_are_refused() {
-    // #361: SQS documents Number values from 10^-128 to 10^+126 (docs/parity M12; the text is
-    // modelled on M11's until a probe on AWS shows SQS's own).
-    let (_, backend) = broker();
-    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
-    let with_number = |number: &str| {
-        let mut attributes = MessageAttributes::new();
-        attributes.insert("n".into(), AttributeValue::number(number));
-        SendRequest { attributes, ..send("x") }
-    };
-    for number in ["1E+126", "-1E-128", "0E-200"] {
-        backend.sqs.send_message(&url, with_number(number)).await.unwrap();
-    }
-    for number in ["1E+127", "-1e+300", "1E-129", "1e-300"] {
-        let err = backend.sqs.send_message(&url, with_number(number)).await.unwrap_err();
-        assert_eq!(
-            code_and_message(&err),
-            (
-                "InvalidParameterValue".to_string(),
-                format!(
-                    "Message (user) attribute 'n' number value [{number}] must be zero or between 10^-128 and 10^+126 in absolute value."
-                )
-            )
-        );
-    }
+async fn a_long_number_does_not_keep_a_message_out_of_its_dead_letter_queue() {
+    // SQS returns 1E+40 with its 40 zeros, a form it would refuse from a sender (docs/parity M12).
+    let (broker, backend) = broker();
+    let dlq = backend.sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let arn = backend.sqs.get_queue_attributes(&dlq).await.unwrap()["QueueArn"].clone();
+    let policy = format!(r#"{{"deadLetterTargetArn":"{arn}","maxReceiveCount":1}}"#);
+    let url =
+        backend.sqs.create_queue("q", &attributes(&[("RedrivePolicy", &policy)]), &StringMap::new()).await.unwrap();
+    let number = MessageAttributes::from([("n".to_string(), AttributeValue::number("1E+40"))]);
+    backend.sqs.send_message(&url, SendRequest { attributes: number, ..send("x") }).await.unwrap();
+    let received = backend.sqs.receive_messages(receive(&url, 1, Some(1))).await.unwrap().remove(0);
+    assert_eq!(received.attributes["n"], AttributeValue::number(format!("1{}", "0".repeat(40))));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(backend.sqs.receive_messages(receive(&url, 1, Some(1))).await.unwrap().is_empty());
+    assert_eq!(broker.queue_messages(&dlq).unwrap().len(), 1);
 }
 
 /// Receipt handles of earlier receives the broker holds, over all queues.

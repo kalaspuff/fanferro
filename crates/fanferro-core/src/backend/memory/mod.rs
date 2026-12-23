@@ -48,8 +48,7 @@ use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
-    MAX_NUMBER_DIGITS, attributes_encoded_len, md5_of_attributes, md5_of_body, number_within_range, significant_digits,
-    validate_attributes,
+    NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal, validate_attributes,
 };
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, arn};
@@ -661,31 +660,24 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
             ),
         ));
     }
-    // SQS refuses numbers of more than 38 significant digits, with its own text (docs/parity M11).
-    for (name, value) in &request.attributes {
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && significant_digits(text).is_some_and(|digits| digits > MAX_NUMBER_DIGITS)
-        {
-            return Err(invalid(
-                "sqs",
-                operation,
-                format!(
-                    "Message (user) attribute '{name}' number value [{text}] must contain fewer than 38 precision digits."
-                ),
-            ));
-        }
-        // SQS documents the range of Number values (docs/parity M12): the text is modelled on M11's
-        // until a probe on AWS shows SQS's own.
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && !number_within_range(text)
-        {
-            return Err(invalid(
-                "sqs",
-                operation,
-                format!(
-                    "Message (user) attribute '{name}' number value [{text}] must be zero or between 10^-128 and 10^+126 in absolute value."
-                ),
-            ));
+    // A message SQS moves to a dead-letter queue keeps its numbers as SQS wrote them, in full: they
+    // were checked when it was sent.
+    if request.redriven.is_none() {
+        for (name, value) in &request.attributes {
+            if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+                && let Some(refusal) = number_refusal(text)
+            {
+                // docs/parity M11, M12
+                let reason = match refusal {
+                    NumberRefusal::Precision => "must contain fewer than 38 precision digits.",
+                    NumberRefusal::Range => "must be between 10^-128 and 10^126.",
+                };
+                return Err(invalid(
+                    "sqs",
+                    operation,
+                    format!("Message (user) attribute '{name}' number value [{text}] {reason}"),
+                ));
+            }
         }
     }
     validate_attributes(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
@@ -1704,6 +1696,24 @@ fn publish_locked(
             "InvalidParameter",
             "Invalid parameter: Message contains invalid characters",
         ));
+    }
+    for (name, value) in &request.attributes {
+        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+            && let Some(refusal) = number_refusal(text)
+        {
+            // docs/parity M11, M12
+            let reason = match refusal {
+                NumberRefusal::Precision => "must have less than 38 precision digits.",
+                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
+            };
+            return Err(aws_error(
+                "sns",
+                "Publish",
+                AwsErrorKind::InvalidRequest,
+                "ParameterValueInvalid",
+                format!("Message attribute '{name}' number value [{text}] {reason}"),
+            ));
+        }
     }
     validate_attributes(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
     let limit = topic
