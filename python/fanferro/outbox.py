@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import itertools
 import logging
 import os
@@ -421,7 +422,6 @@ class _Round:
         self._note_refusals()
         await self.mark_published()
         unsettled_records = list(self._unsettled.values())
-        self._unsettled.clear()
         store = self.relay.store
         if unsettled_records:
             _LOGGER.debug("outbox round ended early: releasing the claims of %d records", len(unsettled_records))
@@ -442,6 +442,7 @@ class _Round:
                         await store.mark_failed(record, _NotAttempted("the relay round ended before this record"))
             except Exception:
                 _LOGGER.exception("outbox store failed to release %d claimed records", len(unsettled_records))
+        self._unsettled.clear()  # not on cancellation: OutboxRelay._finish() then settles again
         if self.failed:
             record, error = self.failed[0]
             _LOGGER.debug(
@@ -769,11 +770,14 @@ class SqliteOutbox:
                     ended = time.monotonic()
                     self._pause_until = ended + min(ended - began, _MAX_PAUSE)
 
-        running = asyncio.ensure_future(asyncio.to_thread(transaction))
+        # Not a task (asyncio.to_thread): asyncio.run cancels every task as it ends, and the thread goes on.
+        running = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, transaction)
         try:
             await asyncio.shield(running)
         except asyncio.CancelledError:
-            await asyncio.wait([running])
+            while not running.done():  # however often it is cancelled
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait([running])
             running.exception()  # retrieved: the cancellation goes first
             raise
 
@@ -853,7 +857,7 @@ class OutboxRelay:
         """Records of such destinations in the last round: the next one claims as many more."""
         self._unmarked: list[str] = []
         """Ids of records published in the last round that the store failed to mark."""
-        self._settling: set[asyncio.Future[None]] = set()
+        self._settling: set[asyncio.Task[None]] = set()
 
     async def run_once(self) -> int:
         """Publishes one round of records; returns how many were published.
@@ -879,26 +883,36 @@ class OutboxRelay:
         finally:
             # A cancelled round (relay.run() cancelled at shutdown) still marks what it published and
             # releases the rest.
-            await self._finish(round_.settle(), cancelled=cancelled)
+            await self._finish(round_.settle, cancelled=cancelled)
         return len(round_.published)
 
-    async def _finish(self, work: Coroutine[Any, Any, None], *, cancelled: bool = False) -> None:
-        """Waits for ``work``, also when it is cancelled meanwhile; the second cancellation leaves it to finish."""
-        task = asyncio.ensure_future(work)
-        self._settling.add(task)
-        task.add_done_callback(self._settling.discard)
+    async def _finish(self, work: Callable[[], Coroutine[Any, Any, None]], *, cancelled: bool = False) -> None:
+        """Waits for ``work``, also when it is cancelled meanwhile; the second cancellation leaves it to finish.
+
+        ``asyncio.run`` cancels every task as it ends, that of ``work`` included, which is then done again:
+        it is the last chance to mark what was published and to release the rest.
+        """
+        task = self._settle(work)
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            if not cancelled:
-                await asyncio.shield(task)
+            if not cancelled or task.cancelling():
+                await asyncio.wait([task])
+                if task.cancelled():
+                    await asyncio.shield(self._settle(work))
             raise
+
+    def _settle(self, work: Callable[[], Coroutine[Any, Any, None]]) -> asyncio.Task[None]:
+        task = asyncio.create_task(work())
+        self._settling.add(task)
+        task.add_done_callback(self._settling.discard)
+        return task
 
     async def _mark_again(self, *, cancelled: bool = False) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
         ids, self._unmarked = self._unmarked, []
         if ids:
-            await self._finish(self._mark(ids), cancelled=cancelled)
+            await self._finish(lambda: self._mark(ids), cancelled=cancelled)
 
     async def _mark(self, ids: list[str]) -> None:
         try:

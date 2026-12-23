@@ -400,3 +400,25 @@ def test_dicts_may_change_while_messages_are_built_from_them() -> None:
     finally:
         stop.set()
         thread.join()
+
+
+def test_dicts_of_queue_and_topic_attributes_may_change_while_they_are_read() -> None:
+    # Regression: as above, for the arguments that PyO3 itself would convert.
+    broker = fanferro.MemoryBroker()
+    values: dict[str, str] = {}
+    stop = threading.Event()
+
+    def change() -> None:
+        while not stop.is_set():
+            values["VisibilityTimeout"] = "5"
+            values.pop("VisibilityTimeout")
+
+    thread = threading.Thread(target=change)
+    thread.start()
+    try:
+        for number in range(ROUNDS * 1000):
+            broker.create_queue(f"queue-{number}", attributes=values)
+            broker.create_topic(f"topic-{number}", attributes=values)
+    finally:
+        stop.set()
+        thread.join()

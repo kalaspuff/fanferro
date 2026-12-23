@@ -196,6 +196,12 @@ logged and does not end the round. When marking published rows fails, the relay 
 lease ends, not before. A relay that is stopped or cancelled marks them once more at once. A row may
 be marked published more than once.
 
+End a relay with `relay.stop()` and wait for its `run()` where you can. Cancelling it, as `asyncio.run`
+does with every task that is left, releases its claims too, but a store may not know whether a claim
+that was cancelled as it committed went through: then up to a batch of rows, and their FIFO groups,
+wait for the lease to end. The PostgreSQL store above has that gap for the moment of its commit;
+`SqliteOutbox` waits for its transaction and releases them.
+
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers
 (below). Rows for standard destinations go out in one batch per destination, the destinations at
