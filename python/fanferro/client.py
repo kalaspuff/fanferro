@@ -328,6 +328,8 @@ class Client:
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
         self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
+        self._entering = 0  # blocks connecting and provisioning
+        self._closed = False
         self._provisioned = False
         """Whether everything declared was provisioned once (later subscriptions resolve before publishing)."""
         self._create_payload_buckets = False
@@ -377,6 +379,7 @@ class Client:
     async def connect(self) -> None:
         """Connects to AWS eagerly (otherwise the first operation connects)."""
         await self._core()
+        self._closed = False
 
     async def __aenter__(self) -> Self:
         """Connects, starts dispatching events and provisions (``auto_provision``).
@@ -384,15 +387,20 @@ class Client:
         Blocks may nest or overlap (a component entering the application's client): each one
         provisions, and only the exit of the last one open closes the client.
         """
-        await self._core()
-        self._entered += 1
-        self._acquire_pump()
-        if self.auto_provision:
-            try:
-                await self.provision()
-            except BaseException:
-                await self.__aexit__()  # closes the client unless another block is open
-                raise
+        self._entering += 1
+        try:
+            await self._core()
+            self._entered += 1
+            self._acquire_pump()
+            self._closed = False
+            if self.auto_provision:
+                try:
+                    await self.provision()
+                except BaseException:
+                    await self.__aexit__()  # closes the client unless another block is open
+                    raise
+        finally:
+            self._entering -= 1
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -412,6 +420,7 @@ class Client:
         released their messages. Closes the client also inside nested ``async with client``
         blocks.
         """
+        self._closed = True  # not ready from now on, see health()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
@@ -1247,11 +1256,12 @@ class Client:
         )
 
     def health(self) -> ClientHealth:
-        """Liveness and readiness of every consumer this client created, for health checks.
+        """Liveness and readiness of this client and every consumer it created, for health checks.
 
-        ``client.health().healthy()`` (liveness), ``ready()`` (readiness) and ``problems()`` (what
-        is wrong); see :class:`~fanferro.stats.ClientHealth`. Cheap: no AWS call; safe to call from
-        another thread.
+        ``client.health().healthy()`` (liveness) and ``ready()`` (readiness), with ``problems()``
+        and ``not_ready()`` saying why not; see :class:`~fanferro.stats.ClientHealth`. Cheap: no
+        AWS call; safe to call from another thread. :mod:`fanferro.health` serves both to
+        orchestrators' probes.
         """
         consumers: dict[str, ConsumerHealth] = {}
         for consumer in self._consumers:
@@ -1261,7 +1271,8 @@ class Client:
                 count += 1
                 key = f"{consumer.name}#{count}"
             consumers[key] = consumer.health()
-        return ClientHealth(consumers=consumers)
+        connected = self._core_client is not None and not self._entering and not self._closed
+        return ClientHealth(consumers=consumers, connected=connected)
 
     async def account(self) -> str:
         """The AWS account id of the configured credentials."""
