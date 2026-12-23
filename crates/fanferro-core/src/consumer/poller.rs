@@ -105,7 +105,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                     inner.metrics.empty_receives.inc();
                     inner.client.events().emit(EventKind::ReceiveEmpty, || {
                         Event::new(EventKind::ReceiveEmpty, "no messages received")
-                            .field("queue", &inner.settings.queue_url)
+                            .field("queue", inner.settings.queue_name())
                     });
                     if extra {
                         break;
@@ -126,7 +126,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                 }
                 inner.client.events().emit(EventKind::ReceiveSucceeded, || {
                     Event::new(EventKind::ReceiveSucceeded, "messages received")
-                        .field("queue", &inner.settings.queue_url)
+                        .field("queue", inner.settings.queue_name())
                         .field("count", messages.len())
                 });
                 let full = messages.len() == batch_size;
@@ -150,7 +150,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                 consecutive_failures = consecutive_failures.saturating_add(1);
                 inner.client.events().emit(EventKind::ReceiveFailed, || {
                     Event::new(EventKind::ReceiveFailed, "receive failed; backing off")
-                        .field("queue", &inner.settings.queue_url)
+                        .field("queue", inner.settings.queue_name())
                         .field("consecutive_failures", consecutive_failures)
                         .field("retry_in_seconds", delay.as_secs_f64())
                         .error(&error)

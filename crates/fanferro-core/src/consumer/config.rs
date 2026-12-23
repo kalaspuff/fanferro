@@ -229,6 +229,18 @@ pub(crate) struct Settings {
     pub external: bool,
 }
 
+impl Settings {
+    /// The queue's name, which events carry.
+    pub fn queue_name(&self) -> &str {
+        queue_name(&self.queue_url)
+    }
+}
+
+/// The name at the end of a queue's URL.
+pub(crate) fn queue_name(url: &str) -> &str {
+    url.trim_end_matches('/').rsplit('/').next().unwrap_or(url)
+}
+
 impl ConsumerConfig {
     pub(crate) fn validate(&self) -> Result<Settings> {
         if self.queue_url.is_empty() {
