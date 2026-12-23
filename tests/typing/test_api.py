@@ -289,8 +289,11 @@ async def test_testing_helpers_are_typed() -> None:
     assert [order.order_id for order in kept] == ["1", "2", "3", "4"]
     assert drained == []
 
-    broker = fanferro.MemoryBroker()
+    broker = fanferro.MemoryBroker(in_flight_limit=1_000)
+    assert_type(broker.in_flight_limit, int)
     broker.create_bucket("typed-uploads", owner="111122223333")
+    assert_type(broker.create_topic("typed-topic", owner="111122223333", attributes={"DisplayName": "x"}), str)
+    assert_type(broker.create_queue("typed-queue", owner="111122223333"), str)
     broker.put_object("typed-uploads", "incoming/a", b"data")
     assert_type(broker.get_object("typed-uploads", "incoming/a"), bytes | None)
     assert_type(broker.object_keys("typed-uploads", prefix="incoming/"), list[str])

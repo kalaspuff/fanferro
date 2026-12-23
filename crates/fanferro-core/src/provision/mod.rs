@@ -227,6 +227,26 @@ pub fn is_aws_managed_sqs_key(key_id: &str) -> bool {
     key_id == "alias/aws/sqs" || (key_id.starts_with("arn:") && key_id.ends_with(":alias/aws/sqs"))
 }
 
+/// Whether AWS refused a call because the caller, or its account, may not make it.
+fn is_denied(error: &Error) -> bool {
+    error.aws().is_some_and(|aws| aws.kind == crate::error::AwsErrorKind::AccessDenied)
+}
+
+/// Adds `note` in front of the message of an AWS error (others are returned as they are).
+fn with_note(error: Error, note: &str) -> Error {
+    let Error::Aws(mut aws) = error else { return error };
+    aws.message = Some(match aws.message.take() {
+        Some(message) => format!("{note} ({message})"),
+        None => note.to_string(),
+    });
+    Error::Aws(aws)
+}
+
+/// `error`, with `note` when AWS refused the call.
+fn explain_denied(error: Error, note: impl FnOnce() -> String) -> Error {
+    if is_denied(&error) { with_note(error, &note()) } else { error }
+}
+
 /// Attempts at provisioning one resource, the first included, while its calls fail transiently.
 pub(crate) const PROVISION_ATTEMPTS: u32 = 5;
 

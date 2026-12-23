@@ -14,6 +14,7 @@ asyncio's (tests that create loops themselves, with ``asyncio.run``, keep asynci
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import socket
@@ -22,7 +23,7 @@ import sys
 import time
 import urllib.request
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from pathlib import Path
 
 import pytest
@@ -104,12 +105,25 @@ def ministack_endpoint(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str
     if configured:
         yield configured.rstrip("/")
         return
+    with _ministack(tmp_path_factory) as url:
+        yield url
+
+
+@pytest.fixture(scope="session")
+def ministack_with_policies(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
+    """A MiniStack that evaluates access policies (``AUTH=true``): the account is the access key id."""
+    with _ministack(tmp_path_factory, AUTH="true") as url:
+        yield url
+
+
+@contextlib.contextmanager
+def _ministack(tmp_path_factory: pytest.TempPathFactory, **settings: str) -> Generator[str]:
     executable = shutil.which("ministack") or str(Path(sys.executable).with_name("ministack"))
     if not Path(executable).exists():
-        pytest.skip("MiniStack is not installed and FANFERRO_TEST_ENDPOINT_URL is not set")
+        pytest.skip("MiniStack is not installed (and FANFERRO_TEST_ENDPOINT_URL is not set)")
     port = _free_port()
     log = tmp_path_factory.mktemp("ministack") / "ministack.log"
-    env = {**os.environ, "GATEWAY_PORT": str(port), "MINISTACK_REGION": "us-east-1"}
+    env = {**os.environ, "GATEWAY_PORT": str(port), "MINISTACK_REGION": "us-east-1", **settings}
     with log.open("wb") as output:
         process = subprocess.Popen([executable], env=env, stdout=output, stderr=subprocess.STDOUT)
     url = f"http://127.0.0.1:{port}"

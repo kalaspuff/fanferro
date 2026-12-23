@@ -6,7 +6,8 @@ compact reference for writing applications with it. Print it with `fanferro guid
 
 ## Rules of thumb
 
-1. **One `fanferro.Client` per process**, created after any `fork()`, used as `async with client:`.
+1. **One `fanferro.Client` per process** (per event loop, if threads run several: rule 8), created
+   after any `fork()`, used as `async with client:`.
 2. **Declare resources once** (`client.topic`, `client.queue`, `client.subscription`) next to the
    client, with an explicit `Provisioning` policy. Use `Provisioning.ensure()` only where the
    application owns the infrastructure (dev, tests, self-contained services); otherwise
@@ -547,11 +548,21 @@ async def test_flow() -> None:
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
   `fanferro.testing.MemoryBroker()` share queues, topics and buckets; run a pipeline's consumers in
   order (`await first.run_until_idle(pending=True)`, then the next).
+* Topics and queues of other accounts: a client acts as its `account_id`, so
+  `memory_client(broker=broker, account_id="222222222222")` is the partner's side, and
+  `broker.create_topic(name, owner="222222222222", attributes={"Policy": json})` (or `create_queue`)
+  makes a partner's resource without one. The broker enforces policies as AWS does: SNS drops what a
+  queue's policy does not allow, silently and for topics of the same account too (a subscription with
+  `manage_queue_policy=False` receives nothing until something else allows the topic).
 * S3 in tests: `broker.create_bucket(name, owner="111122223333")` makes a bucket of another
   account (a claim check another account's service offloads: its `LargePayloads(bucket_owner=...)`
   and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
   object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
+* A queue at SQS's limit of messages in flight (about 120,000): `MemoryBroker(in_flight_limit=5)` lowers
+  it. The queue then hands out nothing until messages are settled: consumers emit
+  `receive.in_flight_limit` (`receive.failed` with `OverLimit` when they poll a standard queue with
+  `wait_time=0`), and a redrive, `delete_messages()` or peek raises a retryable error.
 * AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
   memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
   of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
@@ -612,6 +623,13 @@ dead-letter queue (and the queue, for `Requeue`), `s3:GetObject` on payload buck
 
 ## Common mistakes
 
+* A partner's topic delivering to your queue: subscribe from your own account
+  (`client.subscription(client.topic(arn=their_arn, provisioning=Provisioning.assume()), queue)`; their
+  topic policy allows your account `sns:Subscribe`), which needs no confirmation. If they subscribe your
+  queue instead, write the queue policy yourself (`QueueAttributes(policy=...)`), declare the
+  subscription with `Provisioning.assume()` and consume with `auto_confirm_subscriptions=True`; nothing
+  is delivered before that. Their side uses `queue(name, owner_account_id=...)` and
+  `manage_queue_policy=False`. docs/guides/provisioning.md has both policies.
 * Publishing before subscriptions exist: declare subscriptions on the client and enter it (`async with
   client:`) before publishing, or messages published to a topic with no subscribers are lost.
   Subscriptions declared inside `async with client:` are resolved before their topic's next publish;

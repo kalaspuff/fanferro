@@ -29,12 +29,12 @@ import contextlib
 import itertools
 import logging
 import os
-import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.errors import ConfigurationError
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -351,7 +351,7 @@ class InMemoryOutbox:
         self.abandoned: list[OutboxRecord] = []
         """Records the relay gave up (in the order it did)."""
         self._ids = itertools.count(1)
-        self._lock = threading.Lock()  # never held across an await
+        self._lock = ForkSafeLock()  # never held across an await
 
     def add(self, message: PreparedMessage, record_id: str | None = None) -> str:
         """Stores a message (call this inside your unit of work)."""
