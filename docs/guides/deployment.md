@@ -62,7 +62,10 @@ Orchestrators send SIGTERM and kill after a grace period (ECS: 30 s by default, 
 SIGTERM (and SIGINT): stop receiving (the long poll in flight is aborted; with
 `ShutdownPolicy(abort_receives=False)` it may finish instead, ≤ `wait_time`), drain handlers,
 release the rest; a second signal skips the drain. Make sure `ShutdownPolicy.drain_timeout` +
-`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period:
+`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period, plus the
+last round of an outbox relay: `client.run()` ends its relays once the consumers have drained, each after the
+round in progress, which takes milliseconds while AWS answers and at most `round_timeout` (30 s) if not.
+A second signal cuts these rounds off too. What did not go out stays in the outbox:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))
@@ -253,6 +256,11 @@ task:
 consumer = client.consumer(queue, router, max_receive_failures=5)
 await consumer.run()   # raises fanferro.ResourceNotFoundError once the queue is gone for 5 receives
 ```
+
+An outbox relay has `OutboxRelay(max_store_failures=N)` for its database: once calls of the store failed in
+that many rounds in a row, `client.run()` stops the consumers and other relays and raises the error of the
+store. By default a relay goes on trying, since databases come back. What AWS refuses never ends a relay:
+its health and the log tell.
 
 ## Visibility timeout and heartbeats
 

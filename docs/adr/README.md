@@ -29,3 +29,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0021](0021-outbox-claims-are-leases.md) | Outbox claims are leases that cover the FIFO group, and `check_outbox_store` holds stores to it |
 | [0022](0022-the-memory-broker-enforces-resource-policies.md) | The memory broker evaluates queue and topic policies for SNS deliveries and between accounts; a client acts as its `account_id` |
 | [0023](0023-free-threaded-cpython.md) | Free-threaded CPython has builds of its own; a client still belongs to one event loop, on every build |
+| [0025](0025-outbox-relays-run-like-consumers.md) | `client.run()` runs outbox relays beside consumers; rounds end within a limit, and only a stop, or a store that keeps failing if asked, ends a relay |

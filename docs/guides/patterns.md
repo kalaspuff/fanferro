@@ -130,6 +130,7 @@ with contextlib.closing(sqlite3.connect("shop.db")) as connection, connection:  
     outbox.add(connection, prepared)
 
 relay = fanferro.outbox.OutboxRelay(client, outbox)
+await client.run()   # runs the relay, beside the client's consumers if it has any
 ```
 
 Prepare before the transaction, not inside it: another writer would wait for the topic lookup.
@@ -198,8 +199,10 @@ logged and does not end the round. When marking published rows fails, the relay 
 lease ends, not before. A relay that is stopped or cancelled marks them once more at once. A row may
 be marked published more than once.
 
-End a relay with `relay.stop()` and wait for its `run()` where you can. Cancelling it, as `asyncio.run`
-does with every task that is left, releases its claims too, but a store may not know whether a claim
+`client.run()` runs the relays created with the client beside its consumers, or a relay alone. On SIGTERM the
+consumers drain first, so that what their handlers add may still go out; then each relay ends its round and
+marks what it published. `client.close()` waits for a relay that runs in a task of your own in the same way.
+Cancelling a relay, as `asyncio.run` does with every task that is left, releases its claims too, but a store may not know whether a claim
 that was cancelled as it committed went through: then up to a batch of rows, and their FIFO groups,
 wait for the lease to end. The PostgreSQL store above has that gap for the moment of its commit;
 `SqliteOutbox` waits for its transaction and releases them.

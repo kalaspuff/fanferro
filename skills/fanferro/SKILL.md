@@ -89,6 +89,7 @@ it moves them but leaves requeued ones the attempts they have used.
     `async with fanferro.health.serve(client, port=8080), client:` (`/livez`, `/readyz`), or
     `fanferro.health.touch_file(client, path=...)` for ECS command health checks (`fanferro guide deployment`). `client.consumer(..., max_receive_failures=N)` makes `run()` raise once
     receives keep failing with an error that is not retryable (deleted queue, denied access).
+    `client.run()` runs the client's outbox relays too, also without a consumer: no task of your own.
     The probes and `client.health()` include outbox relays (`relay.health().not_ready()` says why one does
     not publish); a relay or consumer that is created but not run is not ready.
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
