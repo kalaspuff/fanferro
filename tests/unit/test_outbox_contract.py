@@ -98,6 +98,23 @@ async def test_a_group_rule_with_a_race_shows_with_several_relays() -> None:
     assert error.rule == "one relay per FIFO group"
 
 
+async def test_claims_that_race_are_told_from_claims_that_hold_nothing() -> None:
+    class Racy(InMemoryOutbox):
+        """Reads what is free, and claims it a moment later."""
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            records = await super().claim_batch(limit)
+            await self.release(records)
+            await asyncio.sleep(0.002)
+            until = time.monotonic() + self.lease
+            self._claimed.update((r.id, until) for r in records if r.id in self._pending)
+            return records
+
+    error = await broken(Racy(lease=LEASE))
+    assert error.rule == "exclusive claims"
+    assert "ran at the same time: let the store take claims one at a time, under a lock" in str(error)
+
+
 async def test_a_lease_that_never_ends() -> None:
     error = await broken(InMemoryOutbox(lease=3600))
     assert error.rule == "claims end"
@@ -149,7 +166,7 @@ async def test_published_twice() -> None:
 
     error = await broken(Store(lease=LEASE))
     assert error.rule == "published for good"
-    assert "relay 2 claimed standard-1 after it was marked published" in str(error)
+    assert "relay 1 claimed order-1 after it was marked published" in str(error)
 
 
 async def test_marking_twice_raises_or_loses_the_other_ids() -> None:
@@ -187,18 +204,31 @@ async def test_the_order_within_a_group() -> None:
 
     error = await broken(NewestFirst(lease=LEASE))
     assert error.rule == "oldest first"
-    assert "claim_batch(2) of relay 1 returned standard-3, standard-2, not standard-1, standard-2" in str(error)
+    assert "relay 1 claimed order-12, order-11," in str(error)
+    assert "whose pending records were, in order, order-1, order-2," in str(error)
 
     class Unordered(InMemoryOutbox):
         """UPDATE ... RETURNING keeps no order."""
 
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
             records = await super().claim_batch(limit)
-            return records if any(r.message.fifo_group is None for r in records) else records[::-1]
+            return records if len(records) > 2 else records[::-1]
 
     error = await broken(Unordered(lease=LEASE))
     assert error.rule == "oldest first"
-    assert "a-3, a-2 of a FIFO group whose pending records were, in order, a-2, a-3" in str(error)
+    assert "claim_batch(2) returned standard-2, standard-1, not standard-1, standard-2" in str(error)
+
+    class NumbersAsText(InMemoryOutbox):
+        """ORDER BY id::text, or a sort of OutboxRecord.id: 1, 10, 11, 12, 2..."""
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            records = await super().claim_batch(limit)
+            return sorted(records, key=lambda record: str(int(record.id)))
+
+    error = await broken(NumbersAsText(lease=LEASE))
+    assert error.rule == "oldest first"
+    assert "relay 1 claimed order-1, order-10, order-11, order-12, order-2," in str(error)
+    assert "as a number" in str(error)
 
     class FailedLast(InMemoryOutbox):
         """A failed record goes to the end of the queue."""
@@ -250,7 +280,7 @@ async def test_claims_that_hold_nothing() -> None:
 
     error = await broken(Store(lease=LEASE))
     assert error.rule == "exclusive claims"
-    assert "relay 2 claimed standard-1 while relay 1 held it" in str(error)
+    assert "relay 2 claimed standard-1 while relay 1 held it.\n" in str(error)
 
 
 async def test_failed_attempts() -> None:
@@ -271,6 +301,16 @@ async def test_failed_attempts() -> None:
     error = await broken(Counts(lease=LEASE))
     assert error.rule == "failed attempts are released and counted"
     assert "a-2 has 0 attempts, not 1" in str(error)
+
+
+async def test_a_record_lost_when_its_attempt_fails() -> None:
+    class GivesUp(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            await self.mark_abandoned(record, error)
+
+    error = await broken(GivesUp(lease=LEASE))
+    assert error.rule == "failed attempts are released and counted"
+    assert "relay 2 claimed a-3, but not a-2 before it, which was marked failed" in str(error)
 
 
 async def test_records_given_up() -> None:
@@ -471,6 +511,45 @@ async def test_a_cancelled_sqlite_claim_holds_nothing(database: Path) -> None:
     with pytest.raises(asyncio.CancelledError):
         await claim
     assert len(await outbox.claim_batch(10)) == 2
+
+
+async def test_a_sqlite_relay_ends_when_cancelled_while_the_database_is_locked(database: Path) -> None:
+    outbox = SqliteOutbox(database, timeout=0.3)
+    await outbox.create_table()
+    client = fanferro.testing.memory_client()
+    blocker = sqlite3.connect(database, isolation_level=None)
+    blocker.execute("BEGIN EXCLUSIVE")
+    async with client:
+        running = asyncio.ensure_future(fanferro.outbox.OutboxRelay(client, outbox).run())
+        await asyncio.sleep(0.1)
+        running.cancel()
+        await asyncio.wait([running], timeout=10)
+        assert running.cancelled()
+    blocker.close()
+
+
+async def test_a_cancelled_sqlite_claim_stays_cancelled_when_its_release_fails(
+    database: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Outbox(SqliteOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            raise sqlite3.OperationalError("database is locked")
+
+    outbox = Outbox(database)
+    await outbox.create_table()
+    for message in await _prepared(2):
+        _adder(database)(message)
+    blocker = sqlite3.connect(database, isolation_level=None)
+    blocker.execute("BEGIN IMMEDIATE")
+    claim = asyncio.ensure_future(outbox.claim_batch(10))
+    await asyncio.sleep(0.1)
+    claim.cancel()
+    await asyncio.sleep(0.1)
+    blocker.execute("COMMIT")
+    blocker.close()
+    with pytest.raises(asyncio.CancelledError):
+        await claim
+    assert "outbox store failed to release 2 claimed records" in caplog.text
 
 
 def test_sqlite_arguments_are_checked(database: Path) -> None:

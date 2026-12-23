@@ -65,14 +65,19 @@ class OutboxRecord:
 class OutboxStore(Protocol):
     """Persistence of outbox entries: implement it on your database.
 
+    :attr:`OutboxRecord.id` is whatever text finds the row again: the message id, or ``str()`` of a
+    number. The relay hands it back in ``mark_published(ids)`` and in the records of the others.
+
     :func:`fanferro.testing.check_outbox_store` checks a store against this contract, in a test on
     the real database. The rules, by the names it reports:
 
     * **messages come back unchanged**: store ``message.to_json()``, return
       ``PreparedMessage.from_json(...)`` of it.
     * **oldest first**: :meth:`claim_batch` returns the oldest pending records in the order they were
-      added, at most ``limit``. Order by a sequence, not by a timestamp: records of one transaction
-      may share theirs.
+      added, at most ``limit``. Order by a sequence, not by a timestamp (records of one transaction
+      may share theirs), and as a number, not as text (``"10"`` sorts before ``"9"``). A sequence is
+      handed out before the commit: transactions that add to the same FIFO group must run one at a
+      time, else the one that commits first is sent first.
     * **exclusive claims**: a claimed record is claimed by no one else until it is marked or released,
       or its claim ends. The claim must outlast the call that takes it, since the relay publishes
       afterwards: ``SELECT ... FOR UPDATE SKIP LOCKED`` alone holds nothing once its transaction
@@ -421,7 +426,7 @@ class SqliteOutbox:
         await outbox.create_table()
 
         prepared = await orders_topic.prepare(OrderPlaced(...))
-        with sqlite3.connect("shop.db") as connection:  # one transaction
+        with contextlib.closing(sqlite3.connect("shop.db")) as connection, connection:  # one transaction
             connection.execute("INSERT INTO orders ...")
             outbox.add(connection, prepared)
 
@@ -436,7 +441,7 @@ class SqliteOutbox:
         lease: How long a relay holds the records it claimed, unless it marks or releases them
             before (seconds or a ``timedelta``). Longer than a round takes: when it runs out, another
             relay publishes them. Also how long the records of a relay that died wait.
-        timeout: How long to wait for another writer of the database.
+        timeout: How long to wait for another writer of the database (a cancelled call waits as long).
     """
 
     def __init__(
@@ -507,7 +512,11 @@ class SqliteOutbox:
         try:
             await self._run(claim)
         except asyncio.CancelledError:
-            await self.release(claimed)  # else nobody publishes them before the lease runs out
+            if claimed:  # else nobody publishes them before the lease runs out
+                try:
+                    await self.release(claimed)
+                except Exception:  # it must not replace the cancellation, which ends the relay
+                    _LOGGER.exception("outbox store failed to release %d claimed records", len(claimed))
             raise
         return claimed
 
@@ -557,6 +566,7 @@ class SqliteOutbox:
             await asyncio.shield(running)
         except asyncio.CancelledError:
             await asyncio.wait([running])
+            running.exception()  # retrieved: the cancellation goes first
             raise
 
 

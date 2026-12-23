@@ -56,7 +56,7 @@ def _store_class(source: str) -> Any:
         "Sequence": Sequence,
     }
     exec(source, names)  # the guide's code
-    return names["PostgresOutbox"]
+    return names["MyPostgresOutbox"]
 
 
 async def _check(pool: Any, store: Any, relays: int = 3) -> None:
@@ -73,13 +73,13 @@ async def _check(pool: Any, store: Any, relays: int = 3) -> None:
 
 @pytest.mark.parametrize("relays", [2, 6])
 async def test_the_store_of_the_guide_keeps_the_contract(pool: Any, relays: int) -> None:
-    await _check(pool, _store_class(_block("python", "class PostgresOutbox")), relays)
+    await _check(pool, _store_class(_block("python", "class MyPostgresOutbox")), relays)
     assert await pool.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL AND abandoned_at IS NULL") == 0
     assert await pool.fetchval("SELECT count(*) FROM outbox WHERE claimed_until IS NOT NULL") == 0
 
 
 async def test_without_the_advisory_lock_two_relays_get_one_group(pool: Any) -> None:
-    source = _block("python", "class PostgresOutbox")
+    source = _block("python", "class MyPostgresOutbox")
     lock = "SELECT pg_advisory_xact_lock(hashtext('outbox'))"
     assert lock in source
     racy = _store_class(source.replace(lock, "SELECT 1"))

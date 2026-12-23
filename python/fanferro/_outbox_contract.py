@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import random
 import time
 from dataclasses import dataclass, field
@@ -44,6 +43,7 @@ _RULES: dict[OutboxRule, str] = {
     ),
     "oldest first": (
         "claim_batch(limit) returns the oldest pending records, in the order they were added, at most limit"
+        " (sort by a sequence, as a number)"
     ),
     "exclusive claims": "a claimed record is claimed by no one else until it is marked or released, or its claim ends",
     "one relay per FIFO group": (
@@ -62,7 +62,8 @@ _RULES: dict[OutboxRule, str] = {
         "mark_published() takes ids that are already marked, and marks the others passed with them"
     ),
     "failed attempts are released and counted": (
-        "mark_failed() ends the claim at once, keeps the record's place in the order and adds 1 to its attempts"
+        "mark_failed() ends the claim at once, keeps the record's place in the order and adds 1 to its attempts,"
+        " which claim_batch() returns"
     ),
     "given up for good": "mark_abandoned() ends the claim, and the record is never claimed again",
     "releases are not attempts": "release() ends the claims at once and leaves the attempts as they were",
@@ -105,6 +106,9 @@ class _Entry:
     attempts: int = 0
     held_by: _Relay | None = None
     held_since: float = 0.0
+    """When the claim was asked for."""
+    held_from: float = 0.0
+    """When the claim was returned."""
     done: Literal["published", "given up"] | None = None
     done_at: float = 0.0
     done_rule: OutboxRule = "published for good"
@@ -168,7 +172,10 @@ class _Check:
             if entry.done is not None or entry.marking:
                 self.fail("exclusive claims", f"{relay.name} claimed {entry.name} while it was being marked")
             if entry.held_by is not None and self._still_held(entry, now):
-                self.fail("exclusive claims", f"{relay.name} claimed {entry.name} while {entry.held_by.name} held it")
+                self.fail(
+                    "exclusive claims",
+                    f"{relay.name} claimed {entry.name} while {entry.held_by.name} held it{_overlap(entry, started)}",
+                )
         for group in dict.fromkeys(entry.group for entry in claimed if entry.group is not None):
             mine = [entry for entry in claimed if entry.group == group]
             waiting = [e for e in self.entries.values() if e.group == group and e.done is None and not e.marking]
@@ -177,7 +184,7 @@ class _Check:
                     self.fail(
                         "one relay per FIFO group",
                         f"{relay.name} claimed {_names(mine)} while {other.held_by.name} held {other.name}"
-                        " of the same group",
+                        f" of the same group{_overlap(other, started)}",
                     )
             lost = [e for e in waiting if e not in mine and e.held_by is not None and e.held_by.dead]
             if lost and waiting.index(lost[0]) < waiting.index(mine[-1]):
@@ -186,6 +193,12 @@ class _Check:
                     f"{relay.name} claimed {_names(mine)}, but not {_names(lost)} before it, which a relay had claimed"
                     " that died",
                 )
+            skipped = next((e for e in waiting[: waiting.index(mine[-1])] if e not in mine), None)
+            if skipped is not None and skipped.last_rule in _ENDED:
+                self.fail(
+                    skipped.last_rule,
+                    f"{relay.name} claimed {_names(mine)}, but not {skipped.name} before it, which {skipped.last}",
+                )
             if mine != waiting[: len(mine)]:
                 self.fail(
                     "oldest first",
@@ -193,7 +206,7 @@ class _Check:
                     f" {_names(waiting)}",
                 )
         for entry, record in zip(claimed, records, strict=True):
-            entry.held_by, entry.held_since = relay, started
+            entry.held_by, entry.held_since, entry.held_from = relay, started, now
             entry.last, entry.last_rule = f"was claimed by {relay.name}", "claims end"
             relay.ids[record.id] = entry
 
@@ -307,6 +320,17 @@ class _Relay:
         await self._call("release()", self._store_release(records))
 
 
+_ENDED: tuple[OutboxRule, ...] = ("failed attempts are released and counted", "releases are not attempts")
+"""The rules about claims that a store ends while the record stays pending."""
+
+
+def _overlap(held: _Entry, started: float) -> str:
+    """The cause, when two claims at the same moment took the same records or group."""
+    if started >= held.held_from:
+        return ""
+    return " (their claim_batch() calls ran at the same time: let the store take claims one at a time, under a lock)"
+
+
 def _names(entries: Sequence[_Entry]) -> str:
     return ", ".join(entry.name for entry in entries) or "nothing"
 
@@ -357,8 +381,9 @@ async def check_outbox_store(
     Calls the store as relays do: first one rule after another, then with several
     :class:`~fanferro.outbox.OutboxRelay` at once, whose publishes fail at times, one of which
     is cancelled and one of which dies in the middle of a batch. Nothing is sent. Run it as a test
-    against the real database, with an empty outbox and a short lease (it takes about three times
-    the lease)::
+    against the real database, with an empty outbox (best a new table: ids sorted as text show only
+    where they get another digit) and a short lease (it takes about three times the lease). Races
+    between claims show in most runs, not in every one::
 
         async def test_outbox_store(pool: asyncpg.Pool) -> None:
             async def add(message: fanferro.PreparedMessage) -> None:
@@ -442,6 +467,10 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
         await owner.mark_published([record.id for record in records])
 
     await _expect(first, 10, [], "published for good")  # raises when the outbox is not empty
+
+    # More than ten, so that numbers sorted as text show ("10" before "9") in a new table.
+    twelve = [await added("order") for _ in range(12)]
+    await published(first, await _expect(first, 20, twelve, "oldest first"))
 
     # Claims: order, limit, exclusive; published for good, also when marked again.
     s1, s2 = await added(body={"text": 'żółć "quoted" \\ \n 𝄞'}), await added(body=b"\x00\xff binary")
@@ -533,10 +562,8 @@ async def _all_at_once(
                         await watched.idle.wait()  # else nobody could tell whether its last call applied
                         watched.dead = True
                 finally:
-                    if not round_.done():
-                        round_.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await round_
+                    round_.cancel()  # unless it is done
+                    await asyncio.gather(round_, return_exceptions=True)
                 if round_.cancelled():
                     break
                 if round_.result():
