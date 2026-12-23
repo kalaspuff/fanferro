@@ -60,8 +60,17 @@ pub(crate) struct Written {
     granted: Vec<(Instant, String)>,
     /// All topics the last policy this client wrote lists, others' included, and when it wrote it.
     listed: Option<(Instant, Vec<String>)>,
-    /// The topics this client removed, and when.
-    removed: Vec<(Instant, String)>,
+    /// The topics this client removed.
+    removed: Vec<Removed>,
+}
+
+#[derive(Clone, Debug)]
+struct Removed {
+    at: Instant,
+    topic: String,
+    /// Whether SQS answered the write that removed it: without an answer, removing it again must
+    /// write again.
+    confirmed: bool,
 }
 
 impl Written {
@@ -70,7 +79,7 @@ impl Written {
         self.policy = self.policy.take().filter(|(at, _)| fresh(at));
         self.listed = self.listed.take().filter(|(at, _)| fresh(at));
         self.granted.retain(|(at, _)| fresh(at));
-        self.removed.retain(|(at, _)| fresh(at));
+        self.removed.retain(|removed| fresh(&removed.at));
     }
 
     fn is_empty(&self) -> bool {
@@ -83,6 +92,8 @@ impl Written {
 pub(crate) enum Topics {
     /// Those it allowed itself and the policy does not allow in another way: what is missing from
     /// the policy, for telling whether to write.
+    Missing,
+    /// Those it allowed itself, less those SQS confirmed it removed: what there is to remove.
     Own,
     /// All that its last write listed: what a policy it writes must not drop.
     Listed,
@@ -109,9 +120,14 @@ impl QueuePolicies {
         let mut added: Vec<&str> =
             queue.granted.iter().map(|(_, topic)| topic).chain(listed).map(String::as_str).collect();
         let spec = queue.policy.as_ref().map(|(_, spec)| spec);
-        let removed: Vec<&str> = queue.removed.iter().map(|(_, topic)| topic.as_str()).collect();
+        let removed: Vec<&str> = queue
+            .removed
+            .iter()
+            .filter(|removed| removed.confirmed || topics != Topics::Own)
+            .map(|removed| removed.topic.as_str())
+            .collect();
         let read = attributes.get("Policy").map(String::as_str);
-        if topics == Topics::Own {
+        if topics == Topics::Missing {
             added.retain(|topic| !read.is_some_and(|policy| policy_doc::policy_allows(policy, queue_arn, topic)));
         }
         if let Some(merged) = policy_doc::with_recent_writes(read, queue_arn, spec, &added, &removed) {
@@ -129,7 +145,7 @@ impl QueuePolicies {
         let earlier = queue.policy.as_ref().map(|(_, spec)| spec);
         let spec = policy_doc::SpecStatements::after_write(earlier, before, policy);
         queue.policy = Some((now, spec));
-        let topics = policy_doc::listed_topics(policy, queue_arn);
+        let topics = policy_doc::managed_topics(policy, queue_arn);
         if !topics.is_empty() {
             queue.listed = Some((now, topics));
         }
@@ -144,7 +160,7 @@ impl QueuePolicies {
         let now = Instant::now();
         let fresh = |at: &Instant| now.saturating_duration_since(*at) < PROPAGATION;
         let removed: Vec<&str> =
-            queue.removed.iter().filter(|(at, _)| fresh(at)).map(|(_, topic)| topic.as_str()).collect();
+            queue.removed.iter().filter(|removed| fresh(&removed.at)).map(|removed| removed.topic.as_str()).collect();
         // Only what the spec's writes removed, not what they added.
         let spec_removed = queue
             .policy
@@ -163,34 +179,66 @@ impl QueuePolicies {
     }
 
     /// Records that `policy`, which allows `topic_arn` now, is about to be written to `queue_arn`.
-    /// Returns what was known before, for [`refused`](Self::refused).
+    /// Returns what was known before, for [`refused`](Self::refused). That this client removed the
+    /// topic before is forgotten only once the write is [`granted`](Self::granted): until then, a
+    /// stale read that still shows the topic must not count.
     pub(crate) fn granting(&self, queue_arn: &str, topic_arn: &str, policy: &str) -> Written {
         let mut written = self.written.lock();
         let queue = written.entry(queue_arn.to_string()).or_default();
         let before = queue.clone();
         let now = Instant::now();
         queue.granted.retain(|(_, topic)| topic != topic_arn);
-        queue.removed.retain(|(_, topic)| topic != topic_arn);
         queue.granted.push((now, topic_arn.to_string()));
-        queue.listed = Some((now, policy_doc::listed_topics(policy, queue_arn)));
+        queue.listed = Some((now, policy_doc::managed_topics(policy, queue_arn)));
         before
     }
 
-    /// Takes back what [`granting`](Self::granting) recorded: SQS refused the policy, and merging it
-    /// into the next one could make SQS refuse that too.
+    /// Records that the write announced with [`granting`](Self::granting) succeeded.
+    pub(crate) fn granted(&self, queue_arn: &str, topic_arn: &str) {
+        if let Some(queue) = self.written.lock().get_mut(queue_arn) {
+            queue.removed.retain(|removed| removed.topic != topic_arn);
+        }
+    }
+
+    /// Takes back what [`granting`](Self::granting) or [`revoking`](Self::revoking) recorded: SQS
+    /// refused the policy, and merging it into the next one could make SQS refuse that too.
     pub(crate) fn refused(&self, queue_arn: &str, before: Written) {
         self.written.lock().insert(queue_arn.to_string(), before);
     }
 
-    /// Records that `policy`, without `topic_arn`, was written to `queue_arn`.
-    pub(crate) fn revoked(&self, queue_arn: &str, topic_arn: &str, policy: &str) {
+    /// Records that `policy`, without `topic_arn`, is about to be written to `queue_arn`: should its
+    /// answer be lost, a stale read that shows the topic must not count when it is allowed again.
+    /// Returns what was known before, for [`refused`](Self::refused).
+    pub(crate) fn revoking(&self, queue_arn: &str, topic_arn: &str, policy: &str) -> Written {
         let mut written = self.written.lock();
         let queue = written.entry(queue_arn.to_string()).or_default();
+        let before = queue.clone();
         let now = Instant::now();
         queue.granted.retain(|(_, topic)| topic != topic_arn);
-        queue.removed.retain(|(_, topic)| topic != topic_arn);
-        queue.removed.push((now, topic_arn.to_string()));
-        queue.listed = Some((now, policy_doc::listed_topics(policy, queue_arn)));
+        queue.removed.retain(|removed| removed.topic != topic_arn);
+        queue.removed.push(Removed { at: now, topic: topic_arn.to_string(), confirmed: false });
+        queue.listed = Some((now, policy_doc::managed_topics(policy, queue_arn)));
+        before
+    }
+
+    /// Records that the write announced with [`revoking`](Self::revoking) succeeded.
+    pub(crate) fn revoked(&self, queue_arn: &str, topic_arn: &str) {
+        if let Some(queue) = self.written.lock().get_mut(queue_arn) {
+            for removed in queue.removed.iter_mut().filter(|removed| removed.topic == topic_arn) {
+                removed.confirmed = true;
+            }
+        }
+    }
+
+    /// Whether this client recently wrote another queue spec's policy than `policy`: a read that shows
+    /// `policy` may be from before that.
+    pub(crate) fn wrote_another_policy(&self, queue_arn: &str, policy: &str) -> bool {
+        let written = self.written.lock();
+        let now = Instant::now();
+        written
+            .get(queue_arn)
+            .and_then(|queue| queue.policy.as_ref())
+            .is_some_and(|(at, spec)| now.saturating_duration_since(*at) < PROPAGATION && !spec.keeps_those_of(policy))
     }
 
     /// Forgets what was written to the policy of `queue_arn` (the queue was deleted: one created

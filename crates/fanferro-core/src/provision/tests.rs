@@ -1320,13 +1320,17 @@ async fn a_subscription_the_topics_owner_removed_does_not_keep_the_queues_permis
 /// fanferro's list of topics in a queue's policy: many topics, SQS's quotas, the statements that
 /// versions up to 0.12 added for each topic, other writers and other people's statements.
 mod topic_lists {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use proptest::prelude::*;
     use serde_json::{Value, json};
 
+    use super::super::recent_writes::PROPAGATION;
     use super::stale_reads::{grants, spec};
     use super::*;
+    use crate::backend::Backend;
+    use crate::backend::testing::{AttributeWriteFailure, OddAttributeWrites};
 
     const LAG: Duration = Duration::from_secs(60);
     /// A statement and a policy without a `Version`, as somebody may have written them.
@@ -1740,6 +1744,202 @@ mod topic_lists {
         assert_eq!(delivering(&client, &queue, &topics).await, 3);
     }
 
+    /// A statement of somebody else's, with an id of its own.
+    fn reader(id: &str) -> Value {
+        let mut statement: Value = serde_json::from_str(THEIRS).unwrap();
+        statement["Sid"] = id.into();
+        statement
+    }
+
+    /// A statement that allows every topic whose name matches `names`.
+    fn pattern(queue: &QueueInfo, names: &str) -> Value {
+        json!({"Sid": "pattern", "Effect": "Allow", "Principal": {"Service": "sns.amazonaws.com"},
+            "Action": "sqs:SendMessage", "Resource": queue.arn,
+            "Condition": {"ArnLike": {"aws:SourceArn": format!("arn:aws:sns:*:000000000000:{names}")}}})
+    }
+
+    /// Subscribes topics until the policy is full; the last one did not fit.
+    async fn fill(client: &Client, queue: &QueueInfo) -> Vec<TopicInfo> {
+        let topics = topics(client, (0..40).map(|index| format!("events-{index:0>200}"))).await;
+        for (index, topic) in topics.iter().enumerate() {
+            if client.ensure_subscription(&spec(topic, queue, None)).await.unwrap().error.is_some() {
+                return topics[..=index].to_vec();
+            }
+        }
+        panic!("all topics fit");
+    }
+
+    async fn settled(client: &Client, queue: &QueueInfo) -> Vec<String> {
+        tokio::time::advance(LAG + Duration::from_secs(1)).await;
+        policy_doc::managed_topics(&policy_text(client, queue).await, &queue.arn)
+    }
+
+    async fn unsubscribe(client: &Client, topic: &TopicInfo) {
+        let subscriptions = client.backend().sns.list_subscriptions_by_topic(&topic.arn).await.unwrap();
+        let targets = SubscriptionTargets::default();
+        client.delete_subscription(&subscriptions[0].subscription_arn, Some(&targets)).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn room_for_a_pattern_costs_no_more_topics_than_it_must() {
+        let (_, client) = broker_and_client();
+        let queue = listener(&client).await;
+        let mut topics = fill(&client, &queue).await;
+        topics.pop();
+        tokio::time::advance(PROPAGATION).await;
+        let report = client.ensure_queue(&with_policy(&policy_of(&[pattern(&queue, "events-*")]))).await.unwrap();
+        let kept = settled(&client, &queue).await;
+        let left_out = topics.len() - kept.len();
+        assert!((1..=2).contains(&left_out), "{left_out}");
+        let said = format!("took {left_out} topic");
+        assert!(report.actions.iter().any(|action| action.starts_with(&said)), "{:?}", report.actions);
+        assert_eq!(delivering(&client, &queue, &topics).await, topics.len());
+
+        // Without the pattern again, only those are cut off, until they are provisioned.
+        tokio::time::advance(PROPAGATION).await;
+        client.ensure_queue(&with_policy(&policy_of(&[reader("one")]))).await.unwrap();
+        assert_eq!(delivering(&client, &queue, &topics).await, topics.len() - left_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_policy_copied_into_the_spec_with_a_pattern_settles() {
+        let (_, client) = broker_and_client();
+        let queue = listener(&client).await;
+        fill(&client, &queue).await;
+        let mut copy = statements(&policy_text(&client, &queue).await);
+        copy.push(pattern(&queue, "events-*"));
+        let own = with_policy(&policy_of(&copy));
+        assert_eq!(client.ensure_queue(&own).await.unwrap().status, ProvisionStatus::Updated);
+        for wait in [Duration::ZERO, PROPAGATION] {
+            tokio::time::advance(wait).await;
+            let verify = QueueSpec { policy: ProvisionPolicy::default(), ..own.clone() };
+            assert!(client.ensure_queue(&verify).await.unwrap().drift.is_empty());
+            let report = client.ensure_queue(&own).await.unwrap();
+            assert!(report.error.is_none() && report.actions.is_empty(), "{report:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pattern_taken_out_of_the_list_does_not_come_back() {
+        let (_, client) = broker_and_client();
+        let topics = numbered(&client, 3).await;
+        let queue = listener(&client).await;
+        let wide = "arn:aws:sns:us-east-1:000000000000:other-*";
+        let list = |topics: &[&str]| {
+            let mut statement = policy_doc::single_topic_statement(&queue.arn, "");
+            statement["Sid"] = policy_doc::TOPICS_SID.into();
+            statement["Condition"]["ArnEquals"]["aws:SourceArn"] = json!(topics);
+            policy_of(&[statement])
+        };
+        set_policy(&client, &queue, &list(&[&topics[0].arn, wide])).await;
+        client.ensure_subscription(&spec(&topics[1], &queue, None)).await.unwrap();
+        assert!(policy_text(&client, &queue).await.contains(wide));
+        set_policy(&client, &queue, &list(&[&topics[0].arn, &topics[1].arn])).await;
+        client.ensure_subscription(&spec(&topics[2], &queue, None)).await.unwrap();
+        let policy = policy_text(&client, &queue).await;
+        assert!(!policy.contains(wide), "{policy}");
+        assert_eq!(policy_doc::managed_topics(&policy, &queue.arn).len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_list_somebody_narrowed_is_not_widened_from_memory() {
+        let (broker, client) = broker_and_client();
+        let other = another_client(&broker);
+        let topics = numbered(&client, 3).await;
+        let queue = listener(&client).await;
+        other.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+        client.ensure_subscription(&spec(&topics[1], &queue, None)).await.unwrap();
+        let mut narrowed = statements(&policy_text(&client, &queue).await);
+        narrowed[0]["Condition"]["StringEquals"] = json!({"aws:SourceOrgID": "o-1234567890"});
+        set_policy(&client, &queue, &policy_of(&narrowed)).await;
+        client.ensure_subscription(&spec(&topics[2], &queue, None)).await.unwrap();
+        let policy = policy_text(&client, &queue).await;
+        assert_eq!(statements(&policy)[0], narrowed[0]);
+        assert_eq!(policy_doc::managed_topics(&policy, &queue.arn), [topics[2].arn.as_str()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pruning_with_nothing_to_prune_writes_nothing() {
+        let (broker, client) = broker_and_client();
+        let other = another_client(&broker);
+        let topics = numbered(&client, 3).await;
+        let queue = listener(&client).await;
+        other.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+        client.ensure_subscription(&spec(&topics[1], &queue, None)).await.unwrap();
+        // Another process removes a topic this client's last write listed, and allows one that
+        // this client's reads do not show yet: written back, they would drop it.
+        broker.lag_queue_attributes(LAG / 2);
+        tokio::time::advance(LAG).await;
+        unsubscribe(&other, &topics[0]).await;
+        tokio::time::advance(LAG / 3).await;
+        other.ensure_subscription(&spec(&topics[2], &queue, None)).await.unwrap();
+        tokio::time::advance(LAG / 4).await;
+        assert!(client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap().is_empty());
+        assert_eq!(settled(&client, &queue).await, [topics[1].arn.as_str(), topics[2].arn.as_str()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_topic_allowed_again_after_its_removal_survives_writes_that_fail() {
+        // SQS throttles the write that allows it again, or that of its removal.
+        for throttled_removal in [false, true] {
+            let (broker, client) = broker_and_client();
+            let topics = numbered(&client, 2).await;
+            let queue = listener(&client).await;
+            for topic in &topics {
+                client.ensure_subscription(&spec(topic, &queue, None)).await.unwrap();
+            }
+            tokio::time::advance(PROPAGATION).await;
+            broker.lag_queue_attributes(LAG);
+            let throttle = Fault { times: Some(1), ..Fault::new("sqs:SetQueueAttributes", "Throttling") };
+            let subscriptions = client.backend().sns.list_subscriptions_by_topic(&topics[0].arn).await.unwrap();
+            if throttled_removal {
+                broker.fail(throttle.clone()).unwrap();
+            }
+            let targets = SubscriptionTargets { topic_arn: topics[0].arn.clone(), queue_arns: vec![queue.arn.clone()] };
+            let delete = async || client.delete_subscription(&subscriptions[0].subscription_arn, Some(&targets)).await;
+            assert_eq!(delete().await.is_err(), throttled_removal);
+            if throttled_removal {
+                assert_eq!(delete().await.unwrap(), [queue.arn.as_str()], "tried again");
+            } else {
+                broker.fail(throttle).unwrap();
+            }
+            // The report may hold the error: what counts is the policy after trying again.
+            let _ = client.ensure_subscription(&spec(&topics[0], &queue, None)).await;
+            let report = client.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+            assert!(report.error.is_none(), "{:?}", report.error);
+            assert_eq!(settled(&client, &queue).await.len(), 2, "throttled removal: {throttled_removal}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_policy_put_back_within_a_minute_is_written() {
+        let (broker, client) = broker_and_client();
+        let topics = numbered(&client, 1).await;
+        let queue = listener(&client).await;
+        let (one, both) =
+            (with_policy(&policy_of(&[reader("one")])), with_policy(&policy_of(&[reader("one"), reader("two")])));
+        client.ensure_queue(&one).await.unwrap();
+        client.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+        tokio::time::advance(PROPAGATION).await;
+        broker.lag_queue_attributes(LAG);
+        client.ensure_queue(&both).await.unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        // The read still shows the first policy, which is the wanted one.
+        assert_eq!(client.ensure_queue(&one).await.unwrap().status, ProvisionStatus::Updated);
+        assert_eq!(settled(&client, &queue).await, [topics[0].arn.as_str()]);
+        assert_eq!(statements(&policy_text(&client, &queue).await).len(), 2);
+        assert!(client.ensure_queue(&one).await.unwrap().actions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqs_judges_a_policy_over_the_quota_without_topics() {
+        let (_, client) = broker_and_client();
+        listener(&client).await;
+        let others: Vec<Value> = (0..21).map(|index| reader(&format!("theirs-{index}"))).collect();
+        let error = client.ensure_queue(&with_policy(&policy_of(&others))).await.unwrap().error.unwrap();
+        assert!(!error.to_string().contains("fanferro lists"), "{error}");
+    }
+
     /// What may happen to the policy of a queue that several processes share.
     #[derive(Clone, Debug)]
     enum Step {
@@ -1755,9 +1955,11 @@ mod topic_lists {
         Older(usize),
         /// Seconds pass.
         Wait(u64),
+        /// The next write of queue attributes fails, and what made it is tried again.
+        Fail(AttributeWriteFailure),
     }
 
-    fn steps(clients: usize, older: bool) -> impl Strategy<Value = Vec<Step>> {
+    fn steps(clients: usize, older: bool, failures: bool) -> impl Strategy<Value = Vec<Step>> {
         const TOPICS: usize = 6;
         let step = prop_oneof![
             6 => (0..clients, 0..TOPICS).prop_map(|(client, topic)| Step::Subscribe(client, topic)),
@@ -1766,8 +1968,19 @@ mod topic_lists {
             2 => (0..clients, any::<bool>()).prop_map(|(client, first)| Step::Queue(client, first)),
             (if older { 3 } else { 0 }) => (0..TOPICS).prop_map(Step::Older),
             3 => (1_u64..90).prop_map(Step::Wait),
+            (if failures { 4 } else { 0 }) => prop_oneof![
+                Just(Step::Fail(AttributeWriteFailure::Throttled)),
+                Just(Step::Fail(AttributeWriteFailure::Unanswered)),
+            ],
         ];
         proptest::collection::vec(step, 1..24)
+    }
+
+    /// Tries again what failed, as whoever provisions does.
+    async fn twice<T>(run: impl AsyncFn() -> Result<T>) {
+        if run().await.is_err() {
+            run().await.map(drop).unwrap();
+        }
     }
 
     /// Runs the steps on a queue whose policy starts with a statement of someone else's and an
@@ -1775,7 +1988,13 @@ mod topic_lists {
     /// and no other one is allowed when `exact`, and that nobody else's statement changed.
     async fn run(steps: &[Step], clients: usize, lag: Duration, exact: bool) {
         let broker = MemoryBroker::new("us-east-1", "000000000000");
-        let clients: Vec<Client> = (0..clients).map(|_| another_client(&broker)).collect();
+        let writes = Arc::new(OddAttributeWrites::new(broker.backend().sqs));
+        let clients: Vec<Client> = (0..clients)
+            .map(|_| {
+                let backend = Backend { sqs: writes.clone(), ..broker.backend() };
+                Client::with_backend(backend, ClientConfig::default()).unwrap()
+            })
+            .collect();
         let client = &clients[0];
         let topics = numbered(client, 6).await;
         let queue = listener(client).await;
@@ -1802,14 +2021,21 @@ mod topic_lists {
         for step in steps {
             match *step {
                 Step::Subscribe(by, topic) => {
-                    let report = clients[by].ensure_subscription(&spec(&topics[topic], &queue, None)).await.unwrap();
-                    assert!(report.error.is_none(), "{:?}", report.error);
+                    twice(async || {
+                        let report = clients[by].ensure_subscription(&spec(&topics[topic], &queue, None)).await?;
+                        report.error.map_or(Ok(()), Err)
+                    })
+                    .await;
                     subscribed[topic] = true;
                 }
                 Step::Delete(by, topic) => {
                     for subscription in subscriptions(topic).await {
                         let arn = &subscription.subscription_arn;
-                        clients[by].delete_subscription(arn, Some(&SubscriptionTargets::default())).await.unwrap();
+                        let targets = SubscriptionTargets {
+                            topic_arn: topics[topic].arn.clone(),
+                            queue_arns: vec![queue.arn.clone()],
+                        };
+                        twice(async || clients[by].delete_subscription(arn, Some(&targets)).await).await;
                     }
                     subscribed[topic] = false;
                 }
@@ -1818,11 +2044,14 @@ mod topic_lists {
                         client.unsubscribe(&subscription.subscription_arn).await.unwrap();
                     }
                     subscribed[topic] = false;
-                    clients[by].prune_topic_permissions(&queue.url, &queue.arn).await.unwrap();
+                    twice(async || clients[by].prune_topic_permissions(&queue.url, &queue.arn).await).await;
                 }
                 Step::Queue(by, first) => {
-                    let report = clients[by].ensure_queue(&with_policy(&policies[usize::from(first)])).await.unwrap();
-                    assert!(report.error.is_none(), "{:?}", report.error);
+                    twice(async || {
+                        let report = clients[by].ensure_queue(&with_policy(&policies[usize::from(first)])).await?;
+                        report.error.map_or(Ok(()), Err)
+                    })
+                    .await;
                 }
                 Step::Older(topic) => {
                     older_fanferro_allows(client, &queue, &topics[topic]).await;
@@ -1835,11 +2064,12 @@ mod topic_lists {
                     subscribed[topic] = true;
                 }
                 Step::Wait(seconds) => tokio::time::advance(Duration::from_secs(seconds)).await,
+                Step::Fail(failure) => writes.fail_next(failure),
             }
             // Documented: a topic that another process allows within two minutes of a client removing
             // it is removed again by that client.
             if shared && matches!(step, Step::Delete(..) | Step::Prune(..)) {
-                tokio::time::advance(super::super::recent_writes::PROPAGATION).await;
+                tokio::time::advance(PROPAGATION).await;
             }
         }
         // As SQS stores it once every write has propagated.
@@ -1870,13 +2100,18 @@ mod topic_lists {
 
     proptest! {
         #[test]
-        fn one_client_keeps_exactly_its_topics_whatever_the_reads_show(steps in steps(1, false)) {
+        fn one_client_keeps_exactly_its_topics_whatever_the_reads_show(steps in steps(1, false, false)) {
             paused(run(&steps, 1, LAG, true));
         }
 
         #[test]
-        fn processes_that_take_turns_keep_each_others_topics(steps in steps(3, true)) {
+        fn processes_that_take_turns_keep_each_others_topics(steps in steps(3, true, false)) {
             paused(run(&steps, 3, Duration::ZERO, false));
+        }
+
+        #[test]
+        fn one_client_keeps_its_topics_when_writes_fail(steps in steps(1, false, true)) {
+            paused(run(&steps, 1, LAG, false));
         }
     }
 }

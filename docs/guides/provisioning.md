@@ -49,16 +49,24 @@ SQS allows
 [8,192 bytes](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
 in a queue's policy, which is room for about 100 topics with names of 40 characters (134 with names of
 20, 26 with names of 256), less what the queue's own `policy` takes. A topic that does not fit is a
-`ProvisioningError`, before anything is written. For more, write one statement for all of them into the
-queue's `policy` (`"Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:orders-*"}}`):
-provisioning lists no topic that the policy already allows, and takes listed ones out when it needs their
-room.
+`ProvisioningError`, before that queue's policy is written, and the topic is not subscribed. (When the policy
+that is full is that of the subscription's own dead-letter queue, the subscription itself was made.) For more
+topics, write one statement for all of them into the queue's `policy`
+(`"Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:orders-*"}}`): provisioning lists no
+topic that the policy already allows. When the statement does not fit beside the list, as many of the topics
+it allows as that takes leave the list, and the report's actions say how many. **Removing the statement
+again cuts off the topics that only it allows**, and SNS drops their messages, until their subscriptions are
+provisioned again: do that in the same run.
+
+Only statements that allow are looked at. A topic that a `Deny` in the policy refuses counts as allowed when
+fanferro's list has it, and its messages are dropped.
 
 Versions up to 0.12 added a statement for each topic, of which SQS allows 20. They still count, and the next
 write that is due anyway merges them into the list (the report's actions say so); nothing is written, and no
 drift reported, only because of how the topics are grouped. An older version may go on sharing the queue: it
-takes the listed topics for allowed, and only its `subscription.delete()` and `prune_topic_permissions()`
-leave the permission of a listed topic behind.
+takes the listed topics for allowed. Its `subscription.delete()` and `prune_topic_permissions()` leave the
+permission of a listed topic behind, and for two minutes after it subscribed a topic itself, it may write a
+statement for that topic once more when it provisions a queue with a `policy`.
 
 `client.provision()` (and so `async with client`) resolves the buckets, topics and queues
 concurrently, up to 8 at a time, and then the subscriptions, so a service's startup waits for a few
@@ -105,7 +113,8 @@ What remains possible:
   changes that queue's policy; provisioning the other process again restores it.
 * **A topic another process removes within two minutes of this client writing the policy** is
   allowed again when this client next changes it. That is harmless without a subscription, and
-  `queue.prune_topic_permissions()` removes it.
+  `queue.prune_topic_permissions()` removes it. For the same reason, a policy that was full stays so for
+  this client for up to two minutes after another process made room in it: provision again then.
 * Other attributes (`RedrivePolicy`, KMS settings, topic and subscription attributes) are written
   whole from the spec rather than changed from what is read, so a stale read only repeats a write.
 

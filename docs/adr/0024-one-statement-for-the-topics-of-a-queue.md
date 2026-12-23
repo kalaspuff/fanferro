@@ -23,8 +23,9 @@ back, and a read may be up to a minute old (#425).
 * **Beyond that, an error before the write says what to change.** More statements do not help, since the
   bytes are the whole policy's. A pattern would, but it lets topics send that nobody subscribed, so it is
   the application's to write, into the queue's own `policy`. To make room for it, a list that does not fit
-  leaves out the topics that other statements allow. A policy that was over the quota when read is left
-  for SQS to judge.
+  leaves out topics that other statements allow, as few as it can: once the pattern is removed again, these
+  have no permission until their subscriptions are provisioned. The report says how many left. A policy that
+  was over the quota when read, or that lists no topic, is left for SQS to judge.
 * **Topics are what counts, not statements.** What a client remembers of its recent writes (#425), what
   it adds, removes and prunes, all goes by topic. The statements for single topics that versions up to
   0.12 wrote are read like the list. The next write that is due for another reason merges them into it;
@@ -35,8 +36,12 @@ back, and a read may be up to a minute old (#425).
 * **The id keeps the prefix `fanferro-sns-`**, so that an older fanferro that shares the queue keeps the list
   when it writes the policy of a queue spec.
 * **A client remembers all topics of the policy it wrote last**, those of other processes too, for the
-  two minutes it remembers its own. They go into its next write, but are no reason to write.
-* A write that SQS refused is forgotten: merged into the next one, it could make SQS refuse that too.
+  two minutes it remembers its own. They go into its next write, but are no reason to write: whether to add
+  or remove something is decided from the policy as read and the client's own changes. Only topic ARNs are
+  remembered, not a pattern somebody added to the list, nor a topic in a statement somebody changed.
+* A write that SQS refused is forgotten: merged into the next one, it could make SQS refuse that too. One
+  without an answer may have applied or not, so neither is assumed: a topic counts as allowed again, or as
+  removed, only once SQS confirmed the write.
 
 ## Two writers
 
@@ -65,7 +70,11 @@ subscription, and `prune_topic_permissions()` removes it; a lost one loses messa
 
 * An older fanferro takes the listed topics for allowed, and adds a statement for each new one of its own,
   which the next write of a newer one merges. Its `subscription.delete()` and `prune_topic_permissions()` do
-  not see the list, so they leave the permission; a newer fanferro's prune removes it.
+  not see the list, so they leave the permission; a newer fanferro's prune removes it. For two minutes after
+  it subscribed a topic, it may write that topic's statement again beside the list, with a queue `policy`.
+* A `Deny` is not evaluated, as before: a topic it refuses counts as allowed when the list has it.
+* A client that found the policy full still finds it so for up to two minutes after another process made room:
+  an error that says so, rather than a guess at what the other removed.
 * No run on AWS has shown yet that SQS takes a list of more than a few topics. The quota of 10 conditions
   could count values, though nothing says so. SQS would then refuse the write with an error; no permission
   would be lost. The scenario `sns.topic_lists` of `scripts/probe_backends.py` asks.

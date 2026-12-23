@@ -220,11 +220,17 @@ impl Client {
             // (see `recent_writes`). Drift is what SQS answered, not the merge.
             let mut merged = current.clone();
             if let Some(queue_arn) = &queue_arn_read {
-                self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Own);
+                self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Missing);
                 if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
                     && let Some(merged) = policy_doc::with_managed_statements(wanted, actual, queue_arn)
                 {
                     desired.insert("Policy".into(), merged);
+                }
+                // One that does not fit is written without the topics it allows in another way.
+                if let Some(wanted) =
+                    desired.get_mut("Policy").filter(|wanted| policy_doc::over_quota(wanted).is_some())
+                {
+                    *wanted = policy_doc::for_writing(wanted, queue_arn);
                 }
             }
             let mut drift = compare(&desired, &current);
@@ -233,11 +239,20 @@ impl Client {
                 && policy_doc::same_but_for_grouping(wanted, actual, queue_arn)
             {
                 drift.retain(|item| item.attribute != "Policy");
+                // A read from before this client's last write of another policy may show this one.
+                if spec.policy.update && self.inner.queue_policies.wrote_another_policy(queue_arn, wanted) {
+                    drift.extend([Drift {
+                        attribute: "Policy".into(),
+                        expected: wanted.clone(),
+                        actual: Some(actual.clone()),
+                        mutable: true,
+                    }]);
+                }
             }
             if spec.policy.update && report.status != ProvisionStatus::Created {
                 let mut updates: StringMap =
                     drift.iter().filter(|d| d.mutable).map(|d| (d.attribute.clone(), d.expected.clone())).collect();
-                let mut merge_action = None;
+                let mut policy_actions = Vec::new();
                 if let (Some(policy), Some(queue_arn)) = (updates.get_mut("Policy"), &queue_arn_read) {
                     // What is written holds all that this client's last write listed, in one statement.
                     let read = current.get("Policy").map(String::as_str);
@@ -248,12 +263,14 @@ impl Client {
                     {
                         *policy = merged;
                     }
-                    *policy = policy_doc::for_writing(policy, queue_arn);
+                    let listed = std::mem::take(policy);
+                    *policy = policy_doc::for_writing(&listed, queue_arn);
                     if let Err(err) = policy_doc::check_quota(policy, read, queue_arn) {
                         report.drift.extend(drift);
                         return Ok(report.failed(err));
                     }
-                    merge_action = policy_doc::merge_action(read, queue_arn);
+                    policy_actions.extend(policy_doc::merge_action(read, queue_arn));
+                    policy_actions.extend(policy_doc::room_action(&listed, policy, queue_arn));
                 }
                 if !updates.is_empty() {
                     if let Err(err) = self.backend().sqs.set_queue_attributes(&url, &updates).await {
@@ -268,7 +285,7 @@ impl Client {
                         "updated attributes: {}",
                         updates.keys().cloned().collect::<Vec<_>>().join(", ")
                     ));
-                    report.actions.extend(merge_action);
+                    report.actions.extend(policy_actions);
                     report.status = ProvisionStatus::Updated;
                     self.emit_resource(EventKind::ResourceUpdated, ResourceKind::Queue, &name, |e| {
                         e.field("attributes", updates.keys().cloned().collect::<Vec<_>>().join(","))

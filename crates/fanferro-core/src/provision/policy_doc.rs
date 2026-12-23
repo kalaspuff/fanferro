@@ -119,6 +119,18 @@ impl Document {
         topics
     }
 
+    /// The topics in statements that have an id of fanferro's but are not as it writes them.
+    fn topics_of_changed_statements(&self, queue_arn: &str) -> Vec<String> {
+        self.statements
+            .iter()
+            .filter(|statement| is_managed(statement) && topics_of(statement, queue_arn).is_none())
+            .filter_map(|statement| statement.get("Condition")?.as_object())
+            .flat_map(|condition| condition.values().filter_map(|clauses| clauses.get("aws:SourceArn")))
+            .flat_map(as_list)
+            .filter_map(|topic| topic.as_str().map(str::to_string))
+            .collect()
+    }
+
     fn free_sid(&self) -> String {
         let taken = |sid: &str| self.statements.iter().any(|statement| statement_sid(statement) == Some(sid));
         let numbered = (2..).map(|n| format!("{TOPICS_SID}-{n}"));
@@ -359,6 +371,13 @@ fn is_managed(statement: &Value) -> bool {
 }
 
 impl SpecStatements {
+    /// Whether the statements that are not fanferro's are the same in `policy`.
+    pub fn keeps_those_of(&self, policy: &str) -> bool {
+        let canonical =
+            |statements: &[Value]| -> Vec<Value> { statements.iter().map(super::drift::canonical_json).collect() };
+        canonical(&self.kept) == canonical(&foreign_statements(Some(policy)))
+    }
+
     /// After a write of `after` over `before` (the policy as this client knew it), following the
     /// writes of `earlier` (if any, still propagating).
     pub fn after_write(earlier: Option<&Self>, before: Option<&str>, after: &str) -> Self {
@@ -411,7 +430,9 @@ pub fn with_recent_writes(
     if !removed.is_empty() {
         document.remove_topics(queue_arn, |topic| removed.contains(&topic));
     }
-    document.add_topics(queue_arn, added.iter().copied());
+    // A topic in a statement of fanferro's that somebody changed (narrowed, say) is theirs to allow.
+    let changed = document.topics_of_changed_statements(queue_arn);
+    document.add_topics(queue_arn, added.iter().copied().filter(|topic| !changed.iter().any(|known| known == topic)));
     (document.statements != original).then(|| document.into_text())
 }
 
@@ -431,9 +452,10 @@ pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &
 }
 
 /// The policy as fanferro writes it: with one list of its topics, whatever statements they were in.
-/// When SQS's quotas do not allow that, the list leaves out the topics that other statements of
-/// the policy allow, which makes room for a statement with a pattern. Any other text than a JSON
-/// object is returned as it is.
+/// When SQS's quotas do not allow that, the list leaves out topics that other statements of the
+/// policy allow, no more than it must (without that statement they would no longer be allowed),
+/// which makes room for a statement with a pattern. Any other text than a JSON object is returned
+/// as it is.
 pub fn for_writing(policy: &str, queue_arn: &str) -> String {
     let Some(mut document) = Document::parse(Some(policy)) else { return policy.to_string() };
     document.merge_topics(queue_arn);
@@ -444,8 +466,40 @@ pub fn for_writing(policy: &str, queue_arn: &str) -> String {
     let Some(mut document) = Document::parse(Some(&text)) else { return text };
     let others: Vec<Value> =
         document.statements.iter().filter(|statement| topics_of(statement, queue_arn).is_none()).cloned().collect();
-    document.remove_topics(queue_arn, |topic| is_plain_topic_arn(topic) && statements_allow(&others, queue_arn, topic));
+    let covered: Vec<String> = document
+        .topics(queue_arn)
+        .into_iter()
+        .filter(|topic| is_plain_topic_arn(topic) && statements_allow(&others, queue_arn, topic))
+        .collect();
+    if document.statements.len() > MAX_STATEMENTS {
+        // Only the whole list makes room for a statement.
+        document.remove_topics(queue_arn, |topic| covered.iter().any(|known| known == topic));
+        return document.into_text();
+    }
+    let mut excess = text.len().saturating_sub(MAX_BYTES);
+    let mut left_out: Vec<String> = Vec::new();
+    for topic in covered.into_iter().rev() {
+        if excess == 0 {
+            break;
+        }
+        excess = excess.saturating_sub(topic.len() + 3); // its quotes and a comma
+        left_out.push(topic);
+    }
+    document.remove_topics(queue_arn, |topic| left_out.iter().any(|known| known == topic));
     document.into_text()
+}
+
+/// What a report says when [`for_writing`] left topics out of the list to make room; `None` when not.
+pub fn room_action(policy: &str, written: &str, queue_arn: &str) -> Option<String> {
+    let kept = listed_topics(written, queue_arn);
+    let left_out = listed_topics(policy, queue_arn).iter().filter(|topic| !kept.contains(topic)).count();
+    let topics = if left_out == 1 { "topic" } else { "topics" };
+    (left_out > 0).then(|| {
+        format!(
+            "took {left_out} {topics} that other statements allow out of fanferro's list in the policy of {queue_arn}, \
+             to make room"
+        )
+    })
 }
 
 /// Whether two policies of `queue_arn` differ in nothing but the statements fanferro keeps its topics
@@ -508,11 +562,11 @@ pub fn merge_action(read: Option<&str>, queue_arn: &str) -> Option<String> {
 }
 
 /// Refuses a policy that exceeds SQS's quotas before it is written, saying what to change: SQS
-/// would refuse it. Not when the queue's policy as `read` exceeds them too: SQS took that one, so it
-/// decides.
+/// would refuse it. SQS decides when the queue's policy as `read` exceeds them too, since it took that
+/// one, and when no topic of fanferro's is in it, since the policy is the application's then.
 pub fn check_quota(policy: &str, read: Option<&str>, queue_arn: &str) -> Result<()> {
     match over_quota(policy) {
-        Some(size) if read.and_then(over_quota).is_none() => {
+        Some(size) if read.and_then(over_quota).is_none() && !listed_topics(policy, queue_arn).is_empty() => {
             Err(Error::validation(quota_note(policy, &size, queue_arn)))
         }
         _ => Ok(()),

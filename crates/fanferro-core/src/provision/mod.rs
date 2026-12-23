@@ -376,14 +376,6 @@ impl Client {
         self.inner.backend.sqs.get_queue_attributes(queue_url).await
     }
 
-    /// Reads all attributes of a queue, with what this client wrote to its policy recently merged
-    /// into its `Policy` (see [`recent_writes`]): the base of a policy to write.
-    pub(crate) async fn queue_attributes_to_change(&self, queue_url: &str, queue_arn: &str) -> Result<StringMap> {
-        let mut attributes = self.queue_attributes(queue_url).await?;
-        self.inner.queue_policies.merge_into(queue_arn, &mut attributes, recent_writes::Topics::Listed);
-        Ok(attributes)
-    }
-
     /// Reads all attributes of a topic.
     pub async fn topic_attributes(&self, topic_arn: &str) -> Result<StringMap> {
         self.inner.backend.sns.get_topic_attributes(topic_arn).await

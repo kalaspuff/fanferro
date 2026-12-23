@@ -337,35 +337,34 @@ impl Client {
             let mut merged = attributes.clone();
             self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Listed);
             let current = merged.get("Policy").map(String::as_str);
-            let policy = match policy_doc::with_topic_permission(current, queue_arn, topic_arn)? {
+            let mut policy = match policy_doc::with_topic_permission(current, queue_arn, topic_arn)? {
                 Some(policy) => policy,
                 // This client added the topic recently: write the merged policy again.
                 None => current.unwrap_or_default().to_string(),
             };
-            let policy = policy_doc::for_writing(&policy, queue_arn);
+            let listed = std::mem::take(&mut policy);
+            policy = policy_doc::for_writing(&listed, queue_arn);
             policy_doc::check_quota(&policy, read, queue_arn)?;
             let merge_action = policy_doc::merge_action(read, queue_arn);
+            let room_action = policy_doc::room_action(&listed, &policy, queue_arn);
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
             let before = self.inner.queue_policies.granting(queue_arn, topic_arn, &policy);
             if let Err(err) = self.backend().sqs.set_queue_attributes(queue_url, &update).await {
-                let kind = err.aws().map(|aws| aws.kind);
-                if matches!(
-                    kind,
-                    Some(AwsErrorKind::InvalidRequest | AwsErrorKind::AccessDenied | AwsErrorKind::NotFound)
-                ) {
+                if was_refused(&err) {
                     self.inner.queue_policies.refused(queue_arn, before);
                 }
-                let refused = kind == Some(AwsErrorKind::InvalidRequest);
+                let refused = err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest);
                 return Err(match policy_doc::over_quota(&policy).filter(|_| refused) {
                     Some(size) => with_note(err, &policy_doc::quota_note(&policy, &size, queue_arn)),
                     None => err,
                 });
             }
+            self.inner.queue_policies.granted(queue_arn, topic_arn);
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
-            report.actions.extend(merge_action);
+            report.actions.extend(merge_action.into_iter().chain(room_action));
             self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
                 e.field("topic_arn", topic_arn)
             });
@@ -436,7 +435,8 @@ impl Client {
     /// Returns the ARNs of the topics that were removed.
     pub async fn prune_topic_permissions(&self, queue_url: &str, queue_arn: &str) -> Result<Vec<String>> {
         // A stale read lacks the topics allowed just before; SNS says which of them still deliver.
-        let attributes = self.queue_attributes_to_change(queue_url, queue_arn).await?;
+        let mut attributes = self.queue_attributes(queue_url).await?;
+        self.inner.queue_policies.merge_into(queue_arn, &mut attributes, Topics::Own);
         let topics =
             attributes.get("Policy").map(|policy| policy_doc::managed_topics(policy, queue_arn)).unwrap_or_default();
         let mut revoked = Vec::new();
@@ -488,21 +488,35 @@ impl Client {
             }
         };
         let _turn = self.inner.queue_policies.turn(queue_arn).await;
-        let attributes = match self.queue_attributes_to_change(&queue_url, queue_arn).await {
+        let mut attributes = match self.queue_attributes(&queue_url).await {
             Ok(attributes) => attributes,
             Err(err) if err.is_not_found() => return Ok(false),
             Err(err) => return Err(err),
         };
-        let Some(policy) = attributes
+        // Whether there is something to remove is decided from the policy as read and what this
+        // client allowed; what is written keeps what others allowed, too.
+        let mut own = attributes.clone();
+        self.inner.queue_policies.merge_into(queue_arn, &mut own, Topics::Own);
+        if own
             .get("Policy")
             .and_then(|policy| policy_doc::without_topic_permission(policy, queue_arn, topic_arn))
-        else {
+            .is_none()
+        {
             return Ok(false);
-        };
+        }
+        self.inner.queue_policies.merge_into(queue_arn, &mut attributes, Topics::Listed);
+        let policy = attributes.remove("Policy").unwrap_or_default();
+        let policy = policy_doc::without_topic_permission(&policy, queue_arn, topic_arn).unwrap_or(policy);
         let policy = policy_doc::for_writing(&policy, queue_arn);
         let update = StringMap::from([("Policy".to_string(), policy.clone())]);
-        self.backend().sqs.set_queue_attributes(&queue_url, &update).await?;
-        self.inner.queue_policies.revoked(queue_arn, topic_arn, &policy);
+        let before = self.inner.queue_policies.revoking(queue_arn, topic_arn, &policy);
+        if let Err(err) = self.backend().sqs.set_queue_attributes(&queue_url, &update).await {
+            if was_refused(&err) {
+                self.inner.queue_policies.refused(queue_arn, before);
+            }
+            return Err(err);
+        }
+        self.inner.queue_policies.revoked(queue_arn, topic_arn);
         self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
             e.field("topic_arn", topic_arn).field("revoked", true)
         });
@@ -542,6 +556,13 @@ impl Client {
         }
         Ok(false)
     }
+}
+
+/// Whether AWS refused a write, which then did not apply (an error without that may hide one that did).
+fn was_refused(error: &Error) -> bool {
+    error.aws().is_some_and(|aws| {
+        matches!(aws.kind, AwsErrorKind::InvalidRequest | AwsErrorKind::AccessDenied | AwsErrorKind::NotFound)
+    })
 }
 
 /// The topic and queues of a subscription whose permission to revoke.

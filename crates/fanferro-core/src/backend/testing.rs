@@ -1635,3 +1635,86 @@ impl SqsApi for OddSends {
         self.inner.purge_queue(queue_url).await
     }
 }
+
+/// How a `SetQueueAttributes` call of [`OddAttributeWrites`] fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttributeWriteFailure {
+    /// It does not apply.
+    Throttled,
+    /// It applies, but its answer is lost.
+    Unanswered,
+}
+
+/// SQS whose next `SetQueueAttributes` call fails when told to.
+#[derive(Debug)]
+pub(crate) struct OddAttributeWrites {
+    inner: Arc<dyn SqsApi>,
+    next: parking_lot::Mutex<Option<AttributeWriteFailure>>,
+}
+
+impl OddAttributeWrites {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>) -> Self {
+        Self { inner, next: parking_lot::Mutex::new(None) }
+    }
+
+    pub(crate) fn fail_next(&self, failure: AttributeWriteFailure) {
+        *self.next.lock() = Some(failure);
+    }
+}
+
+#[async_trait]
+impl SqsApi for OddAttributeWrites {
+    async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
+        self.inner.send_message(queue_url, request).await
+    }
+    async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
+        self.inner.send_message_batch(queue_url, entries).await
+    }
+    async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
+        self.inner.receive_messages(request).await
+    }
+    async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
+        self.inner.delete_message_batch(queue_url, receipt_handles).await
+    }
+    async fn change_visibility_batch(
+        &self,
+        queue_url: &str,
+        entries: Vec<VisibilityChange>,
+    ) -> Result<BatchResult<()>> {
+        self.inner.change_visibility_batch(queue_url, entries).await
+    }
+    async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        self.inner.get_queue_url(name, owner_account_id).await
+    }
+    async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.get_queue_attributes(queue_url).await
+    }
+    async fn create_queue(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.inner.create_queue(name, attributes, tags).await
+    }
+    async fn set_queue_attributes(&self, queue_url: &str, attributes: &StringMap) -> Result<()> {
+        let failure = self.next.lock().take();
+        if failure == Some(AttributeWriteFailure::Throttled) {
+            return Err(AwsError::new("sqs", "SetQueueAttributes", AwsErrorKind::Throttling, "slow down").into());
+        }
+        self.inner.set_queue_attributes(queue_url, attributes).await?;
+        match failure {
+            Some(_) => {
+                Err(AwsError::new("sqs", "SetQueueAttributes", AwsErrorKind::Network, "connection reset").into())
+            }
+            None => Ok(()),
+        }
+    }
+    async fn list_queue_tags(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.list_queue_tags(queue_url).await
+    }
+    async fn tag_queue(&self, queue_url: &str, tags: &StringMap) -> Result<()> {
+        self.inner.tag_queue(queue_url, tags).await
+    }
+    async fn delete_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.delete_queue(queue_url).await
+    }
+    async fn purge_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.purge_queue(queue_url).await
+    }
+}
