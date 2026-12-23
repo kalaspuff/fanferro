@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import pickle
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -450,13 +452,64 @@ def _adder(path: Path) -> Callable[[fanferro.PreparedMessage], None]:
     return add
 
 
-async def test_the_sqlite_store_keeps_the_contract(database: Path) -> None:
+async def test_the_sqlite_store_keeps_the_contract(database: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = sqlite3.connect
+
+    def without_fsync(path: str | Path, timeout: float = 30, **options: Any) -> sqlite3.Connection:
+        """Commits write to the file but do not wait for the disk, which takes seconds on some CI runners."""
+        db = connect(path, timeout=30, **options)
+        db.execute("PRAGMA synchronous = OFF")
+        db.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", without_fsync)
     await SqliteOutbox(database).create_table()
     await check_outbox_store(lambda: SqliteOutbox(database, lease=5), _adder(database), lease=5)
     with sqlite3.connect(database) as db:
         rows = db.execute("SELECT abandoned, attempts, error FROM outbox").fetchall()
     db.close()
     assert rows == [(1, 2, "ThrottledError: Rate exceeded (simulated by check_outbox_store)")]
+
+
+@pytest.mark.parametrize("waiting", ["relay", "application"])
+async def test_no_writer_starves_while_sqlite_relays_commit_slowly(database: Path, waiting: str) -> None:
+    """SQLite gives its write lock to whoever looks first, and those that wait look every 100 ms."""
+    commits = 0
+
+    class SlowDisk(SqliteOutbox):
+        async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
+            def slowly(db: sqlite3.Connection) -> None:
+                nonlocal commits
+                work(db)
+                time.sleep(0.12)  # holds the lock, as a commit that waits for the disk
+                commits += 1
+
+            await super()._run(slowly)
+
+    async def busy() -> None:
+        relay = SlowDisk(database)
+        while True:
+            await relay.claim_batch(1)
+
+    def write() -> None:
+        with contextlib.closing(sqlite3.connect(database, timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT)")
+            db.execute("INSERT INTO orders VALUES ('o-1')")
+
+    await SqliteOutbox(database).create_table()
+    relays = [asyncio.ensure_future(busy()) for _ in range(2)]
+    overtaken = []
+    try:
+        for _ in range(6):
+            await asyncio.sleep(0.05)  # the relays are at it
+            before = commits
+            await (SqliteOutbox(database).claim_batch(1) if waiting == "relay" else asyncio.to_thread(write))
+            overtaken.append(commits - before)
+    finally:
+        for relay in relays:
+            relay.cancel()
+        await asyncio.gather(*relays, return_exceptions=True)
+    assert max(overtaken) <= 15, overtaken
 
 
 async def _prepared(count: int) -> list[fanferro.PreparedMessage]:
