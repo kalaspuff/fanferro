@@ -58,6 +58,13 @@ client = fanferro.Client(codecs=fanferro.CodecRegistry([AvroCodec(), *fanferro.c
 
 Per message or destination: `publish(obj, codec="json")`, `client.topic("x", codec=MyCodec())`.
 
+Plain data is read and written with Python's `json`. Another library can do it, such as msgspec:
+`JsonCodec(dumps=msgspec.json.encode, loads=msgspec.json.decode)`. A parser reads what senders wrote, so
+use one that is safe with untrusted data. Don't use orjson: it has
+[unpatched vulnerabilities](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/)
+(December 2026): untrusted data can run code when it is serialized, and one message can change how
+another is read.
+
 ## Message types
 
 ```python

@@ -26,8 +26,37 @@ def _pydantic() -> Any:
     return sys.modules.get("pydantic")
 
 
-@functools.lru_cache(maxsize=512)
 def _adapter(target: Any) -> Any:
+    """The ``TypeAdapter`` of ``target``, made once.
+
+    Not found by equality alone: ``A | B == B | A``, but where a message fits both, pydantic takes the
+    first, so whichever was used first would decide for the other. Routes keep their types for all
+    messages, so an adapter is found by the identity of its type, and by its spelling only once.
+    """
+    known = _ADAPTERS.get(id(target))
+    if known is not None:
+        return known[1]
+    try:
+        adapter = _spelled_adapter(target, repr(target))
+    except TypeError:  # unhashable, such as Annotated with a dict (or not a type: raises again)
+        adapter = _new_adapter(target)
+    if len(_ADAPTERS) >= _MAX_ADAPTERS:  # types written out for each message: start over
+        _ADAPTERS.clear()
+    _ADAPTERS[id(target)] = (target, adapter)
+    return adapter
+
+
+_MAX_ADAPTERS = 512
+_ADAPTERS: dict[int, tuple[Any, Any]] = {}
+"""By id of a type: the type (kept, so that no other gets its id) and its adapter."""
+
+
+@functools.lru_cache(maxsize=_MAX_ADAPTERS)
+def _spelled_adapter(target: Any, _spelling: str) -> Any:
+    return _new_adapter(target)
+
+
+def _new_adapter(target: Any) -> Any:
     import pydantic
 
     return pydantic.TypeAdapter(target)

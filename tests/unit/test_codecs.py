@@ -5,6 +5,7 @@ import datetime
 import decimal
 import enum
 import json
+import random
 import re
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from pydantic.alias_generators import to_camel
 import fanferro
 from fanferro.codecs import (
     BytesCodec,
+    Codec,
     CodecRegistry,
     DataclassCodec,
     EncodedBody,
@@ -33,6 +35,7 @@ from fanferro.codecs import (
     ProtobufCodec,
     PydanticCodec,
     TextCodec,
+    _pydantic,
     is_json_content_type,
     to_jsonable,
 )
@@ -620,6 +623,41 @@ _JSON_VALUES = st.recursive(
 )
 
 
+class North(pydantic.BaseModel):
+    n: int
+
+
+class South(pydantic.BaseModel):
+    n: int
+
+
+@dataclasses.dataclass
+class Compass:
+    way: North | South
+    back: South | North
+
+
+def test_equal_unions_in_another_order_are_read_in_their_own_order(registry: CodecRegistry) -> None:
+    # `A | B == B | A`, so the adapter made for the first was used for the other, whose own order did not count.
+    for _ in range(2):
+        for first, second in ((North, South), (South, North)):
+            union = first | second
+            for target, body, read in (
+                (union, b'{"n": 1}', first(n=1)),
+                (list[union], b'[{"n": 1}]', [first(n=1)]),  # type: ignore[valid-type]
+                (dict[str, list[union] | None], b'{"a": [{"n": 1}]}', {"a": [first(n=1)]}),  # type: ignore[valid-type]
+                (Annotated[union, {"unhashable": 1}], b'{"n": 1}', first(n=1)),
+            ):
+                assert registry.decode(body, target, None) == read
+    assert registry.decode(b'{"way": {"n": 1}, "back": {"n": 1}}', Compass, None) == Compass(North(n=1), South(n=1))
+
+
+def test_types_written_out_for_each_message_do_not_pile_up() -> None:
+    for _ in range(2000):
+        assert PydanticCodec().decode(b"[1]", list[int], None) == [1]
+    assert len(_pydantic._ADAPTERS) <= _pydantic._MAX_ADAPTERS
+
+
 def _parsed(loads: Callable[[bytes], Any], data: bytes) -> tuple[Any, ...]:
     try:
         return ("value", loads(data))
@@ -639,6 +677,48 @@ def test_json_bodies_parse_like_json_loads(value: Any, encoding: str) -> None:
 @given(st.binary(max_size=24))
 def test_any_body_parses_like_json_loads(data: bytes) -> None:
     assert _parsed(loads_json, data) == _parsed(json.loads, data)
+
+
+_MSGSPEC_JSON = JsonCodec(dumps=msgspec.json.encode, loads=msgspec.json.decode)
+
+
+def test_the_json_functions_of_msgspec_can_be_used() -> None:
+    value = {"a": [1, "é", None, 2.5, True]}
+    assert _MSGSPEC_JSON.decode(_MSGSPEC_JSON.encode(value).data, dict, None) == value
+    for body in (b"{", b"", b'"\xff"', b"{} x", b"[" * 100_000):  # the last raised RecursionError
+        with pytest.raises(fanferro.DecodeError, match="not valid JSON"):
+            _MSGSPEC_JSON.decode(body, dict, None)
+    loop: list[Any] = []
+    loop.append(loop)
+    for unsupported in ({"a": object()}, {(1, 2): 1}, "\ud800", loop):
+        with pytest.raises(fanferro.EncodeError):
+            _MSGSPEC_JSON.encode(unsupported)
+
+
+@pytest.mark.parametrize(
+    ("codec", "target"),
+    [(JsonCodec(), dict), (_MSGSPEC_JSON, dict), (PydanticCodec(), dict[str, Any])],
+    ids=["json", "msgspec", "pydantic"],
+)
+def test_no_document_changes_how_the_keys_of_another_are_read(codec: Codec, target: Any) -> None:
+    # As in orjson, whose cache of keys takes some for others that an earlier document had:
+    # https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/
+    chance = random.Random(11)
+    known = ["admin", "group:tkim2bobgfja6gmln7n", "group", "id", "tkim2bobgfja6gmln7n"]
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789:"
+
+    def key() -> str:
+        if chance.random() < 0.3:
+            return chance.choice(known)
+        if chance.random() < 0.5:  # a known one with another ending, or with one letter changed
+            text = chance.choice(known)
+            at = chance.randrange(len(text))
+            return text[:at] + chance.choice(letters) + text[at + chance.randrange(2) :]
+        return "".join(chance.choices(letters, k=chance.randint(1, 40)))
+
+    for _ in range(3000):
+        document = json.dumps({key(): chance.randrange(9), key(): {key(): True}}).encode()
+        assert codec.decode(document, target, None) == json.loads(document)
 
 
 class Shade(enum.IntEnum):
