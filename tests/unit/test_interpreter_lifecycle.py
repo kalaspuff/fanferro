@@ -28,7 +28,7 @@ print("done")
 """
 
 
-# Rounds of the tests that look for races (also in test_threads.py): search longer with, say, 50.
+# Rounds of the tests that look for races: search longer with, say, 50.
 ROUNDS = int(os.environ.get("FANFERRO_THREAD_ROUNDS", "3"))
 
 
@@ -328,8 +328,29 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
     # they started (the runtime may be starting too) and in the middle of their work. Regression: a
     # consumer started on the runtime that had just shut down waited for itself, attached to the
     # interpreter, which then never finished (about 1 exit in 15 without the GIL).
+    # Without the GIL, finalizing itself hangs about once in 300 exits, whatever the threads run: it waits
+    # for a lock of a dict that a thread CPython has stopped for good holds. So there the process ends
+    # once fanferro has shut down and garbage collections, which stop every thread, show none stuck.
     chance = random.Random(7)
-    code = BUSY_THREADS + '\n    time.sleep(delay)\n    print("done", flush=True)\n'
+    code = (
+        """
+    import atexit, gc, os, sysconfig, time
+
+    def after_shutdown():  # registered before fanferro's own hook, so it runs after it
+        for _ in range(10):
+            gc.collect()
+            time.sleep(0.005)
+        os._exit(0)
+
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        atexit.register(after_shutdown)
+"""
+        + BUSY_THREADS
+        + """
+    time.sleep(delay)
+    print("done", flush=True)
+"""
+    )
     for _ in range(ROUNDS * 4):
         delay = chance.choice([0.0, chance.random() * 0.02, chance.random() * 0.3])
         result = run_python(code, str(delay))
@@ -337,6 +358,45 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
         assert result.stdout.strip() == "done"
         assert "Fatal Python error" not in result.stderr
         assert "panicked" not in result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_forked_child_finds_no_lock_of_fanferro_held() -> None:
+    # Regression: a client created in one thread while another forked left the lock of the shared
+    # OpenTelemetry instruments held in the child, whose first client then waited for it forever.
+    result = run_python("""
+        import asyncio, os, threading, warnings
+        from fanferro import _fork
+        from fanferro.testing import memory_client
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+
+        async def use():
+            async with memory_client() as client:
+                await client.queue("q").send({"n": 1}, type="t")
+
+        asyncio.run(use())
+        locks, held, done = list(_fork._LOCKS), threading.Barrier(2), threading.Event()
+
+        def hold():
+            for lock in locks:
+                lock.__enter__()
+            held.wait()
+            done.wait()
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        held.wait()
+        pid = os.fork()
+        if pid == 0:
+            import signal
+            signal.alarm(20)
+            asyncio.run(use())
+            os._exit(0)
+        done.set()
+        print(len(locks) >= 2, os.waitpid(pid, 0)[1])
+    """)
+    assert (result.returncode, result.stdout.strip()) == (0, "True 0"), result.stdout + result.stderr
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
