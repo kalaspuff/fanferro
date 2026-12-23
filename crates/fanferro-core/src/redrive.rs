@@ -46,6 +46,7 @@ mod filter;
 mod hold;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use time::OffsetDateTime;
@@ -408,6 +409,8 @@ struct Scan<'a> {
     /// About how many messages were out of reach when a receive returned nothing (see
     /// [`RedriveReport::unreached`]).
     unreached: Option<usize>,
+    /// Whether the run deleted messages, moved ones included.
+    removed: AtomicBool,
 }
 
 impl<'a> Scan<'a> {
@@ -429,6 +432,7 @@ impl<'a> Scan<'a> {
             max_held: MAX_HELD,
             repeats: 0,
             unreached: Some(0),
+            removed: AtomicBool::new(false),
         }
     }
 
@@ -528,12 +532,16 @@ impl<'a> Scan<'a> {
     ///
     /// SQS's counts lag (docs/parity M17). With fewer in flight than the run holds they are from before
     /// it received those; with more, they may be from before it moved others, unless consumers hold
-    /// messages too, for which the wait is in vain.
+    /// messages too, for which the wait is in vain. As moved messages leave the count one after another,
+    /// it passes the right number too: a run that removed some takes it only from two readings alike.
     async fn settled(&self, mut counts: QueueCounts, held: usize) -> QueueCounts {
+        let removed = self.removed.load(Ordering::Relaxed);
         let settle = async {
-            while counts.in_flight != held {
+            let mut steady = !removed;
+            while counts.in_flight != held || !steady {
                 tokio::time::sleep(COUNTS_INTERVAL).await;
                 if let Ok(Some(newer)) = self.client.queue_counts(self.queue_url).await {
+                    steady = !removed || newer == counts;
                     counts = newer;
                 }
             }
@@ -574,6 +582,7 @@ impl<'a> Scan<'a> {
         }
         for (message, result) in messages.iter().zip(&results) {
             if result.is_ok() {
+                self.removed.store(true, Ordering::Relaxed);
                 self.hold.forget(&message.message_id);
             }
         }

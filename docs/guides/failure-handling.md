@@ -237,7 +237,7 @@ sent time (retention goes on counting from it). This has consequences:
   `unreached` is 0 (`None`: not known). Move or delete what is in front to get further. `unreached` is an
   estimate by SQS's `ApproximateNumberOfMessages`, which lags for up to about a minute. A run that holds
   messages therefore waits at its end, for up to 10 seconds, until SQS counts exactly those as in flight
-  (consumers that hold others make it wait in vain). After that, messages it has just moved, deleted or
+  (at least a second when it moved or deleted some, and in vain when consumers hold others). After that, messages it has just moved, deleted or
   received may still be counted, `unreached` is `None` when the counts are out of date and would say that
   nothing is left, and counts from before an earlier run ended can be too low: run again after a minute
   to be sure.

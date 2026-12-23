@@ -662,6 +662,22 @@ async fn messages_moved_earlier_do_not_pass_for_those_the_run_holds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn counts_of_messages_moved_one_by_one_do_not_pass_for_those_the_run_holds() {
+    // As the ten moves show up one after another, the count in flight falls past the number held.
+    for (lag, held) in [(2, 5), (8, 5), (8, 3), (9, 1)] {
+        let (broker, client) = client();
+        let requests =
+            (0..10 + held).map(|i| grouped(&format!("m{i:02}"), if i < 10 { "x" } else { "y" }, &format!("g{i}")));
+        let (dlq, target) = filled(&client, ".fifo", requests).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        broker.lag_message_counts(Duration::from_secs(lag));
+        let options = RedriveOptions { to: Some(target), filter: only("x"), max_per_second: Some(1.0), ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.skipped, report.unreached), (10, held, Some(0)), "{lag} s: {report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_the_client_ends_the_wait_for_the_counts() {
     let (broker, client) = client();
     broker.lag_message_counts(Duration::from_secs(60));
