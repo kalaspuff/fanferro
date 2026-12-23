@@ -195,7 +195,7 @@ fn start_round(inner: &Arc<EngineInner>) -> Option<impl Future<Output = RoundRep
         inner.metrics.leases_expired.inc();
         inner.client.events().emit(EventKind::LeaseExpired, || {
             Event::new(EventKind::LeaseExpired, "maximum lease duration reached; the message will become visible again")
-                .field("queue", &inner.settings.queue_url)
+                .field("queue", inner.settings.queue_name())
                 .field("sqs_message_id", &message.message_id)
         });
     }
@@ -224,7 +224,7 @@ fn report_round(inner: &EngineInner, report: RoundReport, warned_access_denied: 
                 format!("failed to extend the visibility of {} messages; retrying", report.failed)
             };
             Event::new(EventKind::LeaseExtensionFailed, message)
-                .field("queue", &inner.settings.queue_url)
+                .field("queue", inner.settings.queue_name())
                 .field("messages", report.failed)
                 .field_opt("sqs_message_id", report.failed_message.as_deref())
                 .field("retry_seconds", report.retry_in.as_secs_f64())
@@ -241,7 +241,7 @@ fn report_round(inner: &EngineInner, report: RoundReport, warned_access_denied: 
                 "heartbeats cannot extend the visibility of messages: access denied; grant the consumer \
                  sqs:ChangeMessageVisibility on the queue, or messages become visible again while they are processed",
             )
-            .field("queue", &inner.settings.queue_url)
+            .field("queue", inner.settings.queue_name())
             .field("permission", "sqs:ChangeMessageVisibility")
             .error(error)
         });
@@ -281,7 +281,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
                         inner.metrics.lease_extensions.inc();
                         inner.client.events().emit(EventKind::LeaseExtended, || {
                             Event::new(EventKind::LeaseExtended, "visibility extended")
-                                .field("queue", &inner.settings.queue_url)
+                                .field("queue", inner.settings.queue_name())
                                 .field("sqs_message_id", &due.message.message_id)
                                 .field("visibility_seconds", due.timeout.as_secs_f64())
                         });
@@ -309,7 +309,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
                                     EventKind::LeaseLost,
                                     "receipt handle is no longer valid; the message may be processed twice",
                                 )
-                                .field("queue", &inner.settings.queue_url)
+                                .field("queue", inner.settings.queue_name())
                                 .field("sqs_message_id", &due.message.message_id)
                                 .error(&error)
                             });

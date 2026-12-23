@@ -565,8 +565,27 @@ class Client:
         core = self._core_client
         if core is None or (self._pump_task is not None and not self._pump_task.done()):
             return
-        self._dispatch_core(core.drain_events())
+        self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
         self._report_dropped(core)
+
+    async def _flush_core_events(self) -> None:
+        """Dispatches every event the core emitted so far, also while an event pump is running."""
+        task, core = self._pump_task, self._core_client
+        if task is None or task.done():
+            self._drain_core_events()
+        elif task.get_loop() is asyncio.get_running_loop():
+            # A pump that is not the current one any more dispatches what its pending wait took, then
+            # all that is buffered, and ends.
+            self._pump_task = None
+            try:
+                if core is not None:
+                    core.wake_events()
+                await asyncio.wait({task}, timeout=5.0)
+            finally:
+                if self._pump_task is None:
+                    self._pump_task = task
+                    if self._pump_users > 0:
+                        self._start_pump()
 
     def _report_dropped(self, core: CoreClient) -> None:
         dropped = core.take_dropped_events()
@@ -576,7 +595,10 @@ class Client:
     def _acquire_pump(self) -> None:
         self._pump_users += 1
         if self._pump_task is None or self._pump_task.done():
-            self._pump_task = asyncio.get_running_loop().create_task(self._pump(), name="fanferro-events")
+            self._start_pump()
+
+    def _start_pump(self) -> None:
+        self._pump_task = asyncio.get_running_loop().create_task(self._pump(), name="fanferro-events")
 
     def _release_pump(self) -> None:
         self._pump_users = max(0, self._pump_users - 1)
@@ -608,6 +630,8 @@ class Client:
         except Exception:  # noqa: BLE001 - the operation that needs the connection raises the error
             return
         current = asyncio.current_task()
+        # Now and then, since log levels may change; and here, since a Lambda invocation starts a new pump.
+        self._update_event_filter()
         refreshed = monotonic()
         try:
             while self._pump_users > 0 and self._pump_task is current:
@@ -618,7 +642,8 @@ class Client:
                     refreshed = monotonic()
                     self._update_event_filter()
         finally:
-            self._dispatch_core(core.drain_events())
+            self._dispatch_core(core.drain_events(max(self.event_buffer, 1)))
+            self._report_dropped(core)
 
     # -- resources -------------------------------------------------------------------------
 
