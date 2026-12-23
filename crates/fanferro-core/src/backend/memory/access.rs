@@ -894,4 +894,107 @@ mod tests {
             assert_eq!(wildcard_match(pattern, value), matches, "{pattern} {value}");
         }
     }
+
+    /// Statements built of the parts a queue's policy may have, right and wrong ones for `DELIVERY`.
+    fn statements() -> impl proptest::strategy::Strategy<Value = Value> {
+        use proptest::prelude::*;
+        let part = |options: &[Value]| proptest::sample::select(options.to_vec());
+        let sns = "sns.amazonaws.com";
+        let principals = part(&[
+            json!("*"),
+            json!({"AWS": "*"}),
+            json!({"Service": sns}),
+            json!({"Service": ["events.amazonaws.com", sns]}),
+            json!({"Service": "events.amazonaws.com"}),
+            json!({"AWS": "222222222222"}),
+            json!({"AWS": "arn:aws:iam::222222222222:root"}),
+        ]);
+        let actions = part(&[
+            json!("*"),
+            json!("sqs:*"),
+            json!("SQS:SendMessage"),
+            json!("sqs:Send*"),
+            json!("sqs:ReceiveMessage"),
+            json!(["sqs:ReceiveMessage", "sqs:SendMessage"]),
+        ]);
+        let resources = part(&[
+            json!("*"),
+            json!(QUEUE),
+            json!("arn:aws:sqs:*:111111111111:*"),
+            json!("arn:aws:sqs:us-east-1:111111111111:wor?"),
+            json!("arn:aws:sqs:us-east-1:111111111111:other"),
+            json!(["arn:aws:sqs:us-east-1:111111111111:other", QUEUE]),
+        ]);
+        let operators = proptest::sample::select(vec![
+            "StringEquals",
+            "StringNotEquals",
+            "StringEqualsIgnoreCase",
+            "StringLike",
+            "StringNotLike",
+            "ArnEquals",
+            "ArnLike",
+            "ArnNotEquals",
+            "ArnNotLike",
+            "ArnEqualsIfExists",
+            "StringNotLikeIfExists",
+            "Null",
+            "Bool",
+            "ForAnyValue:ArnLike",
+            "ForAllValues:StringEquals",
+        ]);
+        let keys = proptest::sample::select(vec![
+            "aws:SourceArn",
+            "AWS:SourceArn",
+            "aws:sourceaccount",
+            "aws:SourceOwner",
+            "aws:PrincipalArn",
+            "aws:SecureTransport",
+            "aws:SourceOrgID",
+        ]);
+        let values = part(&[
+            json!(TOPIC),
+            json!("*"),
+            json!("arn:aws:sns:*:222222222222:*"),
+            json!("arn:aws:sns:*"),
+            json!("arn:aws:sns:us-east-1:222222222222:order?"),
+            json!("arn:aws:sns:us-east-1:222222222222:other"),
+            json!("222222222222"),
+            json!(222_222_222_222_u64),
+            json!("111111111111"),
+            json!("true"),
+            json!(false),
+            json!([]),
+            json!(["111111111111", "222222222222"]),
+            json!(["arn:aws:sns:us-east-1:222222222222:other", TOPIC]),
+        ]);
+        let conditions = proptest::collection::vec((operators, keys, values), 0..3);
+        let nots = (proptest::bool::weighted(0.1), proptest::bool::weighted(0.1));
+        (principals, actions, resources, conditions, nots).prop_map(
+            |(principal, action, resource, conditions, (not_action, not_resource))| {
+                let mut statement = json!({"Effect": "Allow", "Principal": principal});
+                statement[if not_action { "NotAction" } else { "Action" }] = action;
+                statement[if not_resource { "NotResource" } else { "Resource" }] = resource;
+                for (operator, key, value) in conditions {
+                    statement["Condition"][operator][key] = value;
+                }
+                statement
+            },
+        )
+    }
+
+    proptest::proptest! {
+        /// Provisioning adds no statement for a topic that it takes a queue's policy to allow, so what
+        /// it takes for allowed must be: SNS drops the messages of a topic that is not.
+        #[test]
+        fn provisioning_takes_no_topic_for_allowed_that_is_not(
+            statements in proptest::collection::vec(statements(), 1..3),
+        ) {
+            use crate::provision::policy_doc::allows_topic;
+            let document = json!({"Version": "2012-10-17", "Statement": statements});
+            let policy = Policy::parse(&document.to_string()).unwrap();
+            if allows_topic(&document, QUEUE, TOPIC) {
+                proptest::prop_assert_eq!(policy.decide(&DELIVERY), Decision::Allowed);
+            }
+        }
+    }
 }
