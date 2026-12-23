@@ -510,14 +510,12 @@ impl Lease {
         make_numbers_sendable(&mut attributes);
         // Without the metadata when there is no room for it: SQS would refuse the copy each time, and
         // the message would never leave the queue.
+        let plain = attributes.clone();
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(serde_json::Value::Object(info).to_string());
-            let received = attributes.insert(reserved::DEAD_LETTER.into(), info);
+            attributes.insert(reserved::DEAD_LETTER.into(), info);
             if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
-                match received {
-                    Some(received) => attributes.insert(reserved::DEAD_LETTER.into(), received),
-                    None => attributes.remove(reserved::DEAD_LETTER),
-                };
+                attributes.clone_from(&plain);
             }
         }
         let fifo = self.inner.settings.dead_letter_fifo;
@@ -533,7 +531,16 @@ impl Lease {
             deduplication_id: fifo.then(|| message.message_id.clone()),
             trace_header: message.system.aws_trace_header.clone(),
         };
-        self.inner.client.backend().sqs.send_message(dlq_url, request).await.map(|_| ())
+        let sqs = &self.inner.client.backend().sqs;
+        // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
+        let without_metadata =
+            (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
+        match (sqs.send_message(dlq_url, request).await, without_metadata) {
+            (Err(error), Some(request)) if error.aws().is_some_and(|e| e.kind == AwsErrorKind::InvalidRequest) => {
+                sqs.send_message(dlq_url, request).await.map(|_| ())
+            }
+            (result, _) => result.map(|_| ()),
+        }
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
