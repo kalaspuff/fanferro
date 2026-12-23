@@ -97,7 +97,12 @@ config-settings-package = { fanferro = { "maturin.build-args" = "--profile edita
 manifest-path = "crates/fanferro-py/Cargo.toml"
 python-source = "python"
 module-name = "fanferro._core"
-include = [{ path = "LICENSE", format = "sdist" }]
+include = [
+    { path = "LICENSE", format = "sdist" },
+    # `fanferro guide <name>`: crates/fanferro-py/build.rs copies the guides to its OUT_DIR.
+    { path = "docs/guides/*.md", format = "sdist" },
+    { path = "guides/*.md", from = "out-dir", to = "fanferro/" },
+]
 
 [tool.ruff]
 line-length = 120

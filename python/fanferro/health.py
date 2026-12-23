@@ -411,7 +411,7 @@ def touch_file(
 
     The file is touched under the conditions of :func:`serve`'s ``/livez``: it grows old when the
     event loop is blocked, when a consumer needs a restart (logged with the reasons), or when the
-    process is gone. It is removed at the end. ``docs/guides/deployment.md`` has the ECS
+    process is gone. It is removed at the end. ``fanferro guide deployment`` has the ECS
     ``healthCheck`` for it.
 
     Args:

@@ -386,6 +386,12 @@ def agent_guide_packaged() -> Iterator[str]:
     skill = read("skills/fanferro/SKILL.md")
     if "fanferro guide" not in skill:
         yield "skills/fanferro/SKILL.md must point agents to `fanferro guide`"
+    topics = {path.stem for path in (ROOT / "docs" / "guides").glob("*.md")}
+    texts = [ROOT / "skills/fanferro/SKILL.md", ROOT / "python/fanferro/AGENT_GUIDE.md"]
+    for path in [*texts, *sorted((ROOT / "python" / "fanferro").glob("*.py"))]:
+        for topic in re.findall(r"`fanferro guide ([a-z][a-z-]*)`", path.read_text(encoding="utf-8")):
+            if topic not in topics:
+                yield f"{path.relative_to(ROOT)} names `fanferro guide {topic}`, but there is no docs/guides/{topic}.md"
 
 
 def main() -> int:

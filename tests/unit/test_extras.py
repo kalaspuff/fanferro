@@ -737,6 +737,11 @@ def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "fanferro.claim-check" in capsys.readouterr().out
     main(["guide"])
     assert "fanferro" in capsys.readouterr().out
+    main(["guide", "patterns"])
+    assert "class MyPostgresOutbox" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(["guide", "no-such-topic"])
+    assert "'patterns'" in capsys.readouterr().err
     main([])
     assert "usage" in capsys.readouterr().out
 

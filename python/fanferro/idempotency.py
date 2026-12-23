@@ -19,7 +19,7 @@ the error is reported (``consumer.error``) and the message is acknowledged; its 
 ``lock_ttl``.
 
 For exactly-once *effects*, record the key in the same database transaction as the handler's
-writes (see ``docs/guides/patterns.md``); :class:`InMemoryIdempotencyStore` is for tests and
+writes (see ``fanferro guide patterns``); :class:`InMemoryIdempotencyStore` is for tests and
 single-process workers.
 """
 

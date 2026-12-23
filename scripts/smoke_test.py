@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import platform
 import sys
+from importlib import resources
 
 import fanferro
 from fanferro.testing import memory_client
@@ -48,6 +49,9 @@ async def main() -> None:
         decoded = envelope.unwrap(envelope.wrap(payload))
         assert decoded is not None, envelope.name
         assert (decoded.data, decoded.message_type, decoded.id) == (b"\x01\x02", "t", "1"), decoded
+    guides = resources.files("fanferro") / "guides"
+    assert "PostgreSQL" in (guides / "patterns.md").read_text(encoding="utf-8")
+    assert "terminationGracePeriodSeconds" in (guides / "deployment.md").read_text(encoding="utf-8")
     python = sys.version.split()[0]
     print(f"fanferro {fanferro.__version__} OK on {platform.system()} {platform.machine()} Python {python}")
 
