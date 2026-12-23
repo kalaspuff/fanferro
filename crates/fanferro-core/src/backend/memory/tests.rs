@@ -320,6 +320,113 @@ async fn redrive_policies_are_validated_like_sqs() {
     }
 }
 
+fn allow_policy(policy: &str) -> StringMap {
+    StringMap::from([("RedriveAllowPolicy".to_string(), policy.to_string())])
+}
+
+#[tokio::test]
+async fn dead_letter_queues_let_only_the_source_queues_their_redrive_allow_policy_names() {
+    // SQS refuses a RedrivePolicy whose dead-letter queue's RedriveAllowPolicy does not let the
+    // queue name it, when the queue is created and when the policy is set (#422).
+    let (_, backend) = broker();
+    let sqs = &backend.sqs;
+    let arn_of = async |url: &str| sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+    let refused =
+        "The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.";
+    // byQueue may name a source queue that does not exist yet (as fanferro's provisioning does:
+    // the dead-letter queue first).
+    let source_arn = "arn:aws:sqs:us-east-1:000000000000:allowed";
+    let by_queue = sqs
+        .create_queue(
+            "by-queue",
+            &allow_policy(&format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":["{source_arn}"]}}"#)),
+            &StringMap::new(),
+        )
+        .await
+        .unwrap();
+    let deny_all = sqs
+        .create_queue("deny-all", &allow_policy(r#"{"redrivePermission":"denyAll"}"#), &StringMap::new())
+        .await
+        .unwrap();
+    let allow_all = sqs
+        .create_queue("allow-all", &allow_policy(r#"{"redrivePermission":"allowAll"}"#), &StringMap::new())
+        .await
+        .unwrap();
+    let plain = sqs.create_queue("plain", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let (by_queue, deny_all, allow_all, plain) =
+        (arn_of(&by_queue).await, arn_of(&deny_all).await, arn_of(&allow_all).await, arn_of(&plain).await);
+
+    sqs.create_queue("allowed", &redrive_policy(&by_queue, "3"), &StringMap::new()).await.unwrap();
+    let other = sqs.create_queue("other", &StringMap::new(), &StringMap::new()).await.unwrap();
+    for target in [&by_queue, &deny_all] {
+        let policy = redrive_policy(target, "3");
+        let err = sqs.create_queue("refused", &policy, &StringMap::new()).await.unwrap_err();
+        assert_eq!(err.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidParameterValue"), "{err}");
+        let expected =
+            format!("Value {} for parameter RedrivePolicy is invalid. Reason: {refused}", policy["RedrivePolicy"]);
+        assert!(err.to_string().contains(&expected), "{err}");
+        let err = sqs.set_queue_attributes(&other, &policy).await.unwrap_err();
+        assert!(err.to_string().contains(refused), "{err}");
+    }
+    assert!(sqs.get_queue_url("refused", None).await.is_err());
+    assert!(!sqs.get_queue_attributes(&other).await.unwrap().contains_key("RedrivePolicy"));
+    for target in [&allow_all, &plain] {
+        sqs.set_queue_attributes(&other, &redrive_policy(target, "3")).await.unwrap();
+    }
+
+    // A policy tightened after a source queue named the dead-letter queue: SQS documents nothing
+    // about the queues that name it already, so they keep their policy and their messages move.
+    let allow_all_url = sqs.get_queue_url("allow-all", None).await.unwrap();
+    sqs.set_queue_attributes(&allow_all_url, &allow_policy(r#"{"redrivePermission":"denyAll"}"#)).await.unwrap();
+    let redrive = sqs.get_queue_attributes(&other).await.unwrap()["RedrivePolicy"].clone();
+    assert!(redrive.contains(&plain));
+    // Removing a RedrivePolicy is not refused.
+    sqs.set_queue_attributes(&other, &StringMap::from([("RedrivePolicy".to_string(), String::new())])).await.unwrap();
+}
+
+#[tokio::test]
+async fn redrive_allow_policies_are_validated_as_sqs_documents_them() {
+    let (_, backend) = broker();
+    let sqs = &backend.sqs;
+    let arns = |count: usize| {
+        (0..count).map(|i| format!(r#""arn:aws:sqs:us-east-1:000000000000:q{i}""#)).collect::<Vec<_>>().join(",")
+    };
+    let valid = [
+        r#"{"redrivePermission":"allowAll"}"#.to_string(),
+        r#"{"redrivePermission":"denyAll"}"#.to_string(),
+        format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":[{}]}}"#, arns(10)),
+        r#"{"redrivePermission":"byQueue","sourceQueueArns":[]}"#.to_string(),
+        r#"{"redrivePermission":"byQueue"}"#.to_string(),
+        "{}".to_string(),
+    ];
+    let invalid = [
+        "not json".to_string(),
+        r#"["denyAll"]"#.to_string(),
+        r#"{"redrivePermission":"denyALL"}"#.to_string(),
+        r#"{"redrivePermission":true}"#.to_string(),
+        format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":[{}]}}"#, arns(11)),
+        r#"{"redrivePermission":"byQueue","sourceQueueArns":"arn:aws:sqs:us-east-1:000000000000:q"}"#.to_string(),
+        format!(r#"{{"redrivePermission":"allowAll","sourceQueueArns":[{}]}}"#, arns(1)),
+        format!(r#"{{"redrivePermission":"denyAll","sourceQueueArns":[{}]}}"#, arns(1)),
+        format!(r#"{{"sourceQueueArns":[{}]}}"#, arns(1)),
+    ];
+    let url = sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    for (n, policy) in valid.iter().enumerate() {
+        sqs.create_queue(&format!("valid-{n}"), &allow_policy(policy), &StringMap::new()).await.unwrap();
+        sqs.set_queue_attributes(&url, &allow_policy(policy)).await.unwrap();
+    }
+    for (n, policy) in invalid.iter().enumerate() {
+        let err =
+            sqs.create_queue(&format!("invalid-{n}"), &allow_policy(policy), &StringMap::new()).await.unwrap_err();
+        assert_eq!(err.aws().and_then(|aws| aws.code.as_deref()), Some("InvalidAttributeValue"), "{policy}: {err}");
+        assert!(err.to_string().contains("Invalid value for the parameter RedriveAllowPolicy."), "{err}");
+        assert!(sqs.set_queue_attributes(&url, &allow_policy(policy)).await.is_err(), "{policy}");
+    }
+    // An empty value removes the policy.
+    sqs.set_queue_attributes(&url, &allow_policy("")).await.unwrap();
+    assert!(!sqs.get_queue_attributes(&url).await.unwrap().contains_key("RedriveAllowPolicy"));
+}
+
 fn fifo_if(name: &str) -> StringMap {
     if name.ends_with(".fifo") {
         StringMap::from([("FifoQueue".to_string(), "true".to_string())])
