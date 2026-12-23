@@ -312,6 +312,42 @@ fn chunking_respects_count_and_size() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_queues_maximum_size_does_not_split_batches() {
+    // #196, docs/parity M14: a queue's MaximumMessageSize limits each message, and a call 1 MiB. A
+    // topic's limits the call as well.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    let small = StringMap::from([("MaximumMessageSize".to_string(), "1024".to_string())]);
+    let url = client.backend().sqs.create_queue("small", &small, &StringMap::new()).await.unwrap();
+    let arn = client.backend().sns.create_topic("small", &small, &StringMap::new()).await.unwrap();
+    let queue = |max_message_size| Destination::Queue {
+        url: url.clone(),
+        fifo: false,
+        content_based_deduplication: false,
+        max_message_size,
+    };
+    let topic =
+        Destination::Topic { arn, fifo: false, content_based_deduplication: false, max_message_size: Some(1024) };
+    let mut calls = Vec::new();
+    for (destination, size) in [(queue(Some(1024)), 600), (topic.clone(), 600), (queue(None), 300_000)] {
+        let mut prepared = Vec::new();
+        for index in 0..10 {
+            let message = message(&format!("m{index}"), &"x".repeat(size));
+            prepared.push((index, client.prepare(&client.inner.transport, &destination, message).await.unwrap()));
+        }
+        calls.push(client.chunk(&destination, prepared).iter().map(Vec::len).collect::<Vec<_>>());
+    }
+    assert_eq!(calls, [vec![10], vec![1; 10], vec![3, 3, 3, 1]]);
+    // And both take such calls.
+    for destination in [queue(Some(1024)), topic] {
+        let messages = (0..10).map(|index| message(&format!("m{index}"), &"x".repeat(600))).collect();
+        let results = client.publish_batch(&destination, messages).await.unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+    }
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 10);
+}
+
+#[tokio::test(start_paused = true)]
 async fn batch_calls_overlap_except_for_fifo_destinations() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
