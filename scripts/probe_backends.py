@@ -1385,50 +1385,59 @@ async def sqs_dead_letter_redrive(probe: Probe) -> None:
     probe.fact("dead_letter_queue_counts", await dlq.approximate_count())
 
 
-@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=300)
-async def sqs_message_move_task(probe: Probe) -> None:
-    """SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter
-    queue, which SQS's redrive policy did not move there: to their source, and to a named queue."""
-    client = probe.client()
-    queue = await dead_letter_two(probe, client, "movetask")
-    dlq = queue.dead_letter_queue
-    assert dlq is not None
+async def move_task(probe: Probe, dlq: fanferro.Queue, key: str, destination: str | None, expect: int) -> None:
+    """Runs SQS's own redrive (``StartMessageMoveTask``) on ``dlq`` and records how its task ended.
+
+    Starts it once SQS counts the ``expect`` messages the queue holds, so that a task that goes by the
+    approximate count finds them, and tells the task from earlier ones by its start time.
+    """
+    from botocore.exceptions import BotoCoreError, ClientError
+
     sqs = probe.target.boto3_client("sqs")
 
-    async def move(key: str, destination: str | None) -> None:
-        arguments = {"SourceArn": dlq.arn} | ({"DestinationArn": destination} if destination else {})
-        from botocore.exceptions import BotoCoreError, ClientError
+    def tasks() -> list[dict[str, Any]]:
+        return list(sqs.list_message_move_tasks(SourceArn=dlq.arn, MaxResults=10).get("Results", []))
 
-        try:
-            await asyncio.to_thread(sqs.start_message_move_task, **arguments)
-        except (BotoCoreError, ClientError) as error:  # also an emulator without the operation
-            code = getattr(error, "response", {}).get("Error", {}).get("Code")
-            probe.fact(f"{key}.start", {"error": type(error).__name__, "code": code, "info.message": str(error)})
-            return
-        probe.fact(f"{key}.start", "ok")
-        status: dict[str, Any] = {}
-
-        def finished() -> bool:
-            tasks = sqs.list_message_move_tasks(SourceArn=dlq.arn, MaxResults=1).get("Results", [])
-            status.update(tasks[0] if tasks else {})
-            return status.get("Status") not in {"RUNNING", "CANCELLING", None}
-
-        deadline = time.monotonic() + probe.target.delivery_timeout
-        while not await asyncio.to_thread(finished) and time.monotonic() < deadline:  # noqa: ASYNC110 - polls AWS
-            await asyncio.sleep(1)
-        probe.fact(
-            f"{key}.task",
-            {
-                "status": status.get("Status"),
-                "moved": status.get("ApproximateNumberOfMessagesMoved"),
-                "failure_reason": status.get("FailureReason"),
-            },
-        )
-
-    await move("to_source", None)
-    moved = await collect(probe, client, queue, 2)
+    for _ in range(90 if probe.target.real else 10):
+        if (await dlq.approximate_count()).visible >= expect:
+            break
+        await asyncio.sleep(1)
+    probe.fact(f"{key}.count_before", (await dlq.approximate_count()).visible)
+    arguments = {"SourceArn": dlq.arn} | ({"DestinationArn": destination} if destination else {})
+    try:
+        earlier = {task.get("StartedTimestamp") for task in await asyncio.to_thread(tasks)}
+        await asyncio.to_thread(sqs.start_message_move_task, **arguments)
+    except (BotoCoreError, ClientError) as error:  # also an emulator without the operation
+        code = getattr(error, "response", {}).get("Error", {}).get("Code")
+        probe.fact(f"{key}.start", {"error": type(error).__name__, "code": code, "info.message": str(error)})
+        return
+    probe.fact(f"{key}.start", "ok")
+    task: dict[str, Any] = {}
+    deadline = time.monotonic() + probe.target.delivery_timeout
+    while time.monotonic() < deadline:
+        started = [found for found in await asyncio.to_thread(tasks) if found.get("StartedTimestamp") not in earlier]
+        task = started[0] if started else {}
+        if task.get("Status") not in {"RUNNING", "CANCELLING", None}:
+            break
+        await asyncio.sleep(1)
     probe.fact(
-        "to_source.received",
+        f"{key}.task",
+        {
+            "status": task.get("Status"),
+            "moved": task.get("ApproximateNumberOfMessagesMoved"),
+            "to_move": task.get("ApproximateNumberOfMessagesToMove"),
+            "failure_reason": task.get("FailureReason"),
+        },
+    )
+
+
+async def moved_messages(
+    probe: Probe, client: fanferro.Client, queue: fanferro.Queue, key: str, expect: int = 2
+) -> list[fanferro.Message[Any]]:
+    """What arrived in ``queue`` after a move task, and what its dead-letter queue still counts."""
+    moved = await collect(probe, client, queue, expect)
+    probe.fact(
+        f"{key}.received",
         sorted(
             (
                 {"label": label_of(m), "attempt": m.attempt, "raw_attribute_names": sorted(m.raw_attributes)}
@@ -1437,12 +1446,52 @@ async def sqs_message_move_task(probe: Probe) -> None:
             key=lambda fact: str(fact["label"]),
         ),
     )
-    probe.fact("to_source.dead_letter_queue_counts", await dlq.approximate_count())
-    if moved:
+    assert queue.dead_letter_queue is not None
+    probe.fact(f"{key}.dead_letter_queue_counts", await queue.dead_letter_queue.approximate_count())
+    return moved
+
+
+@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=420)
+async def sqs_message_move_task(probe: Probe) -> None:
+    """SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter
+    queue, which SQS's redrive policy did not move there: to their source, and to a named queue."""
+    client = probe.client()
+    queue = await dead_letter_two(probe, client, "movetask")
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    await move_task(probe, dlq, "to_source", None, expect=2)
+    if await moved_messages(probe, client, queue, "to_source"):
         return
-    await move("to_queue", queue.arn)
-    moved = await collect(probe, client, queue, 2)
-    probe.fact("to_queue.received", sorted(label_of(m) for m in moved))
+    await move_task(probe, dlq, "to_queue", queue.arn, expect=2)
+    await moved_messages(probe, client, queue, "to_queue")
+
+
+@scenario("sqs.message_move_task_native", targets=("ministack", "localstack", "aws"), timeout=300)
+async def sqs_message_move_task_native(probe: Probe) -> None:
+    """The control of ``sqs.message_move_task``: messages SQS's own redrive policy moved to the
+    dead-letter queue, then moved back to their source with ``StartMessageMoveTask``."""
+    client = probe.client()
+    queue = client.queue(
+        probe.name("movenative"),
+        dead_letter=fanferro.DeadLetterQueue(probe.name("movenative-dlq"), max_receive_count=1),
+    )
+    await client.provision()
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    for name in ("one", "two"):
+        await queue.send({"label": name}, attributes={"tenant": "acme"})
+    sqs = probe.target.boto3_client("sqs")
+
+    def receive() -> int:
+        arguments = {"MaxNumberOfMessages": 10, "WaitTimeSeconds": 1, "VisibilityTimeout": 1}
+        return len(sqs.receive_message(QueueUrl=queue.url, **arguments).get("Messages", []))
+
+    # The first receive uses up maxReceiveCount; SQS moves a message when it would be received again.
+    deadline = time.monotonic() + probe.target.delivery_timeout
+    while (await dlq.approximate_count()).visible < 2 and time.monotonic() < deadline:
+        await asyncio.to_thread(receive)
+    await move_task(probe, dlq, "to_source", None, expect=2)
+    await moved_messages(probe, client, queue, "to_source")
 
 
 @scenario("sqs.late_settlement")

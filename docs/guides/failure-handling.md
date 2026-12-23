@@ -68,10 +68,10 @@ queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"
 ```
 
 fanferro provisions the DLQ first and sets the queue's `RedrivePolicy`. When fanferro dead-letters a
-message it **forwards** it (original body and attributes, so SQS "redrive to source" works) and
-adds `fanferro.dead-letter` (when the message has fewer than 100 attributes): a JSON document with
-`reason`, `source`, `queue`, `sqs_message_id`, `receive_count`, `attempt`, `message_type`,
-`message_id`, `error_type`, `error_message` and `time`.
+message it **forwards** it (original body and attributes) and adds `fanferro.dead-letter` (when the
+message has fewer than 100 attributes): a JSON document with `reason`, `source`, `queue`,
+`sqs_message_id`, `receive_count`, `attempt`, `message_type`, `message_id`, `error_type`,
+`error_message` and `time`.
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`
 (`info.reason`, `info.attempt`, `info.time` as a `datetime`; `info.document` is the whole document).
 
@@ -236,10 +236,17 @@ needs one of the two, and deletes nothing without `--yes`. Both commands exit wi
 should have moved or deleted were left behind, were out of reach on a FIFO queue, or could not be made
 visible again; skipped messages are not a failure.
 
-SQS's own "Start DLQ redrive" (`StartMessageMoveTask`) also moves messages back, but it keeps
-`fanferro.dead-letter` and `fanferro.attempt`, and whether it moves messages a consumer sent to the
-dead-letter queue (rather than SQS's redrive policy) to their source has not been checked yet: the
-`sqs.message_move_task` probe of `scripts/probe_backends.py` answers it on AWS.
+> **Do not use "Start DLQ redrive" in the SQS console** (`StartMessageMoveTask`) for messages that
+> fanferro dead-lettered. On AWS (2026-12-22) the task back to the source ended as `COMPLETED` with 0
+> messages moved, and the messages stayed in the dead-letter queue; after a second task that named the
+> queue as its destination, nothing arrived there either. Use `fanferro dlq redrive` or
+> `Queue.redrive()`.
+
+SQS's redrive is made for messages that SQS moved to the dead-letter queue itself, after
+`max_receive_count` receives. fanferro sends a message there as soon as its retries are used up or its
+handler rejects it, so most messages in a fanferro dead-letter queue are of the other kind.
+`Queue.redrive()` moves both kinds, and removes `fanferro.dead-letter` and `fanferro.attempt`, which SQS
+would keep.
 
 ## Robustness built in
 

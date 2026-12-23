@@ -85,6 +85,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22) | memory, MiniStack accept them all | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
 | M13 | SQS takes 11 message attributes (2026-12-22). It refused them on 2026-10-31 with `InvalidParameterValue` "Number of message attributes [11] exceeds the allowed maximum [10]."; its [quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) now say 100. SNS took 11 in every run; it [documents](https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html) that it discards a message with more than 100 for subscriptions with raw delivery and delivers it wrapped. The limits of 100 themselves are not probed yet | fanferro and memory stopped at 10; MiniStack (1.5.27 to 1.6.4) and LocalStack take 11 | **Fixed** (#430): fanferro and memory allow 100. Memory refuses 101 with the text of the earlier limit, and drops an SNS message with more for raw subscriptions, as documented |
 | M14 | A queue's `MaximumMessageSize` limits each message, not a batch: two messages of 600 bytes in one `SendMessageBatch` to a queue of at most 1024 bytes are accepted (2026-12-22). The call is limited to 1 MiB in all ([API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html); not probed). A topic's `MaximumMessageSize` limits the messages of a `PublishBatch` together ([API reference](https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html); not probed) | fanferro split queue batches by the queue's maximum; memory did not check a topic's batch total | **Fixed** (#431): fanferro fills queue batches up to 1 MiB and topic batches up to the topic's maximum. Memory refuses a call over them with `BatchRequestTooLong`; the texts are not AWS's yet |
+| M15 | SQS's own redrive (`StartMessageMoveTask`) of two messages that a fanferro consumer had sent to the dead-letter queue moved neither of them (2026-12-22): without a destination the task ended `COMPLETED` with 0 moved and both messages stayed visible in the dead-letter queue; after a second task with the source queue as its destination, nothing arrived there within 48 seconds. AWS [documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/troubleshooting-dlq-redrive.html) something else for messages sent directly to a dead-letter queue: `CouldNotDetermineMessageSource` without a destination, and a move with one | MiniStack 1.6.4 answers as AWS documents (`FAILED`, then 2 moved); memory has no such operation | **Documented** (#432): the failure guide, the usage guide and the skill say to use `Queue.redrive()` or `fanferro dlq redrive`. See [what the run leaves open](#what-the-move-task-run-leaves-open) |
 
 ### SNS
 
@@ -145,6 +146,20 @@ Where the probes leave a case open, fanferro takes the safe side:
 * Zeros with an exponent, and numbers whose leading zeros take them past 38 written digits
   (`0.<38 zeros>1`), are rewritten rather than sent as they are.
 * `1E+40` itself was not probed; `1e+16` and `1E-128` were, and the documentation covers it.
+
+## What the move task run leaves open
+
+That the messages did not move is certain: the scenario counted them in the dead-letter queue after the
+first task, and listened on the source queue for 48 seconds after each. Two things weaken what it says
+about the reason (M15):
+
+* The status it read after the second start is that of the newest task SQS listed. Nothing shows that
+  this was the second task rather than the first, and the dead-letter queue was not counted again.
+* The first task started within a second or two of the messages' arrival. If a task goes by the
+  queue's approximate count, which lags, it may have found the queue empty.
+
+The scenario now tells the tasks apart by their start time, waits for the count and counts again, and has
+a control with messages that SQS's own redrive policy moved.
 
 ## Questions the second run answered
 
