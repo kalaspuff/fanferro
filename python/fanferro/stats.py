@@ -609,7 +609,8 @@ class RelayHealth(_HealthSnapshot):
             rounds find no records for it, since another relay may hold them, and is forgotten after two minutes
             of that (longer with a long ``poll_interval`` or ``round_timeout``). A record refused for what it is,
             or too slow by itself, does not count: see :attr:`oldest_pending_at`.
-        publish_gap: Seconds that records have waited for the first of :attr:`failing`; 0 if there is none.
+        publish_gap: Seconds that records have waited for the first of :attr:`failing`; 0 if there is none. Two
+            outages of a destination count as one if rounds had no record for it in between.
         consecutive_store_failures: Rounds in which a call of the store failed since one without an error. When it
             was marking published records that failed, only marking some, or two minutes, ends the row.
         last_store_error: The latest error of the store, also after later calls succeeded (``None``
@@ -667,7 +668,7 @@ class RelayHealth(_HealthSnapshot):
         return not self.problems(max_relay_gap=max_relay_gap)
 
     def ready(self, *, max_relay_gap: Duration = DEFAULT_MAX_RELAY_GAP) -> bool:
-        """Readiness: the relay is running and publishes what there is (see :meth:`not_ready`)."""
+        """Readiness: the relay runs, and its store and destinations work (see :meth:`not_ready`)."""
         return not self.not_ready(max_relay_gap=max_relay_gap)
 
     def _findings(self, max_relay_gap: Duration) -> list[tuple[str, bool]]:
