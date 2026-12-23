@@ -182,10 +182,15 @@ impl CertificateCache {
     }
 }
 
+/// What to do about messages of an emulator, which AWS did not sign.
+const FOR_EMULATORS: &str = "a client of an emulator, and no other, sets verify_sns_signatures=False";
+
 /// Fails unless `url` is an HTTPS URL of a `.pem` file on the SNS endpoint of the region of
 /// `topic_arn`, without credentials, a port other than 443 or a query.
 pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
-    let invalid = |reason: &str| Err(Error::Envelope(format!("SNS message has an untrusted SigningCertURL: {reason}")));
+    let invalid = |reason: &str| {
+        Err(Error::Envelope(format!("SNS message has an untrusted SigningCertURL: {reason} ({FOR_EMULATORS})")))
+    };
     let Ok(arn) = Arn::parse(topic_arn) else { return invalid("its TopicArn is not an ARN") };
     let Ok(parsed) = reqwest::Url::parse(url) else { return invalid("not a URL") };
     if parsed.scheme() != "https" {
@@ -212,7 +217,8 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
 /// Verifies the signature of an SNS document, fetching its signing certificate (once per URL)
 /// through `backend`'s HTTP client.
 pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &SignedDocument) -> Result<()> {
-    let unsigned = || Error::Envelope("SNS message is not signed (no Signature or SigningCertURL)".into());
+    let unsigned =
+        || Error::Envelope(format!("SNS message is not signed (no Signature or SigningCertURL; {FOR_EMULATORS})"));
     let url = document.signing_cert_url.as_deref().ok_or_else(unsigned)?;
     let signature = document.signature.as_deref().ok_or_else(unsigned)?;
     let sha256 = match document.signature_version.as_deref() {

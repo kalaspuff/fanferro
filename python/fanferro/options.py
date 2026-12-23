@@ -174,3 +174,4 @@ class ClientOptions(TypedDict, total=False):
     event_buffer: int
     app_name: str | None
     auto_provision: bool
+    startup_patience: Duration

@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.errors import ConfigurationError
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -427,7 +428,7 @@ class _Round:
 
 
 class InMemoryOutbox:
-    """An in-memory :class:`OutboxStore` for tests and examples.
+    """An in-memory :class:`OutboxStore` for tests and examples, for relays of any thread's event loop.
 
     Args:
         lease: How long a relay holds the records it claimed, unless it marks or releases them
@@ -442,65 +443,76 @@ class InMemoryOutbox:
         self.abandoned: list[OutboxRecord] = []
         """Records the relay gave up (in the order it did)."""
         self._ids = itertools.count(1)
+        self._lock = ForkSafeLock()  # never held across an await
 
     def add(self, message: PreparedMessage, record_id: str | None = None) -> str:
         """Stores a message (call this inside your unit of work)."""
-        identifier = record_id or f"{next(self._ids):012d}"
-        self._pending[identifier] = OutboxRecord(identifier, message)
+        with self._lock:
+            identifier = record_id or f"{next(self._ids):012d}"
+            self._pending[identifier] = OutboxRecord(identifier, message)
         return identifier
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
-        now = time.monotonic()
-        self._claimed = {key: until for key, until in self._claimed.items() if until > now}
-        busy = {self._pending[key].message.fifo_group for key in self._claimed if key in self._pending} - {None}
-        records: list[OutboxRecord] = []
-        for key, record in self._pending.items():
-            if len(records) >= limit:
-                break
-            if key not in self._claimed and record.message.fifo_group not in busy:
-                records.append(record)
-        self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
-        return records
+        with self._lock:
+            now = time.monotonic()
+            self._claimed = {key: until for key, until in self._claimed.items() if until > now}
+            busy = {self._pending[key].message.fifo_group for key in self._claimed if key in self._pending} - {None}
+            records: list[OutboxRecord] = []
+            for key, record in self._pending.items():
+                if len(records) >= limit:
+                    break
+                if key not in self._claimed and record.message.fifo_group not in busy:
+                    records.append(record)
+            self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
+            return records
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         """Removes published records."""
-        for identifier in ids:
-            self._pending.pop(identifier, None)
-            self._claimed.pop(identifier, None)
-            self.published.append(identifier)
+        with self._lock:
+            for identifier in ids:
+                self._pending.pop(identifier, None)
+                self._claimed.pop(identifier, None)
+                self.published.append(identifier)
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         """Releases the claim and counts the attempt."""
-        self._claimed.pop(record.id, None)
-        if record.id in self._pending:
-            current = self._pending[record.id]
-            self._pending[record.id] = OutboxRecord(
-                current.id, current.message, current.attempts + 1, current.created_at
-            )
+        with self._lock:
+            self._claimed.pop(record.id, None)
+            if record.id in self._pending:
+                current = self._pending[record.id]
+                self._pending[record.id] = OutboxRecord(
+                    current.id, current.message, current.attempts + 1, current.created_at
+                )
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         """Moves the record to :attr:`abandoned`."""
-        self._claimed.pop(record.id, None)
-        current = self._pending.pop(record.id, None)
-        if current is not None:
-            self.abandoned.append(OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at))
+        with self._lock:
+            self._claimed.pop(record.id, None)
+            current = self._pending.pop(record.id, None)
+            if current is not None:
+                self.abandoned.append(
+                    OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at)
+                )
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
-        for record in records:
-            self._claimed.pop(record.id, None)
+        with self._lock:
+            for record in records:
+                self._claimed.pop(record.id, None)
 
     @property
     def claimed(self) -> list[str]:
         """Ids of the records claimed by a relay and not yet marked."""
-        now = time.monotonic()
-        return [key for key in self._pending if self._claimed.get(key, now) > now]
+        with self._lock:
+            now = time.monotonic()
+            return [key for key in self._pending if self._claimed.get(key, now) > now]
 
     @property
     def pending(self) -> list[OutboxRecord]:
         """Records not yet published (nor given up)."""
-        return list(self._pending.values())
+        with self._lock:
+            return list(self._pending.values())
 
 
 def _lease(lease: Duration) -> float:

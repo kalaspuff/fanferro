@@ -43,7 +43,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
-from fanferro._utils import is_async_callable
+from fanferro._utils import is_async_callable, unwrap_alias
 from fanferro.batching import Batch
 from fanferro.errors import RoutingError
 from fanferro.matchers import Matcher, MessagePredicate, as_matcher
@@ -233,11 +233,27 @@ def _first_annotation(handler: AnyHandler | AnyBatchHandler) -> Any:
     except Exception as error:
         raise RoutingError(
             f"cannot resolve the type hints of {_handler_name(handler)}: {error}. "
-            "Annotate its first parameter with types defined at module level (a closure's own type "
-            "parameters cannot be resolved: annotate it with the route's type, or a union of the "
-            "types it handles)."
+            "fanferro reads them at run time: import the types of its first parameter outside "
+            "`if TYPE_CHECKING:` and define them at module level (a closure's own type parameters "
+            "cannot be resolved: annotate it with the route's type, or a union of the types it handles)."
         ) from error
     return hints.get(first.name, inspect.Parameter.empty)
+
+
+def _unwrapped(annotation: Any) -> Any:
+    """What a ``type`` alias in a handler's annotation stands for.
+
+    Raises:
+        RoutingError: If it names what does not exist yet: an alias is evaluated when it is first used.
+    """
+    try:
+        return unwrap_alias(annotation)
+    except Exception as error:
+        raise RoutingError(
+            f"cannot resolve the type alias {annotation} in a handler's annotation: {error}. fanferro reads it when "
+            "the handler is registered: define the types it names before that, and import them outside "
+            "`if TYPE_CHECKING:`."
+        ) from error
 
 
 def inspect_handler(handler: AnyHandler | AnyBatchHandler, message_type: type | str | None = None) -> tuple[Any, bool]:
@@ -251,6 +267,7 @@ def inspect_handler(handler: AnyHandler | AnyBatchHandler, message_type: type | 
 
 def _from_annotation(annotation: Any, message_type: type | str | None) -> tuple[Any, bool]:
     explicit_class = message_type if isinstance(message_type, type) else None
+    annotation = _unwrapped(annotation)
     if annotation is inspect.Parameter.empty:
         return (explicit_class or Any), True
     if annotation is Message:
@@ -270,6 +287,7 @@ def _body_type(annotation: Any, explicit_class: type | None) -> Any:
     validates). An annotation that does not admit the route's class (``bytes``, ``dict``) keeps the
     body as it asks.
     """
+    annotation = _unwrapped(annotation)
     if explicit_class is not None and _admits(annotation, explicit_class):
         return explicit_class
     return annotation
@@ -277,6 +295,7 @@ def _body_type(annotation: Any, explicit_class: type | None) -> Any:
 
 def _admits(annotation: Any, cls: type) -> bool:
     """Whether a value of ``cls`` is a value of ``annotation``."""
+    annotation = _unwrapped(annotation)
     if annotation is Any or annotation is object or annotation is cls:
         return True
     if typing.get_origin(annotation) is typing.Annotated:
@@ -303,7 +322,7 @@ def inspect_batch_handler(handler: AnyBatchHandler, message_type: type | str | N
     Raises:
         RoutingError: If the handler cannot be inspected or does not take a list.
     """
-    annotation = _first_annotation(handler)
+    annotation = _unwrapped(_first_annotation(handler))
     if annotation is inspect.Parameter.empty or annotation in _SEQUENCES:
         return _from_annotation(inspect.Parameter.empty, message_type)
     if typing.get_origin(annotation) in _SEQUENCES:

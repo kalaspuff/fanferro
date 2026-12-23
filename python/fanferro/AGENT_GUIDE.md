@@ -6,7 +6,8 @@ compact reference for writing applications with it. Print it with `fanferro guid
 
 ## Rules of thumb
 
-1. **One `fanferro.Client` per process**, created after any `fork()`, used as `async with client:`.
+1. **One `fanferro.Client` per process** (per event loop, if threads run several: rule 8), created
+   after any `fork()`, used as `async with client:`.
 2. **Declare resources once** (`client.topic`, `client.queue`, `client.subscription`) next to the
    client, with an explicit `Provisioning` policy. Use `Provisioning.ensure()` only where the
    application owns the infrastructure (dev, tests, self-contained services); otherwise
@@ -27,6 +28,9 @@ compact reference for writing applications with it. Print it with `fanferro guid
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
    no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
+   A client, its queues and its messages belong to one event loop: with several loops in threads,
+   give each its own client, and reach one from another thread with
+   `asyncio.run_coroutine_threadsafe(...)`.
 9. **Attributes are for routing and filtering, not for data**: at most 100 per message, of which
    fanferro uses 1-2 by default for JSON bodies and up to 4 for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
@@ -121,7 +125,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Connect | `fanferro.Client(region=..., endpoint_url=..., credentials=fanferro.Credentials(...))`; without `endpoint_url=` the SDK reads `AWS_ENDPOINT_URL` like boto3; an emulator (MiniStack, LocalStack) also needs `verify_sns_signatures=False`: it does not sign SNS notifications |
 | Network | consumers fetch the certificate of SNS signatures over HTTPS from `sns.<region>.amazonaws.com`: a private subnet needs a NAT gateway or an SNS interface VPC endpoint, else SNS-wrapped messages are released and retried (`sns.certificate_unavailable` event, `consumer.health()`); `verify_sns_signatures=False` only when nothing but your topics may send to the queue |
 | Declare | `client.topic(name, attributes=TopicAttributes(...))`, `client.queue(name, attributes=QueueAttributes(...), dead_letter=DeadLetterQueue(...))`, `client.subscription(topic, queue, filter_policy=...)` (raw message delivery by default: the queue gets the message as published, attributes included) |
-| Provision now | `async with client:` or `await client.provision()` |
+| Provision now | `async with client:` (waits while AWS throttles, up to `startup_patience`, 5 minutes: no retry loop of your own) or `await client.provision()` |
 | Publish | `await topic.publish(obj, **options)`, `await queue.send(obj, **options)` (typed: `TopicPublishOptions`/`QueuePublishOptions`; not with an `OutgoingMessage`) |
 | Batch | `await topic.publish_batch([...])`, `await queue.send_batch([...])` |
 | Prepare (outbox) | `prepared = await topic.prepare(obj)`, `prepared.to_json()`, `await client.publish_prepared(prepared)` |
@@ -251,6 +255,8 @@ def wire(consumer: fanferro.Consumer, stock: Stock) -> None:
 (and rejects a handler of another type). `fanferro.BatchHandler[T]` is the same for batch routes
 (`Callable[[list[T]], Awaitable[BatchResult | None]]`). Annotate factories, registries and helpers
 that take handlers with them.
+
+Annotations are read at run time: import the types a handler takes outside `if TYPE_CHECKING:`.
 
 Supported body types: pydantic models (and `list[Model]`, discriminated unions), dataclasses,
 `msgspec.Struct`, protobuf messages, `dict`/`list` (JSON), `str`, `bytes`; anything else via a
@@ -557,6 +563,10 @@ async def test_flow() -> None:
   and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
   object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
   and `broker.object_keys(bucket, prefix=...)` show what is stored.
+* A queue at SQS's limit of messages in flight (about 120,000): `MemoryBroker(in_flight_limit=5)` lowers
+  it. The queue then hands out nothing until messages are settled: consumers emit
+  `receive.in_flight_limit` (`receive.failed` with `OverLimit` when they poll a standard queue with
+  `wait_time=0`), and a redrive, `delete_messages()` or peek raises a retryable error.
 * AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
   memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
   of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
@@ -605,8 +615,9 @@ backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin` (1 s before Lambda's deadline by default: handlers still running then are
-cancelled and their records listed), and the consumer's `concurrency`, `retry`, `dead_letter`, `handler_timeout`,
-`ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
+cancelled and retried with backoff like other failures; a lower `handler_timeout` leaves the
+batch's other records their time), and the consumer's `concurrency`, `retry`, `dead_letter`,
+`handler_timeout`, `ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,
 besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with

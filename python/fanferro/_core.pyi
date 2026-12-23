@@ -10,6 +10,18 @@ __version__: str
 
 type AttributeInput = AttributeValue | str | bytes | bytearray | memoryview | int | float | Decimal | bool
 type HeaderValue = str | int | bool
+type AwsErrorKind = Literal[
+    "throttling",
+    "transient",
+    "timeout",
+    "network",
+    "not_found",
+    "access_denied",
+    "invalid_request",
+    "kms",
+    "receipt_handle_invalid",
+    "service",
+]
 
 class FanferroError(Exception):
     retryable: bool
@@ -25,7 +37,7 @@ class MessageTooLargeError(ValidationError):
 class AwsError(FanferroError):
     service: str
     operation: str
-    kind: str
+    kind: AwsErrorKind
     code: str | None
     aws_message: str | None
     request_id: str | None
@@ -294,8 +306,15 @@ class Destination:
 @final
 class MemoryBroker:
     def __init__(
-        self, region: str = "us-east-1", account_id: str = "000000000000", *, orphaned_polls: bool = False
+        self,
+        region: str = "us-east-1",
+        account_id: str = "000000000000",
+        *,
+        orphaned_polls: bool = False,
+        in_flight_limit: int = 120_000,
     ) -> None: ...
+    @property
+    def in_flight_limit(self) -> int: ...
     @property
     def orphaned_polls(self) -> bool: ...
     @property

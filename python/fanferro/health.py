@@ -55,6 +55,8 @@ _REQUEST_TIMEOUT = 5.0
 """Seconds a connection may stay open, whatever it sends (or does not send)."""
 _MAX_CONNECTIONS = 64
 """Connections open at once: one more closes the oldest, so that probes still get an answer."""
+_ROUNDS_TO_READ = 3
+"""Iterations of the event loop from accepting a connection to reading a request that was there already."""
 
 
 class _Probes:
@@ -245,9 +247,23 @@ class _Connection(asyncio.Protocol):
         connections = self._server._connections
         connections[self] = None
         if len(connections) > _MAX_CONNECTIONS:
-            next(iter(connections)).abort()
+            self._make_room(_ROUNDS_TO_READ)
         if self._server._server is None:  # accepted while the server closed
             self.abort()
+
+    def _make_room(self, rounds: int) -> None:
+        """Closes a connection ``rounds`` iterations of the event loop from now, if there are too many still.
+
+        Not at once: asyncio accepts up to a hundred connections in one iteration and reads their
+        requests in a later one, so a probe whose request had arrived was closed unread.
+        """
+        if rounds:
+            asyncio.get_running_loop().call_soon(self._make_room, rounds - 1)
+            return
+        connections = self._server._connections
+        if len(connections) > _MAX_CONNECTIONS:
+            answered = (connection for connection in connections if connection._answered)
+            next(answered, next(iter(connections))).abort()
 
     @override
     def data_received(self, data: bytes) -> None:

@@ -289,7 +289,8 @@ async def test_testing_helpers_are_typed() -> None:
     assert [order.order_id for order in kept] == ["1", "2", "3", "4"]
     assert drained == []
 
-    broker = fanferro.MemoryBroker()
+    broker = fanferro.MemoryBroker(in_flight_limit=1_000)
+    assert_type(broker.in_flight_limit, int)
     broker.create_bucket("typed-uploads", owner="111122223333")
     assert_type(broker.create_topic("typed-topic", owner="111122223333", attributes={"DisplayName": "x"}), str)
     assert_type(broker.create_queue("typed-queue", owner="111122223333"), str)
@@ -424,6 +425,33 @@ async def test_application_protocols_and_middleware_are_accepted() -> None:
     unsubscribe()
     assert consumer.name == "typed-protocols"
     assert outbox.pending == []
+
+
+def test_an_application_types_its_own_options_and_error_kinds() -> None:
+    def pause(delay: fanferro.Duration = 30) -> fanferro.Retry:
+        return fanferro.Retry("later", delay=delay)
+
+    pause(datetime.timedelta(minutes=1))
+
+    def is_permission(error: fanferro.AwsError) -> bool:
+        assert_type(
+            error.kind,
+            Literal[
+                "throttling",
+                "transient",
+                "timeout",
+                "network",
+                "not_found",
+                "access_denied",
+                "invalid_request",
+                "kms",
+                "receipt_handle_invalid",
+                "service",
+            ],
+        )
+        return error.kind == "access_denied" or error.kind == "kms"
+
+    assert not is_permission(fanferro.ThrottledError("slow down"))
 
 
 def describe(error: fanferro.FanferroError) -> str:

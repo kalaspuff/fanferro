@@ -48,9 +48,9 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    Backend, BackendKind, BatchEntryError, BatchResult, HttpFetch, IdentityApi, ObjectStoreApi, PublishOutput,
-    PublishRequest, PutOptions, ReceiveRequest, ReceivedMessage, SendOutput, SendRequest, SnsApi, SqsApi, StringMap,
-    SubscriptionInfo, SystemAttributes, VisibilityChange,
+    Backend, BackendKind, BatchEntryError, BatchResult, HttpFetch, IN_FLIGHT_LIMIT, IdentityApi, ObjectStoreApi,
+    PublishOutput, PublishRequest, PutOptions, ReceiveRequest, ReceivedMessage, SendOutput, SendRequest, SnsApi,
+    SqsApi, StringMap, SubscriptionInfo, SystemAttributes, VisibilityChange,
 };
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::SQS_MAX_BATCH_SIZE;
@@ -124,6 +124,19 @@ fn queue_not_found(operation: &'static str) -> Error {
         AwsError::new("sqs", operation, AwsErrorKind::NotFound, "The specified queue does not exist.")
             .with_code("AWS.SimpleQueueService.NonExistentQueue")
             .with_status(400),
+    )
+}
+
+/// The answer to a short poll of a standard queue with as many messages in flight as SQS allows.
+/// AWS documents the code and the status, not the message of the answer.
+fn over_limit() -> Error {
+    aws_error(
+        "sqs",
+        "ReceiveMessage",
+        AwsErrorKind::Throttling,
+        "OverLimit",
+        "The maximum number of in flight messages is reached: no more messages can be received until some of them are \
+         deleted or visible again.",
     )
 }
 
@@ -243,6 +256,8 @@ struct Queue {
     policy: Option<Policy>,
     tags: StringMap,
     messages: Messages,
+    /// How many messages can be in flight ([`MemoryOptions::in_flight_limit`]).
+    in_flight_limit: usize,
     /// FIFO deduplication key (see [`Queue::dedup_key`]) -> message id and sequence number.
     dedup: Dedup<(String, Option<String>)>,
     notify: Arc<Notify>,
@@ -278,6 +293,11 @@ impl Queue {
             }
             _ => deduplication_id.to_string(),
         }
+    }
+
+    /// How many more messages can be in flight.
+    fn in_flight_room(&self) -> usize {
+        self.in_flight_limit.saturating_sub(self.messages.counts().1)
     }
 
     fn attribute_secs(&self, name: &str, default: u64) -> u64 {
@@ -359,6 +379,7 @@ struct Inner {
     account: String,
     options: MemoryOptions,
     faults: Faults,
+    signing: sns_signing::Signing,
 }
 
 /// How many resources a [`MemoryBroker`] holds (see [`MemoryBroker::resource_counts`]).
@@ -375,7 +396,7 @@ pub struct ResourceCounts {
 }
 
 /// Options of a [`MemoryBroker`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemoryOptions {
     /// Serve long polls whose client aborted them until their wait time ends, as SQS does: a
     /// message that arrives meanwhile is received by nobody and stays invisible for its visibility
@@ -383,6 +404,17 @@ pub struct MemoryOptions {
     /// go on at once do not wait for visibility timeouts; turn it on to test shutdowns and
     /// deployments as they behave on SQS.
     pub orphaned_polls: bool,
+    /// How many messages of a queue can be in flight (received, and not deleted or visible again
+    /// yet): SQS's quota is about 120,000 ([`IN_FLIGHT_LIMIT`]). At the limit a receive returns no
+    /// messages; a short poll of a standard queue fails with `OverLimit`. Lower it to test what
+    /// happens there.
+    pub in_flight_limit: usize,
+}
+
+impl Default for MemoryOptions {
+    fn default() -> Self {
+        Self { orphaned_polls: false, in_flight_limit: IN_FLIGHT_LIMIT }
+    }
 }
 
 impl fmt::Debug for Inner {
@@ -434,6 +466,7 @@ impl MemoryBroker {
                 account: account.into(),
                 options,
                 faults: Faults::default(),
+                signing: sns_signing::Signing::of_process(),
             }),
         }
     }
@@ -457,6 +490,7 @@ impl MemoryBroker {
             region: inner.region.clone(),
             endpoint_url: None,
             orphaned_polls: inner.options.orphaned_polls,
+            in_flight_limit: inner.options.in_flight_limit,
             sqs: Arc::new(MemorySqs { inner: inner.clone(), account: account.clone() }),
             sns: Arc::new(MemorySns { inner: inner.clone(), account: account.clone() }),
             objects: Arc::new(MemoryObjects { inner: inner.clone(), account: account.clone() }),
@@ -512,7 +546,7 @@ impl MemoryBroker {
         if !document.is_object() {
             return Err(Error::validation("an SNS document must be a JSON object"));
         }
-        sns_signing::sign(&mut document);
+        sns_signing::sign(&mut document, &sns_signing::Signing::of_process());
         Ok(document.to_string())
     }
 
@@ -1201,6 +1235,7 @@ fn apply_redrive(state: &mut State, queue_url: &str) {
     }
 }
 
+/// Receives what `request` asks for as of `now`, up to the queue's limit of messages in flight.
 fn try_receive(state: &mut State, request: &ReceiveRequest, now: Instant) -> Result<Vec<ReceivedMessage>> {
     state.queues.get_mut(&request.queue_url).ok_or_else(|| queue_not_found("ReceiveMessage"))?.messages.promote(now);
     apply_redrive(state, &request.queue_url);
@@ -1208,7 +1243,7 @@ fn try_receive(state: &mut State, request: &ReceiveRequest, now: Instant) -> Res
     let visibility = request
         .visibility_timeout
         .map_or_else(|| Duration::from_secs(queue.attribute_secs("VisibilityTimeout", 30)), whole_seconds);
-    let max = usize::from(request.max_messages.clamp(1, 10));
+    let max = usize::from(request.max_messages.clamp(1, 10)).min(queue.in_flight_room());
     // FIFO: a group with a message in flight is blocked (messages received now block it afterwards).
     let fifo = queue.fifo;
     let sequences: Vec<u64> = queue
@@ -1350,7 +1385,13 @@ impl MemorySqs {
                 if !messages.is_empty() {
                     return Ok(messages);
                 }
-                state.queues.get(&request.queue_url).and_then(|queue| queue.messages.next_change())
+                let queue = state.queues.get(&request.queue_url);
+                // A long poll does not say that the queue is at its limit, nor does a FIFO queue.
+                if request.wait_time.is_zero() && queue.is_some_and(|queue| !queue.fifo && queue.in_flight_room() == 0)
+                {
+                    return Err(over_limit());
+                }
+                queue.and_then(|queue| queue.messages.next_change())
             };
             if now >= deadline {
                 return Ok(Vec::new());
@@ -1766,6 +1807,7 @@ impl Inner {
                 attributes: all,
                 tags: tags.clone(),
                 messages: Messages::default(),
+                in_flight_limit: self.options.in_flight_limit,
                 dedup: Dedup::default(),
                 notify: Arc::new(Notify::new()),
                 purged_at: None,
@@ -1929,20 +1971,22 @@ struct Notification {
     message_id: String,
     timestamp: String,
     signature: Option<sns_signing::Signature>,
+    signing: sns_signing::Signing,
 }
 
 impl Notification {
-    fn new() -> Self {
+    fn new(inner: &Inner) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
             timestamp: format_timestamp(OffsetDateTime::now_utc()),
             signature: None,
+            signing: inner.signing.clone(),
         }
     }
 
     /// A notification of `request`, signed now if a subscription of the topic delivers documents.
     fn prepare(inner: &Inner, topic_arn: &str, request: &PublishRequest) -> Self {
-        let mut notification = Self::new();
+        let mut notification = Self::new(inner);
         let wrapped = {
             let state = inner.state.lock();
             state
@@ -1958,7 +2002,7 @@ impl Notification {
 
     fn sign(&mut self, topic_arn: &str, request: &PublishRequest) -> &sns_signing::Signature {
         self.signature.get_or_insert_with(|| {
-            sns_signing::Signature::of(&SignedDocument {
+            let fields = SignedDocument {
                 kind: "Notification".into(),
                 message: Some(request.message.clone()),
                 message_id: self.message_id.clone(),
@@ -1966,7 +2010,8 @@ impl Notification {
                 timestamp: Some(self.timestamp.clone()),
                 topic_arn: topic_arn.to_string(),
                 ..SignedDocument::default()
-            })
+            };
+            sns_signing::Signature::of(&fields, &self.signing)
         })
     }
 }
@@ -2434,7 +2479,7 @@ impl SnsApi for MemorySns {
             }
             let existing = existing.clone();
             if !existing.confirmed {
-                delivery::send_notice(&mut state, &self.inner.region, &existing, Notice::SubscriptionConfirmation);
+                delivery::send_notice(&mut state, &self.inner, &existing, Notice::SubscriptionConfirmation);
             }
             return Ok(existing.arn.clone());
         }
@@ -2464,7 +2509,7 @@ impl SnsApi for MemorySns {
         });
         state.subscriptions.insert(subscription_arn.clone(), subscription.clone());
         if !confirmed {
-            delivery::send_notice(&mut state, &self.inner.region, &subscription, Notice::SubscriptionConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &subscription, Notice::SubscriptionConfirmation);
         }
         Ok(subscription_arn)
     }
@@ -2580,7 +2625,7 @@ impl SnsApi for MemorySns {
         if let Some(removed) = state.subscriptions.remove(subscription_arn).filter(|_| !owner) {
             let confirmation = notify.then(Confirmation::request);
             let removed = Subscription { confirmation, ..Arc::unwrap_or_clone(removed) };
-            delivery::send_notice(&mut state, &self.inner.region, &removed, Notice::UnsubscribeConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &removed, Notice::UnsubscribeConfirmation);
             state.unsubscribed.push((Instant::now(), removed));
         }
         Ok(())
@@ -2759,8 +2804,8 @@ impl ObjectStoreApi for MemoryObjects {
 #[async_trait]
 impl HttpFetch for MemoryHttp {
     async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
-        if let Some(certificate) = sns_signing::certificate_at(url) {
-            return Ok(Bytes::from_static(certificate.as_bytes()));
+        if let Some(certificate) = self.0.signing.certificate_at(url) {
+            return Ok(certificate);
         }
         let Some(rest) = url.strip_prefix("memory://s3/") else {
             return Err(Error::Http("the in-memory backend can only fetch memory:// URLs".into()));
