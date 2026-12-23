@@ -328,3 +328,94 @@ def test_routes_are_frozen_and_default_to_no_priority_or_fallback() -> None:
     )
     with pytest.raises(dataclasses.FrozenInstanceError):
         route.priority = 1  # type: ignore[misc]
+
+
+type AnyFunds = FundsDeposited | FundsWithdrawn
+type Deposit = FundsDeposited
+type AliasOfAlias = Deposit
+type Received[T] = fanferro.Message[T]
+type AnyFundsMessage = fanferro.Message[FundsDeposited | FundsWithdrawn]
+type Batched[T] = list[fanferro.Message[T]]
+
+
+async def test_type_aliases_in_a_handlers_annotation_stand_for_their_type() -> None:
+    # Type checkers accept them all; every message was dead-lettered, or handed over without its message.
+    seen: list[Any] = []
+
+    async def union(message: fanferro.Message[AnyFunds]) -> None:
+        seen.append(message.body)
+
+    async def body(deposit: AliasOfAlias) -> None:
+        seen.append(deposit)
+
+    async def whole_message(message: AnyFundsMessage) -> None:
+        seen.append(message.body)
+
+    async def generic(message: Received[FundsDeposited]) -> None:
+        seen.append(message.body)
+
+    deposit = FundsDeposited(account_id="a", amount_cents=1)
+    for handler in (union, body, whole_message, generic):
+        router = fanferro.Router()
+        router.route(FundsDeposited)(handler)
+        assert (await fanferro.testing.dispatch(router, deposit)).outcome == "acked", handler.__name__
+    assert seen == [deposit] * 4
+
+    async def several(messages: Batched[FundsDeposited]) -> None:
+        seen.extend(message.body for message in messages)
+
+    router = fanferro.Router()
+    router.route(FundsDeposited, batch=fanferro.Batch(max_size=2))(several)
+    assert [r.outcome for r in await fanferro.testing.dispatch_batch(router, [deposit, deposit])] == ["acked"] * 2
+    assert len(seen) == 6
+
+
+async def test_a_default_route_decodes_into_what_an_alias_stands_for() -> None:
+    bodies: list[object] = []
+
+    async def handle(body: AnyFunds) -> None:
+        bodies.append(body)
+
+    router = fanferro.Router()
+    router.default(handle)
+    withdrawn = FundsWithdrawn(account_id="a", amount_cents=1)
+    assert (await fanferro.testing.dispatch(router, withdrawn)).outcome == "acked"
+    assert len(bodies) == 1
+
+
+def test_a_handler_typed_with_an_alias_of_a_class_routes_by_its_type_name(types: MessageTypes) -> None:
+    async def handle(order: CreatedAlias) -> None: ...
+
+    router = fanferro.Router()
+    assert router.add(handle).message_type is Created
+
+
+type CreatedAlias = Created
+
+
+def test_hints_of_types_imported_for_type_checking_only_say_so() -> None:
+    async def handle(order: OnlyForTypeCheckers) -> None: ...  # type: ignore[name-defined]  # noqa: F821
+
+    with pytest.raises(fanferro.RoutingError, match="outside `if TYPE_CHECKING:`"):
+        fanferro.Router().add(handle)
+
+
+type Unresolvable = FundsDeposited | OnlyForTypeCheckers  # type: ignore[name-defined]  # noqa: F821
+
+
+def test_an_alias_of_a_type_that_does_not_exist_yet_says_so() -> None:
+    # Not a bare NameError: without the alias, the annotation raises a RoutingError too.
+    async def body(funds: Unresolvable) -> None: ...
+
+    async def message(message: fanferro.Message[Unresolvable]) -> None: ...
+
+    async def member(message: fanferro.Message[Unresolvable | int]) -> None: ...
+
+    async def batch(messages: list[fanferro.Message[Unresolvable]]) -> None: ...
+
+    expected = "type alias Unresolvable .*OnlyForTypeCheckers.*outside `if TYPE_CHECKING:`"
+    for handler in (body, message, member):
+        with pytest.raises(fanferro.RoutingError, match=expected):
+            fanferro.Router().route(FundsWithdrawn)(handler)
+    with pytest.raises(fanferro.RoutingError, match=expected):
+        fanferro.Router().add(batch, FundsWithdrawn, batch=fanferro.Batch(max_size=2))

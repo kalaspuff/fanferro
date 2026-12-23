@@ -4,8 +4,9 @@
 //! recorded when it dead-lettered the message (`message_type` in `fanferro.dead-letter`), else what
 //! the envelopes read from the body (inside an SNS notification too), else the `fanferro.type`
 //! attribute. A message none of them gives a type (a foreign message, a damaged one, an offloaded
-//! payload without the attribute) has no type and matches no type filter. Nothing here fails: a
-//! message that cannot be read is one that does not match.
+//! payload without the attribute) has no type and matches no type filter, nor does one that an
+//! envelope only the application has may read otherwise. Nothing here fails: a message that cannot
+//! be read is one that does not match.
 //!
 //! Every one of these is the sender's to write, as the type of any message is, so the signature of
 //! an SNS notification is not verified: it would not make the type more trustworthy.
@@ -31,11 +32,15 @@ pub struct MessageFilter {
     pub reason: Option<String>,
     /// The envelopes that read a message's type.
     pub envelopes: EnvelopeSet,
+    /// Whether consumers try an envelope the core does not have after `envelopes`. It may claim any
+    /// message none of `envelopes` does, and read a type of its own, so such a message has a type only
+    /// when one was recorded: nothing is deleted by guess.
+    pub custom_envelopes: bool,
 }
 
 impl Default for MessageFilter {
     fn default() -> Self {
-        Self { types: None, reason: None, envelopes: EnvelopeSet::default_set() }
+        Self { types: None, reason: None, envelopes: EnvelopeSet::default_set(), custom_envelopes: false }
     }
 }
 
@@ -68,12 +73,40 @@ impl MessageFilter {
         {
             return None;
         }
-        let message_type = recorded.message_type.or_else(|| read_type(message, &self.envelopes));
+        let message_type = recorded.message_type.or_else(|| self.read_type(message));
         match (&self.types, message_type) {
             (Some(types), Some(message_type)) => types.contains(&message_type).then_some(message_type),
             (Some(_), None) => None,
             (None, message_type) => Some(message_type.unwrap_or_default()),
         }
+    }
+
+    /// The type a consumer reads from a message, without fetching an offloaded payload.
+    fn read_type(&self, message: &ReceivedMessage) -> Option<String> {
+        let notification = if sns_notification::may_be_wrapped(&message.attributes) {
+            sns_notification::unwrap(&message.body, SnsUnwrap::Auto).ok()?
+        } else {
+            None
+        };
+        let (body, mut attributes) = match notification {
+            // A subscription confirmation is no application message.
+            Some(document) if document.info.kind != SnsMessageKind::Notification => return None,
+            Some(document) => (Bytes::from(document.message), document.attributes),
+            None => (Bytes::copy_from_slice(message.body.as_bytes()), message.attributes.clone()),
+        };
+        // The body of an offloaded message is a pointer: only its attributes say what it is.
+        let body =
+            if is_offloaded(&attributes) { Some(Bytes::new()) } else { decode_inline(body, &mut attributes).ok() };
+        let attribute = type_attribute(&attributes);
+        let claimed =
+            body.and_then(|body| self.envelopes.unwrap_indexed(&WireMessage { body, attributes }).ok().flatten());
+        if claimed.is_none() && self.custom_envelopes {
+            return None;
+        }
+        claimed
+            .and_then(|(payload, _)| payload.message_type)
+            .filter(|message_type| !message_type.is_empty())
+            .or(attribute)
     }
 }
 
@@ -97,28 +130,6 @@ impl Recorded {
         let text = |name: &str| info.get(name)?.as_str().filter(|text| !text.is_empty()).map(str::to_owned);
         Self { reason: text("reason"), message_type: text("message_type") }
     }
-}
-
-/// The type a consumer with `envelopes` reads from a message, without fetching an offloaded payload.
-fn read_type(message: &ReceivedMessage, envelopes: &EnvelopeSet) -> Option<String> {
-    let notification = if sns_notification::may_be_wrapped(&message.attributes) {
-        sns_notification::unwrap(&message.body, SnsUnwrap::Auto).ok()?
-    } else {
-        None
-    };
-    let (body, mut attributes) = match notification {
-        // A subscription confirmation is no application message.
-        Some(document) if document.info.kind != SnsMessageKind::Notification => return None,
-        Some(document) => (Bytes::from(document.message), document.attributes),
-        None => (Bytes::copy_from_slice(message.body.as_bytes()), message.attributes.clone()),
-    };
-    // The body of an offloaded message is a pointer: only its attributes say what it is.
-    let body = if is_offloaded(&attributes) { Some(Bytes::new()) } else { decode_inline(body, &mut attributes).ok() };
-    let attribute = type_attribute(&attributes);
-    body.and_then(|body| envelopes.unwrap_indexed(&WireMessage { body, attributes }).ok().flatten())
-        .and_then(|(payload, _)| payload.message_type)
-        .filter(|message_type| !message_type.is_empty())
-        .or(attribute)
 }
 
 fn type_attribute(attributes: &MessageAttributes) -> Option<String> {

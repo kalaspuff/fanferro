@@ -10,6 +10,7 @@ import dataclasses
 import platform
 import sys
 import sysconfig
+from importlib import resources
 
 import fanferro
 from fanferro.testing import memory_client
@@ -49,6 +50,9 @@ async def main() -> None:
         decoded = envelope.unwrap(envelope.wrap(payload))
         assert decoded is not None, envelope.name
         assert (decoded.data, decoded.message_type, decoded.id) == (b"\x01\x02", "t", "1"), decoded
+    guides = resources.files("fanferro") / "guides"
+    assert "PostgreSQL" in (guides / "patterns.md").read_text(encoding="utf-8")
+    assert "terminationGracePeriodSeconds" in (guides / "deployment.md").read_text(encoding="utf-8")
     free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     if free_threaded and sys.version_info >= (3, 13):
         assert not sys._is_gil_enabled(), "importing fanferro turned the GIL on"

@@ -30,7 +30,8 @@ use super::settle::{Reply, SettleCommand, SettleKind};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
-use crate::types::attributes::{MAX_ATTRIBUTES, make_numbers_sendable};
+use crate::transport::SQS_MAX_MESSAGE_SIZE;
+use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::{AttributeValue, reserved};
 
 /// Lifecycle state of a lease.
@@ -276,7 +277,7 @@ impl Lease {
         self.permit.lock().take();
         self.end_settling();
         let metrics = &self.inner.metrics;
-        let queue = self.inner.settings.queue_url.as_str();
+        let queue = self.inner.settings.queue_name();
         let message_id = self.message.message_id.as_str();
         match (outcome, result) {
             (Outcome::Acked, Ok(())) => {
@@ -398,7 +399,7 @@ impl Lease {
                     EventKind::MessageRetryScheduled,
                     format!("message will be retried in {:.1}s", delay.as_secs_f64()),
                 )
-                .field("queue", &self.inner.settings.queue_url)
+                .field("queue", self.inner.settings.queue_name())
                 .field("sqs_message_id", &self.message.message_id)
                 .field("delay_seconds", delay.as_secs_f64())
                 .field("receive_count", self.message.system.approximate_receive_count)
@@ -416,7 +417,7 @@ impl Lease {
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageReleased, || {
                 Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", &self.inner.settings.queue_url)
+                    .field("queue", self.inner.settings.queue_name())
                     .field("sqs_message_id", &self.message.message_id)
             });
         }
@@ -465,19 +466,20 @@ impl Lease {
         };
         self.finish(Outcome::DeadLettered, &result);
         let message_id = self.message.message_id.as_str();
-        let queue = self.inner.settings.queue_url.as_str();
+        let queue = self.inner.settings.queue_name();
+        let dead_letter_queue = self.inner.settings.dead_letter_queue_name.as_deref().unwrap_or(&dlq_url);
         match &result {
             Ok(()) => self.inner.client.events().emit(EventKind::MessageDeadLettered, || {
                 Event::new(EventKind::MessageDeadLettered, format!("message dead-lettered: {reason}"))
                     .field("queue", queue)
-                    .field("dead_letter_queue", dlq_url)
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
                 Event::new(EventKind::MessageDeadLetterFailed, "failed to forward message to the dead-letter queue")
                     .field("queue", queue)
-                    .field("dead_letter_queue", dlq_url)
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
                     .error(error)
@@ -507,11 +509,17 @@ impl Lease {
         }
         let mut attributes = message.attributes.clone();
         make_numbers_sendable(&mut attributes);
+        // Without the metadata when there is no room for it: SQS would refuse the copy each time, and
+        // the message would never leave the queue.
+        // Nor with that of an earlier time: it would name another queue and reason.
+        let mut plain = attributes.clone();
+        plain.remove(reserved::DEAD_LETTER);
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
-            attributes.insert(
-                reserved::DEAD_LETTER.into(),
-                AttributeValue::string(serde_json::Value::Object(info).to_string()),
-            );
+            let info = AttributeValue::string(serde_json::Value::Object(info).to_string());
+            attributes.insert(reserved::DEAD_LETTER.into(), info);
+            if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
+                attributes.clone_from(&plain);
+            }
         }
         let fifo = self.inner.settings.dead_letter_fifo;
         let request = SendRequest {
@@ -526,7 +534,16 @@ impl Lease {
             deduplication_id: fifo.then(|| message.message_id.clone()),
             trace_header: message.system.aws_trace_header.clone(),
         };
-        self.inner.client.backend().sqs.send_message(dlq_url, request).await.map(|_| ())
+        let sqs = &self.inner.client.backend().sqs;
+        // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
+        let without_metadata =
+            (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
+        match (sqs.send_message(dlq_url, request).await, without_metadata) {
+            (Err(error), Some(request)) if error.aws().is_some_and(|e| e.kind == AwsErrorKind::InvalidRequest) => {
+                sqs.send_message(dlq_url, request).await.map(|_| ())
+            }
+            (result, _) => result.map(|_| ()),
+        }
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
@@ -561,7 +578,7 @@ impl Lease {
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageRequeued, || {
                 Event::new(EventKind::MessageRequeued, "message requeued")
-                    .field("queue", &self.inner.settings.queue_url)
+                    .field("queue", self.inner.settings.queue_name())
                     .field("sqs_message_id", &message.message_id)
                     .field("attempt", attempt)
                     .field("delay_seconds", delay.unwrap_or_default().as_secs_f64())

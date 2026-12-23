@@ -25,8 +25,8 @@ from fanferro._core import (
     is_sqs_safe_text,
     validate_wire,
 )
-from fanferro._utils import Duration, LoopLocal, optional_seconds, seconds
-from fanferro.envelopes import _BUILTIN_ENVELOPES, default_envelopes
+from fanferro._utils import Duration, LoopLocal, encodable, optional_seconds, seconds
+from fanferro.envelopes import default_envelopes
 from fanferro.envelopes.compat import _outgoing_metadata
 from fanferro.errors import (
     ConfigurationError,
@@ -1038,7 +1038,10 @@ class Queue(_Destination):
         from this queue only once it was sent. Messages that cannot be moved stay here and are
         listed in :attr:`RedriveResult.not_moved <fanferro.RedriveResult.not_moved>`.
 
-        Runs until the queue has no visible messages left or ``limit`` messages were moved. FIFO
+        Each message is moved once: one that fails again and comes back while the redrive runs stays
+        here and is listed in ``not_moved`` too, also when it failed for another ``reason`` this time.
+
+        Runs until the queue has no other visible messages left or ``limit`` messages were moved. FIFO
         messages keep their message group; within a group they are moved in order.
 
         With ``types`` or ``reason`` only the messages they match are moved::
@@ -1063,8 +1066,10 @@ class Queue(_Destination):
             types: Move only messages of these types: message classes (their type name and aliases)
                 or type names. A message's type is the one fanferro recorded when it dead-lettered it,
                 else the one in its envelope (``fanferro.type``, a CloudEvents ``type``,
-                ``aws.s3.event``...) as the client's built-in ``accept_envelopes`` read it. Offloaded
-                payloads are not fetched. A message without a type matches none.
+                ``aws.s3.event``...) as the client's ``accept_envelopes`` read it. A custom envelope
+                is not called: a message that no built-in one before it reads matches by the
+                recorded type only. Offloaded payloads are not fetched. A message without a type
+                matches none.
             reason: Move only messages fanferro dead-lettered for exactly this reason
                 (``dead_letter_info.reason``, such as ``"retries exhausted"``).
             limit: How many messages to move at most (default: all).
@@ -1076,10 +1081,12 @@ class Queue(_Destination):
             wait_time: Long polling wait of each receive.
 
         Raises:
-            RedriveError: When receiving from this queue fails (its cause), a filter holds 100,000
-                messages that stay, the queue hands out no more because it has as many messages in
-                flight as SQS allows (about 120,000), or the client is closed meanwhile: the messages
-                moved until then stay moved, and its ``result`` says what the redrive did.
+            RedriveError: When receiving from this queue fails (its cause), SQS refuses every delete,
+                or every send to ``to`` or to all of the sources (a missing permission, KMS key or
+                queue), a filter holds 100,000 messages that stay, the queue hands out no more
+                because it has as many messages in flight as SQS allows (about 120,000), or the
+                client is closed meanwhile: the messages moved until then stay moved, and its
+                ``result`` says what the redrive did.
             ValidationError: For invalid arguments, or a filter on a queue with a redrive policy.
         """
         filters = self._message_filter(types, reason)
@@ -1212,13 +1219,9 @@ class Queue(_Destination):
                 raise ValidationError("types must name at least one message type (leave it out for no filter)")
         if reason is not None and (not isinstance(reason, str) or not reason):
             raise ValidationError(f"reason must be a non-empty string, got {reason!r}")
-        # A custom envelope is Python code the core cannot run: the type its consumer read is in
-        # the messages fanferro dead-lettered.
-        envelopes = [
-            envelope
-            for envelope in self._client.accept_envelopes or default_envelopes()
-            if isinstance(envelope, _BUILTIN_ENVELOPES)
-        ]
+        # A custom envelope is Python code the core cannot run, so a message that it may claim (none
+        # before it does) has only the type fanferro recorded when it dead-lettered the message.
+        envelopes = self._client.accept_envelopes or default_envelopes()
         return {"types": names, "reason": reason, "envelopes": envelopes}
 
     async def purge(self) -> None:
@@ -1414,30 +1417,25 @@ _TEXT_FIELDS = (
 """The string fields of an outgoing message (besides attributes and headers)."""
 
 
-def _encodable(text: str) -> bool:
-    if text.isascii():
-        return True
-    try:
-        text.encode()
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
 def _refuse_unencodable_text(message: OutgoingMessage) -> None:
     """Raises ValidationError for a string UTF-8 cannot encode (a lone surrogate), naming where it is.
 
-    The native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
+    TypeError for a field that is no string at all: an outbox would store it, and never send it. The
+    native layer would raise UnicodeEncodeError, quoting the character, from wherever it meets it.
     The value is not quoted: it is the sender's.
     """
     problem = " is not valid text: it has a lone surrogate, which UTF-8 cannot encode"
     for field in _TEXT_FIELDS:
         value = getattr(message, field)
-        if isinstance(value, str) and not _encodable(value):
+        if value is None and field != "id":
+            continue
+        if not isinstance(value, str):
+            raise TypeError(f"the message's {field} must be a string, not {type(value).__name__}")
+        if not encodable(value):
             raise ValidationError(f"the message's {field}{problem}")
     for kind, article, items in (("attribute", "an", message.attributes), ("header", "a", message.headers)):
         for name, value in items.items():
-            if isinstance(name, str) and not _encodable(name):
+            if isinstance(name, str) and not encodable(name):
                 raise ValidationError(f"the name of {article} {kind}{problem}")
-            if isinstance(value, str) and not _encodable(value):
+            if isinstance(value, str) and not encodable(value):
                 raise ValidationError(f"{kind} {name!r}{problem}")

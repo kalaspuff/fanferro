@@ -13,6 +13,7 @@ pub mod consumer;
 pub mod envelope;
 pub mod error;
 pub mod events;
+pub mod fork;
 mod in_flight;
 pub mod metrics;
 pub mod provision;

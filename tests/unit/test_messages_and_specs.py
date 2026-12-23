@@ -227,13 +227,73 @@ def test_prepared_message_roundtrip() -> None:
     # escape of U+0000): such bodies are stored as base64, like binary ones.
     for body in ("a\x00b", b"\x08\x00", "bell\x07"):
         control = fanferro.PreparedMessage(
-            destination={}, destination_name="x", wire=fanferro.WireMessage(body), message_id="1"
+            destination={"kind": "queue", "url": "https://sqs.example/1/x"},
+            destination_name="x",
+            wire=fanferro.WireMessage(body),
+            message_id="1",
         )
         assert "text" not in control.to_dict()["body"]
         assert "\\u00" not in control.to_json()
         assert fanferro.PreparedMessage.from_json(control.to_json()) == control
     with pytest.raises(ValueError, match="version"):
         fanferro.PreparedMessage.from_dict({"version": 2})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"message_id": None},
+        {"destination_name": None},
+        {"destination": {}},
+        {"destination": None},
+        {"destination": {"kind": "stream", "arn": "x"}},
+        {"destination": {"kind": "queue", "url": 1}},
+        {"destination": {"kind": "queue", "url": "https://sqs.example/1/x", "newer": True}},
+        {"body": {"text": 5}},
+        {"body": {}},
+        {"attributes": {"a": {"data_type": "String", "text": None}}},
+        {"attributes": []},
+        {"group_id": 7},
+        {"message_id": "\ud800"},
+        {"deduplication_id": "\ud800"},
+        {"trace_header": "\ud800"},
+        {"delay": "1"},
+        {"delay": True},
+        {"delay": -1},
+        {"delay": float("nan")},
+        {"delay": float("inf")},
+        {"delay": 1e300},
+        {"version": [1]},
+    ],
+)
+def test_a_damaged_prepared_message_is_a_value_error(changes: dict[str, Any]) -> None:
+    # An outbox leaves such a row out: the core refuses the whole batch it is sent with.
+    destination = {"kind": "queue", "url": "https://sqs.example/1/x", "fifo": False, "max_message_size": None}
+    good = fanferro.PreparedMessage(
+        destination=destination, destination_name="x", wire=fanferro.WireMessage("{}"), message_id="1", delay=1.5
+    ).to_dict()
+    assert fanferro.PreparedMessage.from_dict(good).delay == 1.5
+    with pytest.raises(ValueError, match="prepared message"):
+        fanferro.PreparedMessage.from_dict({**good, **changes})
+
+
+@pytest.mark.parametrize("field", ["id", "group_id", "deduplication_id", "sns_subject", "trace_header", "type"])
+async def test_prepare_refuses_fields_that_are_not_text(field: str, memory_client: fanferro.Client) -> None:
+    # An outbox stored them, and the relay could never send them.
+    queue = memory_client.queue("text.fifo")
+    options: dict[str, Any] = {"group_id": "g", field: 7}
+    async with memory_client:
+        for send in (queue.prepare, queue.publish):
+            with pytest.raises(TypeError, match=f"the message's {field} must be a string, not int"):
+                await send({"n": 1}, **options)
+        with pytest.raises(TypeError, match="the message's id must be a string, not NoneType"):
+            await queue.prepare({"n": 1}, id=None, group_id="g")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("text", ["", "{", "null", "[]", "1", "{}", b"\xff", "[" * 200_000, None])
+def test_text_that_is_no_prepared_message_is_a_value_error(text: Any) -> None:
+    with pytest.raises(ValueError):  # noqa: PT011 - whatever the JSON parser says
+        fanferro.PreparedMessage.from_json(text)
 
 
 def test_batch_result() -> None:

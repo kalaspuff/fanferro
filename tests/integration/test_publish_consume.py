@@ -166,6 +166,96 @@ async def test_topic_fanout_raw_and_wrapped(client_factory: ClientFactory, name:
                 assert message.topic_arn.endswith(topic.name)
 
 
+async def test_wrapped_notifications_of_fifo_topics(client_factory: ClientFactory, name: Any) -> None:
+    # SNS does not sign them, and consumers refused every one: "SNS message is not signed".
+    client = client_factory()
+    topic = client.topic(name("orders") + ".fifo")
+    queue = client.queue(name("wrapped") + ".fifo")
+    standard = client.queue(name("standard"))
+    for subscriber in (queue, standard):  # a FIFO topic delivers to standard queues too
+        client.subscription(topic, subscriber, raw_message_delivery=False)
+    seen: list[tuple[int, str | None, bool | None]] = []
+
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        seen.append((message.body.order_id, message.topic_arn, message.topic_verified))
+
+    async with client:
+        for n in range(3):
+            await topic.publish(OrderCreated(order_id=n), group_id="g")
+        arn = (await topic.resolve()).arn
+        for subscriber in (queue, standard):
+            seen.clear()
+            await client.consumer(subscriber, handle, wait_time=1).run_until_idle()
+            assert sorted(seen) == [(n, arn, False) for n in range(3)]
+
+
+@pytest.mark.parametrize(("suffix", "verified"), [("", True), (".fifo", False)])
+async def test_copies_of_wrapped_notifications_say_whether_their_topic_is_verified(suffix: str, verified: bool) -> None:
+    # Requeued, dead-lettered and redriven: the notification is sent on as it was received.
+    client = fanferro.testing.memory_client()
+    topic = client.topic("copied" + suffix)
+    queue = client.queue("copies" + suffix, dead_letter=fanferro.DeadLetterQueue("copies-dlq" + suffix))
+    assert queue.dead_letter_queue is not None
+    client.subscription(topic, queue, raw_message_delivery=False)
+    seen: list[tuple[int, bool | None]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        assert message.topic_arn == arn
+        seen.append((message.attempt, message.topic_verified))
+        if len(seen) < 3:
+            raise ValueError("broken")
+
+    retry = fanferro.RetryPolicy(max_attempts=2, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    async with client:
+        arn = (await topic.resolve()).arn
+        await topic.publish({"n": 1}, group_id="g" if suffix else None)
+        await client.consumer(queue, handle, wait_time=1, retry=retry).run_until_idle(pending=True)
+        assert (await queue.dead_letter_queue.redrive()).moved == 1
+        await client.consumer(queue, handle, wait_time=1, retry=retry).run_until_idle(pending=True)
+    assert seen == [(1, verified), (2, verified), (1, verified)]
+
+
+@pytest.mark.parametrize("suffix", ["", ".fifo"])
+async def test_attempts_inside_a_wrapped_notification_do_not_count(suffix: str) -> None:
+    # The attributes in a notification are its publisher's: an attempt of 0 there replaced the one of each
+    # requeued copy, so that a message whose handler fails was tried again forever.
+    client = fanferro.testing.memory_client()
+    queue = client.queue("attempts", dead_letter=fanferro.DeadLetterQueue("attempts-dlq"))
+    assert queue.dead_letter_queue is not None
+    document = json.dumps(
+        {
+            "Type": "Notification",
+            "MessageId": "1",
+            "TopicArn": "arn:aws:sns:us-east-1:000000000000:orders" + suffix,
+            "Message": "{}",
+            "Timestamp": "2026-12-23T00:00:00.000Z",
+            "MessageAttributes": {
+                "fanferro.attempt": {"Type": "Number", "Value": "0"},
+                "fanferro.dead-letter": {"Type": "String", "Value": "{}"},
+                "tenant": {"Type": "String", "Value": "acme"},
+            },
+        }
+    )
+    if not suffix:
+        document = fanferro.MemoryBroker.sign_sns_document(document)
+    # No attributes at all, as SNS delivers notifications.
+    raw = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+    attempts: list[int] = []
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        assert list(message.attributes) == ["tenant"]
+        attempts.append(message.attempt)
+        if len(attempts) < 6:  # else this test would never end
+            raise ValueError("broken")
+
+    retry = fanferro.RetryPolicy(max_attempts=3, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    async with client:
+        await queue.send(document.encode(), envelope=raw)
+        await client.consumer(queue, fail, wait_time=1, retry=retry).run_until_idle(pending=True)
+        assert attempts == [1, 2, 3]
+        assert (await queue.dead_letter_queue.approximate_count()).visible == 1
+
+
 async def test_filter_policies(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     topic = client.topic(name("orders"))
@@ -844,24 +934,24 @@ async def test_prepared_messages_use_the_large_payload_settings_of_their_destina
         assert [message.json() for message in await drain(queue)] == [big, big]
 
 
-async def test_the_outbox_relay_gives_up_on_records_it_cannot_publish(client_factory: ClientFactory, name: Any) -> None:
-    # Records for a deleted queue at the head of the outbox were claimed again every round, so the
-    # relay never got to the records behind them.
+async def test_the_outbox_relay_looks_past_a_destination_that_is_gone(client_factory: ClientFactory, name: Any) -> None:
+    # Records for a deleted queue at the head of the outbox must not keep the relay from the records
+    # behind them, nor be given up: the queue may be created again.
     client = client_factory()
     gone = client.queue(name("outbox-gone"))
     worker = client.queue(name("outbox-worker"))
     outbox = InMemoryOutbox()
     async with client:
-        lost = [outbox.add(await gone.prepare({"n": i})) for i in range(3)]
+        waiting = [outbox.add(await gone.prepare({"n": i})) for i in range(3)]
         kept = outbox.add(await worker.prepare({"n": 3}))
         await gone.delete()
         relay = OutboxRelay(client, outbox, batch_size=2, max_attempts=3)
-        for _ in range(10):
+        for _ in range(6):
             await relay.run_once()
-            if not outbox.pending:
-                break
         assert outbox.published == [kept]
-        assert [(record.id, record.attempts) for record in outbox.abandoned] == [(i, 3) for i in lost]
+        assert outbox.abandoned == []
+        assert [record.id for record in outbox.pending] == waiting
+        assert outbox.claimed == []
         assert [message.json() for message in await drain(worker)] == [{"n": 3}]
 
 

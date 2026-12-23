@@ -9,6 +9,8 @@ import decimal
 import enum
 import functools
 import json
+import operator
+import sys
 import types
 import typing
 import uuid
@@ -23,9 +25,10 @@ from collections.abc import (
     Sequence,
 )
 from collections.abc import Set as AbstractSet
+from contextvars import ContextVar
 from typing import Any
 
-from fanferro._utils import printable
+from fanferro._utils import printable, substitute
 from fanferro.codecs._base import (
     JSON_CONTENT_TYPE,
     EncodedBody,
@@ -134,21 +137,6 @@ def _type_parameters(cls: Any) -> tuple[Any, ...]:
     return getattr(cls, "__type_params__", ()) or getattr(cls, "__parameters__", ())
 
 
-def _substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
-    """``hint`` with the type variables of a generic type replaced by its arguments."""
-    if not types_by_parameter:
-        return hint
-    if isinstance(hint, typing.TypeVar):
-        return types_by_parameter.get(hint, hint)
-    parameters = getattr(hint, "__parameters__", ())
-    if parameters:
-        try:
-            return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
-        except TypeError:
-            return hint
-    return hint
-
-
 def _lazy(resolve: Callable[[], Any]) -> _Converter:
     """The converter of the type ``resolve()`` returns, compiled on first use.
 
@@ -177,7 +165,7 @@ def _type_converter(target: Any) -> _Converter:
     args = typing.get_args(target)
     if isinstance(origin, typing.TypeAliasType):  # a generic alias: `type Pair[T] = ...` as `Pair[int]`
         parameters = dict(zip(origin.__type_params__, args, strict=False))
-        return _lazy(lambda: _substitute(origin.__value__, parameters))
+        return _lazy(lambda: substitute(origin.__value__, parameters))
     if origin is typing.Annotated:
         return _converter(args[0])
     if origin in (typing.Union, types.UnionType):
@@ -209,22 +197,184 @@ def _is_named_tuple(target: Any) -> bool:
     return isinstance(target, type) and issubclass(target, tuple) and hasattr(target, "_fields")
 
 
+class _Attempts:
+    """What the outermost union of a value, and the unions in it, tried so far.
+
+    Members of a union are converted one after another, and each converts the unions inside it again:
+    without the results, the work would double with every level of nesting.
+    """
+
+    __slots__ = ("met_model", "results", "without_models")
+
+    def __init__(self) -> None:
+        self.without_models = False
+        """Whether models are refused for now, as if no member could be, or hold, one."""
+        self.met_model = False
+        """Whether a model was refused since this was last cleared."""
+        self.results: dict[tuple[int, _Converter, bool], tuple[Any, Any, DecodeError | None, bool]] = {}
+        """By id of an object or array, union and :attr:`without_models`: what was converted (kept, since another
+        may get the id of one that is gone), its value or error, and whether a model was met."""
+
+
+_ATTEMPTS: ContextVar[_Attempts | None] = ContextVar("fanferro_union_attempts", default=None)
+
+
 def _union_converter(target: Any, args: tuple[Any, ...]) -> _Converter:
     nullable = type(None) in args
-    members = [_converter(arg) for arg in args if arg is not type(None)]
+    members = [arg for arg in args if arg is not type(None)]
+    converters = [_converter(member) for member in members]
+    plain = all(isinstance(member, type) and member in _PLAIN_TYPES for member in members)
+    with_models: list[_Converter] | None = None
+
+    def first_fit(converters: list[_Converter], value: Any, path: _Path) -> Any:
+        errors = []
+        for convert_member in converters:
+            try:
+                return convert_member(value, path)
+            except DecodeError as error:
+                errors.append(_shortened(str(error)))
+        raise DecodeError(f"{_render(path)}: value matches no member of {target}: {'; '.join(errors)}")
+
+    def attempt(attempts: _Attempts, value: Any, path: _Path) -> Any:
+        nonlocal with_models
+        if attempts.without_models:
+            return first_fit(converters, value, path)
+        # Models ignore the fields they do not know, so one may fit what was sent as another member: they
+        # are tried only for what fits nothing else.
+        attempts.without_models, attempts.met_model = True, False
+        try:
+            return first_fit(converters, value, path)
+        except DecodeError:
+            if not attempts.met_model:
+                raise
+        finally:
+            attempts.without_models = False
+        if with_models is None:
+            with_models = _with_models(members, converters)
+        return first_fit(with_models, value, path)
+
+    def remembered(attempts: _Attempts, value: Any, path: _Path) -> Any:
+        if not isinstance(value, dict | list):
+            return attempt(attempts, value, path)
+        key = (id(value), convert_union, attempts.without_models)
+        known = attempts.results.get(key)
+        if known is None:
+            met_before, attempts.met_model = attempts.met_model, False
+            result, failure = None, None
+            try:
+                result = attempt(attempts, value, path)
+            except DecodeError as error:
+                failure = error
+            known = attempts.results[key] = (value, result, failure, attempts.met_model)
+            attempts.met_model = met_before
+        _, result, failure, met_model = known
+        attempts.met_model = attempts.met_model or met_model
+        if failure is not None:
+            raise DecodeError(str(failure))
+        return result
 
     def convert_union(value: Any, path: _Path) -> Any:
         if value is None and nullable:
             return None
-        errors = []
-        for member in members:
-            try:
-                return member(value, path)
-            except DecodeError as error:
-                errors.append(str(error))
-        raise DecodeError(f"{_render(path)}: value matches no member of {target}: {'; '.join(errors)}")
+        if plain:
+            return first_fit(converters, value, path)
+        attempts = _ATTEMPTS.get()
+        if attempts is not None:
+            return remembered(attempts, value, path)
+        attempts = _Attempts()
+        token = _ATTEMPTS.set(attempts)
+        try:
+            return attempt(attempts, value, path)
+        finally:
+            _ATTEMPTS.reset(token)
 
     return convert_union
+
+
+def _shortened(text: str) -> str:
+    """An error inside the error of a union, which would double in length with every level of nesting."""
+    return text if len(text) <= _LONGEST_NESTED_ERROR else f"{text[:_LONGEST_NESTED_ERROR]}..."
+
+
+_LONGEST_NESTED_ERROR = 500
+
+
+def _with_models(members: list[Any], converters: list[_Converter]) -> list[_Converter]:
+    """The converters of a union's members, with one for all models among them, or for all lists or dicts of models.
+
+    Pydantic knows which of several models fits best; the first that fits may not be the one that was sent.
+    """
+    flat = [inner for member in members for inner in _union_members(member)]
+    forms = [_as_models(member) for member in flat]
+    models = [form for form in forms if form is not None]
+    if len(models) < 2:
+        return converters
+    others = [_converter(member) for member, form in zip(flat, forms, strict=True) if form is None]
+    return [*others, _model_converter(_union(models))]
+
+
+def _union(members: list[Any]) -> Any:
+    return functools.reduce(operator.or_, members)
+
+
+def _unwrapped(target: Any, aliases: tuple[Any, ...]) -> tuple[Any, tuple[Any, ...]]:
+    """What ``type`` aliases, ``NewType`` and ``Annotated`` stand for, and ``aliases`` with those met on the way.
+
+    An alias that is among ``aliases`` already, inside its own definition, is left as it is.
+    """
+    while True:
+        origin = typing.get_origin(target)
+        alias = target if isinstance(target, typing.TypeAliasType) else origin
+        if isinstance(alias, typing.TypeAliasType):
+            if alias in aliases:
+                return target, aliases
+            aliases = (*aliases, alias)
+            arguments = dict(zip(alias.__type_params__, typing.get_args(target), strict=False))
+            target = substitute(alias.__value__, arguments)
+        elif isinstance(target, typing.NewType):
+            target = target.__supertype__
+        elif origin is typing.Annotated:
+            target = typing.get_args(target)[0]
+        else:
+            return target, aliases
+
+
+def _union_members(target: Any, aliases: tuple[Any, ...] = ()) -> list[Any]:
+    """The members of a union, and of the unions among them, without ``None``; a list of any other type."""
+    inner, aliases = _unwrapped(target, aliases)
+    if typing.get_origin(inner) not in (typing.Union, types.UnionType):
+        return [target]
+    members = [arg for arg in typing.get_args(inner) if arg is not type(None)]
+    return [member for arg in members for member in _union_members(arg, aliases)]
+
+
+def _as_models(target: Any, aliases: tuple[Any, ...] = ()) -> Any:
+    """``target`` as pydantic is to read it, if it is a model, or a list, set or ``dict[str, ...]`` of models.
+
+    ``None`` for anything else, which pydantic may read otherwise than the converters here do.
+    """
+    target, aliases = _unwrapped(target, aliases)
+    origin, args = typing.get_origin(target), typing.get_args(target)
+    origin = _ABSTRACT_SEQUENCES.get(origin, origin)
+    if origin in (typing.Union, types.UnionType):
+        forms = [arg if arg is type(None) else _as_models(arg, aliases) for arg in args]
+        return None if None in forms else _union(forms)
+    if not args:  # a class, or a bare `typing.List` or `typing.Dict`
+        return target if origin is None and _is_model(target) else None
+    if origin in (list, set, frozenset) or (origin is tuple and args[1:] == (...,)):
+        item = _as_models(args[0], aliases)
+        if item is None:
+            return None
+        return types.GenericAlias(origin, (item, ...) if origin is tuple else item)
+    if origin in (dict, Mapping, MutableMapping):
+        item = _as_models(args[1], aliases) if _key_type(args[0]) is str else None
+        return None if item is None else dict[str, item]
+    return None
+
+
+def _is_model(target: Any) -> bool:
+    pydantic = sys.modules.get("pydantic")
+    return pydantic is not None and isinstance(target, type) and issubclass(target, pydantic.BaseModel)
 
 
 def _literal_converter(args: tuple[Any, ...]) -> _Converter:
@@ -350,7 +500,7 @@ def _dataclass_converter(target: type, types_by_parameter: Mapping[Any, Any] | N
         for f in dataclasses.fields(target):
             if f.init:
                 required = f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
-                hint = _substitute(hints.get(f.name, Any), types_by_parameter or {})
+                hint = substitute(hints.get(f.name, Any), types_by_parameter or {})
                 result.append((f.name, f".{f.name}", _converter(hint), required))
         compiled = result
         return result
@@ -381,7 +531,7 @@ def _named_tuple_converter(target: type, types_by_parameter: Mapping[Any, Any] |
             (
                 name,
                 f".{name}",
-                _converter(_substitute(hints.get(name, Any), types_by_parameter or {})),
+                _converter(substitute(hints.get(name, Any), types_by_parameter or {})),
                 name not in defaults,
             )
             for name in getattr(target, "_fields", ())
@@ -437,7 +587,7 @@ def _typed_dict_converter(target: type, types_by_parameter: Mapping[Any, Any] | 
                 elif origin is typing.NotRequired:
                     required.discard(name)
                 hint = typing.get_args(hint)[0]
-            converters[name] = _converter(_substitute(hint, types_by_parameter or {}))
+            converters[name] = _converter(substitute(hint, types_by_parameter or {}))
         compiled = (converters, frozenset(required))
         return compiled
 
@@ -465,7 +615,31 @@ _PARSERS: dict[type, Callable[[Any], Any]] = {
 }
 
 
+_PLAIN_TYPES = frozenset({str, int, float, bool, bytes, *_PARSERS})
+"""Types that are, and hold, no models."""
+
+
+def _model_converter(target: Any) -> _Converter:
+    """The converter of a pydantic model, which ``to_jsonable`` writes as a model's body, or of a union of them."""
+    from fanferro.codecs._pydantic import read_json
+
+    def convert_model(value: Any, path: _Path) -> Any:
+        attempts = _ATTEMPTS.get()
+        if attempts is not None and attempts.without_models:
+            attempts.met_model = True
+            raise DecodeError(f"{_render(path)}: cannot convert {type(value).__name__} to {target.__name__}")
+        try:
+            # As JSON: strict models take text for a datetime or a UUID only there.
+            return read_json(target, json.dumps(value))
+        except DecodeError as error:
+            raise DecodeError(f"{_render(path)}: {error}") from None
+
+    return convert_model
+
+
 def _class_converter(target: type) -> _Converter:
+    if _is_model(target):
+        return _model_converter(target)
     if issubclass(target, enum.Enum):
 
         def convert_enum(value: Any, path: _Path) -> Any:
@@ -560,7 +734,7 @@ class DataclassCodec(SettingsEquality):
     Nested dataclasses (generic ones too), lists, dicts (with int, float, bool or enum keys too),
     tuples, named tuples, sets, TypedDicts, optionals/unions, literals (of enum members too),
     enums, datetimes, dates, timedeltas (ISO 8601 durations; seconds are read too), UUIDs,
-    Decimals, ``NewType`` and ``type`` aliases are converted according to the field type hints.
+    Decimals, pydantic models, ``NewType`` and ``type`` aliases are converted according to the field type hints.
     """
 
     name = "dataclass"

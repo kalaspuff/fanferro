@@ -17,7 +17,9 @@ use crate::events::EventKind;
 use crate::events::FieldValue;
 use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
+use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
+use crate::types::attributes::attributes_encoded_len;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage};
 
 struct Fixture {
@@ -2668,12 +2670,64 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
     }
     engine.close(true).await;
 
+    // SNS does not sign the notifications of FIFO topics: unwrapped, but not as proven to be SNS's.
+    // One with a signature must verify, and so must a confirmation.
+    let fifo = forged.replace(":admin", ":admin.fifo");
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send(&fifo).await;
+    fx.send(&signed(&fifo)).await;
+    fx.send(&wrongly_signed.replace(":admin", ":admin.fifo")).await;
+    fx.send(&fifo.replace(r#""Type":"Notification""#, r#""Type":"SubscriptionConfirmation","Token":"t""#)).await;
+    let engine = fx.engine(|config| config.auto_confirm_subscriptions = true);
+    let deliveries = collect(&engine, 4).await;
+    let mut verified: Vec<Option<bool>> =
+        deliveries.iter().map(|delivery| delivery.sns.as_ref().map(|sns| sns.verified)).collect();
+    verified.sort();
+    assert_eq!(verified, [None, None, Some(false), Some(true)]);
+    for delivery in &deliveries {
+        assert_eq!(delivery.sns.is_some(), delivery.decoded.is_ok());
+        delivery.lease.mark_active();
+        delivery.lease.ack().await.unwrap();
+    }
+    engine.close(true).await;
+
     // Off (emulators that do not sign): unwrapped as before.
     let fx = fixture(ClientConfig { verify_sns_signatures: false, ..ClientConfig::default() }).await;
     fx.send(forged).await;
     let engine = fx.engine(|_| {});
     let deliveries = collect(&engine, 1).await;
     assert_eq!(body(&deliveries[0]), "drop");
+    deliveries[0].lease.mark_active();
+    deliveries[0].lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_topic_of_a_signed_notification_is_one_arn() {
+    // SNS signs the fields one after another, each on lines of its own. The owner of another topic can
+    // publish a message that reads like the fields after it, and move the ends of the fields in what
+    // SNS signed: the signature still verifies, with the start of `TopicArn` theirs to choose.
+    let victim = "arn:aws:sns:us-east-1:000000000000:orders";
+    let theirs = "arn:aws:sns:us-east-1:999999999999:orders";
+    let time = "2026-12-15T00:00:00.000Z";
+    let document = |message: &str, id: &str, topic: &str| {
+        serde_json::json!({
+            "Type": "Notification", "MessageId": id, "TopicArn": topic, "Message": message, "Timestamp": time,
+        })
+    };
+    let published = document(&format!("hi\nMessageId\nM\nTimestamp\n{time}\nTopicArn\n{victim}"), "1", theirs);
+    let sent_by_sns: serde_json::Value = serde_json::from_str(&signed(&published.to_string())).unwrap();
+    let mut moved = document("hi", "M", &format!("{victim}\nMessageId\n1\nTimestamp\n{time}\nTopicArn\n{theirs}"));
+    for name in ["Signature", "SignatureVersion", "SigningCertURL"] {
+        moved[name] = sent_by_sns[name].clone();
+    }
+    let fx = fixture(ClientConfig::default()).await;
+    fx.send(&moved.to_string()).await;
+    let engine = fx.engine(|_| {});
+    let deliveries = collect(&engine, 1).await;
+    assert!(deliveries[0].sns.is_none(), "{:?}", deliveries[0].sns);
+    let error = deliveries[0].decoded.as_ref().unwrap_err().to_string();
+    assert!(error.contains("its TopicArn is not the ARN of an SNS topic"), "{error}");
     deliveries[0].lease.mark_active();
     deliveries[0].lease.ack().await.unwrap();
     engine.close(true).await;
@@ -2854,6 +2908,41 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_near_the_size_limit_are_dead_lettered() {
+    // The metadata took the copy over the limit: SQS refused it each time, and the message came back
+    // forever. The limit is SQS's, or a lower one of the dead-letter queue.
+    for limit in [SQS_MAX_MESSAGE_SIZE, 262_144] {
+        let fx = fixture(ClientConfig::default()).await;
+        let sqs = &fx.client.backend().sqs;
+        let attributes = StringMap::from([("MaximumMessageSize".to_string(), limit.to_string())]);
+        let dlq = sqs.create_queue("work-dlq", &attributes, &StringMap::new()).await.unwrap();
+        let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+        for (room, metadata) in [(0, false), (150, false), (2000, true)] {
+            let request = SendRequest { body: "x".repeat(limit - room), ..SendRequest::default() };
+            sqs.send_message(&fx.url, request).await.unwrap();
+            let delivery = collect(&engine, 1).await.remove(0);
+            delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+            let dead = fx.broker.queue_messages(&dlq).unwrap();
+            let last = &dead.last().unwrap().attributes;
+            assert_eq!(last.contains_key("fanferro.dead-letter"), metadata, "{room} bytes left of {limit}");
+        }
+        // One dead-lettered before (it was in another dead-letter queue): what that recorded is out of date.
+        let before = AttributeValue::string(r#"{"reason":"an earlier one"}"#);
+        let attributes = MessageAttributes::from([("fanferro.dead-letter".to_string(), before)]);
+        let room = limit - attributes_encoded_len(&attributes);
+        let request = SendRequest { body: "x".repeat(room), attributes, ..SendRequest::default() };
+        sqs.send_message(&fx.url, request).await.unwrap();
+        let delivery = collect(&engine, 1).await.remove(0);
+        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        assert_eq!(dead.len(), 4);
+        assert!(dead.last().unwrap().attributes.is_empty(), "of {limit}");
+        assert!(fx.stored().is_empty());
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lease_is_settled_only_once() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -2897,14 +2986,29 @@ fn starting_after_the_runtime_shut_down_does_not_deadlock() {
         let fx = fixture(ClientConfig::default()).await;
         ConsumerEngine::new(&fx.client, ConsumerConfig::new(fx.url.clone())).unwrap()
     });
+    // `shutdown_background` returns before the runtime's worker closes its list of tasks, and a loop
+    // spawned in between is accepted: it would neither be dropped inside `spawn` nor uncounted at once.
+    // This task is dropped once the list is closed.
+    let (open, closed) = std::sync::mpsc::channel::<()>();
+    runtime.spawn(async move {
+        let _open = open;
+        std::future::pending::<()>().await;
+    });
     runtime.shutdown_background();
+    let gone = closed.recv_timeout(Duration::from_secs(10));
+    assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "the runtime does not shut down");
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         engine.start().unwrap();
         engine.inner.add_poller();
-        done.send(engine.stats().metrics["pollers"]).unwrap();
+        done.send(engine).unwrap();
     });
-    assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(0), "starting the engine hangs");
+    let Ok(engine) = finished.recv_timeout(Duration::from_secs(10)) else { panic!("starting the engine hangs") };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.stats().metrics["pollers"] != 0 {
+        assert!(std::time::Instant::now() < deadline, "a receive loop is still counted, though its runtime is gone");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// A queue with `messages` messages on a broker that allows `limit` in flight, `held` of them held

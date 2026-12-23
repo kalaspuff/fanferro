@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMapping, PySequence};
+use pyo3::types::{PyDict, PyList, PyMapping, PySequence, PyType};
 use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::errors::{FanferroError, ShutdownError, to_py_err_with};
@@ -287,8 +287,12 @@ fn rust_future_type(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
 /// Creates what PyO3 would create on first use in cells of its own, which do not survive a `fork()`
 /// at that moment (see `once.rs`): the classes the module does not export, the abstract base classes
 /// arguments are checked against, the name pythonize looks up, what collecting an iterator asks its
-/// size with, and the names of types in error messages. Called on import, which other threads wait for.
-pub fn prepare(py: Python<'_>) -> PyResult<()> {
+/// size with, the names of types in error messages, what running Python source looks up (for
+/// `RustFuture`), what refusing an argument looks up, and what raising an exception waits for. Called
+/// on import, which other threads wait for, once `module` has its functions.
+pub fn prepare(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = module.py();
+    rust_future_type(py)?;
     py.get_type::<Abort>();
     py.get_type::<Drain>();
     let nothing = py.None().into_bound(py);
@@ -297,6 +301,13 @@ pub fn prepare(py: Python<'_>) -> PyResult<()> {
     pythonize::depythonize::<std::collections::BTreeMap<String, String>>(PyDict::new(py).as_any())?;
     let _ = PyList::empty(py).try_iter()?.size_hint();
     let _ = (nothing.get_type().name(), nothing.get_type().qualname());
+    // What is not a `bool` may be one of NumPy's: PyO3 looks at the module of its type, and then for
+    // `__bool__`.
+    let _ = nothing.extract::<bool>();
+    let numpy_like = PyDict::new(py);
+    numpy_like.set_item("__module__", "numpy")?;
+    let _ = py.get_type::<PyType>().call1(("bool", (), numpy_like))?.call0()?.extract::<bool>();
+    let _ = module.getattr("is_sqs_safe_text")?.call1((nothing,)); // refused
     Ok(())
 }
 
@@ -343,6 +354,17 @@ impl Completion {
         };
         Ok(())
     }
+}
+
+/// Whether `error` is an `Exception`, unlike `KeyboardInterrupt` and `SystemExit`.
+fn is_exception(py: Python<'_>, error: &PyErr) -> bool {
+    error.is_instance_of::<PyException>(py)
+}
+
+/// Whether a signal handler raised `error` while `call` ran, rather than `call` itself: trying again
+/// tells an `Exception` of a handler from one that `call` always raises.
+fn came_from_signal_handler<T>(py: Python<'_>, error: &PyErr, call: impl Fn() -> PyResult<T>) -> bool {
+    !is_exception(py, error) || call().is_ok()
 }
 
 /// How a [`LoopBridge`] wakes its event loop.
@@ -410,23 +432,33 @@ impl LoopBridge {
         let known: Vec<Py<PyAny>> = LOOPS.lock().iter().map(|registered| registered.event_loop.clone_ref(py)).collect();
         let mut closed: Vec<Py<PyAny>> = Vec::new();
         for known in known {
-            // An error (raised by a signal handler, in practice) does not tell that the loop is closed:
-            // dropping the bridge of another thread's loop would leave its awaitables waiting.
-            if known.bind(py).call_method0(interned!(py, "is_closed"))?.is_truthy()? {
-                closed.push(known);
+            let is_closed = || known.bind(py).call_method0(interned!(py, "is_closed"))?.is_truthy();
+            match is_closed() {
+                Ok(true) => closed.push(known),
+                Ok(false) => {}
+                Err(error) if came_from_signal_handler(py, &error, is_closed) => return Err(error),
+                // The loop does not say: it counts as open, since dropping the bridge of another
+                // thread's loop would leave its awaitables waiting.
+                Err(_) => {}
             }
         }
         let bridge = Self::connect(py, event_loop)?;
-        let removed: Vec<Registered> = {
+        let (bridge, removed) = {
             let mut loops = LOOPS.lock();
-            let (keep, removed) = loops.drain(..).partition(|registered: &Registered| {
-                registered.pid == pid
-                    && !registered.event_loop.is(event_loop)
-                    && !closed.iter().any(|closed| registered.event_loop.is(closed))
-            });
+            let (keep, removed): (Vec<Registered>, Vec<Registered>) =
+                loops.drain(..).partition(|registered: &Registered| {
+                    registered.pid == pid && !closed.iter().any(|closed| registered.event_loop.is(closed))
+                });
             *loops = keep;
-            loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
-            removed
+            // A signal handler that ran above may have created an awaitable, and with it a bridge.
+            let known = loops.iter().find(|registered| registered.event_loop.is(event_loop));
+            let bridge = if let Some(registered) = known {
+                registered.bridge.clone()
+            } else {
+                loops.push(Registered { pid, event_loop: event_loop.clone().unbind(), bridge: bridge.clone() });
+                bridge
+            };
+            (bridge, removed)
         };
         for registered in removed {
             if registered.pid == pid {
@@ -465,11 +497,16 @@ impl LoopBridge {
         let fd = reader.as_raw_fd();
         let bridge = Arc::new(Self::new(Wake::Socket { reader, writer }));
         let drain = Py::new(py, Drain { bridge: bridge.clone() })?;
-        match event_loop.call_method1(interned!(py, "add_reader"), (fd, drain)) {
+        let add_reader = || event_loop.call_method1(interned!(py, "add_reader"), (fd, &drain));
+        match add_reader() {
             Ok(_) => Ok(Some(bridge)),
+            Err(error) if came_from_signal_handler(py, &error, add_reader) => {
+                // The loop may watch the socket already, for a bridge nobody will use.
+                let _ = event_loop.call_method1(interned!(py, "remove_reader"), (fd,));
+                Err(error)
+            }
             // Not every loop supports file descriptors (e.g. the proactor event loop on Windows).
-            Err(error) if error.is_instance_of::<PyException>(py) => Ok(None),
-            Err(interrupt) => Err(interrupt),
+            Err(_) => Ok(None),
         }
     }
 
@@ -547,11 +584,24 @@ impl LoopBridge {
         }
         self.signaled.store(false, Ordering::SeqCst);
         let batch = std::mem::take(&mut *self.pending.lock());
-        let mut raised = Ok(());
+        let mut raised: Option<PyErr> = None;
         for completion in batch {
-            raised = raised.and(completion.resolve(py));
+            let Err(error) = completion.resolve(py) else { continue };
+            // One of them can be raised: rather `SystemExit` or `KeyboardInterrupt` than an ordinary
+            // exception, which the loop only logs.
+            raised = Some(match raised {
+                Some(first) if is_exception(py, &first) && !is_exception(py, &error) => {
+                    first.write_unraisable(py, None);
+                    error
+                }
+                Some(first) => {
+                    error.write_unraisable(py, None);
+                    first
+                }
+                None => error,
+            });
         }
-        raised
+        raised.map_or(Ok(()), Err)
     }
 
     /// Drops pending and future outcomes (the loop is closed).
