@@ -35,7 +35,8 @@ fn single_topic_sid(topic_arn: &str) -> String {
 
 fn is_topics_sid(sid: &str) -> bool {
     sid.strip_prefix(TOPICS_SID).is_some_and(|rest| {
-        rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        rest.is_empty()
+            || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
@@ -65,6 +66,12 @@ fn topics_of(statement: &Value, queue_arn: &str) -> Option<Vec<String>> {
         as_list(listed).into_iter().map(|topic| topic.as_str().map(str::to_string)).collect::<Option<_>>()?;
     let known = is_topics_sid(sid) || matches!(topics.as_slice(), [topic] if sid == single_topic_sid(topic));
     (known && *statement == statement_for(sid, queue_arn, listed)).then_some(topics)
+}
+
+/// The statement that versions up to 0.12 added for `topic_arn`.
+#[cfg(test)]
+pub(crate) fn single_topic_statement(queue_arn: &str, topic_arn: &str) -> Value {
+    statement_for(&single_topic_sid(topic_arn), queue_arn, &json!(topic_arn))
 }
 
 fn is_plain_topic_arn(text: &str) -> bool {
@@ -308,11 +315,12 @@ pub fn allows_topic(policy: &Value, queue_arn: &str, topic_arn: &str) -> bool {
     statements_allow(policy.get("Statement").map(as_list).unwrap_or_default(), queue_arn, topic_arn)
 }
 
-fn statements_allow<'a>(
-    statements: impl IntoIterator<Item = &'a Value>,
-    queue_arn: &str,
-    topic_arn: &str,
-) -> bool {
+/// [`allows_topic`] for the text of a policy; `false` when it is not a JSON object.
+pub fn policy_allows(policy: &str, queue_arn: &str, topic_arn: &str) -> bool {
+    Document::parse(Some(policy)).is_some_and(|document| statements_allow(&document.statements, queue_arn, topic_arn))
+}
+
+fn statements_allow<'a>(statements: impl IntoIterator<Item = &'a Value>, queue_arn: &str, topic_arn: &str) -> bool {
     statements.into_iter().any(|statement| {
         statement.get("Effect").and_then(Value::as_str) == Some("Allow")
             && principal_allows_sns(statement.get("Principal"))
@@ -440,6 +448,21 @@ pub fn for_writing(policy: &str, queue_arn: &str) -> String {
     document.into_text()
 }
 
+/// Whether two policies of `queue_arn` differ in nothing but the statements fanferro keeps its topics
+/// in (one for each, up to 0.12, or a list) and their order: no reason to write one over the other.
+pub fn same_but_for_grouping(one: &str, other: &str, queue_arn: &str) -> bool {
+    let normal = |policy: &str| {
+        let mut document = Document::parse(Some(policy))?;
+        let mut topics = document.topics(queue_arn);
+        topics.sort_unstable();
+        document.statements.retain(|statement| topics_of(statement, queue_arn).is_none());
+        document.object.remove("Statement");
+        let rest: Vec<Value> = document.statements.iter().map(super::drift::canonical_json).collect();
+        Some((document.object, rest, topics))
+    };
+    normal(one).is_some_and(|one| normal(other) == Some(one))
+}
+
 /// The size of a queue policy that exceeds
 /// [SQS's quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
 /// of 20 statements and 8,192 bytes, in words.
@@ -472,11 +495,40 @@ pub fn managed_topics(policy: &str, queue_arn: &str) -> Vec<String> {
     listed_topics(policy, queue_arn).into_iter().filter(|topic| is_plain_topic_arn(topic)).collect()
 }
 
-/// How many statements of fanferro's `policy` has.
-pub fn managed_statements(policy: &str, queue_arn: &str) -> usize {
-    Document::parse(Some(policy)).map_or(0, |document| {
-        document.statements.iter().filter(|statement| topics_of(statement, queue_arn).is_some()).count()
+/// What a report says when writing fanferro's list of topics merged the statements for each topic
+/// that `read` had; `None` when it had none.
+pub fn merge_action(read: Option<&str>, queue_arn: &str) -> Option<String> {
+    let document = Document::parse(read)?;
+    let single = |statement: &&Value| !statement_sid(statement).is_some_and(is_topics_sid);
+    let count = document.statements.iter().filter(|s| topics_of(s, queue_arn).is_some()).filter(single).count();
+    let statements = if count == 1 { "statement" } else { "statements" };
+    (count > 0).then(|| {
+        format!("merged {count} {statements} for single topics in the policy of {queue_arn} into its list of topics")
     })
+}
+
+/// Refuses a policy that exceeds SQS's quotas before it is written, saying what to change: SQS
+/// would refuse it. Not when the queue's policy as `read` exceeds them too: SQS took that one, so it
+/// decides.
+pub fn check_quota(policy: &str, read: Option<&str>, queue_arn: &str) -> Result<()> {
+    match over_quota(policy) {
+        Some(size) if read.and_then(over_quota).is_none() => {
+            Err(Error::validation(quota_note(policy, &size, queue_arn)))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// What to change about a `policy` of `size` that exceeds SQS's quotas.
+pub fn quota_note(policy: &str, size: &str, queue_arn: &str) -> String {
+    let topics = listed_topics(policy, queue_arn).len();
+    format!(
+        "the policy of {queue_arn} would have {size} (fanferro lists {topics} topics in one of them), and SQS allows \
+         {MAX_STATEMENTS} statements and 8,192 bytes, so it was not written: allow the topics together in a statement of \
+         the queue's own policy (an ArnLike condition with an aws:SourceArn pattern, or the topics' aws:SourceAccount), \
+         and fanferro lists only those it does not allow; prune_topic_permissions() on the queue removes topics that no \
+         longer deliver to it"
+    )
 }
 
 #[cfg(test)]
@@ -609,14 +661,14 @@ mod tests {
     fn managed_statements_are_kept_in_desired_policies() {
         let desired = r#"{"Version":"2012-10-17","Statement":{"Sid":"other","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}}"#;
         let actual = with_topic_permission(Some(desired), QUEUE, TOPIC).unwrap().unwrap();
-        let merged = with_managed_statements(desired, &actual).unwrap();
+        let merged = with_managed_statements(desired, &actual, QUEUE).unwrap();
         let document: Value = serde_json::from_str(&merged).unwrap();
         assert!(allows_topic(&document, QUEUE, TOPIC));
         assert_eq!(document["Statement"].as_array().unwrap().len(), 2);
         // Nothing to add: the desired policy has the statement already, or the queue has none.
-        assert!(with_managed_statements(&merged, &actual).is_none());
-        assert!(with_managed_statements(desired, desired).is_none());
-        assert!(with_managed_statements("not json", &actual).is_none());
+        assert!(with_managed_statements(&merged, &actual, QUEUE).is_none());
+        assert!(with_managed_statements(desired, desired, QUEUE).is_none());
+        assert!(with_managed_statements("not json", &actual, QUEUE).is_none());
     }
 
     #[test]
@@ -625,54 +677,53 @@ mod tests {
     }
 
     #[test]
-    fn topic_permissions_are_revoked_by_their_statement_id() {
+    fn topics_are_revoked_from_fanferros_statements_only() {
         const OTHER: &str = "arn:aws:sns:us-east-1:111111111111:other";
         let own = r#"{"Sid":"mine","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}"#;
         let policy =
             with_topic_permission(Some(&format!(r#"{{"Statement":[{own}]}}"#)), QUEUE, TOPIC).unwrap().unwrap();
         let policy = with_topic_permission(Some(&policy), QUEUE, OTHER).unwrap().unwrap();
-        assert_eq!(managed_topics(&policy), [TOPIC, OTHER]);
+        assert_eq!(managed_topics(&policy, QUEUE), [TOPIC, OTHER]);
 
-        let revoked = without_topic_permission(&policy, TOPIC).unwrap();
-        assert_eq!(managed_topics(&revoked), [OTHER]);
+        let revoked = without_topic_permission(&policy, QUEUE, TOPIC).unwrap();
+        assert_eq!(managed_topics(&revoked, QUEUE), [OTHER]);
         assert!(revoked.contains(r#""Sid":"mine""#), "other statements are kept: {revoked}");
-        assert_eq!(without_topic_permission(&revoked, TOPIC), None, "nothing left to revoke");
-        let revoked = without_topic_permission(&revoked, OTHER).unwrap();
-        assert!(managed_topics(&revoked).is_empty());
+        assert_eq!(without_topic_permission(&revoked, QUEUE, TOPIC), None, "nothing left to revoke");
+        let revoked = without_topic_permission(&revoked, QUEUE, OTHER).unwrap();
+        assert!(managed_topics(&revoked, QUEUE).is_empty());
         assert_eq!(serde_json::from_str::<Value>(&revoked).unwrap()["Statement"].as_array().unwrap().len(), 1);
 
         // The last statement goes with the policy: SQS rejects one without statements.
         let only = with_topic_permission(None, QUEUE, TOPIC).unwrap().unwrap();
-        assert_eq!(without_topic_permission(&only, TOPIC).as_deref(), Some(""));
+        assert_eq!(without_topic_permission(&only, QUEUE, TOPIC).as_deref(), Some(""));
         // A statement of the application that allows the topic is not fanferro's to revoke.
         let theirs = format!(
             r#"{{"Statement":{{"Sid":"x","Effect":"Allow","Principal":{{"Service":"sns.amazonaws.com"}},"Action":"sqs:SendMessage","Condition":{{"ArnEquals":{{"aws:SourceArn":"{TOPIC}"}}}}}}}}"#
         );
-        assert!(managed_topics(&theirs).is_empty());
-        assert_eq!(without_topic_permission(&theirs, TOPIC), None);
-        assert_eq!(without_topic_permission("not json", TOPIC), None);
+        assert!(managed_topics(&theirs, QUEUE).is_empty());
+        assert_eq!(without_topic_permission(&theirs, QUEUE, TOPIC), None);
+        assert_eq!(without_topic_permission("not json", QUEUE, TOPIC), None);
     }
 
     #[test]
     fn recent_writes_are_merged_into_stale_reads() {
         const OTHER: &str = "arn:aws:sns:us-east-1:111111111111:other";
-        let granted = topic_statement(QUEUE, TOPIC);
+        let granted = TOPIC;
         let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap();
         // A read from before the grant: the statement is added back, to no policy or to one.
-        let merged = parse(&with_recent_writes(None, None, &[&granted], &[]).unwrap());
+        let merged = parse(&with_recent_writes(None, QUEUE, None, &[granted], &[]).unwrap());
         assert!(allows_topic(&merged, QUEUE, TOPIC));
         let theirs = r#"{"Version":"2012-10-17","Statement":{"Sid":"theirs","Effect":"Allow","Principal":"*","Action":"sqs:ReceiveMessage","Resource":"*"}}"#;
-        let merged = with_recent_writes(Some(theirs), None, &[&granted], &[]).unwrap();
+        let merged = with_recent_writes(Some(theirs), QUEUE, None, &[granted], &[]).unwrap();
         assert!(allows_topic(&parse(&merged), QUEUE, TOPIC) && merged.contains("theirs"), "{merged}");
         // A read that shows the writes, or nothing written: nothing to merge.
-        assert_eq!(with_recent_writes(Some(&merged), None, &[&granted], &[]), None);
-        assert_eq!(with_recent_writes(Some(theirs), None, &[], &[]), None);
-        assert_eq!(with_recent_writes(None, None, &[], &[]), None);
-        assert_eq!(with_recent_writes(Some("not json"), None, &[&granted], &[]), None);
+        assert_eq!(with_recent_writes(Some(&merged), QUEUE, None, &[granted], &[]), None);
+        assert_eq!(with_recent_writes(Some(theirs), QUEUE, None, &[], &[]), None);
+        assert_eq!(with_recent_writes(None, QUEUE, None, &[], &[]), None);
+        assert_eq!(with_recent_writes(Some("not json"), QUEUE, None, &[granted], &[]), None);
         // Statements removed recently are left out.
         let both = with_topic_permission(Some(&merged), QUEUE, OTHER).unwrap().unwrap();
-        let sid = statement_id(OTHER);
-        let merged = parse(&with_recent_writes(Some(&both), None, &[], &[&sid]).unwrap());
+        let merged = parse(&with_recent_writes(Some(&both), QUEUE, None, &[], &[OTHER]).unwrap());
         assert!(!allows_topic(&merged, QUEUE, OTHER) && allows_topic(&merged, QUEUE, TOPIC));
     }
 
@@ -706,7 +757,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let merged = parse(&with_recent_writes(Some(&read), Some(&spec), &[], &[]).unwrap());
+        let merged = parse(&with_recent_writes(Some(&read), QUEUE, Some(&spec), &[], &[]).unwrap());
         let text = merged.to_string();
         assert!(text.contains("sqs:*") && !text.contains("GetQueueAttributes") && !text.contains("legacy"), "{text}");
         assert!(text.contains(r#""Sid":"tool""#), "another tool's statement stays: {text}");
@@ -715,9 +766,9 @@ mod tests {
         let fresh = with_topic_permission(Some(&policy(&[statement("auditor", "sqs:*"), tool])), QUEUE, TOPIC)
             .unwrap()
             .unwrap();
-        assert_eq!(with_recent_writes(Some(&fresh), Some(&spec), &[], &[]), None);
+        assert_eq!(with_recent_writes(Some(&fresh), QUEUE, Some(&spec), &[], &[]), None);
         // No policy read at all: the spec's.
-        let merged = with_recent_writes(None, Some(&spec), &[], &[]).unwrap();
+        let merged = with_recent_writes(None, QUEUE, Some(&spec), &[], &[]).unwrap();
         assert!(merged.contains("sqs:*"), "{merged}");
     }
 }
