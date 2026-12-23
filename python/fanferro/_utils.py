@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 import typing
 import weakref
@@ -15,16 +14,7 @@ from fanferro.errors import ConfigurationError
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
-__all__ = [
-    "LoopLocal",
-    "by_identity",
-    "check_choice",
-    "maybe_await",
-    "optional_seconds",
-    "seconds",
-    "substitute",
-    "unwrap_alias",
-]
+__all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds", "substitute", "unwrap_alias"]
 
 type Duration = float | int | timedelta
 """What options in seconds take: a number of seconds, or a ``timedelta``."""
@@ -45,37 +35,6 @@ def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
     return hint
 
 
-_MAX_REMEMBERED = 512
-
-
-def by_identity[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
-    """Remembers what ``function`` returns for a type, by the identity of the type.
-
-    Equality is not enough: ``A | B == B | A``, although the order may matter. Handlers keep their
-    types for all messages; types written out for each message don't pile up.
-    """
-    known: dict[int, tuple[Any, T]] = {}  # with the type itself, so that no other gets its id
-
-    @functools.wraps(function)
-    def remembered(hint: Any) -> T:
-        entry = known.get(id(hint))
-        if entry is None:
-            entry = (hint, function(hint))
-            if len(known) >= _MAX_REMEMBERED:
-                known.clear()
-            known[id(hint)] = entry
-        return entry[1]
-
-    return remembered
-
-
-@by_identity
-def _generic_alias_value(hint: Any) -> Any:
-    """What a generic alias with arguments (``Pair[int]``) stands for: one object for all messages."""
-    alias = typing.get_origin(hint)
-    return substitute(alias.__value__, dict(zip(alias.__type_params__, typing.get_args(hint), strict=False)))
-
-
 def unwrap_alias(hint: Any) -> Any:
     """What a ``type`` alias (PEP 695) stands for, generic ones and aliases of aliases included.
 
@@ -84,8 +43,9 @@ def unwrap_alias(hint: Any) -> Any:
     while True:
         if isinstance(hint, typing.TypeAliasType):
             value = hint.__value__
-        elif isinstance(typing.get_origin(hint), typing.TypeAliasType):  # `Pair[int]`
-            value = _generic_alias_value(hint)
+        elif isinstance(origin := typing.get_origin(hint), typing.TypeAliasType):  # `Pair[int]`
+            arguments = dict(zip(origin.__type_params__, typing.get_args(hint), strict=False))
+            value = substitute(origin.__value__, arguments)
         else:
             return hint
         if value is hint:  # `type T = T`
