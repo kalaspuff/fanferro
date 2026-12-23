@@ -194,7 +194,7 @@ class DeleteMessagesError(FanferroError):
 
 
 class HandlerTimeoutError(FanferroError, TimeoutError):
-    """A handler exceeded the consumer's ``handler_timeout``."""
+    """A handler exceeded the consumer's ``handler_timeout``, or the time of its Lambda invocation ran out."""
 
     retryable: bool = True
 
