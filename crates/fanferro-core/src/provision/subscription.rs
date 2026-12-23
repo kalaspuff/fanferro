@@ -5,12 +5,15 @@ use super::policy_doc;
 use super::{ProvisionStatus, Report, SubscriptionSpec, explain_denied, is_denied, with_note};
 use crate::backend::StringMap;
 use crate::client::Client;
-use crate::error::{Error, ResourceKind, Result};
+use crate::error::{AwsErrorKind, Error, ResourceKind, Result};
 use crate::events::{Event, EventKind};
 use crate::types::arn::Arn;
 
 /// The attribute of a subscription that waits for the confirmation of its queue's owner.
 const PENDING_CONFIRMATION: &str = "PendingConfirmation";
+
+/// What SNS lists in place of the ARN of a subscription that was removed.
+const DELETED: &str = "Deleted";
 
 /// A resolved subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +56,12 @@ impl Client {
         }
         let (existing, listed) = match self.backend().sns.list_subscriptions_by_topic(&spec.topic_arn).await {
             Ok(subscriptions) => {
-                (subscriptions.into_iter().find(|s| s.protocol == "sqs" && s.endpoint == spec.queue_arn), true)
+                let mut ours =
+                    subscriptions.into_iter().filter(|s| s.protocol == "sqs" && s.endpoint == spec.queue_arn);
+                // One that was removed may be listed next to the one that replaced it.
+                let first = ours.next();
+                let removed = first.as_ref().is_some_and(|s| s.subscription_arn == DELETED);
+                (if removed { ours.find(|s| s.subscription_arn != DELETED).or(first) } else { first }, true)
             }
             // The policy AWS documents for a topic of another account allows subscribing alone:
             // Subscribe answers with the subscription when there is one.
@@ -69,8 +77,11 @@ impl Client {
                 })));
             }
         };
-        // Subscribed by someone else than the queue's owner, who has not confirmed it.
-        let pending = existing.as_ref().is_some_and(|s| !s.subscription_arn.starts_with("arn:"));
+        // Subscribed by someone else than the queue's owner, who has not confirmed it (SNS lists
+        // this in place of the ARN). One that was removed is no subscription.
+        let pending = existing.as_ref().is_some_and(|s| s.subscription_arn == PENDING_CONFIRMATION);
+        let deleted = existing.as_ref().is_some_and(|s| s.subscription_arn == DELETED);
+        let existing = existing.filter(|s| pending || s.subscription_arn.starts_with("arn:"));
 
         // The subscribed queue's attributes, once its policy allows the topic.
         let mut subscriber = None;
@@ -133,6 +144,17 @@ impl Client {
                             .await
                             .unwrap_or_else(|_| spec.attributes.clone());
                         (subscription_arn, attributes)
+                    }
+                    Err(err) if deleted && err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest) => {
+                        return Ok(report.failed(with_note(
+                            err,
+                            &format!(
+                                "the subscription of {} to {} was removed by another account, and SNS does not let its \
+                                 owner subscribe the queue again for 72 hours: confirm it with the token of the \
+                                 UnsubscribeConfirmation message, if the queue got one, or wait",
+                                spec.queue_arn, spec.topic_arn
+                            ),
+                        )));
                     }
                     Err(err) => {
                         return Ok(report.failed(explain_denied(err, || {
@@ -322,7 +344,20 @@ impl Client {
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
             self.inner.queue_policies.granted(queue_arn, policy_doc::topic_statement(queue_arn, topic_arn));
-            self.backend().sqs.set_queue_attributes(queue_url, &update).await?;
+            if let Err(err) = self.backend().sqs.set_queue_attributes(queue_url, &update).await {
+                let refused = err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest);
+                return Err(match policy_doc::over_quota(&policy).filter(|_| refused) {
+                    Some(size) => with_note(
+                        err,
+                        &format!(
+                            "the policy of {queue_arn} would have {size}, and SQS allows 20 statements and 8,192 bytes: \
+                             fanferro adds a statement for each topic, so allow the topics together in one statement of \
+                             the queue's own policy (an aws:SourceArn pattern, or the topics' aws:SourceAccount)"
+                        ),
+                    ),
+                    None => err,
+                });
+            }
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
             self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {

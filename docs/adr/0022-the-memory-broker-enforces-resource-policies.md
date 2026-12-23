@@ -24,8 +24,13 @@ the confirmation of the subscription, could not be tested at all (#398).
 * Policies are evaluated as IAM documents it, by code of its own (`backend/memory/access.rs`): fanferro's
   reading of queue policies while provisioning (`provision/policy_doc.rs`) decides whether to add a
   statement, and sharing the code would hide its mistakes from every test.
-* A condition key without a value is evaluated as IAM evaluates one missing from the request. A statement
-  that names a user or role of an account counts for the account when it allows, and not when it denies.
+* A condition key the broker has no value for is evaluated as IAM evaluates one missing from the request
+  (on AWS some of them, such as `aws:PrincipalType`, never are). A statement that names a user or role of
+  an account, as principal or in a condition on `aws:PrincipalArn`, counts for the account when it allows,
+  and not when it denies.
+* Policies keep to the quotas and the grammar AWS documents, or are refused.
+* A subscription that another account removed stays deleted for 72 hours, in which its owner cannot make it
+  again, as AWS re:Post says; the guides of SNS do not mention it.
 * Where AWS documents no answer, the broker gives the stricter one, so that a test fails rather than
   production, and docs/parity names it (X1-X7).
 

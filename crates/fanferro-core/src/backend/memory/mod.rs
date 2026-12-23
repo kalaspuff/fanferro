@@ -194,7 +194,7 @@ fn validate_queue_attributes(
                 "FifoThroughputLimit" if fifo => matches!(value, "perQueue" | "perMessageGroupId"),
                 "SqsManagedSseEnabled" => matches!(value, "true" | "false"),
                 "RedriveAllowPolicy" => value.is_empty() || RedriveAllowPolicy::parse(value).is_some(),
-                "Policy" => value.is_empty() || Policy::parse(value).is_ok(),
+                "Policy" => value.is_empty() || Policy::of_queue(value).is_ok(),
                 "RedrivePolicy" | "KmsMasterKeyId" => true,
                 _ => return Err(unknown_queue_attribute(operation, name)),
             }
@@ -325,8 +325,9 @@ struct State {
     queues: BTreeMap<String, Queue>,
     topics: BTreeMap<String, Topic>,
     subscriptions: BTreeMap<String, Arc<Subscription>>,
-    /// Subscriptions removed by someone else than their owner, which their tokens restore.
-    unsubscribed: Vec<Subscription>,
+    /// Subscriptions removed by someone else than their owner, and when: SNS keeps them as deleted for
+    /// a while, and their tokens, if the queue got one, restore them.
+    unsubscribed: Vec<(Instant, Subscription)>,
     buckets: BTreeMap<String, Bucket>,
     /// When queues were deleted, by URL (SQS refuses to create them again for 60 seconds).
     deleted_queues: HashMap<String, Instant>,
@@ -1813,7 +1814,7 @@ impl Inner {
             all.insert("ContentBasedDeduplication".into(), "false".into());
         }
         all.extend(attributes.clone());
-        let policy = topic_policy("CreateTopic", &all["Policy"])?;
+        let policy = topic_policy("CreateTopic", &all["Policy"], &topic_arn)?;
         state.topics.insert(
             topic_arn.clone(),
             Topic {
@@ -1831,14 +1832,15 @@ impl Inner {
 
 /// The parsed `Policy` attribute of a queue (validated when it was set).
 fn policy_of(attributes: &StringMap) -> Option<Policy> {
-    attributes.get("Policy").and_then(|policy| Policy::parse(policy).ok())
+    attributes.get("Policy").and_then(|policy| Policy::of_queue(policy).ok())
 }
 
 /// Parses a topic's `Policy`, refusing a malformed one.
-fn topic_policy(operation: &'static str, policy: &str) -> Result<Policy> {
-    Policy::parse(policy).map_err(|reason| {
+fn topic_policy(operation: &'static str, policy: &str, topic_arn: &str) -> Result<Policy> {
+    Policy::of_topic(policy, topic_arn).map_err(|reason| {
         let prefix = if operation == "CreateTopic" { "Attributes Reason: " } else { "" };
-        sns_invalid(operation, format!("Invalid parameter: {prefix}Policy Error: {reason}"))
+        let error = if reason == access::UNIQUE_IDS { "" } else { "Policy Error: " };
+        sns_invalid(operation, format!("Invalid parameter: {prefix}{error}{reason}"))
     })
 }
 
@@ -2186,8 +2188,15 @@ fn validate_subscription_attribute(name: &str, value: &str) -> Result<()> {
 }
 
 /// Validates a subscription's `RedrivePolicy`: its dead-letter queue must be of the account and
-/// Region of the subscription.
-fn validate_subscription_redrive(operation: &'static str, policy: &str, region: &str, account: &str) -> Result<()> {
+/// Region of the subscription, and a FIFO queue if the topic is a FIFO topic ("FIFO topic
+/// subscriptions use FIFO queues, and standard topic subscriptions use standard queues").
+fn validate_subscription_redrive(
+    operation: &'static str,
+    policy: &str,
+    region: &str,
+    account: &str,
+    topic_arn: &str,
+) -> Result<()> {
     if policy.is_empty() {
         return Ok(());
     }
@@ -2200,7 +2209,13 @@ fn validate_subscription_redrive(operation: &'static str, policy: &str, region: 
     };
     match arn::Arn::parse(&target) {
         Ok(target) if target.service != "sqs" => refused("deadLetterTargetArn must be the ARN of an SQS queue"),
-        Ok(target) if target.region == region && target.account == account => Ok(()),
+        Ok(target) if target.region == region && target.account == account => {
+            if target.resource.ends_with(".fifo") == topic_arn.ends_with(".fifo") {
+                Ok(())
+            } else {
+                refused("a FIFO topic needs a FIFO queue as dead-letter queue, a standard topic a standard queue")
+            }
+        }
         Ok(_) => refused("the dead-letter queue must be in the account and Region of the subscription"),
         Err(_) => refused("deadLetterTargetArn must be the ARN of an SQS queue"),
     }
@@ -2322,7 +2337,8 @@ impl SnsApi for MemorySns {
             state.subscriptions.values().filter(|s| s.topic_arn == topic_arn).partition(|s| s.confirmed);
         attributes.insert("SubscriptionsConfirmed".into(), confirmed.len().to_string());
         attributes.insert("SubscriptionsPending".into(), pending.len().to_string());
-        attributes.insert("SubscriptionsDeleted".into(), "0".into());
+        let deleted = state.unsubscribed.iter().filter(|(_, sub)| sub.topic_arn == topic_arn).count();
+        attributes.insert("SubscriptionsDeleted".into(), deleted.to_string());
         Ok(attributes)
     }
 
@@ -2337,7 +2353,7 @@ impl SnsApi for MemorySns {
         let topic = state.topics.get_mut(topic_arn).ok_or_else(|| topic_not_found("SetTopicAttributes"))?;
         validate_topic_attribute("SetTopicAttributes", topic.fifo, name, value)?;
         if name == "Policy" {
-            topic.policy = topic_policy("SetTopicAttributes", value)?;
+            topic.policy = topic_policy("SetTopicAttributes", value, topic_arn)?;
         }
         topic.attributes.insert(name.to_string(), value.to_string());
         Ok(())
@@ -2367,7 +2383,7 @@ impl SnsApi for MemorySns {
         self.authorize(&state, topic_arn, "DeleteTopic", Some("SNS:DeleteTopic"), &[])?;
         state.topics.remove(topic_arn);
         state.subscriptions.retain(|_, sub| sub.topic_arn != topic_arn);
-        state.unsubscribed.retain(|sub| sub.topic_arn != topic_arn);
+        state.unsubscribed.retain(|(_, sub)| sub.topic_arn != topic_arn);
         Ok(())
     }
 
@@ -2384,7 +2400,7 @@ impl SnsApi for MemorySns {
             validate_subscription_attribute(name, value)?;
         }
         if let Some(policy) = attributes.get("RedrivePolicy") {
-            validate_subscription_redrive("Subscribe", policy, &self.inner.region, &self.account)?;
+            validate_subscription_redrive("Subscribe", policy, &self.inner.region, &self.account, topic_arn)?;
         }
         let filter = filter_of(attributes.get("FilterPolicy"), attributes.get("FilterPolicyScope"), "Subscribe")?;
         let mut state = self.inner.state.lock();
@@ -2422,6 +2438,15 @@ impl SnsApi for MemorySns {
             }
             return Ok(existing.arn.clone());
         }
+        if state.unsubscribed.iter().any(|(_, s)| {
+            s.topic_arn == topic_arn && s.protocol == protocol && s.endpoint == endpoint && *s.owner == *self.account
+        }) {
+            return Err(sns_invalid(
+                "Subscribe",
+                "Invalid parameter: Endpoint Reason: The subscription of this endpoint was deleted by another account: \
+                 it can only be restored for now",
+            ));
+        }
         let subscription_arn = format!("{topic_arn}:{}", uuid::Uuid::new_v4());
         let mut all = StringMap::from([("RawMessageDelivery".to_string(), "false".to_string())]);
         all.extend(attributes.clone());
@@ -2453,13 +2478,17 @@ impl SnsApi for MemorySns {
         if !state.topics.contains_key(topic_arn) {
             return Err(topic_not_found("ListSubscriptionsByTopic"));
         }
-        Ok(state
+        // The status of a subscription nobody confirmed yet, or that was removed, stands for its ARN.
+        let current = state
             .subscriptions
             .values()
-            .filter(|s| s.topic_arn == topic_arn)
-            .map(|s| SubscriptionInfo {
-                // The ARN of a subscription nobody confirmed yet is not listed.
-                subscription_arn: if s.confirmed { s.arn.clone() } else { "PendingConfirmation".into() },
+            .map(|s| (&**s, if s.confirmed { s.arn.as_str() } else { "PendingConfirmation" }));
+        let deleted = state.unsubscribed.iter().map(|(_, s)| (s, "Deleted"));
+        Ok(current
+            .chain(deleted)
+            .filter(|(s, _)| s.topic_arn == topic_arn)
+            .map(|(s, arn)| SubscriptionInfo {
+                subscription_arn: arn.to_string(),
                 owner: s.owner.clone(),
                 protocol: s.protocol.clone(),
                 endpoint: s.endpoint.clone(),
@@ -2505,7 +2534,13 @@ impl SnsApi for MemorySns {
             .ok_or_else(|| subscription_not_found("SetSubscriptionAttributes"))?;
         self.authorize_owner(subscription, "SetSubscriptionAttributes")?;
         if name == "RedrivePolicy" {
-            validate_subscription_redrive("SetSubscriptionAttributes", value, &self.inner.region, &subscription.owner)?;
+            validate_subscription_redrive(
+                "SetSubscriptionAttributes",
+                value,
+                &self.inner.region,
+                &subscription.owner,
+                &subscription.topic_arn,
+            )?;
         }
         let subscription = Arc::make_mut(subscription);
         let mut attributes = subscription.attributes.clone();
@@ -2542,11 +2577,11 @@ impl SnsApi for MemorySns {
             ));
         }
         let notify = !owner && !subscription.authenticate_on_unsubscribe;
-        let removed = state.subscriptions.remove(subscription_arn);
-        if let Some(removed) = removed.filter(|_| notify) {
-            let removed = Subscription { confirmation: Some(Confirmation::request()), ..Arc::unwrap_or_clone(removed) };
+        if let Some(removed) = state.subscriptions.remove(subscription_arn).filter(|_| !owner) {
+            let confirmation = notify.then(Confirmation::request);
+            let removed = Subscription { confirmation, ..Arc::unwrap_or_clone(removed) };
             delivery::send_notice(&mut state, &self.inner.region, &removed, Notice::UnsubscribeConfirmation);
-            state.unsubscribed.push(removed);
+            state.unsubscribed.push((Instant::now(), removed));
         }
         Ok(())
     }

@@ -306,6 +306,15 @@ pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &
     Ok(Some(document.to_string()))
 }
 
+/// The size of a queue policy that exceeds
+/// [SQS's quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
+/// of 20 statements and 8,192 bytes, in words.
+pub fn over_quota(policy: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(policy).ok()?;
+    let statements = document.get("Statement").map(as_list).unwrap_or_default().len();
+    (statements > 20 || policy.len() > 8192).then(|| format!("{statements} statements in {} bytes", policy.len()))
+}
+
 /// Returns the policy without the statement fanferro added for `topic_arn` (by its id): `None`
 /// when it has none (or is not a JSON object), an empty string when no statement is left (which
 /// removes the policy: SQS rejects one without statements).

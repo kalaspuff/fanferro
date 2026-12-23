@@ -17,6 +17,10 @@ use crate::types::arn::{dns_suffix, partition_for_region};
 /// How long SNS keeps a subscription that is not confirmed, and accepts a confirmation token.
 const CONFIRMATION_LIFETIME: Duration = Duration::from_secs(2 * 24 * 60 * 60);
 
+/// How long a subscription that someone else than its owner removed stays deleted, before its owner
+/// can subscribe the queue again ([AWS re:Post](https://repost.aws/knowledge-center/sns-cross-account-subscription)).
+const DELETED_LIFETIME: Duration = Duration::from_secs(72 * 60 * 60);
+
 #[derive(Debug, Clone)]
 pub(super) struct Subscription {
     pub(super) arn: String,
@@ -176,13 +180,13 @@ pub(super) fn send_notice(state: &mut State, region: &str, subscription: &Subscr
 }
 
 impl State {
-    /// Forgets the subscriptions nobody confirmed in time, and those removed that nobody restored.
+    /// Forgets the subscriptions nobody confirmed in time, and those removed long ago.
     pub(super) fn expire_confirmations(&mut self, now: Instant) {
         let valid = |subscription: &Subscription| {
             subscription.confirmation.as_ref().is_some_and(|confirmation| confirmation.valid(now))
         };
         self.subscriptions.retain(|_, subscription| subscription.confirmed || valid(subscription));
-        self.unsubscribed.retain(valid);
+        self.unsubscribed.retain(|(removed, _)| now.duration_since(*removed) < DELETED_LIFETIME);
     }
 
     /// Confirms the subscription of `topic_arn` that `token` was sent for (or restores it, when it
@@ -195,8 +199,16 @@ impl State {
                     .as_ref()
                     .is_some_and(|confirmation| confirmation.token == token && confirmation.valid(now))
         };
-        if let Some(index) = self.unsubscribed.iter().position(sent) {
-            let subscription = self.unsubscribed.remove(index);
+        if let Some(index) = self.unsubscribed.iter().position(|(_, subscription)| sent(subscription)) {
+            let (_, subscription) = self.unsubscribed.remove(index);
+            // Another account may have subscribed the queue since: a queue is subscribed once.
+            if let Some(newer) = self.subscriptions.values().find(|newer| {
+                newer.topic_arn == topic_arn
+                    && newer.protocol == subscription.protocol
+                    && newer.endpoint == subscription.endpoint
+            }) {
+                return Some(newer.arn.clone());
+            }
             let arn = subscription.arn.clone();
             self.subscriptions.insert(arn.clone(), Arc::new(subscription));
             return Some(arn);

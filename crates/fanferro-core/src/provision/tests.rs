@@ -811,7 +811,7 @@ mod stale_reads {
         Client::with_backend(broker.backend(), ClientConfig::default()).unwrap()
     }
 
-    fn spec(topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> SubscriptionSpec {
+    pub(super) fn spec(topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> SubscriptionSpec {
         let mut attributes = StringMap::new();
         if let Some(dead_letter) = dead_letter {
             attributes.insert("RedrivePolicy".into(), format!(r#"{{"deadLetterTargetArn":"{}"}}"#, dead_letter.arn));
@@ -828,7 +828,7 @@ mod stale_reads {
         }
     }
 
-    fn grants(report: &Report<SubscriptionInfo>) -> usize {
+    pub(super) fn grants(report: &Report<SubscriptionInfo>) -> usize {
         report.actions.iter().filter(|action| action.starts_with("allowed")).count()
     }
 
@@ -1247,4 +1247,48 @@ async fn topics_deliver_whatever_the_queue_policy_was_before_provisioning() {
         assert!(report.error.is_none(), "{policy}: {report:?}");
         assert_eq!(delivered(&broker, &partner).await, 1, "{policy}");
     }
+}
+
+#[tokio::test]
+async fn a_subscription_the_topics_owner_removed_is_missing_and_says_why_it_cannot_be_made() {
+    let (broker, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+    let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap().arn;
+    partner.backend().sns.unsubscribe(&subscription).await.unwrap();
+    // SNS lists it as "Deleted", which is not a subscription that waits for its confirmation.
+    let report = own.ensure_subscription(&across_accounts(true, ProvisionPolicy::default())).await.unwrap();
+    assert_eq!((report.status, report.drift.len()), (ProvisionStatus::Missing, 0));
+    let report = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("removed by another account") && error.contains("72 hours"), "{error}");
+    // Another account's subscription next to it is the one there is.
+    partner.backend().sns.subscribe(PARTNER_TOPIC, "sqs", OWN_QUEUE, &StringMap::new()).await.unwrap();
+    let request = broker.queue_messages("memory://us-east-1/111111111111/work").unwrap().pop().unwrap();
+    let token = serde_json::from_str::<serde_json::Value>(&request.body).unwrap()["Token"].clone();
+    own.backend().sns.confirm_subscription(PARTNER_TOPIC, token.as_str().unwrap()).await.unwrap();
+    let verify = across_accounts(false, ProvisionPolicy::default());
+    assert_eq!(partner.ensure_subscription(&verify).await.unwrap().status, ProvisionStatus::Found);
+}
+
+#[tokio::test]
+async fn a_queue_policy_over_the_quota_says_how_to_allow_more_topics() {
+    use stale_reads::{grants, spec};
+    let client = client();
+    let mut topics = Vec::new();
+    for index in 0..21 {
+        let name = format!("events-{index}");
+        let topic = TopicSpec { name: Some(name), policy: ensure(), ..TopicSpec::default() };
+        topics.push(client.ensure_topic(&topic).await.unwrap().resource.unwrap());
+    }
+    let (_, queue) = topic_and_queue(&client, "unused", "listener").await;
+    for topic in &topics[..20] {
+        assert!(client.ensure_subscription(&spec(topic, &queue, None)).await.unwrap().error.is_none());
+    }
+    let report = client.ensure_subscription(&spec(&topics[20], &queue, None)).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("21 statements") && error.contains("aws:SourceArn pattern"), "{error}");
+    // What it suggests works: one statement for all of them.
+    let allow = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage","Resource":"*","Condition":{"ArnLike":{"aws:SourceArn":"arn:aws:sns:*:*:events-*"}}}}"#;
+    client.backend().sqs.set_queue_attributes(&queue.url, &attrs(&[("Policy", allow)])).await.unwrap();
+    let report = client.ensure_subscription(&spec(&topics[20], &queue, None)).await.unwrap();
+    assert!(report.error.is_none() && grants(&report) == 0, "{report:?}");
 }

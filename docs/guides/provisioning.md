@@ -43,7 +43,11 @@ id, `ListSubscriptionsByTopic`) → **verify** (read attributes and tags, comput
 also make sure the queue policy lets the topic send (`manage_queue_policy`, a statement with
 `aws:SourceArn`), including the subscription's own dead-letter queue. A queue `policy` in
 `QueueAttributes` is compared and updated together with those statements, so provisioning the
-queue never revokes a subscription's permission.
+queue never revokes a subscription's permission. SQS allows
+[20 statements](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
+in a queue's policy, so for more than 20 topics write one statement for all of them into the queue's
+`policy` (`"Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:orders-*"}}`):
+provisioning adds none for a topic the policy already allows.
 
 `client.provision()` (and so `async with client`) resolves the buckets, topics and queues
 concurrently, up to 8 at a time, and then the subscriptions, so a service's startup waits for a few
@@ -243,6 +247,11 @@ subscription, and one sent before the queue's policy allowed the topic never arr
 lists the ARN of such a subscription nor deletes it, so `subscription.delete()` refuses. Only the
 account that made a subscription can read its attributes: declare one that the other team made with
 `Provisioning.assume()`.
+
+Either team can remove the subscription. When the other one than made it does, the team that made it
+cannot subscribe the queue again
+[for 72 hours](https://repost.aws/knowledge-center/sns-cross-account-subscription): leave the removal to
+the team that subscribed.
 
 [Test both sides](testing.md#topics-and-queues-of-other-accounts) on one in-memory broker.
 
