@@ -947,7 +947,7 @@ async def sqs_number_range(probe: Probe) -> None:
         try:
             await asyncio.to_thread(function, **arguments)
         except (BotoCoreError, ClientError) as error:
-            response = getattr(error, "response", {}).get("Error", {})
+            response = response_of(error).get("Error", {})
             probe.fact(key, {"code": response.get("Code"), "message": response.get("Message")})
             return False
         probe.fact(key, "ok")
@@ -1416,7 +1416,7 @@ async def move_task(probe: Probe, dlq: fanferro.Queue, key: str, destination: st
         earlier = {task.get("StartedTimestamp") for task in await asyncio.to_thread(tasks)}
         await asyncio.to_thread(sqs.start_message_move_task, **arguments)
     except (BotoCoreError, ClientError) as error:  # also an emulator without the operation
-        code = getattr(error, "response", {}).get("Error", {}).get("Code")
+        code = response_of(error).get("Error", {}).get("Code")
         probe.fact(f"{key}.start", {"error": type(error).__name__, "code": code, "info.message": str(error)})
         return
     probe.fact(f"{key}.start", "ok")
@@ -1916,6 +1916,11 @@ async def sns_deleted_topic(probe: Probe) -> None:
 # -- limits and redrives: questions for the next run on AWS (docs/parity) ------------------------
 
 
+def response_of(error: Exception) -> dict[str, Any]:
+    """The response in a botocore error; empty when the call got none (its connection errors hold ``None``)."""
+    return getattr(error, "response", None) or {}
+
+
 async def raw_call(probe: Probe, key: str, function: Callable[..., Any], **arguments: Any) -> Any:
     """Records ``"ok"`` or the code and text of a boto3 call; returns its response (``None`` on errors).
 
@@ -1926,7 +1931,7 @@ async def raw_call(probe: Probe, key: str, function: Callable[..., Any], **argum
     try:
         response = await asyncio.to_thread(function, **arguments)
     except (BotoCoreError, ClientError) as error:
-        details = getattr(error, "response", {})
+        details = response_of(error)
         probe.fact(
             key,
             {
@@ -2621,7 +2626,7 @@ async def sqs_principal_arn(probe: Probe) -> None:
         try:
             await asyncio.to_thread(sqs.send_message, QueueUrl=queue.url, MessageBody="x")
         except (BotoCoreError, ClientError) as error:
-            code = str(getattr(error, "response", {}).get("Error", {}).get("Code"))
+            code = str(response_of(error).get("Error", {}).get("Code"))
             probe.fact(f"{key}.denied", True if "AccessDenied" in code else code)
         else:
             probe.fact(f"{key}.denied", False)
@@ -2641,7 +2646,7 @@ OBJECT_KEYS = {
 async def s3_object_keys(probe: Probe) -> None:
     """How object keys are written in S3's events: through an EventBridge rule, and as S3's own
     notifications, of the same objects of one bucket."""
-    from botocore.exceptions import ClientError
+    from botocore.exceptions import BotoCoreError, ClientError
 
     client = probe.client()
     via_rule = client.queue(probe.name("keys-rule"), attributes=may_send("events.amazonaws.com"))
@@ -2652,7 +2657,11 @@ async def s3_object_keys(probe: Probe) -> None:
 
     def create_bucket() -> None:
         elsewhere = {"CreateBucketConfiguration": {"LocationConstraint": probe.target.region}}
-        s3.create_bucket(Bucket=bucket, **(elsewhere if probe.target.region != "us-east-1" else {}))
+        try:
+            s3.create_bucket(Bucket=bucket, **(elsewhere if probe.target.region != "us-east-1" else {}))
+        except ClientError as error:  # the answer to an earlier try was lost
+            if error.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
+                raise
 
     def create_rule() -> None:
         pattern = {"source": ["aws.s3"], "detail": {"bucket": {"name": [bucket]}}}
@@ -2708,30 +2717,41 @@ async def s3_object_keys(probe: Probe) -> None:
         while time.monotonic() - started < timeout and not done():
             rounds += 1
             for key in keys:
-                await asyncio.to_thread(s3.put_object, Bucket=bucket, Key=key, Body=b"x")
+                await tried("put", s3.put_object, Bucket=bucket, Key=key, Body=b"x")
             again = time.monotonic() + (15 if probe.target.real else 2)
             while time.monotonic() < again and not done():
-                found = await asyncio.to_thread(receive, via_rule)
+                found = await tried("receive", receive, via_rule) or []
                 from_rule.update(event["detail"]["object"]["key"] for event in found)
-                found = await asyncio.to_thread(receive, directly)  # the first is a test event, without records
+                found = await tried("receive", receive, directly) or []  # the first is a test event, without records
                 from_s3.update(record["s3"]["object"]["key"] for event in found for record in event.get("Records", []))
         return rounds
+
+    async def tried(key: str, function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """The function's result, or None when the call fails: the next round tries again."""
+        try:
+            return await asyncio.to_thread(function, *args, **kwargs)
+        except (BotoCoreError, ClientError) as error:
+            code = response_of(error).get("Error", {}).get("Code")
+            probe.fact(f"info.{key}_failed", code or type(error).__name__)
+            await asyncio.sleep(1)
+            return None
 
     # S3 takes about five minutes to send events after they were turned on.
     def live() -> bool:
         return (bool(from_rule) or not with_rule) and (bool(from_s3) or not with_queue)
-
-    probe.fact("info.canaries", await put_until(["canary-1"], live, 420 if probe.target.real else 10))
 
     def complete() -> bool:
         return (len(written(from_rule)) >= len(expected) or not with_rule) and (
             len(written(from_s3)) >= len(expected) or not with_queue
         )
 
-    probe.fact("info.rounds", await put_until(sorted(expected), complete, 180 if probe.target.real else 15))
-    probe.fact("sent", sorted(expected))
-    probe.fact("rule", written(from_rule))
-    probe.fact("s3", written(from_s3))
+    try:
+        probe.fact("info.canaries", await put_until(["canary-1"], live, 420 if probe.target.real else 10))
+        probe.fact("info.rounds", await put_until(sorted(expected), complete, 180 if probe.target.real else 15))
+    finally:  # what arrived answers the question, also when the time is up
+        probe.fact("sent", sorted(expected))
+        probe.fact("rule", written(from_rule))
+        probe.fact("s3", written(from_s3))
 
 
 RULE_TARGET = "queue"

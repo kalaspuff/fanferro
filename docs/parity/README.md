@@ -224,7 +224,7 @@ None of the first run's questions is still open; the findings they led to are in
 ## Questions for the next run
 
 These scenarios ask real AWS what no recorded run has answered. They take about 12 minutes side by side,
-most of it waiting for S3 to turn on a new bucket's events, and a few hundred requests. Print the
+most of it waiting for S3 to turn on a new bucket's events, and up to a few thousand requests. Print the
 `iam-policy` again first: `s3.object_keys` needs rules of EventBridge, which earlier policies did not allow.
 Use credentials of a role (as AWS IAM Identity Center and `aws sts assume-role` give) if you can, since
 `sqs.principal_arn` has questions about sessions that an IAM user cannot answer:
