@@ -29,7 +29,6 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
-import threading
 import time
 import weakref
 from dataclasses import dataclass, field
@@ -37,6 +36,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from fanferro._core import traceparent_from_xray, xray_from_traceparent
+from fanferro._fork import ForkSafeLock
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping
@@ -239,7 +239,7 @@ _CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
 # providers are held weakly; one that takes no weak references (or no hash) is held for good, by id.
 _SHARED_METRICS: weakref.WeakKeyDictionary[Any, _SharedMetrics] = weakref.WeakKeyDictionary()
 _SHARED_METRICS_HELD: dict[int, tuple[Any, _SharedMetrics]] = {}
-_SHARED_METRICS_LOCK = threading.Lock()
+_SHARED_METRICS_LOCK = ForkSafeLock()
 
 
 def _registered(provider: Any) -> _SharedMetrics | None:
@@ -320,7 +320,7 @@ class _SharedMetrics:
     )
 
     def __init__(self, meter: Any, observation: Any) -> None:
-        self.lock = threading.Lock()
+        self.lock = ForkSafeLock()
         self._observation = observation
         self._runtimes: weakref.WeakSet[TelemetryRuntime] = weakref.WeakSet()
         self._sources: dict[int, _Source] = {}

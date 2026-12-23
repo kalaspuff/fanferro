@@ -53,7 +53,8 @@ impl PyConsumerEngine {
     /// Starts receiving.
     fn start(&self) -> PyResult<()> {
         let engine = self.engine()?;
-        let _guard = handle().enter();
+        let runtime = handle()?;
+        let _guard = runtime.enter();
         engine.start().map_err(to_py_err)
     }
 

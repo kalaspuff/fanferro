@@ -227,6 +227,11 @@ pub(crate) struct EngineInner {
     paused: watch::Sender<bool>,
     state: Mutex<EngineState>,
     pollers: Mutex<Pollers>,
+    /// The tasks of the receive loops, which [`ConsumerEngine::stop_receiving`] waits for. A loop is
+    /// spawned under this lock and never under the lock of `pollers`: once the runtime has shut
+    /// down, spawning drops the loop on the spot, and its [`PollerSlot`] takes that lock.
+    /// (`poller_tasks` before `pollers` where both are held.)
+    poller_tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -379,7 +384,6 @@ impl Drop for NotReceiving<'_> {
 /// full (see [`EngineInner::add_poller`]).
 #[derive(Debug, Default)]
 struct Pollers {
-    handles: Vec<JoinHandle<()>>,
     /// Loops running.
     active: usize,
     /// In-flight permits that ended extra loops added and that are still to be taken back
@@ -509,32 +513,33 @@ impl EngineInner {
     /// free and fewer than `max_pollers` loops run. It stops at its first receive that does not
     /// come back full.
     pub(crate) fn add_poller(self: &Arc<Self>) {
-        let mut pollers = self.pollers.lock();
-        // Under the lock: `stop_receiving` cancels before it takes the loops to wait for.
-        if self.receive_token.is_cancelled() || pollers.active >= self.settings.max_pollers || self.is_paused() {
-            return;
-        }
-        self.take_back_surplus(&mut pollers);
-        if self.permits.available_permits() < usize::from(self.settings.batch_size) {
-            return;
-        }
-        pollers.handles.retain(|handle| !handle.is_finished());
-        let handle = self.spawn_poller(&mut pollers, true);
-        pollers.handles.push(handle);
+        let mut tasks = self.poller_tasks.lock();
+        let slot = {
+            let mut pollers = self.pollers.lock();
+            // Under the lock of the tasks: `stop_receiving` cancels before it takes those to wait for.
+            if self.receive_token.is_cancelled() || pollers.active >= self.settings.max_pollers || self.is_paused() {
+                return;
+            }
+            self.take_back_surplus(&mut pollers);
+            if self.permits.available_permits() < usize::from(self.settings.batch_size) {
+                return;
+            }
+            self.poller_slot(&mut pollers, self.settings.extra_poller_slots)
+        };
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(self.runtime.spawn(poller::poll_loop(slot, true)));
     }
 
-    /// Spawns a receive loop (`extra`: one that ends at its first receive that is not full, and
-    /// adds `extra_poller_slots` in-flight permits while it runs).
-    fn spawn_poller(self: &Arc<Self>, pollers: &mut Pollers, extra: bool) -> JoinHandle<()> {
+    /// Registers a receive loop that adds `added` in-flight permits while it runs. Spawn the loop
+    /// after giving back the lock of `pollers` (see `poller_tasks`).
+    fn poller_slot(self: &Arc<Self>, pollers: &mut Pollers, added: usize) -> PollerSlot {
         pollers.active += 1;
         self.metrics.pollers.add(1);
-        let added = if extra { self.settings.extra_poller_slots } else { 0 };
         // Permits an ended loop left behind are reused before new ones are added.
         let reused = added.min(pollers.surplus);
         pollers.surplus -= reused;
         self.permits.add_permits(added - reused);
-        let slot = PollerSlot { inner: self.clone(), added };
-        self.runtime.spawn(poller::poll_loop(slot, extra))
+        PollerSlot { inner: self.clone(), added }
     }
 
     /// Takes back the free permits ended extra loops added (see [`Pollers::surplus`]).
@@ -1040,6 +1045,7 @@ impl ConsumerEngine {
                 paused: watch::Sender::new(false),
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
+                poller_tasks: Mutex::new(Vec::new()),
                 receives: Mutex::new(ReceivesInFlight::default()),
                 // Messages received by someone else are left to them (see `ConsumerConfig::external`).
                 leave_dropped: AtomicBool::new(settings.external),
@@ -1098,10 +1104,10 @@ impl ConsumerEngine {
         }
         *inner.background.lock() = background;
         if !inner.settings.external {
-            let mut pollers = inner.pollers.lock();
+            let mut tasks = inner.poller_tasks.lock();
             for _ in 0..inner.settings.pollers {
-                let handle = inner.spawn_poller(&mut pollers, false);
-                pollers.handles.push(handle);
+                let slot = inner.poller_slot(&mut inner.pollers.lock(), 0);
+                tasks.push(inner.runtime.spawn(poller::poll_loop(slot, false)));
             }
         }
         inner.client.events().emit(EventKind::ConsumerStarted, || {
@@ -1261,7 +1267,7 @@ impl ConsumerEngine {
         if abort {
             self.inner.abort_token.cancel();
         }
-        let pollers = std::mem::take(&mut self.inner.pollers.lock().handles);
+        let pollers = std::mem::take(&mut *self.inner.poller_tasks.lock());
         for poller in pollers {
             let _ = poller.await;
         }
