@@ -96,7 +96,8 @@ One observation, without attributes: the sum over the clients of the meter provi
 ## Outbox relays
 
 One observation per name of the relays that run, with the attribute `fanferro.relay`: the highest value
-of those of that name. The counter also has `messaging.destination.name`. `relay.health()` has the same.
+of those of that name. The counter also has `messaging.destination.name`. `relay.health()` tells what the
+gauges do.
 
 | Instrument | Kind | Unit | Description |
 | --- | --- | --- | --- |

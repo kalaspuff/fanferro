@@ -194,7 +194,7 @@ cancelled at shutdown, and releases the claims of the rows it did not attempt wi
 `release(records)`. Without that method the relay calls `mark_failed` for them, which counts an
 attempt, and leaves the claims of rows that wait for a destination that refuses every message
 (below) to run out with their lease. An error of the store while recording one row's failure is
-logged and does not end the round. When marking published rows fails, the relay pauses for
+reported and does not end the round. When marking published rows fails, the relay pauses for
 `poll_interval` and marks them once more; if that fails too, they are published again when their
 lease ends, not before. A relay that is stopped or cancelled marks them once more at once. A row may
 be marked published more than once.
