@@ -58,7 +58,7 @@ use self::hold::Hold;
 use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
 use crate::client::Client;
 use crate::consumer::settle::may_have_applied;
-use crate::error::{Error, Result};
+use crate::error::{AwsErrorKind, Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
 use crate::retry::Backoff;
@@ -198,8 +198,8 @@ pub struct RedriveReport {
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
     pub unreleased: usize,
-    /// The error that stopped the redrive before the queue was empty (a receive that failed, too
-    /// many messages held or in flight), if one did.
+    /// The error that stopped the redrive before the queue was empty (a receive that failed, sends or
+    /// deletes that SQS refuses for every message, too many messages held or in flight), if one did.
     pub error: Option<Error>,
 }
 
@@ -282,8 +282,9 @@ impl Client {
     /// Moves the messages of a dead-letter queue to their source queue or to `options.to`.
     ///
     /// Runs until the queue has no visible messages left, `options.limit` messages were moved,
-    /// or a receive fails: the report then holds that error in [`RedriveReport::error`], next to
-    /// what the redrive did until then (messages moved stay moved). Invalid options are an `Err`.
+    /// a receive fails, or SQS refuses every delete, or every send (a missing permission): the report then
+    /// holds that error in [`RedriveReport::error`], next to what the redrive did until then (messages
+    /// moved stay moved). Invalid options are an `Err`.
     ///
     /// Dropping the future stops the redrive after the batch it is moving. So does
     /// [`Client::stop_background`], from the moment this is called, before the future is polled.
@@ -536,6 +537,17 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Why SQS refuses a call whatever the messages are, if that is why each of them failed: a permission, a
+/// key or the queue is missing.
+fn refused<T>(results: &[Result<T>]) -> Option<Error> {
+    let refusal = |result: &Result<T>| {
+        let error = result.as_ref().err()?;
+        let kind = error.aws()?.kind;
+        matches!(kind, AwsErrorKind::AccessDenied | AwsErrorKind::NotFound | AwsErrorKind::Kms).then(|| error.clone())
+    };
+    results.iter().map(refusal).reduce(|first, next| next.and(first)).flatten()
+}
+
 /// The client's time, which goes on evenly from the start of a run when the system's clock is set.
 struct Clock {
     started: OffsetDateTime,
@@ -672,6 +684,8 @@ struct Redrive<'a> {
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
+    /// Queues that refuse every message, by URL, and why: they are not asked again.
+    refusing: BTreeMap<String, Error>,
     /// When the next message may be sent (`max_per_second`).
     next_send: Instant,
     moved: Moved,
@@ -688,6 +702,7 @@ impl<'a> Redrive<'a> {
             urls: HashMap::new(),
             arn: None,
             blocked_groups: HashSet::new(),
+            refusing: BTreeMap::new(),
             next_send: Instant::now(),
             moved: Moved::default(),
         }
@@ -714,17 +729,19 @@ impl<'a> Redrive<'a> {
                 self.moved.received(&messages);
                 received.extend(messages);
                 if received.is_empty() {
-                    return Ok(());
+                    return self.all_refused().map_or(Ok(()), Err);
                 }
             }
             self.scan.check_cancelled()?;
-            self.move_batch(&mut received, wanted).await;
+            self.move_batch(&mut received, wanted).await?;
         }
     }
 
     /// Takes messages from the front of `received` until `wanted` of them can be moved, and moves
-    /// those. The messages that stay are held already.
-    async fn move_batch(&mut self, received: &mut VecDeque<ReceivedMessage>, wanted: usize) {
+    /// those. The messages that stay are held already. An error when SQS refuses to delete any message, or
+    /// when the only queue they go to (`options.to`) refuses all. One of several sources that does stops
+    /// nothing: its messages may be in front of those of the others each time.
+    async fn move_batch(&mut self, received: &mut VecDeque<ReceivedMessage>, wanted: usize) -> Result<()> {
         // Per destination, the messages to send, in the order they were received.
         let mut sends: BTreeMap<String, Vec<ReceivedMessage>> = BTreeMap::new();
         let mut count = 0;
@@ -756,6 +773,10 @@ impl<'a> Redrive<'a> {
                 Ok(url) if url == self.queue_url => {
                     self.not_moved(message, Some(url), Error::validation("the message's source is this queue"));
                 }
+                Ok(url) if self.refusing.contains_key(&url) => {
+                    let error = self.refusing[&url].clone();
+                    self.not_moved(message, Some(url), error);
+                }
                 Ok(url) if self.is_blocked(&url, &message) => {
                     self.behind(message, url);
                 }
@@ -772,15 +793,32 @@ impl<'a> Redrive<'a> {
             }
         }
         if count == 0 {
-            return;
+            return Ok(());
         }
         self.throttle(count).await;
         if self.scan.cancelled.is_cancelled() {
-            return;
+            return Ok(());
         }
         for (url, messages) in sends {
-            self.send(url, messages).await;
+            if let Some(error) = self.send(url.clone(), messages).await? {
+                if self.options.to.is_some() {
+                    return Err(error);
+                }
+                self.refusing.insert(url, error);
+            }
         }
+        Ok(())
+    }
+
+    /// Why a queue refuses every message, if all queues that messages were to be moved to do. Not when
+    /// some failed for a while only: another run may move those.
+    fn all_refused(&self) -> Option<Error> {
+        let accepting = self.report.destinations.keys().any(|url| !self.refusing.contains_key(url));
+        let others_failed = self.report.not_moved.iter().any(|failure| {
+            failure.error.is_retryable()
+                || failure.destination.as_ref().is_some_and(|url| !self.refusing.contains_key(url))
+        });
+        self.refusing.values().next().filter(|_| !accepting && !others_failed).cloned()
     }
 
     /// Whether this run moved the message before.
@@ -911,13 +949,17 @@ impl<'a> Redrive<'a> {
     ///
     /// In as many calls as it takes: a call carries at most [`SQS_MAX_BATCH_SIZE`], and one message of each
     /// group of a FIFO queue, since SQS may fail an entry and store a later one of the same call.
-    async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) {
+    ///
+    /// Returns why the queue refuses every message, if the last call says it does. An error when the
+    /// dead-letter queue refuses every delete: going on would copy it whole.
+    async fn send(&mut self, url: String, messages: Vec<ReceivedMessage>) -> Result<Option<Error>> {
         let fifo = url.ends_with(".fifo");
         let mut sent = Vec::with_capacity(messages.len());
         let mut waiting = messages;
         // Groups with a message that was not sent. Not `blocked_groups`: those hold back the messages
         // behind the one that stays, and what is here may be in front of it.
         let mut failed = HashSet::new();
+        let mut refusal = None;
         while !waiting.is_empty() {
             let (mut batch, mut later) = (Vec::new(), Vec::new());
             let mut groups = HashSet::new();
@@ -938,15 +980,16 @@ impl<'a> Redrive<'a> {
             }
             waiting = later;
             if !batch.is_empty() {
-                self.send_batch(&url, batch, &mut sent, &mut failed).await;
+                refusal = self.send_batch(&url, batch, &mut sent, &mut failed).await;
             }
         }
         if sent.is_empty() {
-            return;
+            return Ok(refusal);
         }
         self.report.moved += sent.len();
         *self.report.destinations.entry(url.clone()).or_default() += sent.len();
         let results = self.scan.delete(&sent).await;
+        let deletes_refused = refused(&results);
         for (message, result) in sent.into_iter().zip(results) {
             if let Err(error) = result {
                 self.report.not_deleted.push(NotMoved {
@@ -956,21 +999,22 @@ impl<'a> Redrive<'a> {
                 });
             }
         }
+        deletes_refused.map_or(Ok(refusal), Err)
     }
 
     /// Sends the messages of one call and adds those that were sent to `sent`, and the FIFO groups of
-    /// the others to `failed`.
+    /// the others to `failed`. Returns why the queue refuses every message, if it does.
     async fn send_batch(
         &mut self,
         url: &str,
         messages: Vec<ReceivedMessage>,
         sent: &mut Vec<ReceivedMessage>,
         failed: &mut HashSet<Option<String>>,
-    ) {
+    ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
         let at = self.moved.clock.now();
-        let results = match self.client.backend().sqs.send_message_batch(url, entries).await {
+        let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {
             Ok(results) => results
                 .into_iter()
                 .map(|result| {
@@ -979,6 +1023,7 @@ impl<'a> Redrive<'a> {
                 .collect(),
             Err(error) => vec![Err(error); messages.len()],
         };
+        let refusal = refused(&results);
         for (message, result) in messages.into_iter().zip(results) {
             match result {
                 Ok(id) => {
@@ -997,6 +1042,7 @@ impl<'a> Redrive<'a> {
                 }
             }
         }
+        refusal
     }
 
     /// Waits until sending `count` more messages keeps to `max_per_second`: time spent looking for

@@ -50,14 +50,22 @@ During 0.x only the latest minor release receives fixes.
   matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
   a negative `fanferro.attempt` counts as 0, cached decoders are capped per content type, and
   idempotency keys of ids longer than 200 characters are their SHA-256.
-* **SNS signatures**: consumers unwrap SNS notifications and handle subscription confirmations only
-  when SNS signed them (`Client(verify_sns_signatures=True)`, the default): the signing certificate
-  is fetched only over HTTPS from the SNS endpoint of the topic's region, and the signature
-  (`SignatureVersion` 1 or 2) is checked over the fields SNS signs. Other documents fail to decode.
+* **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle
+  subscription confirmations only when SNS signed them (`Client(verify_sns_signatures=True)`, the
+  default): the signing certificate is fetched only over HTTPS from the SNS endpoint of the topic's
+  region, and the signature (`SignatureVersion` 1 or 2) is checked over the fields SNS signs. Other
+  documents fail to decode, with one exception: **SNS does not sign the notifications of FIFO
+  topics**, so one without any signature whose topic's name ends in `.fifo` is unwrapped, and whoever
+  can send to the queue, or publish to a topic it subscribes to with raw delivery, can write one.
+  `message.topic_verified` is `False` for it: `message.topic_arn` is then what the sender wrote. Use
+  `sns_unwrap=False` on consumers of queues that only get raw deliveries. A signature proves the
+  topic's ARN and the body, not the message attributes, and anyone can have a topic of the same name
+  in another account: compare the whole ARN where it matters. See
+  [SNS subscriptions](docs/guides/consuming.md#sns-subscriptions).
   Bodies shaped like SNS notifications are also unwrapped only when they arrive without SQS message
   attributes of their own, as SNS delivers them, so that they cannot replace the attributes SNS
   filter policies matched. `auto_confirm_subscriptions` confirms only subscriptions to the topics
   the client subscribes the queue to. Clients of emulators that do not sign turn verification off.
 * **Message metadata is not authenticated**: types, ids, sources and the shape of AWS notifications
-  are what the sender wrote (the topic of a verified SNS notification is SNS's). The queue policy,
+  are what the sender wrote (the topic is SNS's when `message.topic_verified` is `True`). The queue policy,
   which says who may send to a queue, is the trust boundary.

@@ -163,6 +163,12 @@ moves messages until the queue has no visible messages left or `limit` were move
   a `RedriveError`, the receive error as its cause. What was moved stays moved, and the error's
   `result` says what the redrive did until then, messages left in both queues included: run it
   again.
+* So does a missing permission, KMS key or queue, for which SQS refuses whatever the redrive asks. When
+  it may not delete, the redrive stops at once: the messages it had just sent, at most ten, are then in
+  both queues (`result.not_deleted`). Fix that before you run it again, or it copies ten more. When it
+  may not send to the queue given as `to=`, it stops too. Without `to=`, messages may come from several
+  queues: it lists those of a queue that refuses them in `result.not_moved`, moves the others, and
+  raises at the end only if every queue refused.
 
 ### Only some of the messages
 

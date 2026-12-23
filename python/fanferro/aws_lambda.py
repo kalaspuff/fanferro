@@ -358,6 +358,8 @@ def sqs_handler(
         auto_ack: Ack messages whose handler returned without settling them; with ``False`` such
             records are reported as failed.
         sns_unwrap: Unwrap SNS notifications (subscriptions without raw delivery).
+            Turn it off for queues that only get raw deliveries: SNS does not sign the notifications
+            of FIFO topics, so whoever may send to the queue can write one.
         auto_confirm_subscriptions: Confirm SNS subscription requests that arrive on the queue.
         delete_offloaded_payloads: Delete a message's offloaded payload once it was acked.
 
