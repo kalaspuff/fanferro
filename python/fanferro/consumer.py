@@ -1105,13 +1105,15 @@ class Consumer:
             )
 
     async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
-        """The name and URL of the dead-letter queue."""
+        """The name of the dead-letter queue, as the application calls it, and its URL."""
         client = self._client
         queue = self.queue.dead_letter_queue
         if self.dead_letter_policy.queue is not None:
             queue = client.queue(self.dead_letter_policy.queue)
         if queue is not None:
-            return queue.name, (await queue.resolve()).url
+            found = await queue.resolve()
+            # Declared by name alone, a queue has another only if a fallback took its place.
+            return (found.name if queue._url is None else queue.name), found.url
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
         if isinstance(target, str) and target.count(":") >= 5:
@@ -1122,7 +1124,9 @@ class Consumer:
             )
             resource = report.get("resource")
             if resource:
-                return parts[5], resource["url"]
+                url = resource["url"]
+                declared = (queue.name for queue in client._queues.values() if queue._url == url)
+                return next(declared, parts[5]), url
         return None, None
 
     def request_stop(self) -> None:
