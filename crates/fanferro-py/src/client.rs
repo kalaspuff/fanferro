@@ -30,6 +30,7 @@ use crate::consumer::PyConsumerEngine;
 use crate::convert::{Repr, attributes_to_py, seconds, string_map_to_py, time_to_py};
 use crate::envelopes::builtin_set;
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
+use crate::once::interned;
 use crate::runtime::{convert, future_into_py, handle};
 use crate::types::PyWireMessage;
 
@@ -295,11 +296,12 @@ pub struct PyInjectedFault {
     broker: MemoryBroker,
     id: u64,
     fault: Fault,
+    pid: u32,
 }
 
 impl PyInjectedFault {
-    fn state(&self) -> FaultState {
-        self.broker.fault_state(self.id).unwrap_or_default()
+    fn state(&self) -> PyResult<FaultState> {
+        Ok(broker_of(&self.broker, self.pid)?.fault_state(self.id).unwrap_or_default())
     }
 }
 
@@ -337,25 +339,26 @@ impl PyInjectedFault {
 
     /// Calls that matched the fault's action and resource so far, failed or not.
     #[getter]
-    fn calls(&self) -> u32 {
-        self.state().calls
+    fn calls(&self) -> PyResult<u32> {
+        Ok(self.state()?.calls)
     }
 
     /// Calls the fault failed so far.
     #[getter]
-    fn failures(&self) -> u32 {
-        self.state().failures
+    fn failures(&self) -> PyResult<u32> {
+        Ok(self.state()?.failures)
     }
 
     /// Whether the fault may still fail calls (not cleared, `times` not used up).
     #[getter]
-    fn active(&self) -> bool {
-        self.state().active
+    fn active(&self) -> PyResult<bool> {
+        Ok(self.state()?.active)
     }
 
     /// Clears the fault: calls no longer fail because of it.
-    fn clear(&self) {
-        self.broker.clear_fault(self.id);
+    fn clear(&self) -> PyResult<()> {
+        broker_of(&self.broker, self.pid)?.clear_fault(self.id);
+        Ok(())
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -364,21 +367,26 @@ impl PyInjectedFault {
 
     #[pyo3(signature = (*_exc_info))]
     fn __exit__(&self, _exc_info: &Bound<'_, pyo3::types::PyTuple>) {
-        self.broker.clear_fault(self.id);
+        // Nothing to clear in a child forked in the block: the broker is the parent's.
+        if let Ok(broker) = broker_of(&self.broker, self.pid) {
+            broker.clear_fault(self.id);
+        }
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let state = self.state();
-        Ok(Repr::new(py, "InjectedFault")
+        let repr = Repr::new(py, "InjectedFault")
             .value(self.fault.action.as_str())?
             .field("code", self.fault.code.as_str())?
             .optional("resource", self.fault.resource.as_deref())?
             .optional("times", self.fault.times)?
-            .field("after", self.fault.after)?
-            .field("calls", state.calls)?
-            .field("failures", state.failures)?
-            .field("active", state.active)?
-            .finish())
+            .field("after", self.fault.after)?;
+        let repr = match self.state() {
+            Ok(state) => {
+                repr.field("calls", state.calls)?.field("failures", state.failures)?.field("active", state.active)?
+            }
+            Err(_) => repr.raw("<created before fork()>"),
+        };
+        Ok(repr.finish())
     }
 }
 
@@ -396,13 +404,18 @@ impl PyMemoryBroker {
     /// thread of the parent may have held the broker's lock when it forked, and nothing would
     /// release it in the child.
     pub fn inner(&self) -> PyResult<&MemoryBroker> {
-        if std::process::id() != self.pid {
-            return Err(ShutdownError::new_err(
-                "this MemoryBroker was created before fork(); create a new one (and its clients) in the child process",
-            ));
-        }
-        Ok(&self.inner)
+        broker_of(&self.inner, self.pid)
     }
+}
+
+/// `broker`, unless this process is not the one (`pid`) that created it.
+fn broker_of(broker: &MemoryBroker, pid: u32) -> PyResult<&MemoryBroker> {
+    if std::process::id() != pid {
+        return Err(ShutdownError::new_err(
+            "this MemoryBroker was created before fork(); create a new one (and its clients) in the child process",
+        ));
+    }
+    Ok(broker)
 }
 
 #[pymethods]
@@ -470,24 +483,24 @@ impl PyMemoryBroker {
     /// Creates an S3 bucket, owned by `owner` (the broker's account by default).
     #[pyo3(signature = (bucket, *, owner=None))]
     fn create_bucket(&self, bucket: &str, owner: Option<&str>) -> PyResult<()> {
-        self.inner.create_bucket(bucket, owner).map_err(to_py_err)
+        self.inner()?.create_bucket(bucket, owner).map_err(to_py_err)
     }
 
     /// Stores an object in a bucket.
     fn put_object(&self, bucket: &str, key: &str, data: &[u8]) -> PyResult<()> {
-        self.inner.put_object(bucket, key, Bytes::copy_from_slice(data)).map_err(to_py_err)
+        self.inner()?.put_object(bucket, key, Bytes::copy_from_slice(data)).map_err(to_py_err)
     }
 
     /// The data of an object, or `None` if there is none with the key.
     fn get_object<'py>(&self, py: Python<'py>, bucket: &str, key: &str) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let data = self.inner.get_object(bucket, key).map_err(to_py_err)?;
+        let data = self.inner()?.get_object(bucket, key).map_err(to_py_err)?;
         Ok(data.map(|data| PyBytes::new(py, &data)))
     }
 
     /// Keys of a bucket's objects that start with `prefix`, in order.
     #[pyo3(signature = (bucket, prefix=""))]
     fn object_keys(&self, bucket: &str, prefix: &str) -> PyResult<Vec<String>> {
-        self.inner.object_keys(bucket, prefix).map_err(to_py_err)
+        self.inner()?.object_keys(bucket, prefix).map_err(to_py_err)
     }
 
     /// Deletes every queue, topic, subscription and bucket, and clears every fault.
@@ -511,7 +524,7 @@ impl PyMemoryBroker {
     ) -> PyResult<PyInjectedFault> {
         let fault = Fault { action, code, message, status, resource, times, after };
         let id = self.inner()?.fail(fault.clone()).map_err(to_py_err)?;
-        Ok(PyInjectedFault { broker: self.inner.clone(), id, fault })
+        Ok(PyInjectedFault { broker: self.inner.clone(), id, fault, pid: self.pid })
     }
 
     /// Clears every fault.
@@ -598,8 +611,7 @@ fn message_from_dict<'py>(item: &Bound<'py, PyAny>) -> PyResult<OutgoingMessage>
     let dict = item.cast::<PyDict>().map_err(|_| ValidationError::new_err("batch entries must be dicts"))?;
     // Interned keys: no string is created per lookup (this runs for every batch entry).
     let get = |key: &Bound<'py, PyString>| dict.get_item(key);
-    let wire =
-        get(pyo3::intern!(py, "wire"))?.ok_or_else(|| ValidationError::new_err("batch entry is missing 'wire'"))?;
+    let wire = get(interned!(py, "wire"))?.ok_or_else(|| ValidationError::new_err("batch entry is missing 'wire'"))?;
     let wire = wire.cast::<PyWireMessage>().map_err(|_| ValidationError::new_err("'wire' must be a WireMessage"))?;
     let text = |key: &Bound<'py, PyString>| -> PyResult<Option<String>> {
         match get(key)? {
@@ -607,19 +619,19 @@ fn message_from_dict<'py>(item: &Bound<'py, PyAny>) -> PyResult<OutgoingMessage>
             _ => Ok(None),
         }
     };
-    let delay = match get(pyo3::intern!(py, "delay"))? {
+    let delay = match get(interned!(py, "delay"))? {
         Some(value) if !value.is_none() => Some(value.extract::<f64>()?),
         _ => None,
     };
     message_from_kwargs(
         wire,
-        text(pyo3::intern!(py, "message_id"))?
+        text(interned!(py, "message_id"))?
             .ok_or_else(|| ValidationError::new_err("batch entry is missing 'message_id'"))?,
-        text(pyo3::intern!(py, "group_id"))?,
-        text(pyo3::intern!(py, "deduplication_id"))?,
+        text(interned!(py, "group_id"))?,
+        text(interned!(py, "deduplication_id"))?,
         delay,
-        text(pyo3::intern!(py, "subject"))?,
-        text(pyo3::intern!(py, "trace_header"))?,
+        text(interned!(py, "subject"))?,
+        text(interned!(py, "trace_header"))?,
     )
 }
 

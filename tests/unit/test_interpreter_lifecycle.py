@@ -440,3 +440,111 @@ def test_forking_while_threads_use_fanferro_leaves_the_child_working() -> None:
     for round_ in range(ROUNDS):
         result = run_python(code, str(0.003 * round_))
         assert (result.returncode, result.stdout.strip()) == (0, "done"), result.stdout + result.stderr[-3000:]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -> None:
+    # Regressions: a child forked while another thread created what fanferro makes once, on first
+    # use, waited for that thread forever: Python objects of the binding, and the key that signs the
+    # SNS documents of the memory broker (tens of milliseconds of work, the longest window).
+    code = """
+        import asyncio, os, signal, sys, threading, time, warnings
+        import fanferro
+        from fanferro.testing import memory_client
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+
+        async def use():
+            async with memory_client() as client:
+                topic, queue = client.topic("t"), client.queue("q")
+                queue.subscribe_to(topic, raw_message_delivery=False)
+                await queue.send(b"x", type="t", attributes={"n": 1, "b": b"1"})
+                await topic.publish({"n": 1}, type="t")
+
+        memory_client()  # imports what is imported lazily: CPython's import locks do not survive fork()
+        thread = threading.Thread(target=lambda: asyncio.run(use()))
+        thread.start()
+        children = []
+        for _ in range(5):
+            time.sleep(float(sys.argv[1]))
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(30)
+                asyncio.run(use())
+                os._exit(0)
+            children.append(pid)
+        thread.join()
+        print([os.waitpid(pid, 0)[1] for pid in children])
+    """
+    for round_ in range(ROUNDS):
+        result = run_python(code, str((0.003, 0.0003, 0.012)[round_ % 3]))
+        assert (result.returncode, result.stdout.strip()) == (0, "[0, 0, 0, 0, 0]"), result.stdout + result.stderr
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+def test_a_forked_child_leaves_the_messages_and_faults_of_its_parent_alone() -> None:
+    # Regression: acking a message of the parent in a child never resolved (no runtime thread of the
+    # child settles it), and some methods of a parent's MemoryBroker took a lock that may be held.
+    result = run_python("""
+        import asyncio, os, signal, warnings
+        import fanferro
+        from fanferro.testing import memory_client
+
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
+
+        async def main():
+            async with memory_client() as client:
+                broker = client.broker
+                fault = broker.fail("sqs:SendMessage", code="InternalError", times=1)
+                fault.clear()
+                broker.create_bucket("bucket")
+                queue = client.queue("q")
+                await queue.send(b"x", type="t")
+                consumer = client.consumer(queue, wait_time=1)
+                got = asyncio.Queue()
+
+                @consumer.default
+                async def handle(message: fanferro.Message[bytes]) -> None:
+                    await got.put(message)
+                    await asyncio.sleep(0.5)
+
+                async with consumer:
+                    message = await got.get()
+                    delivery = message.delivery
+                    pid = os.fork()
+                    if pid == 0:
+                        signal.alarm(20)
+                        worked = []
+                        for name, use in {
+                            "ack": delivery.ack,
+                            "ack_in_background": delivery.ack_in_background,
+                            "release": delivery.release,
+                            "leave": delivery.leave,
+                            "mark_active": delivery.mark_active,
+                            "lease_status": lambda: delivery.lease_status,
+                            "remaining": lambda: delivery.remaining_visibility,
+                            "create_bucket": lambda: broker.create_bucket("other"),
+                            "put_object": lambda: broker.put_object("bucket", "k", b""),
+                            "get_object": lambda: broker.get_object("bucket", "k"),
+                            "object_keys": lambda: broker.object_keys("bucket"),
+                            "fault.calls": lambda: fault.calls,
+                            "fault.clear": fault.clear,
+                        }.items():
+                            try:
+                                use()
+                            except fanferro.ShutdownError as error:
+                                if "before fork()" not in str(error):
+                                    worked.append(f"{name}: {error}")
+                            else:
+                                worked.append(name)
+                        with fault:  # clears nothing
+                            pass
+                        print(worked, "before fork()" in repr(delivery), "before fork()" in repr(fault), flush=True)
+                        del delivery, message
+                        os._exit(0)
+                    status = (await asyncio.to_thread(os.waitpid, pid, 0))[1]
+                print("child", status, "left", (await queue.approximate_count()).visible, flush=True)
+
+        asyncio.run(main())
+    """)
+    assert result.stdout.splitlines() == ["[] True True", "child 0 left 0"], result.stdout + result.stderr
