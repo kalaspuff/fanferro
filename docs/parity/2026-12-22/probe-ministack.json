@@ -5,7 +5,7 @@
   "python": "3.15.0",
   "endpoint_version": "light 1.6.4",
   "region": "us-east-1",
-  "started": "2026-12-23T00:44:18Z",
+  "started": "2026-12-23T00:56:59Z",
   "scenarios": {
     "errors.invalid_credentials": {
       "status": "ok",
@@ -87,10 +87,33 @@
     "errors.missing_profile": {
       "status": "ok",
       "doc": "A named profile that does not exist (no credentials can be loaded).",
-      "seconds": 0.0,
+      "seconds": 1.0,
       "error": null,
       "facts": {
-        "queue": "ok"
+        "queue": {
+          "type": "ProvisioningError",
+          "info.message": "provisioning queue <run>-noprofile failed: sqs:GetQueueUrl failed (access_denied): dispatch failure: other: the credential provider was not enabled: no credentials found in chain. Attempted:\n  Environment: the credential provider was not enabled: environment variable not set\n  Profile: the credential provider was not enabled\n  WebIdentityToken: the credential provider was not enabled: $AWS_WEB_IDENTITY_TOKEN_FILE was not set\n  EcsContainer: the credential provider was not enabled: ECS provider not configured\n  Ec2InstanceMetadata: the credential provider was not enabled: could not communicate with IMDS: dispatch failure: timeout: client error (Connect): HTTP connect timeout occurred after 1s: timed out (DispatchFailure(DispatchFailure { source: ConnectorError { kind: Other(None), source: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ProviderChainError { attempts: [ProviderAttempt { name: \"Environment\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"environment variable not set\") }) }, ProviderAttempt { name: \"Profile\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: None }) }, ProviderAttempt { name: \"WebIdentityToken\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"$AWS_WEB_IDENTITY_TOKEN_FILE was not set\") }) }, ProviderAttempt { name: \"EcsContainer\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"ECS provider not configured\") }) }, ProviderAttempt { name: \"Ec2InstanceMetadata\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ImdsCommunicationError { source: DispatchFailure(DispatchFailure { source: ConnectorError { kind: Timeout, source: hyper_util::client::legacy::Error(Connect, HttpTimeoutError { kind: \"HTTP connect\", duration: 1s }), connection: Unknown } }) }) }) }] }) }), connection: Unknown } }))",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AccessDeniedError",
+              "info.message": "sqs:GetQueueUrl failed (access_denied): dispatch failure: other: the credential provider was not enabled: no credentials found in chain. Attempted:\n  Environment: the credential provider was not enabled: environment variable not set\n  Profile: the credential provider was not enabled\n  WebIdentityToken: the credential provider was not enabled: $AWS_WEB_IDENTITY_TOKEN_FILE was not set\n  EcsContainer: the credential provider was not enabled: ECS provider not configured\n  Ec2InstanceMetadata: the credential provider was not enabled: could not communicate with IMDS: dispatch failure: timeout: client error (Connect): HTTP connect timeout occurred after 1s: timed out (DispatchFailure(DispatchFailure { source: ConnectorError { kind: Other(None), source: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ProviderChainError { attempts: [ProviderAttempt { name: \"Environment\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"environment variable not set\") }) }, ProviderAttempt { name: \"Profile\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: None }) }, ProviderAttempt { name: \"WebIdentityToken\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"$AWS_WEB_IDENTITY_TOKEN_FILE was not set\") }) }, ProviderAttempt { name: \"EcsContainer\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"ECS provider not configured\") }) }, ProviderAttempt { name: \"Ec2InstanceMetadata\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ImdsCommunicationError { source: DispatchFailure(DispatchFailure { source: ConnectorError { kind: Timeout, source: hyper_util::client::legacy::Error(Connect, HttpTimeoutError { kind: \"HTTP connect\", duration: 1s }), connection: Unknown } }) }) }) }] }) }), connection: Unknown } }))",
+              "kind": "access_denied",
+              "category": "access_denied",
+              "service": "sqs",
+              "operation": "GetQueueUrl",
+              "retryable": false,
+              "info.aws_message": "dispatch failure: other: the credential provider was not enabled: no credentials found in chain. Attempted:\n  Environment: the credential provider was not enabled: environment variable not set\n  Profile: the credential provider was not enabled\n  WebIdentityToken: the credential provider was not enabled: $AWS_WEB_IDENTITY_TOKEN_FILE was not set\n  EcsContainer: the credential provider was not enabled: ECS provider not configured\n  Ec2InstanceMetadata: the credential provider was not enabled: could not communicate with IMDS: dispatch failure: timeout: client error (Connect): HTTP connect timeout occurred after 1s: timed out (DispatchFailure(DispatchFailure { source: ConnectorError { kind: Other(None), source: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ProviderChainError { attempts: [ProviderAttempt { name: \"Environment\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"environment variable not set\") }) }, ProviderAttempt { name: \"Profile\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: None }) }, ProviderAttempt { name: \"WebIdentityToken\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"$AWS_WEB_IDENTITY_TOKEN_FILE was not set\") }) }, ProviderAttempt { name: \"EcsContainer\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(\"ECS provider not configured\") }) }, ProviderAttempt { name: \"Ec2InstanceMetadata\", error: CredentialsNotLoaded(CredentialsNotLoaded { source: Some(ImdsCommunicationError { source: DispatchFailure(DispatchFailure { source: ConnectorError { kind: Timeout, source: hyper_util::client::legacy::Error(Connect, HttpTimeoutError { kind: \"HTTP connect\", duration: 1s }), connection: Unknown } }) }) }) }] }) }), connection: Unknown } }))",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
       }
     },
     "payloads.failures": {
@@ -194,7 +217,7 @@
     "payloads.roundtrip": {
       "status": "ok",
       "doc": "Offloaded payloads with each pointer kind and format, through a queue and through a topic.",
-      "seconds": 14.3,
+      "seconds": 14.4,
       "error": null,
       "facts": {
         "s3.send": "ok",
@@ -495,7 +518,7 @@
     "provision.invalid_queue_attributes": {
       "status": "ok",
       "doc": "Attribute values SQS refuses: out of range, contradicting FIFO settings, a bad redrive policy.",
-      "seconds": 0.1,
+      "seconds": 0.0,
       "error": null,
       "facts": {
         "visibility_over_12h": {
@@ -688,7 +711,7 @@
     "provision.kms": {
       "status": "ok",
       "doc": "SSE-KMS with the AWS managed keys: attributes, a round trip, and SNS delivering to such a queue.",
-      "seconds": 2.1,
+      "seconds": 2.3,
       "error": null,
       "facts": {
         "queue_attributes": {
@@ -834,7 +857,7 @@
     "provision.queue_attributes": {
       "status": "ok",
       "doc": "A queue with every typed attribute and tags; drift checks; an update.",
-      "seconds": 0.1,
+      "seconds": 0.0,
       "error": null,
       "facts": {
         "report": {
@@ -916,7 +939,7 @@
     "provision.queue_defaults": {
       "status": "ok",
       "doc": "A queue created without attributes: its default attributes, and a second lookup.",
-      "seconds": 0.1,
+      "seconds": 0.0,
       "error": null,
       "facts": {
         "report": {
@@ -1416,7 +1439,7 @@
     "sns.fifo": {
       "status": "ok",
       "doc": "A FIFO topic delivering to a FIFO and a standard queue: order, deduplication, group ids.",
-      "seconds": 2.2,
+      "seconds": 2.3,
       "error": null,
       "facts": {
         "provisioning_errors": [],
@@ -1476,7 +1499,7 @@
     "sns.filter_policies": {
       "status": "ok",
       "doc": "Which messages SNS delivers for each filter policy operator (attributes and body).",
-      "seconds": 2.4,
+      "seconds": 2.5,
       "error": null,
       "facts": {
         "provisioning_errors": [],
@@ -1621,7 +1644,7 @@
     "sns.size_limits": {
       "status": "ok",
       "doc": "Messages exactly at and one byte over the 256 KiB topic limit, delivered raw and wrapped.",
-      "seconds": 2.1,
+      "seconds": 2.3,
       "error": null,
       "facts": {
         "info.topic_limit_attribute": null,
@@ -1652,7 +1675,7 @@
     "sns.trace_header": {
       "status": "ok",
       "doc": "X-Ray trace headers: sent to a queue, published to a topic with and without active tracing.",
-      "seconds": 6.6,
+      "seconds": 6.7,
       "error": null,
       "facts": {
         "direct": [
@@ -1684,7 +1707,7 @@
     "sqs.batches": {
       "status": "ok",
       "doc": "Batches of 25 messages (three calls) and a batch with an invalid entry.",
-      "seconds": 4.1,
+      "seconds": 4.2,
       "error": null,
       "facts": {
         "result": {
@@ -1764,7 +1787,7 @@
     "sqs.bodies": {
       "status": "ok",
       "doc": "Bodies of every kind: text, binary, characters SQS refuses, an empty string, JSON scalars.",
-      "seconds": 2.3,
+      "seconds": 2.2,
       "error": null,
       "facts": {
         "send.text": "ok",
@@ -1847,7 +1870,7 @@
     "sqs.dead_letter_redrive": {
       "status": "ok",
       "doc": "``queue.peek()`` and ``queue.redrive()`` of messages fanferro dead-lettered: back to their source without fanferro's metadata, processed at their first attempt again.",
-      "seconds": 6.1,
+      "seconds": 6.2,
       "error": null,
       "facts": {
         "peeked": [
@@ -1912,7 +1935,7 @@
     "sqs.delay": {
       "status": "ok",
       "doc": "A per-message delay and a queue delay: when the messages become visible.",
-      "seconds": 5.0,
+      "seconds": 5.1,
       "error": null,
       "facts": {
         "info.delayed_count_seen": true,
@@ -1996,7 +2019,7 @@
     "sqs.fifo": {
       "status": "ok",
       "doc": "FIFO order per group, deduplication of a resent message, and group blocking across consumers.",
-      "seconds": 8.1,
+      "seconds": 8.2,
       "error": null,
       "facts": {
         "sequence_numbers_increase": true,
@@ -2057,7 +2080,7 @@
     "sqs.fifo_deduplication": {
       "status": "ok",
       "doc": "Deduplication scopes (queue and message group) and content-based deduplication.",
-      "seconds": 6.0,
+      "seconds": 6.1,
       "error": null,
       "facts": {
         "queue.received": [
@@ -2232,7 +2255,7 @@
     "sqs.message_move_task": {
       "status": "ok",
       "doc": "SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter queue, which SQS's redrive policy did not move there: to their source, and to a named queue.",
-      "seconds": 20.2,
+      "seconds": 20.3,
       "error": null,
       "facts": {
         "to_source.start": "ok",
@@ -2262,7 +2285,7 @@
     "sqs.native_redrive": {
       "status": "ok",
       "doc": "SQS moving a message to the dead-letter queue after ``maxReceiveCount`` receives.",
-      "seconds": 5.2,
+      "seconds": 5.3,
       "error": null,
       "facts": {
         "source_receive_counts": [
@@ -2289,7 +2312,7 @@
     "sqs.number_range": {
       "status": "ok",
       "doc": "Number attributes at and beyond the documented range, sent to SQS and published to SNS raw.",
-      "seconds": 2.5,
+      "seconds": 2.4,
       "error": null,
       "facts": {
         "info.warm_up": {
@@ -2460,7 +2483,7 @@
     "sqs.retries": {
       "status": "ok",
       "doc": "A failed attempt retried by visibility after two seconds: receive count, attempt, timing.",
-      "seconds": 3.6,
+      "seconds": 3.7,
       "error": null,
       "facts": {
         "attempts": [
@@ -2618,7 +2641,7 @@
     "sqs.size_limits": {
       "status": "ok",
       "doc": "Messages exactly at and one byte over the queue limits (a 1 KiB queue and the default).",
-      "seconds": 4.0,
+      "seconds": 4.1,
       "error": null,
       "facts": {
         "default_limit": 1048576,
