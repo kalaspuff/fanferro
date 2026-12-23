@@ -605,7 +605,7 @@ class RelayHealth(_HealthSnapshot):
         round_timeout: The relay's ``round_timeout``.
         store_timeout: The ``timeout`` of the store, if it has one, as ``SqliteOutbox`` does.
         failing: Destinations that accept nothing for a reason that may pass (AWS throttles, fails or does not
-            answer), by name, with their latest errors, the one in trouble for longest first. One stays while
+            answer), by name, with their latest errors, the one that records waited for longest first. One stays while
             rounds find no records for it, since another relay may hold them, and is forgotten after two minutes
             of that (longer with a long ``poll_interval`` or ``round_timeout``). A record refused for what it is,
             or too slow by itself, does not count: see :attr:`oldest_pending_at`.
