@@ -354,24 +354,26 @@ class _Round:
 
     async def run(self) -> None:
         standard: dict[str, list[OutboxRecord]] = {}
-        groups: dict[str, dict[str | None, list[OutboxRecord]]] = {}
+        groups: dict[str | None, list[OutboxRecord]] = {}
         self._tried = self._attempted()
         for record in self._tried:
-            destination = self.relay._destination(record)
             if record.message.destination.get("fifo"):
-                groups.setdefault(destination, {}).setdefault(record.message.fifo_group, []).append(record)
+                # Whole, whatever its records wait for: two parts would go out side by side, in any order.
+                groups.setdefault(record.message.fifo_group, []).append(record)
             else:
-                standard.setdefault(destination, []).append(record)
+                standard.setdefault(self.relay._destination(record), []).append(record)
 
         async def in_turn(limit: asyncio.Semaphore, records: list[OutboxRecord]) -> None:
             async with limit:
                 await self._publish_group(records)
 
         work = [self._publish_standard(records) for records in standard.values()]
-        for by_group in groups.values():
-            # Of the destination: one that does not answer takes no turns from the others.
-            limit = asyncio.Semaphore(_MAX_CONCURRENT_GROUPS)
-            work.extend(in_turn(limit, group) for group in by_group.values())
+        # Of the destination: one that does not answer takes no turns from the others.
+        limits: dict[str, asyncio.Semaphore] = {}
+        for group in groups.values():
+            destination = self.relay._destination(group[0])
+            limit = limits.setdefault(destination, asyncio.Semaphore(_MAX_CONCURRENT_GROUPS))
+            work.append(in_turn(limit, group))
         await _together(work)
 
     async def _publish_standard(self, records: list[OutboxRecord]) -> None:

@@ -623,6 +623,33 @@ async def test_a_group_waits_for_its_record_whose_upload_is_refused() -> None:
             assert [record for record in outbox.published if record in group] == group
 
 
+async def test_a_group_goes_out_in_order_when_uploads_work_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    # What waited for the bucket and the rest of its group were taken for two groups, sent side by side.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-parts.fifo")
+    publish = client.publish_prepared
+
+    async def slow_uploads(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        await asyncio.sleep(0.1 if len(message.wire.body) > 2000 else 0)
+        return await publish(message)
+
+    monkeypatch.setattr(client, "publish_prepared", slow_uploads)
+    async with client:
+        first = outbox.add(await queue.prepare({"text": LARGE}, group_id="a"))
+        group = [outbox.add(await queue.prepare({"text": text}, group_id="b")) for text in (LARGE, "", "")]
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(3):
+                await relay.run_once()
+        assert outbox.published == []
+        for _ in range(3):
+            await relay.run_once()
+        assert sorted(outbox.published) == [first, *group]
+        assert [record for record in outbox.published if record in group] == group
+
+
 async def test_a_busy_relay_with_a_store_without_release_keeps_trying_a_refusing_destination() -> None:
     # Rounds follow each other while others publish: the tried record was claimed again too early to be
     # tried, and then kept until its lease ran out.
