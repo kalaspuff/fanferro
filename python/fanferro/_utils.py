@@ -49,12 +49,16 @@ def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
         if all(isinstance(parameter, typing.TypeVar) for parameter in parameters):
             origin: Any = typing.get_origin(hint)
             if origin in _UNIONS:
-                members = (substitute(member, types_by_parameter) for member in typing.get_args(hint))
-                return functools.reduce(operator.or_, (one for member in members for one in _members(member)))
+                filled = (substitute(member, types_by_parameter) for member in typing.get_args(hint))
+                return _union([one for member in filled for one in _members(member)])
             if type(hint) is types.GenericAlias:
-                filled = types.GenericAlias(origin, tuple(substitute(arg, types_by_parameter) for arg in hint.__args__))
-                return next(iter(filled)) if hint.__unpacked__ else filled  # iterating gives `*tuple[...]`
-            if hasattr(hint, "copy_with"):  # those of `typing`: `List[T]`, `Annotated[T, ...]`, `Page[T]`
+                generic = types.GenericAlias(
+                    origin, tuple(substitute(arg, types_by_parameter) for arg in hint.__args__)
+                )
+                return next(iter(generic)) if hint.__unpacked__ else generic  # iterating gives `*tuple[...]`
+            if origin is not None and hasattr(
+                hint, "copy_with"
+            ):  # those of `typing`: `List[T]`, `Annotated[T, ...]`, `Page[T]`
                 return hint.copy_with(tuple(substitute(arg, types_by_parameter) for arg in hint.__args__))
         return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
     except TypeError:
@@ -62,6 +66,16 @@ def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
 
 
 _UNIONS = (typing.Union, types.UnionType)
+
+
+def _union(members: list[Any]) -> Any:
+    union = functools.reduce(operator.or_, members)
+    if isinstance(union, types.UnionType):
+        return union
+    # Before Python 3.14, `|` with a type of `typing` is `Union[left, right]`, found in the cache for an equal
+    # `left` in another order. With all members in one call, the cache tells them apart by their position.
+    union_of: Any = typing.Union
+    return union_of[tuple(members)]
 
 
 def _members(hint: Any) -> tuple[Any, ...]:

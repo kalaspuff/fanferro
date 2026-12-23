@@ -25,7 +25,7 @@ from hypothesis import strategies as st
 from pydantic.alias_generators import to_camel
 
 import fanferro
-from fanferro._utils import by_identity, unwrap_alias
+from fanferro._utils import by_identity, substitute, unwrap_alias
 from fanferro.codecs import (
     BytesCodec,
     Codec,
@@ -265,6 +265,7 @@ type Maybes[T] = list[T | None]
 type OldMaybes[T] = typing.List[T | None]  # noqa: UP006
 type Noted[T] = Annotated[T | None, "a note"]
 type Marked[T] = Literal["none"] | T
+type MarkedLast[T] = T | Literal["none"]
 type Counted[T] = tuple[int, *tuple[T, ...]]
 
 
@@ -692,6 +693,7 @@ def test_a_generic_alias_stands_for_the_same_type_for_every_message(registry: Co
         (OldMaybes, b'[{"n": 1}]'),
         (Noted, b'{"n": 1}'),
         (Marked, b'{"n": 1}'),
+        (MarkedLast, b'{"n": 1}'),
         (Holder, b'{"held": {"n": 1}}'),
     ],
     ids=str,
@@ -703,6 +705,15 @@ def test_a_generic_alias_reads_unions_in_their_own_order(registry: CodecRegistry
         while not isinstance(decoded, (North, South)):
             decoded = decoded.held if isinstance(decoded, Held) else decoded[-1]
         assert type(decoded) is first
+
+
+class Copied[T]:
+    def copy_with(self, value: T) -> Copied[T]:
+        raise NotImplementedError
+
+
+def test_a_generic_class_is_not_taken_for_an_alias_of_typing() -> None:
+    assert substitute(Copied, {Copied.__type_params__[0]: int}) == Copied[int]
 
 
 def test_a_generic_alias_is_filled_as_typing_does() -> None:
