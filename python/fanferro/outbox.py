@@ -50,6 +50,8 @@ _LOGGER = logging.getLogger("fanferro.outbox")
 
 _MAX_PAUSE = 0.11
 """Seconds: longer than the 100 ms between two looks of a connection that waits for SQLite's write lock."""
+_TURNS = 2
+"""How many times a store that waits for the write lock leaves it to others when it finds it free."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -556,22 +558,35 @@ class SqliteOutbox:
         SQLite has no queue for its write lock: a waiting connection looks every 100 ms, so one that asks again
         right after a commit gets the lock nearly every time. With commits of 0.6 s (a slow disk), a relay waited
         25 s while 44 later requests, of other relays and the application, went first. So a store looks more often
-        the longer it waits, and stays away for a moment after a transaction of its own (``_pause_until``).
+        the longer it waits, stays away for a moment after a transaction of its own (``_pause_until``), and leaves
+        a lock it waited for free for as long, up to ``_TURNS`` times: with several relays, one of them would
+        otherwise take it before the application looks again.
         """
         import sqlite3
 
-        started = time.monotonic()
+        started = busy_since = time.monotonic()
+        busy, turns = False, _TURNS
         while True:
             try:
                 # IMMEDIATE: one claim at a time, so that two never both find a FIFO group free.
                 db.execute("BEGIN IMMEDIATE")
-                break
             except sqlite3.OperationalError as error:
-                waited = time.monotonic() - started
+                now = time.monotonic()
+                waited = now - started
                 if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or waited >= self.timeout:
                     raise
-            often = max(0.002, 0.1 / (1 + waited) ** 2)  # 100 ms at first, 25 ms after 1 s, 4 ms after 4 s
-            time.sleep(min(often, waited + 0.001, self.timeout - waited))
+                if not busy:
+                    busy, busy_since = True, now
+                often = max(0.002, 0.1 / (1 + waited) ** 2)  # 100 ms at first, 25 ms after 1 s, 4 ms after 4 s
+                time.sleep(min(often, waited + 0.001, self.timeout - waited))
+                continue
+            now = time.monotonic()
+            pause = min(now - busy_since, _MAX_PAUSE)
+            if not busy or not turns or now - started + pause >= self.timeout:
+                break
+            db.execute("ROLLBACK")  # free after others had it: those that look every 100 ms go first
+            busy, turns = False, turns - 1
+            time.sleep(pause)
         db.execute(f"PRAGMA busy_timeout = {round(self.timeout * 1000)}")  # the commit may wait for readers
 
     async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
