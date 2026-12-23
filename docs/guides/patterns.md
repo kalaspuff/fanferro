@@ -45,45 +45,32 @@ class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
                 await connection.execute("SELECT pg_advisory_xact_lock(hashtext('outbox'))")
                 rows = await connection.fetch(
                     """
-                    SELECT seq, id, message, attempts, fifo_group FROM outbox AS pending
-                    WHERE published_at IS NULL AND abandoned_at IS NULL
-                      AND (claimed_until IS NULL OR claimed_until <= statement_timestamp())
-                      AND (fifo_group IS NULL OR NOT EXISTS (
-                          SELECT FROM outbox AS held
-                          WHERE held.fifo_group = pending.fifo_group AND held.claimed_until > statement_timestamp()))
-                    ORDER BY seq LIMIT $1
-                    """, limit)
-                records, claimed = self.read(rows)
-                await connection.execute(
-                    "UPDATE outbox SET claimed_until = statement_timestamp() + $2 * interval '1 second'"
-                    " WHERE seq = ANY($1)", claimed, self.lease)
-            if records or not rows:
-                return records   # else no row could be read: look behind them at once
-
-    def read(self, rows: Sequence[asyncpg.Record]) -> tuple[list[OutboxRecord], list[int]]:
-        """The records of the rows that can be read, and the ``seq`` of each row to claim."""
-        records: list[OutboxRecord] = []
-        claimed: list[int] = []
-        groups: dict[str, bool] = {}   # whether the rows of a FIFO group can be read so far
-        for row in rows:
-            group = row["fifo_group"]
-            if not groups.get(group, True):
-                continue   # behind a row that cannot be read
-            try:
-                message = PreparedMessage.from_json(row["message"])
-            except ValueError:
-                readable = False
-                if group in groups:   # behind rows that can: its claim would hold them back if one fails
-                    groups[group] = False
+                    UPDATE outbox SET claimed_until = statement_timestamp() + $2 * interval '1 second'
+                    WHERE seq IN (
+                        SELECT seq FROM outbox AS pending
+                        WHERE published_at IS NULL AND abandoned_at IS NULL
+                          AND (claimed_until IS NULL OR claimed_until <= statement_timestamp())
+                          AND (fifo_group IS NULL OR NOT EXISTS (
+                              SELECT FROM outbox AS held
+                              WHERE held.fifo_group = pending.fifo_group AND held.claimed_until > statement_timestamp()))
+                        ORDER BY seq LIMIT $1)
+                    RETURNING seq, id, message, attempts, fifo_group
+                    """, limit, self.lease)
+            records: list[OutboxRecord] = []
+            waiting: set[str] = set()   # FIFO groups behind a row that cannot be read
+            for row in sorted(rows, key=lambda row: row["seq"]):   # RETURNING keeps no order
+                if row["fifo_group"] in waiting:
                     continue
-                logger.exception("outbox row %s cannot be read", row["id"])
-            else:
-                readable = True
-                records.append(OutboxRecord(row["id"], message, row["attempts"]))
-            claimed.append(row["seq"])
-            if group is not None:
-                groups[group] = readable
-        return records, claimed
+                try:
+                    message = PreparedMessage.from_json(row["message"])
+                except ValueError:   # the others go out; its claim, and those behind it, run out and it is tried again
+                    logger.exception("outbox row %s cannot be read", row["id"])
+                    if row["fifo_group"] is not None:
+                        waiting.add(row["fifo_group"])
+                else:
+                    records.append(OutboxRecord(row["id"], message, row["attempts"]))
+            if records or not rows:
+                return records   # else none could be read: look behind them at once
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         await self.pool.execute(
@@ -112,8 +99,9 @@ milliseconds. Delete published rows from time to time (`published_at < now() - i
 A row whose message `PreparedMessage.from_json` cannot read (it raises `ValueError`) must not stop the
 others. During a deployment, it may be one that a newer version of fanferro stored and the relay of
 that version can read, so it stays pending. Its claim is kept until the lease ends, so that such rows do
-not hide those behind them, and the rows behind it in its FIFO group wait. `SqliteOutbox` does the same.
-Alert on that log: a row that is damaged is never published.
+not hide those behind them, and the rows behind it in its FIFO group wait. A row before it in that group
+that fails is tried again once per lease rather than after `poll_interval`. `SqliteOutbox` does the
+same. Alert on that log: a row that is damaged is never published.
 
 `seq` is handed out by the `INSERT`, not by the commit. When two transactions add events of one FIFO
 group at the same time, the relay may see and send the later number first. Let them run one at a
