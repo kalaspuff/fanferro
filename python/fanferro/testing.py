@@ -130,13 +130,19 @@ def memory_client(**options: Unpack[ClientOptions]) -> Client:
         **options: Any :class:`fanferro.Client` option (:class:`fanferro.ClientOptions`):
             ``broker`` shares a broker between clients (default: a new one; clients of one broker
             see the same queues, topics and buckets, like the services of one AWS account),
+            ``account_id`` is the account the client acts as (default: the broker's), so that
+            clients of two accounts sharing a broker use each other's topics and queues as their
+            policies allow,
             ``provisioning`` defaults to :meth:`Provisioning.ensure` and ``region`` to
             ``"us-east-1"``.
     """
     provisioning = options.setdefault("provisioning", Provisioning.ensure())
     options.setdefault("region", "us-east-1")
     broker = options.pop("broker", None)
-    client = Client(broker=broker if broker is not None else MemoryBroker(), **options)
+    if broker is None:
+        account_id = options.get("account_id")
+        broker = MemoryBroker() if account_id is None else MemoryBroker(account_id=account_id)
+    client = Client(broker=broker, **options)
     client._create_payload_buckets = provisioning is not None and provisioning.create
     return client
 

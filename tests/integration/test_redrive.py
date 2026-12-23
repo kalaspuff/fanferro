@@ -526,6 +526,27 @@ def test_dlq_delete_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capt
     assert "delete stopped:" in captured.err
 
 
+def test_dlq_delete_says_why_it_did_not_reach_messages(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: Any
+) -> None:
+    broker = fanferro.MemoryBroker()
+
+    async def setup() -> str:
+        async with memory_client(broker=broker) as client:
+            dlq = client.queue(f"{name('cli-unreached')}.fifo")
+            for index in range(25):
+                await dlq.send(OrderCreated(order_id=index), group_id="a", deduplication_id=str(index))
+            return dlq.url
+
+    dlq_url = asyncio.run(setup())
+    monkeypatch.setattr(cli, "_client", lambda args: memory_client(broker=broker))
+    assert cli.main(["dlq", "delete", "--queue-url", dlq_url, "--type", "test.order_created.v1"]) == 1
+    out = capsys.readouterr().out
+    # SQS does not say which of the two it is.
+    assert "did not reach about 15 message(s) (behind others of their FIFO message group, or too many" in out
+    assert "deleting the messages in front of them" in out
+
+
 class _ReceiveFailsAfterOne:
     """A client core whose redrive moves one message, then reports a receive that failed."""
 

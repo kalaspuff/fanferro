@@ -9,10 +9,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use super::{
-    BatchEntryError, BatchResult, ObjectStoreApi, PublishOutput, PublishRequest, PutOptions, ReceiveRequest,
+    Backend, BatchEntryError, BatchResult, ObjectStoreApi, PublishOutput, PublishRequest, PutOptions, ReceiveRequest,
     ReceivedMessage, SendOutput, SendRequest, SnsApi, SqsApi, StringMap, SubscriptionInfo, VisibilityChange,
 };
 use crate::error::{AwsError, AwsErrorKind, Result};
+
+/// Lets every topic send to a queue, as provisioning a subscription lets its topic.
+pub(crate) async fn allow_topics(backend: &Backend, queue_url: &str) {
+    let policy = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage","Resource":"*"}}"#;
+    let attributes = StringMap::from([("Policy".to_string(), policy.to_string())]);
+    backend.sqs.set_queue_attributes(queue_url, &attributes).await.unwrap();
+}
 
 /// Calls in progress, and the most there were at once.
 #[derive(Debug, Default)]

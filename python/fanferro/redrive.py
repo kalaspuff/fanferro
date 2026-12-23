@@ -150,8 +150,10 @@ class RedriveResult:
     visible again; only their receive count went up."""
     unreached: int | None = 0
     """About how many messages of a FIFO queue were not looked at: SQS hands out no further messages
-    of a group while an earlier one stays in the queue. Whether they match is not known. ``None`` when
-    SQS did not say how many. Always 0 on a standard queue."""
+    of a group while an earlier one stays in the queue or is in flight, and none at all while too many
+    messages are in flight. Whether they match is not known. ``None`` when SQS did not say how many.
+    On a standard queue 0, unless the redrive stopped because the queue has as many messages in flight as
+    SQS allows (a :class:`~fanferro.RedriveError`)."""
     unreleased: int = 0
     """How many of the messages that stay may still be hidden, because making them visible again failed
     (``sqs:ChangeMessageVisibility`` denied, say). They come back when their visibility timeout runs out."""
@@ -195,7 +197,7 @@ class DeleteMessagesResult:
     not_deleted: list[RedriveFailure] = field(default_factory=list)
     """Messages that matched but could not be deleted (visible again), and why."""
     unreached: int | None = 0
-    """About how many messages of a FIFO queue were not looked at (see
+    """About how many messages were not looked at, on a FIFO queue above all (see
     :attr:`RedriveResult.unreached`). In a dry run, matching messages stay too."""
     unreleased: int = 0
     """How many of the messages that stay may still be hidden, because making them visible again failed

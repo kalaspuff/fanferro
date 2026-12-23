@@ -114,8 +114,16 @@ fn resource_matches(resource: Option<&Value>, queue_arn: &str) -> bool {
     }
 }
 
+/// Whether an ARN matches a pattern as IAM's ARN operators compare them: each of the six components
+/// on its own, so that a `*` does not span a colon outside the last one.
+fn arn_match(pattern: &str, arn: &str) -> bool {
+    let (patterns, components): (Vec<_>, Vec<_>) = (pattern.splitn(6, ':').collect(), arn.splitn(6, ':').collect());
+    patterns.len() == components.len()
+        && patterns.iter().zip(&components).all(|(pattern, component)| glob_match(pattern, component))
+}
+
 /// Whether a statement's `Condition` lets SNS deliveries of `topic_arn` through. Conditions on the
-/// topic (`aws:SourceArn`) and its account (`aws:SourceAccount`, `aws:SourceOwner`) are evaluated;
+/// topic (`aws:SourceArn`) and its account (`aws:SourceAccount`) are evaluated;
 /// any other one is not known to hold, so the statement does not count: the statement fanferro
 /// adds instead is harmless, while counting a statement that does not allow the topic would make
 /// SNS drop its messages.
@@ -125,22 +133,24 @@ fn condition_allows(condition: Option<&Value>, topic_arn: &str) -> bool {
     operators.iter().all(|(operator, clauses)| {
         let Value::Object(clauses) = clauses else { return false };
         // SNS deliveries always carry these keys, so `...IfExists` is the operator itself.
-        let (negated, wildcard) = match operator.strip_suffix("IfExists").unwrap_or(operator) {
-            "ArnEquals" | "StringEquals" => (false, false),
-            "ArnLike" | "StringLike" => (false, true),
-            "ArnNotEquals" | "StringNotEquals" => (true, false),
-            "ArnNotLike" | "StringNotLike" => (true, true),
+        let equal: fn(&str, &str) -> bool = |expected, actual| expected == actual;
+        let (negated, matches) = match operator.strip_suffix("IfExists").unwrap_or(operator) {
+            "StringEquals" => (false, equal),
+            "StringLike" => (false, glob_match as _),
+            // IAM treats the ARN operators alike: ArnEquals takes wildcards too.
+            "ArnEquals" | "ArnLike" => (false, arn_match as _),
+            "StringNotEquals" => (true, equal),
+            "StringNotLike" => (true, glob_match as _),
+            "ArnNotEquals" | "ArnNotLike" => (true, arn_match as _),
             _ => return false,
         };
         clauses.iter().all(|(key, values)| {
             let actual = match key.to_ascii_lowercase().as_str() {
                 "aws:sourcearn" => topic_arn,
-                "aws:sourceaccount" | "aws:sourceowner" => account,
+                "aws:sourceaccount" => account,
                 _ => return false,
             };
-            let matched = as_list(values)
-                .iter()
-                .any(|v| v.as_str().is_some_and(|v| if wildcard { glob_match(v, actual) } else { v == actual }));
+            let matched = as_list(values).iter().any(|v| v.as_str().is_some_and(|v| matches(v, actual)));
             matched != negated
         })
     })
@@ -296,6 +306,15 @@ pub fn with_topic_permission(policy: Option<&str>, queue_arn: &str, topic_arn: &
     Ok(Some(document.to_string()))
 }
 
+/// The size of a queue policy that exceeds
+/// [SQS's quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
+/// of 20 statements and 8,192 bytes, in words.
+pub fn over_quota(policy: &str) -> Option<String> {
+    let document = serde_json::from_str::<Value>(policy).ok()?;
+    let statements = document.get("Statement").map(as_list).unwrap_or_default().len();
+    (statements > 20 || policy.len() > 8192).then(|| format!("{statements} statements in {} bytes", policy.len()))
+}
+
 /// Returns the policy without the statement fanferro added for `topic_arn` (by its id): `None`
 /// when it has none (or is not a JSON object), an empty string when no statement is left (which
 /// removes the policy: SQS rejects one without statements).
@@ -400,6 +419,34 @@ mod tests {
         assert!(!allows_topic(&unknown_operator, QUEUE, TOPIC));
         let added = with_topic_permission(Some(&own_account.to_string()), QUEUE, partner).unwrap().unwrap();
         assert!(allows_topic(&serde_json::from_str(&added).unwrap(), QUEUE, partner));
+    }
+
+    #[test]
+    fn arn_conditions_compare_component_by_component() {
+        for (operator, pattern, allowed) in [
+            // Both operators take wildcards: a statement counted as missing would be added again
+            // and again, one counted as present though it does not match would lose messages.
+            ("ArnEquals", "arn:aws:sns:*:111111111111:ev*", true),
+            ("ArnLike", "arn:aws:sns:us-east-1:111111111111:*", true),
+            ("ArnLike", "arn:aws:sns:*", false),
+            ("ArnLike", "arn:aws:sns:*:events", false),
+            ("StringLike", "arn:aws:sns:*:events", true),
+            ("StringEquals", "arn:aws:sns:*:111111111111:events", false),
+            ("ArnNotEquals", "arn:aws:sns:*:111111111111:*", false),
+            ("ArnNotLike", "arn:aws:sns:*:222222222222:*", true),
+        ] {
+            let policy = json!({"Statement": [{
+                "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+                "Condition": {operator: {"aws:SourceArn": pattern}}
+            }]});
+            assert_eq!(allows_topic(&policy, QUEUE, TOPIC), allowed, "{operator} {pattern}");
+        }
+        // SNS documents aws:SourceArn and aws:SourceAccount for its deliveries, not this one.
+        let owner = json!({"Statement": [{
+            "Effect": "Allow", "Principal": "*", "Action": "sqs:SendMessage",
+            "Condition": {"StringEquals": {"aws:SourceOwner": "111111111111"}}
+        }]});
+        assert!(!allows_topic(&owner, QUEUE, TOPIC));
     }
 
     #[test]
