@@ -36,6 +36,9 @@ struct Held {
     timeout: Duration,
     /// When the message becomes visible again unless it is extended.
     visible_at: Instant,
+    /// When it becomes visible again at the latest: after `visible_at` when an extension may have been
+    /// applied though its answer was lost.
+    hidden_until: Instant,
 }
 
 /// Messages held hidden, by SQS message id.
@@ -63,10 +66,12 @@ impl Hold {
     /// Holds a message just received; `false` when the run holds it already (it came back because an
     /// extension failed, or as a duplicate delivery).
     pub(super) fn take(&self, message: &ReceivedMessage) -> bool {
+        let visible_at = Instant::now() + self.visibility_timeout;
         let held = Held {
             receipt_handle: message.receipt_handle.clone(),
             timeout: self.visibility_timeout,
-            visible_at: Instant::now() + self.visibility_timeout,
+            visible_at,
+            hidden_until: visible_at,
         };
         self.messages.lock().insert(message.message_id.clone(), held).is_none()
     }
@@ -98,15 +103,26 @@ impl Hold {
                 }
                 let started = Instant::now();
                 let change = self.change_visibility(&batch, timeout);
-                let Ok(Ok(results)) = tokio::time::timeout(patience, change).await else { return };
+                // `None`: SQS did not say whether it applied the change.
+                let extended: Vec<Option<bool>> = match tokio::time::timeout(patience, change).await {
+                    Ok(Ok(results)) => results.into_iter().map(|result| Some(result.is_ok())).collect(),
+                    Ok(Err(error)) if !may_have_applied(&error) => return,
+                    Ok(Err(_)) | Err(_) => vec![None; batch.len()],
+                };
+                let now = Instant::now();
                 let mut messages = self.messages.lock();
-                for ((id, handle), result) in batch.into_iter().zip(results) {
-                    if result.is_ok()
-                        && let Some(held) = messages.get_mut(&id)
-                        && held.receipt_handle == handle
-                    {
-                        held.timeout = timeout;
-                        held.visible_at = started + timeout;
+                for ((id, handle), extended) in batch.into_iter().zip(extended) {
+                    let Some(held) = messages.get_mut(&id).filter(|held| held.receipt_handle == handle) else {
+                        continue;
+                    };
+                    match extended {
+                        Some(true) => {
+                            held.timeout = timeout;
+                            held.visible_at = started + timeout;
+                            held.hidden_until = held.hidden_until.max(held.visible_at);
+                        }
+                        Some(false) => {}
+                        None => held.hidden_until = held.hidden_until.max(now + timeout),
                     }
                 }
             })
@@ -118,7 +134,8 @@ impl Hold {
     /// failed, which come back when their visibility timeout runs out. A throttled call is tried
     /// again; one that may have been applied is not, as the message could be another consumer's by
     /// then, and a standard queue takes earlier receipt handles. For the same reason a message whose
-    /// timeout ran out is left alone: it is visible.
+    /// timeout ran out is left alone: it is visible, unless an extension whose answer was lost was
+    /// applied, for which it is counted.
     pub(super) async fn release(&self) -> usize {
         let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
         let mut attempt = 0;
@@ -134,7 +151,7 @@ impl Hold {
             tokio::time::sleep(backoff.delay(attempt)).await;
         }
         let now = Instant::now();
-        self.messages.lock().values().filter(|held| held.visible_at > now).count()
+        self.messages.lock().values().filter(|held| held.hidden_until > now).count()
     }
 
     /// Releases the messages of a batch that are still held; those that were throttled go to `throttled`.

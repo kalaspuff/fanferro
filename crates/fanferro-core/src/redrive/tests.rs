@@ -1038,3 +1038,49 @@ async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     // The last receive had room for both messages of five groups.
     assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
+    // SQS applied the extensions, but their answers were lost: the run took the messages for visible.
+    for lost in [1, 4, 6, 100] {
+        let (broker, plain) = client();
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(crate::backend::testing::LostVisibilityAnswers::new(backend.sqs.clone(), lost));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let (dlq, _) = queue(&plain, "dlq").await;
+        let (to, _) = queue(&plain, "to").await;
+        for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
+            let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
+            let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
+            plain.backend().sqs.send_message(&dlq, request).await.unwrap();
+        }
+        // About 70 s, longer than the visibility timeout.
+        let options = RedriveOptions {
+            to: Some(to),
+            filter: Some(MessageFilter::of_types(["move"])),
+            limit: Some(7),
+            max_per_second: Some(1.0 / 11.0),
+            ..options()
+        };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+        assert!(report.unreleased >= hidden, "{lost} lost, {hidden} hidden: {report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_next_to_zero_waits() {
+    // It panicked, and left the messages hidden.
+    let (broker, client) = client();
+    let (dlq, _) = queue(&client, "dlq").await;
+    let (to, _) = queue(&client, "to").await;
+    for body in ["a", "b"] {
+        client.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+    }
+    let options = RedriveOptions { to: Some(to), max_per_second: Some(1e-300), ..options() };
+    let run = tokio::time::timeout(Duration::from_secs(3600), client.redrive(&dlq, &options)).await;
+    assert!(run.is_err(), "still waiting: {run:?}");
+    client.stop_background().await;
+    let left = broker.queue_messages(&dlq).unwrap();
+    assert_eq!((left.len(), left[0].in_flight), (1, false));
+}
