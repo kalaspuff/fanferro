@@ -398,3 +398,70 @@ async fn malformed_policies_and_owners_are_refused() {
         assert!(matches!(broker.create_topic("t", Some(owner), &StringMap::new()), Err(Error::Validation(_))));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_subscription_someone_else_removed_blocks_its_owner_for_72_hours() {
+    // https://repost.aws/knowledge-center/sns-cross-account-subscription
+    let shared = accounts(&from_topic(QUEUE), &to_account(OWN, &["sns:Subscribe"]));
+    let subscription = shared.own.sns.subscribe(TOPIC, "sqs", QUEUE, &raw()).await.unwrap();
+    shared.partner.sns.unsubscribe(&subscription).await.unwrap();
+    shared.publish("not delivered").await;
+    assert!(shared.take(QUEUE_URL).is_empty());
+    let listed = shared.partner.sns.list_subscriptions_by_topic(TOPIC).await.unwrap();
+    let listed: Vec<_> = listed.iter().map(|s| (s.subscription_arn.as_str(), s.owner.as_str())).collect();
+    assert_eq!(listed, [("Deleted", OWN)]);
+    assert_eq!(shared.partner.sns.get_topic_attributes(TOPIC).await.unwrap()["SubscriptionsDeleted"], "1");
+
+    let subscribe = async || shared.own.sns.subscribe(TOPIC, "sqs", QUEUE, &raw()).await;
+    assert_eq!(code_and_message(&subscribe().await.unwrap_err()).0, "InvalidParameter");
+    tokio::time::advance(Duration::from_secs(72 * 3600 - 1)).await;
+    subscribe().await.unwrap_err();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_ne!(subscribe().await.unwrap(), subscription);
+    shared.publish("delivered").await;
+    assert_eq!(shared.take(QUEUE_URL), ["delivered"]);
+    // Removed by its owner, it is gone, and can be made again at once.
+    let subscription = subscribe().await.unwrap();
+    shared.own.sns.unsubscribe(&subscription).await.unwrap();
+    assert!(shared.partner.sns.list_subscriptions_by_topic(TOPIC).await.unwrap().is_empty());
+    subscribe().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_subscription_does_not_deliver_twice() {
+    let shared = accounts(&from_topic(QUEUE), &to_account(OWN, &["sns:Subscribe"]));
+    let token = |documents: Vec<String>| {
+        serde_json::from_str::<Value>(&documents[0]).unwrap()["Token"].as_str().unwrap().to_string()
+    };
+    let removed = shared.partner.sns.subscribe(TOPIC, "sqs", QUEUE, &raw()).await.unwrap();
+    let confirmation = token(shared.take(QUEUE_URL));
+    shared.own.sns.confirm_subscription(TOPIC, &confirmation).await.unwrap();
+    // The queue's owner removes the partner's subscription and makes one of their own.
+    shared.own.sns.unsubscribe(&removed).await.unwrap();
+    let restore = token(shared.take(QUEUE_URL));
+    let newer = shared.own.sns.subscribe(TOPIC, "sqs", QUEUE, &raw()).await.unwrap();
+    assert_eq!(shared.own.sns.confirm_subscription(TOPIC, &restore).await.unwrap(), newer);
+    shared.publish("once").await;
+    assert_eq!(shared.take(QUEUE_URL), ["once"]);
+}
+
+#[tokio::test]
+async fn a_dead_letter_queue_is_of_the_kind_of_the_topic() {
+    let (_, backend) = broker();
+    let fifo = attributes(&[("FifoTopic", "true")]);
+    for (topic, attributes_of_topic, wrong, right) in
+        [("events", StringMap::new(), "dead.fifo", "dead"), ("events.fifo", fifo, "dead", "dead.fifo")]
+    {
+        let topic = backend.sns.create_topic(topic, &attributes_of_topic, &StringMap::new()).await.unwrap();
+        let settings = |dlq: &str| {
+            let target = format!("arn:aws:sqs:us-east-1:000000000000:{dlq}");
+            attributes(&[("RedrivePolicy", &json!({"deadLetterTargetArn": target}).to_string())])
+        };
+        let queue = "arn:aws:sqs:us-east-1:000000000000:work";
+        let error = backend.sns.subscribe(&topic, "sqs", queue, &settings(wrong)).await.unwrap_err();
+        assert_eq!(code_and_message(&error).0, "InvalidParameter", "{topic}");
+        let subscription = backend.sns.subscribe(&topic, "sqs", queue, &settings(right)).await.unwrap();
+        let change = &settings(wrong)["RedrivePolicy"];
+        backend.sns.set_subscription_attribute(&subscription, "RedrivePolicy", change).await.unwrap_err();
+    }
+}

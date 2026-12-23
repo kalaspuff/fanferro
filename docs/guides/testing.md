@@ -164,14 +164,16 @@ import json
 import fanferro
 from fanferro.testing import drain, memory_client
 
+ARN = "arn:aws:sns:us-east-1:222222222222:orders"
+
 async def test_a_partners_orders_reach_our_queue() -> None:
     broker = fanferro.MemoryBroker(account_id="111111111111")
-    allowed = {"Effect": "Allow", "Principal": {"AWS": "111111111111"}, "Action": "sns:Subscribe", "Resource": "*"}
+    allowed = {"Effect": "Allow", "Principal": {"AWS": "111111111111"}, "Action": "sns:Subscribe", "Resource": ARN}
     policy = json.dumps({"Version": "2012-10-17", "Statement": allowed})
-    arn = broker.create_topic("orders", owner="222222222222", attributes={"Policy": policy})
+    broker.create_topic("orders", owner="222222222222", attributes={"Policy": policy})
 
     client = memory_client(broker=broker)
-    orders = client.topic(arn=arn, provisioning=fanferro.Provisioning.assume())
+    orders = client.topic(arn=ARN, provisioning=fanferro.Provisioning.assume())
     worker = client.queue("orders-worker")
     client.subscription(orders, worker)
     partner = memory_client(broker=broker, account_id="222222222222")
@@ -183,11 +185,14 @@ async def test_a_partners_orders_reach_our_queue() -> None:
 What each team has to set up is in
 [Provisioning → Topics and queues of two accounts](provisioning.md#topics-and-queues-of-two-accounts).
 The broker evaluates policies as IAM documents it (`Allow` and `Deny`, principals, wildcards, the
-string, ARN, `Bool` and `Null` conditions) with these limits: it knows accounts, not their users and
-roles, so an account may do anything with its own queues and topics, and a statement that names a role
-of another account allows the whole account; IAM policies and the policies of KMS keys are not
-modelled; and a condition on something it does not know (`aws:PrincipalOrgID`, `aws:SourceIp`) is
-evaluated as on a request without it.
+string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over SQS's and SNS's quotas
+(a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
+their users and roles, so an account may do anything with its own queues and topics, and a client is
+the role that a statement about its account means (whom it allows, in `Principal` or
+`aws:PrincipalArn`, or whom a `Deny` leaves out); IAM policies and the policies of KMS keys are not
+modelled; policy variables (`${aws:PrincipalAccount}`) are compared as written; and a condition on
+something it does not know (`aws:PrincipalOrgID`, `aws:SourceIp`, `aws:PrincipalType`) is evaluated as
+on a request without it.
 
 ### When AWS fails partway
 

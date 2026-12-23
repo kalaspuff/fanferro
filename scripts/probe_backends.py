@@ -2426,6 +2426,13 @@ async def sns_queue_policies(probe: Probe) -> None:
         "no_json": "allow",
         "no_statements": json.dumps({"Version": "2012-10-17", "Statement": []}),
         "no_principal": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "*"}]}),
+        # SQS documents 20 statements and 10 conditions, without saying whether the latter are per statement.
+        "conditions_11": json.dumps(
+            {"Version": "2012-10-17", "Statement": [exact | {"Sid": f"s{n}"} for n in range(11)]}
+        ),
+        "statements_21": json.dumps(
+            {"Version": "2012-10-17", "Statement": [allow_sns(sns, Sid=f"s{n}") for n in range(21)]}
+        ),
     }.items():
         attributes = {"Policy": policy}
         name = f"badpolicy-{key.replace('_', '')}"
