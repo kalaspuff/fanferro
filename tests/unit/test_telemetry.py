@@ -224,3 +224,31 @@ def test_clients_of_the_global_provider_share_one_set_of_instruments() -> None:
     assert found["before_sdk"] == found["after_sdk"] == [one_set]
     # The clients created before and after the SDK report through the instruments the proxy forwards.
     assert found["bytes_published"] == found["expected"] > 0
+
+
+async def test_counters_do_not_fall_while_a_client_is_freed_during_a_collection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Regression: a client that another thread freed in the middle of a collection was neither among the
+    # live ones nor among those gone, and its counts missed that collection (which reads as a reset).
+    provider = MeterProvider()
+    held = [memory_client(telemetry=fanferro.Telemetry(meter_provider=provider))]
+    async with held[0]:
+        await held[0].queue("q").send(b"x", type="t")
+    shared = held[0]._telemetry._metrics
+    assert shared is not None
+    collect = shared._client_callback("fanferro.client.bytes_published", "bytes_published")
+    [before] = collect(None)
+    assert before.value > 0
+    retire_gone = shared._retire_gone
+
+    def freed_after_the_check(metrics: object) -> None:
+        retire_gone()
+        held.clear()
+        gc.collect()
+
+    monkeypatch.setattr(type(shared), "_retire_gone", freed_after_the_check)
+    assert [observation.value for observation in collect(None)] == [before.value]
+    assert not held
+    assert [observation.value for observation in collect(None)] == [before.value]
+    provider.shutdown()

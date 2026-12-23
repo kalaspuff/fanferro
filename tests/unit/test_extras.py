@@ -6,7 +6,10 @@ import ast
 import asyncio
 import gc
 import json
+import os
 import re
+import subprocess
+import sys
 import warnings
 from collections import OrderedDict
 from collections.abc import Awaitable, Sequence
@@ -737,8 +740,26 @@ def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "fanferro.claim-check" in capsys.readouterr().out
     main(["guide"])
     assert "fanferro" in capsys.readouterr().out
+    main(["guide", "patterns"])
+    assert "class MyPostgresOutbox" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main(["guide", "no-such-topic"])
+    assert "patterns" in capsys.readouterr().err  # quoted in some versions of Python
     main([])
     assert "usage" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arguments", [["guide"], ["guide", "deployment"]], ids=" ".join)
+def test_guides_are_written_as_utf_8_where_the_locale_has_no_arrows(arguments: list[str]) -> None:
+    # As on Windows, whose code page a pipe or a file gets: it raised UnicodeEncodeError.
+    result = subprocess.run(
+        [sys.executable, "-m", "fanferro", *arguments],
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        capture_output=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "→" in result.stdout.decode("utf-8")
 
 
 def test_cli_escapes_what_messages_hold(capsys: pytest.CaptureFixture[str]) -> None:

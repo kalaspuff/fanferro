@@ -96,10 +96,11 @@ async with fanferro.health.serve(client, port=8080), client:
 
 **Live** means that a restart would not help. A process that is still provisioning is live, so no
 startup probe is needed; so is one that drains, and one that backs off because SQS throttles it or
-the network fails: restarting every worker then makes things worse. (Provisioning gives up after
-five attempts, though: `async with client` then raises, and the process ends unless you catch it.
-`Provisioning.assume()` makes no calls that could be throttled, see
-[provisioning](provisioning.md).) `/livez` fails when
+the network fails: restarting every worker then makes things worse. For the same reason `async with
+client` goes on provisioning for up to `Client(startup_patience=...)` (5 minutes) while AWS
+throttles it; it raises, and so ends the process, for other errors, such as a missing queue.
+(`Provisioning.assume()` makes no calls that could be throttled, see [provisioning](provisioning.md).)
+`/livez` fails when
 
 * the event loop is blocked: the server cannot answer, so the probe times out;
 * a consumer's dispatcher, which hands messages to handlers, has not run for `max_dispatch_gap`
