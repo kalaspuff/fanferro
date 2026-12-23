@@ -6,7 +6,8 @@ Everything notable is an `Event` of a stable `EventKind` (`"message.acked"`, `"l
 `"resource.created"`, ... - full list in the [events reference](../reference/events.md) or
 `fanferro events`). Events carry `level`, `message`, `time`, structured `fields` (`queue`,
 `message_id`, `sqs_message_id`, `message_type`, `attempt`, `duration`, ...), `error` details and,
-for Python-side failures, the `exception`.
+for Python-side failures, the `exception`. `queue` and `dead_letter_queue` are names in every event
+of a consumer and its messages, so that one search finds them all; durations are in seconds.
 
 Kinds that nobody logs or hooks are never produced (the Rust core checks a flag per kind).
 
