@@ -80,8 +80,6 @@ proptest! {
             Ok(sendable) => {
                 prop_assert_eq!(exact(&sendable), exact(&text), "{} sent as {}", text, sendable);
                 prop_assert_eq!(number_refusal(&sendable), None, "{} sent as {}", text, sendable);
-                let mantissa = sendable.split(['e', 'E']).next().unwrap();
-                prop_assert!(mantissa.bytes().filter(u8::is_ascii_digit).count() <= 38, "{}", sendable);
                 let again = sendable_number(&sendable);
                 prop_assert_eq!(again.as_deref(), Ok(&*sendable));
             }
@@ -90,7 +88,7 @@ proptest! {
                 let (_, digits, scale) = exact(&text);
                 prop_assert!(number_refusal(&text).is_some(), "{}", text);
                 prop_assert!(
-                    digits.len() > 38 || scale > 128 || digits.len() as i64 - scale > 126,
+                    digits.len() > 38 || !(-128..126).contains(&(digits.len() as i64 - scale - 1)),
                     "{} refused", text
                 );
             }

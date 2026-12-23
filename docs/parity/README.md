@@ -106,7 +106,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | M9 | Batch entry errors carry only the service's text, e.g. `EmptyValue` "No Value Found for SendMessageBatchRequestEntry.2.MessageBody."; a too large message: "One or more parameters are invalid. Reason: Message must be shorter than 1024 bytes." | memory's entry texts include fanferro's own error formatting; its size text lacks the first sentence | **Fixed** (#150): memory uses the AWS texts. Attribute names, numbers and receive parameters SQS refuses keep the broker's texts: fanferro refuses them before the network with its own |
 | M10 | A long poll that is aborted on the client goes on on the server until its wait time ends, and a message sent meanwhile goes to it: it comes back after its visibility timeout, with a receive count of 2 (ADR 0007; the receive count is from the second run) | memory: the poll ends with the connection; MiniStack (seen with 1.6.1) and LocalStack like AWS | **Fixed** (#155) as an option: `MemoryBroker(orphaned_polls=True)` serves aborted polls like SQS, and the engine protects released messages on any backend that does. Off by default, so that tests that stop a consumer and go on at once do not wait for visibility timeouts |
 | M11 | A `Number` value of more than 38 digits fails: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] must have less than 38 precision digits." 38 digits pass (second run). Trailing zeros count: 10^126 written as a 1 and 126 zeros fails with this error (2026-12-22) | memory counted significant digits only; emulators accept them all | **Fixed** (#160, #429): fanferro sends such a number without its trailing zeros (10^40 as `1E+40`) and refuses more than 38 significant digits before sending (architecture invariant 6); memory refuses what AWS refuses, with its texts |
-| M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22) | memory, MiniStack accept them all | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
+| M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22), `1.5E-128`, `1E+40`, `9.9E+125` (2026-12-23) | memory, MiniStack accept them all; fanferro and memory refused `1.5E-128` until the fifth run | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
 | M13 | SQS takes 11 message attributes (2026-12-22). It refused them on 2026-10-31 with `InvalidParameterValue` "Number of message attributes [11] exceeds the allowed maximum [10]."; its [quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) now say 100. SNS took 11 in every run; it [documents](https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html) that it discards a message with more than 100 for subscriptions with raw delivery and delivers it wrapped. The limits of 100 themselves are not probed yet | fanferro and memory stopped at 10; MiniStack (1.5.27 to 1.6.4) and LocalStack take 11 | **Fixed** (#430): fanferro and memory allow 100. Memory refuses 101 with the text of the earlier limit, and drops an SNS message with more for raw subscriptions, as documented |
 | M14 | A queue's `MaximumMessageSize` limits each message, not a batch: two messages of 600 bytes in one `SendMessageBatch` to a queue of at most 1024 bytes are accepted (2026-12-22). The call is limited to 1 MiB in all ([API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html); not probed). A topic's `MaximumMessageSize` limits the messages of a `PublishBatch` together ([API reference](https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html); not probed) | fanferro split queue batches by the queue's maximum; memory did not check a topic's batch total | **Fixed** (#431): fanferro fills queue batches up to 1 MiB and topic batches up to the topic's maximum. Memory refuses a call over them with `BatchRequestTooLong`; the texts are not AWS's yet |
 | M15 | SQS's own redrive (`StartMessageMoveTask`) of two messages that a fanferro consumer had sent to the dead-letter queue moved neither of them (2026-12-22): without a destination the task ended `COMPLETED` with 0 moved and both messages stayed visible in the dead-letter queue; after a second task with the source queue as its destination, nothing arrived there within 48 seconds. AWS [documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/troubleshooting-dlq-redrive.html) something else for messages sent directly to a dead-letter queue: `CouldNotDetermineMessageSource` without a destination, and a move with one | MiniStack 1.6.4 answers as AWS documents (`FAILED`, then 2 moved); memory has no such operation | **Documented** (#432): the failure guide, the usage guide and the skill say to use `Queue.redrive()` or `fanferro dlq redrive`. See [what the run leaves open](#what-the-move-task-run-leaves-open) |
@@ -179,26 +179,22 @@ adds a statement for each topic, so a queue takes at most 20 topics that way.
 
 ## The rule for `Number` values
 
-AWS's texts speak of precision and scale, the two parts of a Java `BigDecimal`: an integer
-(`precision` is its number of digits, trailing zeros included, at least 1) times 10^-`scale`. One
-rule on them fits every value the probes sent (M1, M11, M12):
+AWS reads a number as a Java `BigDecimal`: an integer times a power of ten. Zeros in front do not
+count, zeros at the end do. One rule fits every value the probes sent, on SQS and SNS (M1, M11, M12):
 
-* `precision` is at most 38, or the "precision digits" error follows;
-* `scale` is at most 128, and `precision - scale` is at most 126 (the value is below 10^126), or the
-  "between 10^-128 and 10^126" error follows.
+* the integer has at most 38 digits, or the "precision digits" error follows: `1E+40` passes, a 1 with
+  40 zeros does not;
+* the absolute value is from 10^-128 to below 10^126, or the "between 10^-128 and 10^126" error
+  follows. A zero counts as its exponent says: `0E+40` and `0E-128` pass, `0E+126` and `0E-129` do not.
+
+The fifth run (2026-12-23) settled what the earlier ones left open: `1.5E-128` passes, though it has 129
+decimal places, and so do zeros with an exponent and numbers whose zeros in front take them past 38
+written digits (`0.<127 zeros>1`).
 
 The memory broker refuses by this rule. fanferro sends a number that passes as it is written, and
-another in an equal form that passes: without trailing zeros, with an exponent when it is longer than
-38 digits without one, and any zero as `0`. A number without such a form is refused before the
-network.
-
-Where the probes leave a case open, fanferro takes the safe side:
-
-* `1.5E-128` lies within the documented range but has a scale of 129. Whether AWS checks the scale or
-  the value is not known, so it is refused.
-* Zeros with an exponent, and numbers whose leading zeros take them past 38 written digits
-  (`0.<38 zeros>1`), are rewritten rather than sent as they are.
-* `1E+40` itself was not probed; `1e+16` and `1E-128` were, and the documentation covers it.
+another in an equal form that passes: without the zeros at its end, with an exponent when it is longer
+than 38 digits without one, and any other zero as `0`. A number without such a form is refused before
+the network.
 
 ## What the move task run leaves open
 
@@ -243,7 +239,6 @@ uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --j
 
 | Scenario | Question |
 | --- | --- |
-| `limits.numbers` | Does the rule for `Number` values hold for numbers of 39 and more digits that end in zeros, for `1E+40`, `9.9E+125`, `1.5E-128` and `0.<38 zeros>1`, and for zeros with an exponent, on SQS and SNS? Does an invalid number fail its entry or the whole batch? |
 | `limits.attributes` | Is 100 the limit of attributes on SQS and SNS (M13), what is the error for 101, and does SNS discard 101 for a raw subscription? |
 | `limits.batches` | Is a queue batch limited to 1 MiB in all and a topic batch to the topic's `MaximumMessageSize` (M14), with which code and text, also for topics with 1 KiB and 1 MiB? What becomes of a 1 MiB message for a wrapped subscription? |
 | `sqs.message_move_task`, `sqs.message_move_task_native` | Does SQS's own redrive move messages that fanferro sent to the dead-letter queue when the task names a destination (M15)? The second is the control: messages that SQS moved there itself |
