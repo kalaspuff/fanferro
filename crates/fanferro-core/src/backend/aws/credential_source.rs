@@ -330,7 +330,8 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
         }
         return failure(message, worked);
     }
-    if says("SSO token").is_some() {
+    // Without an sso-session, a missing token is only a file that cannot be read, named by its path.
+    if says("SSO token").is_some() || says(".aws/sso/cache").is_some() {
         return failure(
             "the SSO session of the profile has expired, or there is none: run `aws sso login`".into(),
             false,

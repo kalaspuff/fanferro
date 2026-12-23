@@ -303,10 +303,12 @@ in the background, once for all calls of the client ([ADR 0026](../adr/0026-cred
   Until then nobody is asked, and an idle client asks nobody at all.
 * **While the source is down**, slow, or answers nonsense, calls go on with the credentials in hand, and the source is asked
   again every minute, more often towards the end. An outage of ten minutes goes unnoticed for credentials that last half an hour or longer.
-* **Once they have expired**, calls wait for the source (at most 30 seconds) and fail with a retryable error that names
-  it: consumers back off, relays keep their records, and all of them go on within seconds of its recovery, without a restart. Credentials of
+* **Once they have expired**, calls wait for the source and fail with a retryable error that names
+  it: consumers back off, relays keep their records, and all of them go on within seconds of its recovery, without a restart. A source that hangs holds a `send()` up for at most about 30 seconds
+  (less with `Timeouts.operation`, or with `Timeouts.attempt` times the attempts), since it is not tried again; one that refuses at once is, `AwsRetry.max_attempts` times. Credentials of
   EC2 instance roles stay in use past their expiry while the metadata service is down, as in the AWS SDKs.
-* **Refused credentials** (`ExpiredToken`, `InvalidClientTokenId`) are loaded again, and the call is sent once more. So
+* **Refused credentials** (`ExpiredToken`, `InvalidClientTokenId`) are loaded again, and the call is sent once more. When AWS refuses the new ones too, the source rests for 10
+  seconds, then longer, up to a minute. So
   keys that a tool renews in the credentials file are picked up; those without an expiry are not read again before that.
 * **At the start**, a source that fails or refuses the connection is asked again for half a minute or so while the client provisions, since
   the agent of EKS Pod Identity may come up after the container. An instance metadata service that refuses the connection looks like a host without

@@ -108,6 +108,7 @@ class FakeServices(Server):
         self.keys: list[str] = []
         self.refused: list[str] = []
         self.revoked: set[str] = set()
+        self.refuse_all = False
         self.refusal = "ExpiredToken"
         self.sent = 0
         self.deleted = 0
@@ -125,7 +126,7 @@ class FakeServices(Server):
             return 403, b"{}"
         key, _, _, service = authorization.split("Credential=")[1].split("/")[:4]
         expiry = float(key.split("X")[1]) / 1000 if key.startswith("AKID") and "X" in key else float("inf")
-        if key in self.revoked or time.time() > expiry:
+        if self.refuse_all or key in self.revoked or time.time() > expiry:
             self.refused.append(key)
             return 403, self._refuses(service)
         self.keys.append(key)

@@ -48,9 +48,13 @@ the policy come from dynamoxy (its ADR 0063), so that both libraries behave alik
   and a refusal by STS are not. What cannot be told (a `credential_process` that failed, a token file that cannot be read) is
   retryable once the client has loaded credentials before.
 * **Messages are fanferro's own.** They name the service, its host and the status, never what a source printed or answered.
-* **Refused credentials are loaded again.** The call is sent once more. When the source hands out the same ones, it is not asked again for this for 30 seconds,
-  and the error is not retryable, unless they are temporary ones that expired: those are replaced sooner or later. While the source is away nobody knows, so the error
+* **Refused credentials are loaded again.** The call is sent once more. When AWS refuses what came too, the next load for a refusal rests 10 seconds, doubling up to 60,
+  until 2 minutes passed without one, whatever keys come back: STS hands out new ones each time, and AWS may refuse them all (in a region that the account has not
+  enabled), which must not turn every call into a request to STS. Meanwhile the error is not retryable, unless they are temporary ones that expired: those are replaced sooner or later. While the source is away nobody knows, so the error
   is retryable. So consumers with `max_receive_failures`, relays and redrives go on through an outage. `RequestExpired` says that the clock was wrong or the process frozen: the next request is signed anew, so it is retryable.
+* **Neither retry costs retry quota.** The SDK's quota, which the clients of a process share, is enough for about 35 retries, and a success gives a fourteenth of one back. Calls that got no
+  credentials sent AWS nothing, and after a refusal every call in flight needs one retry at once. An empty quota would fail them just
+  as the source is back, and leave SQS's own failures without retries. `AwsRetry.max_attempts` still ends them.
 * **Credentials of EC2 instance metadata outlast their expiry** while the service does not answer. Credentials that had expired when a source handed them out
   never replace valid ones; without any, they are used, and asked for again after 10 seconds: AWS decides.
 * **A chain for each load**, which reads the files anew: the SDK's keeps what it read at first, and with a profile

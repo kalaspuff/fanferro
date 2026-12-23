@@ -362,7 +362,7 @@ async def test_the_relay_pauses_before_it_marks_again(memory_client: fanferro.Cl
             await asyncio.wait_for(task, 5)
 
 
-@pytest.mark.parametrize("code", ["AuthorizationError", "ExpiredToken", "RequestExpired", "KMSDisabled", "NotFound"])
+@pytest.mark.parametrize("code", ["AuthorizationError", "ExpiredToken", "KMSDisabled", "NotFound"])
 async def test_a_mistake_that_refuses_every_message_gives_no_record_up(
     code: str, caplog: pytest.LogCaptureFixture
 ) -> None:
