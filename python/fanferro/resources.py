@@ -38,6 +38,7 @@ from fanferro.errors import (
 )
 from fanferro.events import EventKind
 from fanferro.messages import (
+    MAX_ATTRIBUTES,
     BatchFailure,
     BatchPublishResult,
     OutgoingMessage,
@@ -86,8 +87,6 @@ class _Unset(enum.Enum):
 
 _UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
-_MAX_ATTRIBUTES = 10
-"""Message attributes SQS and SNS accept per message."""
 _DESTINATION_ENVELOPES = (TomodachiJSONEnvelope, TomodachiProtobufEnvelope, MetadataProtobufEnvelope)
 """Envelopes whose layout depends on the destination (``wrap_for(payload, kind, name)``)."""
 
@@ -394,7 +393,7 @@ class _Destination(_Resource):
         for this destination. One slot stays free when the transport may need one (the encoding
         of a binary body, the pointer of an offloaded payload).
         """
-        free = _MAX_ATTRIBUTES - len(attributes)
+        free = MAX_ATTRIBUTES - len(attributes)
         if len(trace) > free - 1 and (self.large_payloads is not None or not _is_text(body)):
             free -= 1
         for key, value in trace.items():
@@ -403,7 +402,7 @@ class _Destination(_Resource):
             attributes[key] = AttributeValue.string(value)
             free -= 1
         dropped = [key for key in trace if key not in attributes]
-        if dropped and not self._trace_budget_warned and len(attributes) <= _MAX_ATTRIBUTES:
+        if dropped and not self._trace_budget_warned and len(attributes) <= MAX_ATTRIBUTES:
             self._trace_budget_warned = True
             fallback = (
                 "the trace continues through the AWS trace header"
@@ -413,7 +412,7 @@ class _Destination(_Resource):
             self._client.events.emit(
                 EventKind.CONFIG_WARNING,
                 f"left trace context attributes {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
-                f"a message carries at most {_MAX_ATTRIBUTES} attributes and {fallback}; "
+                f"a message carries at most {MAX_ATTRIBUTES} attributes and {fallback}; "
                 "reduce the attributes of its messages to propagate it (reported once per destination)",
                 destination=self.name,
                 attributes=dropped,

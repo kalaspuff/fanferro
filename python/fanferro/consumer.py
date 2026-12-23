@@ -58,7 +58,7 @@ from fanferro.errors import (
     error_details,
 )
 from fanferro.events import EventKind
-from fanferro.messages import Message, Outcome
+from fanferro.messages import MAX_ATTRIBUTES, Message, Outcome
 from fanferro.middleware import ConsumeMiddleware, chain_consume
 from fanferro.policies import DeadLetterPolicy, FailureAction, Heartbeat, RateLimit, RetryPolicy, ShutdownPolicy
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
@@ -83,8 +83,6 @@ type ConsumerState = Literal["created", "starting", "running", "stopping", "stop
 
 _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
-_MAX_ATTRIBUTES = 10
-"""Message attributes SQS allows (a requeued copy needs one for ``fanferro.attempt``)."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DELIVERY_WAIT = 0.5
@@ -2125,7 +2123,7 @@ class Consumer:
             return
         delivery = message.delivery
         attributes = message.raw_attributes
-        copy = not self._fifo and (len(attributes) < _MAX_ATTRIBUTES or "fanferro.attempt" in attributes)
+        copy = not self._fifo and (len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes)
         message._begin("requeued" if copy else "retried")
         try:
             if copy:

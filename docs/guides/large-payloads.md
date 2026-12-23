@@ -27,7 +27,7 @@ the buckets either way, unless its provisioning policy creates nothing.
 `Client(bucket_prefix="staging-")` prepends an environment prefix to every bucket name (opt one
 out with `prefixed=False`); see
 [Deployment → Several environments in one AWS account](deployment.md#several-environments-in-one-aws-account). The
-pointer takes one of the 10 message attributes, so an offloaded message can carry at most 9: a
+pointer takes one of the 100 message attributes, so an offloaded message can carry at most 99: a
 message with more fails before anything is uploaded.
 
 Payloads larger than `max_bytes` (64 MiB by default) fail with `MessageTooLargeError` before

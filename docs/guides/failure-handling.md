@@ -69,7 +69,7 @@ queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"
 
 fanferro provisions the DLQ first and sets the queue's `RedrivePolicy`. When fanferro dead-letters a
 message it **forwards** it (original body and attributes, so SQS "redrive to source" works) and
-adds `fanferro.dead-letter` (when the message has fewer than 10 attributes): a JSON document with
+adds `fanferro.dead-letter` (when the message has fewer than 100 attributes): a JSON document with
 `reason`, `source`, `queue`, `sqs_message_id`, `receive_count`, `attempt`, `message_type`,
 `message_id`, `error_type`, `error_message` and `time`.
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`

@@ -1573,6 +1573,35 @@ async fn a_long_number_does_not_keep_a_message_out_of_its_dead_letter_queue() {
     assert_eq!(broker.queue_messages(&dlq).unwrap().len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn messages_carry_at_most_a_hundred_attributes() {
+    // docs/parity M13: SQS took 11 on 2026-12-22 and documents 100. SNS documents that it discards a
+    // message with more for its raw subscriptions, and delivers it wrapped.
+    let (_, backend) = broker();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let raw = backend.sqs.create_queue("raw", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let wrapped = backend.sqs.create_queue("wrapped", &StringMap::new(), &StringMap::new()).await.unwrap();
+    for (url, delivery) in [(&raw, "true"), (&wrapped, "false")] {
+        let arn = backend.sqs.get_queue_attributes(url).await.unwrap()["QueueArn"].clone();
+        backend.sns.subscribe(&topic, "sqs", &arn, &attributes(&[("RawMessageDelivery", delivery)])).await.unwrap();
+    }
+    let with = |count: usize| -> MessageAttributes {
+        (0..count).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect()
+    };
+    let err = backend.sqs.send_message(&raw, SendRequest { attributes: with(101), ..send("x") }).await.unwrap_err();
+    let text = "Number of message attributes [101] exceeds the allowed maximum [100].";
+    assert_eq!(code_and_message(&err), ("InvalidParameterValue".to_string(), text.to_string()));
+    for count in [100, 101] {
+        let message = format!("published with {count}");
+        let request = PublishRequest { message, attributes: with(count), ..PublishRequest::default() };
+        backend.sns.publish(&topic, request).await.unwrap();
+    }
+    let received = backend.sqs.receive_messages(receive(&raw, 10, None)).await.unwrap();
+    assert_eq!(received.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), ["published with 100"]);
+    assert_eq!(received[0].attributes.len(), 100);
+    assert_eq!(backend.sqs.receive_messages(receive(&wrapped, 10, None)).await.unwrap().len(), 2);
+}
+
 /// Receipt handles of earlier receives the broker holds, over all queues.
 fn earlier_receipts(broker: &MemoryBroker) -> usize {
     let state = broker.inner.state.lock();

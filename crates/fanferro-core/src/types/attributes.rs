@@ -14,8 +14,8 @@ use md5::{Digest, Md5};
 use crate::error::{Error, Result};
 use crate::types::text::is_sqs_safe_text;
 
-/// Maximum number of message attributes per message (SQS and SNS).
-pub const MAX_ATTRIBUTES: usize = 10;
+/// Maximum number of message attributes per message (SQS and SNS; docs/parity M13).
+pub const MAX_ATTRIBUTES: usize = 100;
 
 /// Maximum length of an attribute name.
 pub const MAX_ATTRIBUTE_NAME_LEN: usize = 256;
@@ -404,11 +404,15 @@ pub fn validate_attribute_name(name: &str) -> Result<()> {
 pub fn validate_attributes(attributes: &MessageAttributes) -> Result<()> {
     if attributes.len() > MAX_ATTRIBUTES {
         return Err(Error::validation(format!(
-            "a message can carry at most {MAX_ATTRIBUTES} attributes, got {} ({}); reduce user attributes or disable optional fanferro attributes",
+            "a message can carry at most {MAX_ATTRIBUTES} attributes, fanferro's own included, got {}; send the data in the body",
             attributes.len(),
-            attributes.keys().cloned().collect::<Vec<_>>().join(", ")
         )));
     }
+    validate_each_attribute(attributes)
+}
+
+/// Validates the names and values of attributes, however many there are.
+pub fn validate_each_attribute(attributes: &MessageAttributes) -> Result<()> {
     for (name, value) in attributes {
         validate_attribute_name(name)?;
         value.validate(name)?;
@@ -499,9 +503,11 @@ mod tests {
 
     #[test]
     fn too_many_attributes() {
-        let attrs: MessageAttributes = (0..11).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect();
+        let mut attrs: MessageAttributes = (0..101).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect();
         let err = validate_attributes(&attrs).unwrap_err();
-        assert!(err.to_string().contains("at most 10"));
+        assert!(err.to_string().contains("at most 100 attributes, fanferro's own included, got 101"), "{err}");
+        attrs.remove("a0");
+        validate_attributes(&attrs).unwrap();
     }
 
     #[test]

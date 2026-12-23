@@ -138,12 +138,12 @@ async def _postponed(queue_name: str, attributes: dict[str, AttributeInput]) -> 
 
 async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribute_is_free() -> None:
     # A copy keeps the attempt (its receive is this attempt again); a nack would spend one.
-    nine: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(9)}
-    assert await _postponed("orders", nine) == [("requeue", {"attempt": 2, "delay": 7.0})]
-    ten_with_attempt: dict[str, AttributeInput] = {**nine, "fanferro.attempt": 3}
-    assert await _postponed("orders", ten_with_attempt) == [("requeue", {"attempt": 2, "delay": 7.0})]
+    almost: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(99)}
+    assert await _postponed("orders", almost) == [("requeue", {"attempt": 2, "delay": 7.0})]
+    with_attempt: dict[str, AttributeInput] = {**almost, "fanferro.attempt": 3}
+    assert await _postponed("orders", with_attempt) == [("requeue", {"attempt": 2, "delay": 7.0})]
     # No room for fanferro.attempt, or a FIFO queue (a copy would go behind the group): the
     # message is handed back.
-    ten: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(10)}
-    assert await _postponed("orders", ten) == [("nack", {"delay": 7.0})]
+    full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
+    assert await _postponed("orders", full) == [("nack", {"delay": 7.0})]
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 7.0})]

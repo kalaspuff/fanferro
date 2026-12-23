@@ -7,6 +7,10 @@ Status: Superseded by [0008](0008-lean-defaults.md) (CloudEvents remains support
 Messages need metadata (id, type, time, source, content type, trace context). SQS/SNS allow only
 ten message attributes, which applications also need, and SNS filter policies work on attributes.
 
+> Note (2026-12-23): AWS raised the limit to 100 attributes ([docs/parity](../parity/README.md), M13).
+> The ten above are the limit this decision was made under. [0008](0008-lean-defaults.md), which made
+> the raw envelope the default, does not depend on it.
+
 ## Decision
 
 * Default envelope: CloudEvents 1.0 structured mode, JSON event format. JSON payloads are embedded

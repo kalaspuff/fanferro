@@ -68,7 +68,7 @@ pub struct WireMessage {
     /// Raw body bytes. Bodies that are not valid SQS text are base64 encoded by the
     /// transport layer, so envelopes may produce arbitrary bytes.
     pub body: Bytes,
-    /// Message attributes (at most 10 including fanferro's own).
+    /// Message attributes (at most 100 including fanferro's own).
     pub attributes: MessageAttributes,
 }
 

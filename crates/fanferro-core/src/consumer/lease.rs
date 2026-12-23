@@ -537,9 +537,10 @@ impl Lease {
         let mut attributes = message.attributes.clone();
         make_numbers_sendable(&mut attributes);
         let result = if attributes.len() >= MAX_ATTRIBUTES && !attributes.contains_key(reserved::ATTEMPT) {
-            Err(Error::validation(
-                "cannot requeue: the message already has 10 attributes (no room for fanferro.attempt)",
-            ))
+            Err(Error::validation(format!(
+                "cannot requeue: the message already has {} attributes (no room for fanferro.attempt)",
+                attributes.len()
+            )))
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
             let fifo = self.inner.settings.fifo;
