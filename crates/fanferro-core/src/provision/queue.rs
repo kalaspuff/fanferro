@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 
 use super::drift::{Drift, compare, compare_tags};
 use super::policy_doc;
+use super::recent_writes::Topics;
 use super::{ProvisionStatus, QueueSpec, Report};
 use crate::backend::StringMap;
 use crate::client::Client;
@@ -218,18 +219,66 @@ impl Client {
             // with those this client added or removed recently, which a stale read may not show
             // (see `recent_writes`). Drift is what SQS answered, not the merge.
             let mut merged = current.clone();
+            let spec_policy = desired.get("Policy").cloned();
             if let Some(queue_arn) = &queue_arn_read {
-                self.inner.queue_policies.merge_into(queue_arn, &mut merged);
-            }
-            if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
-                && let Some(merged) = policy_doc::with_managed_statements(wanted, actual)
-            {
-                desired.insert("Policy".into(), merged);
+                self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Missing);
+                if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
+                    && let Some(merged) = policy_doc::with_managed_statements(wanted, actual, queue_arn)
+                {
+                    desired.insert("Policy".into(), merged);
+                }
+                // One that does not fit is written without the topics it allows in another way.
+                if let Some(wanted) =
+                    desired.get_mut("Policy").filter(|wanted| policy_doc::over_quota(wanted).is_some())
+                {
+                    *wanted = policy_doc::for_writing(wanted, queue_arn);
+                }
             }
             let mut drift = compare(&desired, &current);
+            if let (Some(wanted), Some(actual), Some(queue_arn)) =
+                (desired.get("Policy"), current.get("Policy"), &queue_arn_read)
+                && policy_doc::same_but_for_grouping(wanted, actual, queue_arn)
+            {
+                drift.retain(|item| item.attribute != "Policy");
+                // A read from before this client's last write of another policy may show this one.
+                if spec.policy.update && self.inner.queue_policies.wrote_another_policy(queue_arn, wanted) {
+                    drift.extend([Drift {
+                        attribute: "Policy".into(),
+                        expected: wanted.clone(),
+                        actual: Some(actual.clone()),
+                        mutable: true,
+                    }]);
+                }
+            }
             if spec.policy.update && report.status != ProvisionStatus::Created {
-                let updates: StringMap =
+                let mut updates: StringMap =
                     drift.iter().filter(|d| d.mutable).map(|d| (d.attribute.clone(), d.expected.clone())).collect();
+                let mut policy_actions = Vec::new();
+                let mut left_out = Vec::new();
+                if let (Some(policy), Some(spec_policy), Some(queue_arn)) =
+                    (updates.get_mut("Policy"), spec_policy, &queue_arn_read)
+                {
+                    // What is written holds all that this client's last write listed, in one statement. It
+                    // starts from the spec's policy like the wanted one above, whose statements may
+                    // have been merged: one in the queue that the spec replaces would seem to be missing.
+                    let read = current.get("Policy").map(String::as_str);
+                    let mut known = current.clone();
+                    self.inner.queue_policies.merge_into(queue_arn, &mut known, Topics::Listed);
+                    let listed = known
+                        .get("Policy")
+                        .and_then(|known| policy_doc::with_managed_statements(&spec_policy, known, queue_arn))
+                        .unwrap_or(spec_policy);
+                    *policy = policy_doc::for_writing(&listed, queue_arn);
+                    if let Err(err) = policy_doc::check_quota(policy, read, queue_arn, None) {
+                        report.drift.extend(drift);
+                        return Ok(report.failed(err));
+                    }
+                    let last = self.inner.queue_policies.listed(queue_arn);
+                    policy_actions.extend(policy_doc::merge_action(read, last.as_deref(), queue_arn));
+                    left_out = policy_doc::left_out(&listed, policy, queue_arn);
+                    let earlier = self.inner.queue_policies.left_out(queue_arn);
+                    policy_actions.extend(policy_doc::room_action(read, &earlier, &left_out, queue_arn));
+                }
                 if !updates.is_empty() {
                     if let Err(err) = self.backend().sqs.set_queue_attributes(&url, &updates).await {
                         report.drift.extend(drift);
@@ -238,11 +287,13 @@ impl Client {
                     if let (Some(policy), Some(queue_arn)) = (updates.get("Policy"), &queue_arn_read) {
                         let before = merged.get("Policy").map(String::as_str);
                         self.inner.queue_policies.wrote_policy(queue_arn, before, policy);
+                        self.inner.queue_policies.leaving_out(queue_arn, left_out);
                     }
                     report.actions.push(format!(
                         "updated attributes: {}",
                         updates.keys().cloned().collect::<Vec<_>>().join(", ")
                     ));
+                    report.actions.extend(policy_actions);
                     report.status = ProvisionStatus::Updated;
                     self.emit_resource(EventKind::ResourceUpdated, ResourceKind::Queue, &name, |e| {
                         e.field("attributes", updates.keys().cloned().collect::<Vec<_>>().join(","))
