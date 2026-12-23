@@ -21,7 +21,7 @@ memory run with the recorded AWS run without AWS access:
 
 ```bash
 uv run python scripts/probe_backends.py run --target memory
-uv run python scripts/probe_backends.py compare docs/parity/2026-11-01/probe-aws.json probe-memory.json
+uv run python scripts/probe_backends.py compare docs/parity/2026-12-22/probe-aws.json probe-memory.json
 ```
 
 ## Recorded runs
@@ -31,6 +31,7 @@ uv run python scripts/probe_backends.py compare docs/parity/2026-11-01/probe-aws
 | [2026-10-31](2026-10-31/) | AWS `eu-north-1`, LocalStack, MiniStack, memory | fanferro 0.6.0, AWS CLI v2, MiniStack 1.5.27, LocalStack 2026.x |
 | [2026-10-31-second](2026-10-31-second/) | AWS `eu-north-1` (with the cases of the open questions), memory | fanferro with #146-#154, AWS CLI v2 |
 | [2026-11-01](2026-11-01/) | AWS `eu-north-1` (and four reruns of `sns.filter_policies`), LocalStack, MiniStack, memory (no AWS CLI run) | fanferro 0.7.0 with #163-#240, MiniStack 1.5.27, LocalStack pro 2026.10.4 |
+| [2026-12-22](2026-12-22/) | AWS `eu-north-1`, MiniStack, memory (these two on 2026-12-23) | AWS: fanferro's main at a5f7971 (0.10.1 up to #417), AWS CLI 2.37.6. MiniStack 1.6.4 and memory: fanferro with #428-#432 too |
 
 The second run used fanferro with the fixes of #146-#154. Where those changed fanferro itself (the 60
 second limits as throttling, FIFO ids refused before sending, payload buckets with unknown
@@ -40,6 +41,24 @@ The third run checked the day's fixes (#163-#240) on every target. Memory and Mi
 in the earlier runs, apart from fanferro's own changes (FIFO ids refused before sending, M8);
 LocalStack's filter matching, which the first run could not reach, differed (S6); and on AWS one
 subscription of a topic failed to provision (R1).
+
+The fourth run (2026-12-22) had new cases for `Number` values at the ends of their range and for SQS's
+own redrive, and led to M11-M15 and R2. It also confirmed on AWS:
+
+* The signatures of wrapped notifications of standard topics verify (S12).
+* `queue.peek()` and `queue.redrive()` bring messages fanferro dead-lettered back to their source,
+  without fanferro's metadata and at their first attempt.
+* All 20 subscriptions of `sns.filter_policies` were created (R1).
+
+Everything else on AWS answered as in the third run, apart from two changes in fanferro: empty bodies are
+refused before the network, and with credentials AWS does not know, provisioning a payload bucket now fails
+at `sts:GetCallerIdentity` rather than at S3 (C1).
+What the memory broker still answers differently is listed under Q10 (topics of the made-up account
+fail in their own way too), S5 (the parser's position), M10 and R2. Its files have no `sqs.message_move_task` or `sqs.number_range`, which ran on MiniStack and AWS only.
+
+It does not answer two questions: whether signatures of wrapped notifications of FIFO topics verify
+(`sns.fifo` subscribes with raw delivery), and whether S3 events that arrive through EventBridge carry
+object keys that are not URL-encoded, as fanferro assumes (no probe covers EventBridge).
 
 Each directory holds `probe-<target>.json` (scenarios through fanferro) and
 `probe-cli-<target>.txt` (raw AWS CLI calls). Names, account ids, ids, receipt handles and times are
@@ -84,6 +103,8 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | M11 | A `Number` value of more than 38 digits fails: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must contain fewer than 38 precision digits.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] must have less than 38 precision digits." 38 digits pass (second run). Trailing zeros count: 10^126 written as a 1 and 126 zeros fails with this error (2026-12-22) | memory counted significant digits only; emulators accept them all | **Fixed** (#160, #429): fanferro sends such a number without its trailing zeros (10^40 as `1E+40`) and refuses more than 38 significant digits before sending (architecture invariant 6); memory refuses what AWS refuses, with its texts |
 | M12 | `Number` values out of range fail: SQS `InvalidParameterValue` "Message (user) attribute 'n' number value [`<v>`] must be between 10^-128 and 10^126.", SNS `ParameterValueInvalid` "Message attribute 'n' number value [`<v>`] scale must be 10^-128 and 10^126." Refused: `1E+126` and `-1E+126` (the documentation includes 10^126), `1E+127`, `1E-129`, `1e+300`, `1e-300`, and `0E-200`. Accepted and written out in full: `1E-128`, `-1E-128`, `1e+16` (2026-12-22) | memory, MiniStack accept them all | **Fixed** (#361, #429): see [the rule for `Number` values](#the-rule-for-number-values) |
 | M13 | SQS takes 11 message attributes (2026-12-22). It refused them on 2026-10-31 with `InvalidParameterValue` "Number of message attributes [11] exceeds the allowed maximum [10]."; its [quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) now say 100. SNS took 11 in every run; it [documents](https://docs.aws.amazon.com/sns/latest/dg/sns-message-attributes.html) that it discards a message with more than 100 for subscriptions with raw delivery and delivers it wrapped. The limits of 100 themselves are not probed yet | fanferro and memory stopped at 10; MiniStack (1.5.27 to 1.6.4) and LocalStack take 11 | **Fixed** (#430): fanferro and memory allow 100. Memory refuses 101 with the text of the earlier limit, and drops an SNS message with more for raw subscriptions, as documented |
+| M14 | A queue's `MaximumMessageSize` limits each message, not a batch: two messages of 600 bytes in one `SendMessageBatch` to a queue of at most 1024 bytes are accepted (2026-12-22). The call is limited to 1 MiB in all ([API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SendMessageBatch.html); not probed). A topic's `MaximumMessageSize` limits the messages of a `PublishBatch` together ([API reference](https://docs.aws.amazon.com/sns/latest/api/API_PublishBatch.html); not probed) | fanferro split queue batches by the queue's maximum; memory did not check a topic's batch total | **Fixed** (#431): fanferro fills queue batches up to 1 MiB and topic batches up to the topic's maximum. Memory refuses a call over them with `BatchRequestTooLong`; the texts are not AWS's yet |
+| M15 | SQS's own redrive (`StartMessageMoveTask`) of two messages that a fanferro consumer had sent to the dead-letter queue moved neither of them (2026-12-22): without a destination the task ended `COMPLETED` with 0 moved and both messages stayed visible in the dead-letter queue; after a second task with the source queue as its destination, nothing arrived there within 48 seconds. AWS [documents](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/troubleshooting-dlq-redrive.html) something else for messages sent directly to a dead-letter queue: `CouldNotDetermineMessageSource` without a destination, and a move with one | MiniStack 1.6.4 answers as AWS documents (`FAILED`, then 2 moved); memory has no such operation | **Documented** (#432): the failure guide, the usage guide and the skill say to use `Queue.redrive()` or `fanferro dlq redrive`. See [what the run leaves open](#what-the-move-task-run-leaves-open) |
 
 ### SNS
 
@@ -99,7 +120,7 @@ quoted as the services return them; `<v>` stands for a value from the request.
 | S8 | SNS does not deliver to a queue encrypted with the AWS managed key `alias/aws/sqs` (its key policy cannot allow SNS); nothing reports it | memory, emulators deliver | **Fixed** (#153): memory drops such deliveries; provisioning emits a `config.warning` for such subscriptions |
 | S9 | Notifications (raw delivery off) keep `Number` values as published (`3.0`) and carry `Binary` values in base64; the document is pretty-printed | memory like AWS; MiniStack sends `Binary` values empty | No change (fanferro reads both layouts) |
 | S10 | FIFO: a duplicate publish returns the first message id; deliveries to FIFO queues carry a `SequenceNumber` | MiniStack: no `SequenceNumber`; LocalStack: a new id, and duplicates reach standard queues | No change |
-| S12 | Notifications and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem` | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS |
+| S12 | Notifications and subscription confirmations are signed (`SignatureVersion` 1, SHA1withRSA, unless the topic sets 2, SHA256withRSA) with a certificate served at `https://sns.<region>.amazonaws.com/SimpleNotificationService-<hash>.pem` | MiniStack writes `"Signature": "FAKE"` and a certificate URL that serves nothing; LocalStack signs with a certificate served from its own endpoint (`<endpoint>/_aws/sns/...`); memory (since #316) signs with a key it generates per process, always with `SignatureVersion` 2, and serves the certificate to its own clients only | **Fixed** (#316): consumers verify signatures (`verify_sns_signatures`, off for emulator clients); memory signs like AWS. Confirmed on AWS (2026-12-22): the probe's client verifies, and `sns.fanout` and `sns.size_limits` received the wrapped notifications of standard topics with version 1. Version 2 and FIFO topics are not probed |
 | S11 | SNS FIFO ids: `InvalidParameter` "Invalid parameter: The MessageGroupId parameter can only include alphanumeric and punctuation characters. 1 to 128 in length" (and the same for `MessageDeduplicationId`); `PublishBatch` refuses the whole call with it (second run) | memory (#151) uses another text and fails only the entries | **Fixed** (#159): memory uses the AWS text and refuses the call (fanferro refuses such ids before sending) |
 
 ### S3 and payloads
@@ -114,7 +135,8 @@ quoted as the services return them; `<v>` stands for a value from the request.
 
 | ID | Real AWS | Differences | Status |
 | --- | --- | --- | --- |
-| R1 | In the third run, `client.provision()` (concurrent since #226) created a topic, 20 queues and their 20 subscriptions; one subscription (the `suffix` filter's, a filter AWS accepted in the earlier runs) failed, so it received nothing. The probe disabled logging, so the cause was not recorded. Four reruns of the scenario (`probe-aws-filters-*.json`, recording failed reports in `provisioning_failures`) created every subscription: the failure is intermittent | memory, emulators: every subscription is created | **Fixed** (#246): provisioning tries a resource again, up to 5 times in all, after a throttled or transient failure or a not-found answer for what it had just created or resolved, and emits `resource.retried` for each retry; the probe records the failed reports (`provisioning_failures`). The cause of the failure in the third run is still unknown: the suspects were SQS's eventual consistency right after `CreateQueue` (AWS asks to wait a second before using a new queue) and SNS throttling (`ListSubscriptionsByTopic` allows 30 calls a second), and the retries cover both |
+| R1 | In the third run, `client.provision()` (concurrent since #226) created a topic, 20 queues and their 20 subscriptions; one subscription (the `suffix` filter's, a filter AWS accepted in the earlier runs) failed, so it received nothing. The probe disabled logging, so the cause was not recorded. Four reruns of the scenario (`probe-aws-filters-*.json`, recording failed reports in `provisioning_failures`) created every subscription: the failure is intermittent | memory, emulators: every subscription is created | **Fixed** (#246): provisioning tries a resource again, up to 5 times in all, after a throttled or transient failure or a not-found answer for what it had just created or resolved, and emits `resource.retried` for each retry; the probe records the failed reports (`provisioning_failures`). The cause of the failure in the third run is still unknown: the suspects were SQS's eventual consistency right after `CreateQueue` (AWS asks to wait a second before using a new queue) and SNS throttling (`ListSubscriptionsByTopic` allows 30 calls a second), and the retries cover both. The fourth run created all 20 |
+| R2 | `GetQueueAttributes` can answer with attributes from before a recent `SetQueueAttributes`, which AWS [says](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html) can take up to 60 seconds to propagate. `provision.subscriptions` reported "allowed `<topic>` to send to `<queue>`" twice for each new subscription (2026-12-22): fanferro read the policy again after it had written it, and got the earlier one | memory, MiniStack: read what was written | **Fixed** (#425): provisioning merges what it wrote in the last two minutes into every policy it writes, so that a stale read drops no other topic's permission; `MemoryBroker.lag_queue_attributes()` answers with earlier attributes like SQS |
 
 ### Credentials
 
@@ -145,6 +167,20 @@ Where the probes leave a case open, fanferro takes the safe side:
   (`0.<38 zeros>1`), are rewritten rather than sent as they are.
 * `1E+40` itself was not probed; `1e+16` and `1E-128` were, and the documentation covers it.
 
+## What the move task run leaves open
+
+That the messages did not move is certain: the scenario counted them in the dead-letter queue after the
+first task, and listened on the source queue for 48 seconds after each. Two things weaken what it says
+about the reason (M15):
+
+* The status it read after the second start is that of the newest task SQS listed. Nothing shows that
+  this was the second task rather than the first, and the dead-letter queue was not counted again.
+* The first task started within a second or two of the messages' arrival. If a task goes by the
+  queue's approximate count, which lags, it may have found the queue empty.
+
+The scenario now tells the tasks apart by their start time, waits for the count and counts again, and has
+a control with messages that SQS's own redrive policy moved.
+
 ## Questions the second run answered
 
 * **O1** A FIFO queue refuses a visibility change for a released message with its latest handle:
@@ -170,17 +206,23 @@ name validation (Q1-Q5), `SqsManagedSseEnabled`, `QueueDeletedRecently` and the 
 handles of earlier receives (M2-M4), visibility limits (M7), `Number` normalisation (M1), FIFO id
 validation (M8), aborted long polls (M10), SNS validation (S1, S4, S5), numeric filters on `String`
 attributes (S6), X-Ray headers through SNS, empty `Binary` values in notifications (S9), no
-`SequenceNumber` on SNS FIFO deliveries (S10), SNS signatures (S12), KMS-encrypted subscribers (S8)
-and credentials (C1).
+`SequenceNumber` on SNS FIFO deliveries (S10), SNS signatures (S12), KMS-encrypted subscribers (S8),
+credentials (C1), the range and precision of `Number` values (M11, M12), and SQS's own redrive (M15).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
 
-Both probes run again against MiniStack 1.6.4 (the version in `uv.lock`; 2026-12-23) find these
-differences from the recorded MiniStack runs, apart from fanferro's own changes and the scenarios
-added since: the missing-queue (Q9) and unsubscribed-subscription texts and two SNS error codes
-(`InvalidParameter`) are now AWS's, and subscribing again with other attributes is refused (S4).
-1.6.2 already answered so. Both versions also refuse a `RedrivePolicy` whose dead-letter queue lists
-other source queues in a `byQueue` `RedriveAllowPolicy`, and still accept one under `denyAll`.
-Neither probe covers redrive allow policies, and they were not tried on AWS.
+MiniStack 1.6.4 (the version in `uv.lock`; [2026-12-22](2026-12-22/)) differs from the earlier recorded
+runs, apart from fanferro's own changes and new scenarios, in this: the missing-queue (Q9) and
+unsubscribed-subscription texts and two SNS error codes (`InvalidParameter`) are now AWS's, and
+subscribing again with other attributes is refused (S4). 1.6.2 already answered so.
+
+Neither probe covers a dead-letter queue's `RedriveAllowPolicy` yet, on AWS either. MiniStack 1.6.4
+refuses a source that a `byQueue` policy does not list, on `CreateQueue` and `SetQueueAttributes`, and
+shows the refused policy as `RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=...)` rather than the
+JSON it was sent. It accepts sources under `denyAll`, and every malformed policy: invalid JSON, an
+unknown permission, 11 ARNs, ARNs with `allowAll`, an empty object. The memory broker (#426) follows AWS's
+[API reference](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/APIReference/API_SetQueueAttributes.html):
+it refuses both, except for an empty object, on which the reference says nothing. AWS's text for a
+malformed policy is not known.
 
 LocalStack (2026.x) differs in: queue attribute ranges (Q1), FIFO throughput attributes (Q3), the
 other dead-letter queue type (Q4), `QueueDeletedRecently` and the purge limit, FIFO receipt handles

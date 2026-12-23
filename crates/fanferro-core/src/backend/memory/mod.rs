@@ -45,6 +45,7 @@ use super::{
     SubscriptionInfo, SystemAttributes, VisibilityChange,
 };
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
+use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::transport::sns_signature::SignedDocument;
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
@@ -254,6 +255,12 @@ struct Topic {
     tags: StringMap,
     /// FIFO deduplication id -> message id.
     dedup: Dedup<String>,
+}
+
+impl Topic {
+    fn max_message_size(&self) -> usize {
+        self.attributes.get("MaximumMessageSize").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TOPIC_MAX_MESSAGE_SIZE)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1240,13 +1247,13 @@ impl SqsApi for MemorySqs {
             return Err(invalid("sqs", "SendMessageBatch", "a batch must contain 1-10 entries"));
         }
         let size: usize = entries.iter().map(|e| e.body.len() + attributes_encoded_len(&e.attributes)).sum();
-        if size > 1024 * 1024 {
+        if size > SQS_MAX_BATCH_SIZE {
             return Err(aws_error(
                 "sqs",
                 "SendMessageBatch",
                 AwsErrorKind::InvalidRequest,
                 "AWS.SimpleQueueService.BatchRequestTooLong",
-                format!("Batch requests cannot be longer than 1048576 bytes. You have sent {size} bytes."),
+                format!("Batch requests cannot be longer than {SQS_MAX_BATCH_SIZE} bytes. You have sent {size} bytes."),
             ));
         }
         let mut state = self.0.state.lock();
@@ -1824,11 +1831,7 @@ fn publish_locked(
     // No limit on their number: SNS documents that it takes more than a hundred and discards the
     // message for its raw subscriptions, whose queues refuse it (docs/parity M13).
     validate_each_attribute(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
-    let limit = topic
-        .attributes
-        .get("MaximumMessageSize")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(DEFAULT_TOPIC_MAX_MESSAGE_SIZE);
+    let limit = topic.max_message_size();
     let size = request.message.len() + attributes_encoded_len(&request.attributes);
     if size > limit {
         return Err(aws_error(
@@ -2016,6 +2019,19 @@ impl SnsApi for MemorySns {
             for entry in &entries {
                 check_fifo_ids("PublishBatch", entry)?;
             }
+        }
+        // The topic's limit is on the entries together (docs/parity M14; the text is that of the API
+        // reference until a probe on AWS shows SNS's own).
+        let size: usize =
+            entries.iter().map(|entry| entry.message.len() + attributes_encoded_len(&entry.attributes)).sum();
+        if size > topic.max_message_size() {
+            return Err(aws_error(
+                "sns",
+                "PublishBatch",
+                AwsErrorKind::InvalidRequest,
+                "BatchRequestTooLong",
+                "The length of all the batch messages put together is more than the limit.",
+            ));
         }
         // Like SNS: one trace header per call, kept only when every entry has the same one.
         let trace_header = crate::backend::shared_trace_header(&entries).map(str::to_string);

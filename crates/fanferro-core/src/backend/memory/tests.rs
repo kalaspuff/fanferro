@@ -1709,6 +1709,35 @@ async fn messages_carry_at_most_a_hundred_attributes() {
     assert_eq!(backend.sqs.receive_messages(receive(&wrapped, 10, None)).await.unwrap().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn batch_totals_are_limited_per_call_on_queues_and_by_the_topic() {
+    // docs/parity M14: SQS took two messages of 600 bytes in one call to a queue of at most 1024.
+    let (_, backend) = broker();
+    let small = attributes(&[("MaximumMessageSize", "1024")]);
+    let url = backend.sqs.create_queue("small", &small, &StringMap::new()).await.unwrap();
+    let results = backend.sqs.send_message_batch(&url, vec![send(&"x".repeat(600)); 2]).await.unwrap();
+    assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
+    // 1 MiB in all, attributes included.
+    let url = backend.sqs.create_queue("large", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let half = "x".repeat(512 * 1024);
+    let results = backend.sqs.send_message_batch(&url, vec![send(&half); 2]).await.unwrap();
+    assert!(results.iter().all(std::result::Result::is_ok));
+    let attribute = MessageAttributes::from([("a".to_string(), AttributeValue::string("v"))]);
+    let entries = vec![send(&half), SendRequest { attributes: attribute, ..send(&half) }];
+    let err = backend.sqs.send_message_batch(&url, entries).await.unwrap_err();
+    let text = "Batch requests cannot be longer than 1048576 bytes. You have sent 1048584 bytes.";
+    assert_eq!(code_and_message(&err), ("AWS.SimpleQueueService.BatchRequestTooLong".to_string(), text.to_string()));
+
+    // A topic's maximum is on the call.
+    let topic = backend.sns.create_topic("small", &small, &StringMap::new()).await.unwrap();
+    let publish = |size: usize| PublishRequest { message: "x".repeat(size), ..PublishRequest::default() };
+    let results = backend.sns.publish_batch(&topic, vec![publish(512); 2]).await.unwrap();
+    assert!(results.iter().all(std::result::Result::is_ok));
+    let err = backend.sns.publish_batch(&topic, vec![publish(512), publish(513)]).await.unwrap_err();
+    assert_eq!(code_and_message(&err).0, "BatchRequestTooLong");
+    assert!(!err.is_retryable());
+}
+
 /// Receipt handles of earlier receives the broker holds, over all queues.
 fn earlier_receipts(broker: &MemoryBroker) -> usize {
     let state = broker.inner.state.lock();
