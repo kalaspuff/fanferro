@@ -16,7 +16,7 @@ import pytest
 
 import fanferro
 from fanferro.testing import drain, wait_for
-from tests.helpers import OrderCreated
+from tests.helpers import OrderCancelled, OrderCreated
 
 MAX_STEPS = 400  # more than any of these operations takes on the memory broker of an idle machine
 
@@ -92,6 +92,42 @@ async def test_cancelled_publishes(memory_client: fanferro.Client, name: Any) ->
         await every_step(memory_client, queue, lambda: queue.publish_batch(batch))
         await every_step(memory_client, queue, lambda: topic.publish_batch(batch))
         await every_step(memory_client, queue, queue.approximate_count)
+
+
+@pytest.mark.parametrize("delete", [False, True])
+async def test_cancelled_redrives_and_deletes(memory_client: fanferro.Client, name: Any, delete: bool) -> None:
+    """Wherever they are cancelled: no message is lost, copied or left hidden."""
+    dlq = memory_client.queue(name("redrives-dlq"))
+    target = memory_client.queue(name("redrives"))
+    other = memory_client.queue(name("other"))
+    created = 0
+
+    async def redrive() -> Any:
+        if delete:
+            return await dlq.delete_messages(types=[OrderCreated], wait_time=0)
+        return await dlq.redrive(target, types=[OrderCreated], wait_time=0)
+
+    async def released() -> bool:
+        return (await dlq.approximate_count()).in_flight == 0
+
+    async with memory_client:
+        await target.resolve()
+        await dlq.send_batch([OrderCancelled(order_id=index) for index in range(3)])
+        for steps in range(MAX_STEPS):
+            await dlq.send_batch([OrderCreated(order_id=created + index) for index in range(2)])
+            created += 2
+            completed = await cancel_after(redrive, steps)
+            await wait_for(released, timeout=10, interval=0.001)
+            left, moved = await dlq.approximate_count(), await target.approximate_count()
+            if delete:
+                assert 3 <= left.visible <= 3 + created
+            else:
+                assert left.visible + moved.visible == 3 + created
+            if completed:
+                break
+        await redrive()
+        assert (await dlq.approximate_count()).visible == 3
+        await still_works(memory_client, other)
 
 
 async def test_cancelled_consumer_starts_and_stops(memory_client: fanferro.Client, name: Any) -> None:

@@ -15,7 +15,7 @@ from fanferro._utils import LoopLocal, maybe_await
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
 from fanferro.envelopes import Envelope, Raw, as_tuple
-from fanferro.errors import ConfigurationError, ProvisioningError, ResourceUnavailableError
+from fanferro.errors import ConfigurationError, FanferroError, ProvisioningError, ResourceUnavailableError
 from fanferro.events import Event, EventDispatcher, EventHook, EventKind, KindSelector, LoggingConfig
 from fanferro.message_types import MessageTypes
 from fanferro.messages import BatchFailure, BatchPublishResult, PreparedMessage, PublishResult
@@ -58,6 +58,9 @@ _PROVISION_CONCURRENCY = 8
 """Resources client.provision() resolves at once: enough to overlap the calls, few enough not to be throttled."""
 _PUBLISH_CONCURRENCY = 8
 """Destinations of one ``publish_prepared_batch`` sent at once."""
+_REDRIVE_STOP_TIMEOUT = 30.0
+"""Seconds ``client.close()`` waits for redrives and deletes to stop and release their messages: they
+let a receive in progress finish (up to 20 seconds of long polling), which would take messages otherwise."""
 
 
 def _register_fork_hook() -> None:
@@ -312,6 +315,8 @@ class Client:
         self.events.on_change(self._update_event_filter)
         self._telemetry = TelemetryRuntime(telemetry, _core.__version__)
         self._core_client: CoreClient | None = None
+        self._redrives_started = False
+        self._closes = 0  # a redrive that resolves its queues notices a close() meanwhile
         self._connect_lock: LoopLocal[asyncio.Lock] = LoopLocal(asyncio.Lock)
         self._queue_policy_locks: LoopLocal[dict[str, asyncio.Lock]] = LoopLocal(dict)
         """One lock per queue ARN, held while a subscription rewrites that queue's policy."""
@@ -402,7 +407,9 @@ class Client:
 
         Called by a consumer's handler, it begins that consumer's stop, which waits for the
         handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
-        once the consumer stopped. Closes the client also inside nested ``async with client``
+        once the consumer stopped. Redrives and deletes in progress stop with a :class:`RedriveError
+        <fanferro.RedriveError>` or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they
+        released their messages. Closes the client also inside nested ``async with client``
         blocks.
         """
         consumers = list(self._running_consumers)
@@ -417,6 +424,7 @@ class Client:
             return
         stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
+        await self._stop_redrives()
         if self._entered:
             self._entered = 0
             self._release_pump()
@@ -426,6 +434,20 @@ class Client:
         await self.events.flush()
         if failure is not None:
             raise failure
+
+    async def _stop_redrives(self) -> None:
+        """Stops redrives and deletes, and waits (a while) until they released their messages.
+
+        Those cancelled before are waited for too. The core finishes their batch and releases the
+        rest on its own; a process that exits before would leave the messages hidden until their
+        visibility timeout runs out.
+        """
+        self._closes += 1
+        if not self._redrives_started or self._core_client is None:
+            return
+        # Every close() waits, also one made while another waits or after one was cancelled.
+        with contextlib.suppress(TimeoutError, FanferroError):
+            await asyncio.wait_for(self._core_client.stop_background(), _REDRIVE_STOP_TIMEOUT)
 
     async def _close_after_stops(self) -> None:
         """Closes the client in a task of its own (see :meth:`close` called by a handler)."""

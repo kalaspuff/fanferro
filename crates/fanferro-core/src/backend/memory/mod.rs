@@ -1175,6 +1175,16 @@ impl SqsApi for MemorySqs {
         if entries.is_empty() || entries.len() > 10 {
             return Err(invalid("sqs", "SendMessageBatch", "a batch must contain 1-10 entries"));
         }
+        let size: usize = entries.iter().map(|e| e.body.len() + attributes_encoded_len(&e.attributes)).sum();
+        if size > 1024 * 1024 {
+            return Err(aws_error(
+                "sqs",
+                "SendMessageBatch",
+                AwsErrorKind::InvalidRequest,
+                "AWS.SimpleQueueService.BatchRequestTooLong",
+                format!("Batch requests cannot be longer than 1048576 bytes. You have sent {size} bytes."),
+            ));
+        }
         let mut state = self.0.state.lock();
         if !state.queues.contains_key(queue_url) {
             return Err(queue_not_found("SendMessageBatch"));

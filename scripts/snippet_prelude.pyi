@@ -142,6 +142,7 @@ orders_topic: fanferro.Topic
 events: fanferro.Topic
 other_region_topic: fanferro.Topic
 queue: fanferro.Queue
+dlq: fanferro.Queue
 jobs: fanferro.Queue
 consumer: fanferro.Consumer
 router: fanferro.Router

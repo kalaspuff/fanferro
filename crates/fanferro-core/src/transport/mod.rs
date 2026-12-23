@@ -253,16 +253,7 @@ impl Transport {
             attributes.remove(reserved::ENCODING);
             return Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) });
         }
-        let encoding = attributes.remove(reserved::ENCODING);
-        let body = match encoding.as_ref().and_then(AttributeValue::as_text) {
-            Some("base64") => Bytes::from(
-                BASE64
-                    .decode(body.trim_ascii())
-                    .map_err(|err| Error::Envelope(format!("invalid base64 message body: {err}")))?,
-            ),
-            Some(other) => return Err(Error::Envelope(format!("unsupported body encoding {other:?}"))),
-            None => body,
-        };
+        let body = decode_inline(body, &mut attributes)?;
         Ok(DecodedBody { wire: WireMessage { body, attributes }, pointer: None })
     }
 
@@ -274,6 +265,27 @@ impl Transport {
             (Some(bucket), Some(key)) => claim_check::delete_object(&self.backend, &self.fetch, bucket, key).await,
             _ => Ok(()),
         }
+    }
+}
+
+/// Whether a received message's body is a pointer to an offloaded payload (fanferro's format or the
+/// AWS extended client's).
+pub(crate) fn is_offloaded(attributes: &MessageAttributes) -> bool {
+    [reserved::CLAIM_CHECK, reserved::EXTENDED_PAYLOAD_SIZE, reserved::LEGACY_EXTENDED_PAYLOAD_SIZE]
+        .iter()
+        .any(|name| attributes.contains_key(*name))
+}
+
+/// Undoes the transport encoding of a body sent inline, and removes its attribute.
+pub(crate) fn decode_inline(body: Bytes, attributes: &mut MessageAttributes) -> Result<Bytes> {
+    match attributes.remove(reserved::ENCODING).as_ref().and_then(AttributeValue::as_text) {
+        Some("base64") => Ok(Bytes::from(
+            BASE64
+                .decode(body.trim_ascii())
+                .map_err(|err| Error::Envelope(format!("invalid base64 message body: {err}")))?,
+        )),
+        Some(other) => Err(Error::Envelope(format!("unsupported body encoding {other:?}"))),
+        None => Ok(body),
     }
 }
 

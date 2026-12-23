@@ -44,8 +44,11 @@ from fanferro._core import (
     AwsNotificationsEnvelope,
     CloudEventsEnvelope,
     CloudEventsProtobufEnvelope,
+    MetadataProtobufEnvelope,
     Payload,
     RawEnvelope,
+    TomodachiJSONEnvelope,
+    TomodachiProtobufEnvelope,
     WireMessage,
 )
 from fanferro.errors import EnvelopeError
@@ -61,6 +64,17 @@ __all__ = [
     "supports_headers",
     "unwrap_first",
 ]
+
+_BUILTIN_ENVELOPES = (
+    CloudEventsEnvelope,
+    CloudEventsProtobufEnvelope,
+    AwsNotificationsEnvelope,
+    RawEnvelope,
+    TomodachiJSONEnvelope,
+    TomodachiProtobufEnvelope,
+    MetadataProtobufEnvelope,
+)
+"""The envelopes the Rust core unwraps itself."""
 
 CloudEvents = CloudEventsEnvelope
 """CloudEvents 1.0 structured JSON envelope (``application/cloudevents+json``)."""

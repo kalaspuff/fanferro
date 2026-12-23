@@ -1,0 +1,46 @@
+# 0019: Filtered redrives and deletes hold what they skip until they end
+
+Status: Accepted
+
+## Context
+
+Operators need to redrive or delete some of the messages of a dead-letter queue, by type (#383). SQS
+cannot select messages: a run has to receive every one, and decide what becomes of those it does not
+want. Released at once, a skipped message comes back in the next receive, so the run sees the same
+messages again, may never see the others, and cannot tell when it is done. Held, it is hidden from
+everyone else, counts towards the 120,000 messages SQS allows in flight, and must be released
+whatever happens to the run.
+
+## Decision
+
+* Every message received is held hidden until the run ends, with its visibility extended at half of
+  its visibility timeout (which grows with the number held, so that extending them all keeps to about 50
+  calls a second), and released in one place, after success, `limit`, an error or cancellation. A process
+  that dies leaves it to the visibility timeout. A message whose visibility lapsed is not released, and
+  a release that may have been applied is not sent again: another consumer may have the message. Those
+  that may still be hidden are reported (`unreleased`).
+* A run is a task of the client (`Client::detached`), not of its caller: dropping the caller's future
+  cancels a token, on which the run finishes the send and delete of its current batch (so it leaves no
+  copy) and a receive in progress (which would hide messages if aborted, ADR 0007), then releases,
+  without acting on what that receive brought. `client.close()` stops every run this way and waits, bounded;
+  a run that still has a caller raises.
+* A run stops with an error at 100,000 held messages. Beyond SQS's limit a long poll returns nothing, which
+  looks like the end of the queue.
+* FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message
+  behind one that stays is not moved to a FIFO queue, and the result counts what was out of reach
+  (`unreached`). A call to a FIFO queue carries one message of each group, since SQS can fail an entry and
+  store a later one; a queue with one group is moved at one message per call.
+  Deleting a message, or moving it to a standard queue, breaks no order.
+* Filters are refused on queues with a redrive policy: the receive could push a skipped message out.
+* The type is read in the core: from `fanferro.dead-letter`, then the built-in envelopes, then the
+  `fanferro.type` attribute. Custom envelopes are Python code that the core does not call; their type is in
+  the dead-letter metadata. A message whose type cannot be read never matches, so that nothing is deleted
+  by guess.
+* `Queue.delete_messages()` needs a filter; the command line needs `--yes` as well.
+
+## Consequences
+
+* Skipped messages keep their id, content and sent time, but their receive count goes up and they are
+  hidden while the run lasts.
+* One run handles a queue with up to 100,000 messages that stay. A larger one needs those in front moved first.
+* A FIFO dead-letter queue may take several runs, or a decision on the messages in front.

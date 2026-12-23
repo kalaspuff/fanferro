@@ -9,13 +9,15 @@ use fanferro_core::backend::memory::faults::{Fault, FaultState};
 use fanferro_core::backend::memory::{MemoryBroker, MemoryOptions};
 use fanferro_core::backend::{BackendKind, ReceivedMessage};
 use fanferro_core::consumer::{ConsumerConfig, ConsumerEngine};
-use fanferro_core::envelope::EnvelopeSet;
 use fanferro_core::events::{Event, EventKind, FieldValue};
 use fanferro_core::provision::{
     Drift, QueueInfo, QueueSpec, Report, SubscriptionInfo, SubscriptionSpec, SubscriptionTargets, TopicInfo, TopicSpec,
 };
 use fanferro_core::publish::{Destination, OutgoingMessage, Receipt};
-use fanferro_core::redrive::{NotMoved, PeekOptions, RedriveOptions, RedriveReport, dead_letter_source};
+use fanferro_core::redrive::{
+    DeleteOptions, DeleteReport, MessageFilter, NotMoved, PeekOptions, RedriveOptions, RedriveReport,
+    dead_letter_source,
+};
 use fanferro_core::transport::claim_check::PointerFormat;
 use fanferro_core::transport::{OffloadSettings, PayloadPointer, Transport};
 use fanferro_core::{Client, ClientConfig};
@@ -26,6 +28,7 @@ use pythonize::depythonize;
 
 use crate::consumer::PyConsumerEngine;
 use crate::convert::{Repr, attributes_to_py, seconds, string_map_to_py, time_to_py};
+use crate::envelopes::builtin_set;
 use crate::errors::{ConfigurationError, ShutdownError, ValidationError, to_py_err, to_py_err_with};
 use crate::runtime::{convert, future_into_py, handle};
 use crate::types::PyWireMessage;
@@ -154,6 +157,23 @@ fn received_message_to_py(py: Python<'_>, message: &ReceivedMessage) -> PyResult
     dict.into_py_any(py)
 }
 
+/// The filter of a redrive or a delete (`None` without a condition).
+fn message_filter(
+    types: Option<Vec<String>>,
+    reason: Option<String>,
+    envelopes: Option<Vec<Bound<'_, PyAny>>>,
+) -> PyResult<Option<MessageFilter>> {
+    if types.is_none() && reason.is_none() {
+        return Ok(None);
+    }
+    let mut filter =
+        MessageFilter { types: types.map(|types| types.into_iter().collect()), reason, ..Default::default() };
+    if let Some(envelopes) = envelopes {
+        filter.envelopes = builtin_set(&envelopes)?;
+    }
+    Ok(Some(filter))
+}
+
 /// Converts the messages a redrive did not move (or delete) into a list of `dict`s.
 fn not_moved_to_py(py: Python<'_>, entries: &[NotMoved]) -> PyResult<Py<PyAny>> {
     let list = PyList::empty(py);
@@ -174,6 +194,22 @@ fn redrive_report_to_py(py: Python<'_>, report: &RedriveReport) -> PyResult<Py<P
     dict.set_item("destinations", &report.destinations)?;
     dict.set_item("not_moved", not_moved_to_py(py, &report.not_moved)?)?;
     dict.set_item("not_deleted", not_moved_to_py(py, &report.not_deleted)?)?;
+    dict.set_item("skipped", report.skipped)?;
+    dict.set_item("unreached", report.unreached)?;
+    dict.set_item("unreleased", report.unreleased)?;
+    dict.set_item("error", report.error.as_ref().map(|error| to_py_err_with(py, error).into_value(py)))?;
+    dict.into_py_any(py)
+}
+
+/// Converts the report of a filtered delete into a `dict`.
+fn delete_report_to_py(py: Python<'_>, report: &DeleteReport) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("matched", &report.matched)?;
+    dict.set_item("deleted", report.deleted)?;
+    dict.set_item("skipped", report.skipped)?;
+    dict.set_item("not_deleted", not_moved_to_py(py, &report.not_deleted)?)?;
+    dict.set_item("unreached", report.unreached)?;
+    dict.set_item("unreleased", report.unreleased)?;
     dict.set_item("error", report.error.as_ref().map(|error| to_py_err_with(py, error).into_value(py)))?;
     dict.into_py_any(py)
 }
@@ -852,13 +888,18 @@ impl PyCoreClient {
     }
 
     /// Moves the messages of a dead-letter queue to their source or `to` (awaitable dict).
-    #[pyo3(signature = (url, *, to=None, limit=None, max_per_second=None, reset_attempts=true, visibility_timeout=60.0, wait_time=1.0))]
+    /// `types` and `reason` limit it to the messages they match, `envelopes` (built-in ones) read
+    /// the types.
+    #[pyo3(signature = (url, *, to=None, types=None, reason=None, envelopes=None, limit=None, max_per_second=None, reset_attempts=true, visibility_timeout=60.0, wait_time=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn redrive<'py>(
         &self,
         py: Python<'py>,
         url: String,
         to: Option<String>,
+        types: Option<Vec<String>>,
+        reason: Option<String>,
+        envelopes: Option<Vec<Bound<'py, PyAny>>>,
         limit: Option<usize>,
         max_per_second: Option<f64>,
         reset_attempts: bool,
@@ -868,15 +909,58 @@ impl PyCoreClient {
         let client = self.client()?;
         let options = RedriveOptions {
             to,
+            filter: message_filter(types, reason, envelopes)?,
             limit,
             max_per_second,
             reset_attempts,
             visibility_timeout: seconds(Some(visibility_timeout), "visibility_timeout")?.unwrap_or_default(),
             wait_time: seconds(Some(wait_time), "wait_time")?.unwrap_or_default(),
         };
+        // Called here, not in the task: a client closed from now on stops it.
+        let run = client.redrive(&url, &options);
         future_into_py(py, async move {
-            let result = client.redrive(&url, &options).await;
+            let result = run.await;
             convert(result, |py, report| redrive_report_to_py(py, &report))
+        })
+    }
+
+    /// Deletes the messages of a queue that `types` and `reason` match (awaitable dict).
+    #[pyo3(signature = (url, *, types=None, reason=None, envelopes=None, limit=None, dry_run=false, visibility_timeout=60.0, wait_time=1.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn delete_messages<'py>(
+        &self,
+        py: Python<'py>,
+        url: String,
+        types: Option<Vec<String>>,
+        reason: Option<String>,
+        envelopes: Option<Vec<Bound<'py, PyAny>>>,
+        limit: Option<usize>,
+        dry_run: bool,
+        visibility_timeout: f64,
+        wait_time: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        let options = DeleteOptions {
+            // Without a condition the core refuses the filter.
+            filter: message_filter(types, reason, envelopes)?.unwrap_or_default(),
+            limit,
+            dry_run,
+            visibility_timeout: seconds(Some(visibility_timeout), "visibility_timeout")?.unwrap_or_default(),
+            wait_time: seconds(Some(wait_time), "wait_time")?.unwrap_or_default(),
+        };
+        let run = client.delete_messages(&url, &options);
+        future_into_py(py, async move {
+            let result = run.await;
+            convert(result, |py, report| delete_report_to_py(py, &report))
+        })
+    }
+
+    /// Waits until redrives and deletes that were cancelled released their messages (awaitable).
+    fn stop_background<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.client()?;
+        future_into_py(py, async move {
+            client.stop_background().await;
+            fanferro_core::Result::Ok(())
         })
     }
 
@@ -966,19 +1050,7 @@ impl PyCoreClient {
     ) -> PyResult<PyConsumerEngine> {
         let client = self.client()?;
         let config: ConsumerConfig = depythonize(config).map_err(|err| config_error("consumer configuration", err))?;
-        let envelopes = envelopes
-            .map(|envelopes| {
-                envelopes
-                    .iter()
-                    .map(|envelope| {
-                        crate::envelopes::builtin(envelope).ok_or_else(|| {
-                            ValidationError::new_err("the engine only unwraps built-in envelopes (CloudEvents, Raw...)")
-                        })
-                    })
-                    .collect::<PyResult<Vec<_>>>()
-            })
-            .transpose()?
-            .map(EnvelopeSet::new);
+        let envelopes = envelopes.map(|envelopes| builtin_set(&envelopes)).transpose()?;
         let _guard = handle().enter();
         let engine = ConsumerEngine::with_envelopes(&client, config, envelopes).map_err(to_py_err)?;
         Ok(PyConsumerEngine::new(engine, self.pid))

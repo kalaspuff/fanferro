@@ -13,7 +13,7 @@ the message pipeline and the invariants you must preserve.
 ```text
 crates/fanferro-core/src/      Rust core (no Python): envelope/, transport/, publish.rs, consumer/,
                                provision/, backend/{aws,memory}/, events.rs, metrics.rs, retry.rs,
-                               redrive.rs
+                               redrive.rs and redrive/
 crates/fanferro-core/tests/    Rust end-to-end tests against an emulator (aws_emulator.rs)
 crates/fanferro-py/src/        PyO3 bindings: runtime.rs (Tokio + asyncio bridge), errors.rs, convert.rs,
                                types.rs, envelopes.rs, client.rs, consumer.rs
@@ -164,7 +164,9 @@ protocol issue), fix, keep the test.
   and single messages to a standard and a FIFO queue under `ChaosSqs` and checks that what was
   reported sent is stored once, results come back in input order and FIFO groups keep their order.
   The redrive soak (`redrive/soak.rs`, `redrive::soak`) runs redrives one after another until the
-  dead-letter queue is empty and checks that nothing is lost and every extra copy is explained.
+  dead-letter queue is empty and checks that nothing is lost and every extra copy is explained; its
+  filtered variant runs redrives and deletes by type, some cancelled midway, and checks that what a
+  filter skips stays the same message, visible at once, and that FIFO groups keep their order.
 * The Python soak (`tests/integration/test_soak.py`, memory broker and MiniStack) publishes from
   several tasks while handlers fail and time out (retried by visibility, or by requeued copies; in
   one seed with every payload offloaded and deleted on ack) and consumers are stopped mid-flight,
