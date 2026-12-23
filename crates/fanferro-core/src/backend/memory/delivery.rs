@@ -9,7 +9,7 @@ use tokio::time::Instant;
 
 use super::access::{Caller, Decision, Request};
 use super::filter_policy::FilterPolicy;
-use super::{Enqueue, State, enqueue, format_timestamp, sns_signing};
+use super::{Enqueue, Inner, State, enqueue, format_timestamp, sns_signing};
 use crate::backend::StringMap;
 use crate::types::MessageAttributes;
 use crate::types::arn::{dns_suffix, partition_for_region};
@@ -136,7 +136,7 @@ pub(super) enum Notice {
 
 /// Sends a notice with a subscription's confirmation token to its queue, if the queue's policy
 /// lets the topic send.
-pub(super) fn send_notice(state: &mut State, region: &str, subscription: &Subscription, notice: Notice) {
+pub(super) fn send_notice(state: &mut State, inner: &Inner, subscription: &Subscription, notice: Notice) {
     let Some(confirmation) = subscription.confirmation.as_ref().filter(|_| subscription.protocol == "sqs") else {
         return;
     };
@@ -156,6 +156,7 @@ pub(super) fn send_notice(state: &mut State, region: &str, subscription: &Subscr
             ),
         ),
     };
+    let region = &inner.region;
     let message_id = uuid::Uuid::new_v4().to_string();
     let mut document = serde_json::json!({
         "Type": kind,
@@ -171,7 +172,7 @@ pub(super) fn send_notice(state: &mut State, region: &str, subscription: &Subscr
         ),
         "Timestamp": format_timestamp(time::OffsetDateTime::now_utc()),
     });
-    sns_signing::sign(&mut document);
+    sns_signing::sign(&mut document, &inner.signing);
     deliver(state, &subscription.topic_arn, &subscription.endpoint, |fifo| Enqueue {
         group_id: fifo.then(|| "sns".into()),
         deduplication_id: fifo.then_some(message_id),
