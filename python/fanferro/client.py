@@ -10,6 +10,7 @@ import os
 import random
 import re
 import signal
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
@@ -352,8 +353,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
-        self._relays: list[OutboxRelay] = []
-        self._running_relays: set[OutboxRelay] = set()
+        self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
+        """Outbox relays created with this client: held weakly those that the application drives itself."""
         self._pump_users = 0
         self._pump_task: asyncio.Task[None] | None = None
         self._entered = 0  # `async with client` blocks open: the last one to exit closes the client
@@ -500,7 +501,7 @@ class Client:
                 # Kept: the loop holds tasks weakly.
                 self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return
-        relays = list(self._running_relays)
+        relays = [relay for relay in self.relays if relay.state in ("running", "stopping")]
         try:
             stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
         finally:
@@ -1163,8 +1164,25 @@ class Client:
 
     @property
     def relays(self) -> list[OutboxRelay]:
-        """Outbox relays created with this client."""
-        return list(self._relays)
+        """Outbox relays created with this client.
+
+        One that ended is replaced by the next of its name. One that the application drives with
+        :meth:`OutboxRelay.run_once() <fanferro.outbox.OutboxRelay.run_once>` is listed while the application
+        keeps it.
+        """
+        known = [relay() if isinstance(relay, weakref.ref) else relay for relay in list(self._relays)]
+        return [relay for relay in known if relay is not None]
+
+    def _register_relay(self, relay: OutboxRelay) -> None:
+        """Lists ``relay``, without those of its name that ended."""
+        listed = [
+            other
+            for other in self.relays
+            if other is relay or not (other.name == relay.name and other.state == "stopped")
+        ]
+        if relay not in listed:
+            listed.append(relay)
+        self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
         """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
@@ -1183,10 +1201,11 @@ class Client:
         """Runs consumers and outbox relays until SIGINT/SIGTERM or :meth:`stop`, then ends them gracefully.
 
         Runs every consumer and :class:`~fanferro.outbox.OutboxRelay` created with this client unless some
-        are given. The relays stop once the consumers have drained, so that what their last handlers add to
-        the outbox may still go out: each one ends its round, and marks what it published, before ``run()``
-        returns. A second signal (or a second :meth:`stop`) skips the drain: handlers are cancelled, long
-        polls aborted and rounds cut off, whose records are released.
+        are given (but no relay that the application drives with ``run_once()``). The relays stop once the
+        consumers have drained, so that what their last handlers add to the outbox may still go out: each one
+        ends its round, and marks what it published, before ``run()`` returns. A second signal (or a second
+        :meth:`stop`) skips the drain: handlers are cancelled, long polls aborted and rounds cut off, whose
+        records are released.
 
         One that stops by itself stops the others too, and ``run()`` raises its error: a consumer whose
         receives keep failing (``max_receive_failures``) or a relay whose store does (``max_store_failures``).
@@ -1194,10 +1213,14 @@ class Client:
         from fanferro.consumer import Consumer
         from fanferro.outbox import OutboxRelay
 
-        chosen = list(dict.fromkeys(targets)) or [*self._consumers, *self._relays]
+        chosen = list(dict.fromkeys(targets)) or [
+            *self._consumers,
+            *(relay for relay in self.relays if not relay._driven),
+        ]
         if not chosen:
             raise ConfigurationError(
-                "no consumers or outbox relays to run: create them with client.consumer(...) or OutboxRelay(client, store)"
+                "no consumers or outbox relays to run: create one with client.consumer(...) or"
+                " fanferro.outbox.OutboxRelay(client, store)"
             )
         for target in chosen:
             if not isinstance(target, Consumer | OutboxRelay):
@@ -1457,7 +1480,7 @@ class Client:
         orchestrators' probes.
         """
         consumers = _by_name([(consumer.name, consumer.health()) for consumer in list(self._consumers)])
-        relays = _by_name([(relay.name, relay.health()) for relay in list(self._relays)])
+        relays = _by_name([(relay.name, relay.health()) for relay in self.relays if not relay._driven])
         connected = self._core_client is not None and not self._entering and not self._closed
         return ClientHealth(consumers=consumers, relays=relays, connected=connected)
 

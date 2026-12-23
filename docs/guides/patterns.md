@@ -215,20 +215,22 @@ A round ends after at most `OutboxRelay(round_timeout=30)` seconds, also when AW
 does not answer. It marks what was published and releases the rest without counting an attempt; a
 message that AWS accepted without an answer is sent again, as after any timeout. Make `round_timeout`
 longer than the upload of your largest payload takes, since a row that needs more is never published
-(the log names it), and keep it below the lease of the store: a relay that went on after its lease would
+(it is tried alone, every ten rounds' time while others wait, and the log names it), and keep it below the lease of the store: a relay that went on after its lease would
 send rows that another one has claimed. The limit does not cover marking, nor a store that does not
 give up a call when it is cancelled (`SqliteOutbox` waits for its `timeout`): a database that hangs then
 holds the relay up until its driver gives up, so set a timeout there too (asyncpg: `command_timeout=30`).
 
 A destination that accepted nothing in a round is tried with one row in the next one, and with twice
 as many after each that works. Meanwhile the relay looks past its other rows (up to 1,000, and only with a
-store that has `release`), so that they hide those of other destinations no more than they must.
+store that has `release`), so that they do not hide those of other destinations for long. Rows that
+failed go behind the others of their destination, but not behind those of their FIFO group.
 
 While nothing works, because AWS throttles, fails or does not answer, or because every call of the store
 fails, the relay pauses for longer after each round, from `poll_interval` up to 10 seconds. The first
 row that goes out ends that. An outage therefore ends for your rows up to 10 seconds late. Until then
 a row for a destination that does work waits for the round in progress (up to `round_timeout`, when AWS does
-not answer for another one) and the pause after it.
+not answer for another one) and the pause after it, and for a few rounds more when hundreds of older rows
+wait for the other one.
 
 A row that is refused for what it is (an invalid attribute, too large) is given up after
 `OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`, so that it does not hold back
@@ -251,11 +253,14 @@ them abandoned yourself.
 client, and so do the probes of [`fanferro.health`](deployment.md#health-checks). The split is that of
 consumers:
 
-* **not live** (`problems()`): a round is stuck, waiting for one answer of the store or AWS for more than a
-  minute. A restart helps.
+* **not live** (`problems()`): a round is stuck, waiting for one answer for more than a minute, which a
+  restart ends. This is mostly a database that hangs while the relay marks what it published: the relay
+  gives up a claim or a publish by itself after `round_timeout`, and tries again.
 * **not ready** (`not_ready()`): the relay does not run, its store fails, a destination refuses every
-  message (`refusing`), or nothing of what waits could be published for a minute. A restart does not
+  message (`refusing`), or nothing of what it tried could be published for a minute. A restart does not
   help, so the relay stays live and goes on trying.
+
+A relay that you drive with `run_once()` yourself is not part of `client.health()`.
 
 ```python
 health = relay.health()                  # fanferro.RelayHealth
