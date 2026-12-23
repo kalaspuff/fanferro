@@ -180,6 +180,10 @@ class Fish:
 
 type Furry = Kitten | Puppy
 type Nest = dict[str, Nest] | list[Nest] | Kitten
+type Kittens = list[Kitten]
+type Many[T] = list[T]
+type Tree[T] = T | dict[str, Tree[T]]
+Named = NewType("Named", Kitten)
 
 
 @dataclasses.dataclass
@@ -192,6 +196,16 @@ class Owner:
     furry_or_flying_by_name: dict[str, Furry] | dict[str, Bird] | None = None
     labels: Kitten | dict[str, str] | None = None
     nest: Nest | None = None
+    furry_or_lizard: Furry | Lizard | None = None
+    named: Named | Puppy | None = None
+    noted: Annotated[Kitten, {"unhashable": 1}] | Puppy | None = None
+    maybes: list[Kitten | None] | list[Puppy | None] | None = None
+    aliased: Kittens | list[Puppy] | None = None
+    generic: Many[Kitten] | Many[Puppy] | None = None
+    furries: list[Furry] | list[Lizard] | None = None
+    abstract: Sequence[Kitten] | Sequence[Puppy] | None = None
+    furry_or_text: Furry | str | Lizard | None = None
+    trees: Tree[Kitten] | Tree[Puppy] | None = None
 
 
 @pytest.mark.parametrize(
@@ -215,6 +229,25 @@ class Owner:
             Owner(nest=[Kitten(name="a"), {"b": [Kitten(name="c")]}]),
         ),
         ('{"labels": {"name": "a", "color": "red"}}', Owner(labels={"name": "a", "color": "red"})),
+        # Models behind aliases, NewType and Annotated, and optional ones, are models too.
+        (
+            '{"furry_or_lizard": {"name": "a", "lizardScale": "b"}}',
+            Owner(furry_or_lizard=Lizard(name="a", lizardScale="b")),
+        ),
+        ('{"furry_or_lizard": {"name": "a", "petBreed": "b"}}', Owner(furry_or_lizard=Puppy(name="a", petBreed="b"))),
+        ('{"named": {"name": "a", "petBreed": "b"}}', Owner(named=Puppy(name="a", petBreed="b"))),
+        ('{"noted": {"name": "a", "petBreed": "b"}}', Owner(noted=Puppy(name="a", petBreed="b"))),
+        ('{"maybes": [null, {"name": "a", "petBreed": "b"}]}', Owner(maybes=[None, Puppy(name="a", petBreed="b")])),
+        ('{"aliased": [{"name": "a", "petBreed": "b"}]}', Owner(aliased=[Puppy(name="a", petBreed="b")])),
+        ('{"generic": [{"name": "a", "petBreed": "b"}]}', Owner(generic=[Puppy(name="a", petBreed="b")])),
+        ('{"furries": [{"name": "a", "lizardScale": "b"}]}', Owner(furries=[Lizard(name="a", lizardScale="b")])),
+        ('{"abstract": [{"name": "a", "petBreed": "b"}]}', Owner(abstract=[Puppy(name="a", petBreed="b")])),
+        ('{"furry_or_text": "a"}', Owner(furry_or_text="a")),
+        (
+            '{"furry_or_text": {"name": "a", "lizardScale": "b"}}',
+            Owner(furry_or_text=Lizard(name="a", lizardScale="b")),
+        ),
+        ('{"trees": {"name": "a", "petBreed": "b"}}', Owner(trees=Puppy(name="a", petBreed="b"))),
     ],
 )
 def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegistry, data: str, owner: Owner) -> None:
@@ -223,7 +256,6 @@ def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegis
 
 type MaybeKitten = Kitten | None
 type Maybe[T] = T | None
-Named = NewType("Named", Kitten)
 
 
 @dataclasses.dataclass
@@ -263,6 +295,22 @@ BIRD = {"name": "a", "wings": 2}
 )
 def test_what_fits_without_a_model_is_read_without_one(target: Any, value: Any, expected: Any) -> None:
     assert convert(value, target) == expected
+
+
+@dataclasses.dataclass
+class Parsed:
+    texts: list[str]
+    items: list[Any] = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        # Each parsed value is gone before the next one, which may get its id.
+        self.items = [convert(json.loads(text), Kitten | Fish) for text in self.texts]
+
+
+def test_a_union_is_not_given_the_result_of_a_value_that_is_gone() -> None:
+    names = [f"{n}" for n in range(50)]
+    parsed = convert({"texts": [json.dumps({"name": name}) for name in names]}, Parsed | Bird)
+    assert [fish.name for fish in parsed.items] == names
 
 
 @dataclasses.dataclass

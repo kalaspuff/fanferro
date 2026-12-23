@@ -19,8 +19,11 @@ arrays, `TypedDict` fields, bare `tuple` and `set`, dicts with int, float, bool 
 
 A field of a dataclass that may be one of several types (`pet: Cat | Dog`) is read as the first that
 fits, and a dataclass that ignores the fields it does not know may fit. Pydantic models are tried for
-what fits none of the other types, and of several models the one that fits best is taken. Where a
-message could fit more than one, tell them apart with a literal field (`kind: Literal["cat"]`).
+what fits none of the other types, and of several models, or of several lists or dicts of models, the
+one that fits best is taken (`list[Cat] | list[Dog]`, and models behind `type` aliases and `NewType`).
+Of dataclasses that hold models, and of lists that mix models with other types, it is the first that
+fits. Where a message could fit more than one, tell them apart with a literal field
+(`kind: Literal["cat"]`).
 
 The dataclass codec writes datetimes, dates and times in ISO 8601, UUIDs and Decimals as strings
 (Decimals keep their precision), and timedeltas as ISO 8601 durations of days and seconds, exact to

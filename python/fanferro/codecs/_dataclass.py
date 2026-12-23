@@ -211,8 +211,9 @@ class _Attempts:
         """Whether models are refused for now, as if no member could be, or hold, one."""
         self.met_model = False
         """Whether a model was refused since this was last cleared."""
-        self.results: dict[tuple[int, int, bool], tuple[Any, DecodeError | None, bool]] = {}
-        """By object or array, union and :attr:`without_models`: the value or error, and whether a model was met."""
+        self.results: dict[tuple[int, _Converter, bool], tuple[Any, Any, DecodeError | None, bool]] = {}
+        """By id of an object or array, union and :attr:`without_models`: what was converted (kept, since another
+        may get the id of one that is gone), its value or error, and whether a model was met."""
 
 
 _ATTEMPTS: ContextVar[_Attempts | None] = ContextVar("fanferro_union_attempts", default=None)
@@ -255,7 +256,7 @@ def _union_converter(target: Any, args: tuple[Any, ...]) -> _Converter:
     def remembered(attempts: _Attempts, value: Any, path: _Path) -> Any:
         if not isinstance(value, dict | list):
             return attempt(attempts, value, path)
-        key = (id(value), id(convert_union), attempts.without_models)
+        key = (id(value), convert_union, attempts.without_models)
         known = attempts.results.get(key)
         if known is None:
             met_before, attempts.met_model = attempts.met_model, False
@@ -264,9 +265,9 @@ def _union_converter(target: Any, args: tuple[Any, ...]) -> _Converter:
                 result = attempt(attempts, value, path)
             except DecodeError as error:
                 failure = error
-            known = attempts.results[key] = (result, failure, attempts.met_model)
+            known = attempts.results[key] = (value, result, failure, attempts.met_model)
             attempts.met_model = met_before
-        result, failure, met_model = known
+        _, result, failure, met_model = known
         attempts.met_model = attempts.met_model or met_model
         if failure is not None:
             raise DecodeError(str(failure))
@@ -303,26 +304,75 @@ def _with_models(members: list[Any], converters: list[_Converter]) -> list[_Conv
 
     Pydantic knows which of several models fits best; the first that fits may not be the one that was sent.
     """
-    models = [member for member in members if _is_model_type(member)]
+    flat = [inner for member in members for inner in _union_members(member)]
+    forms = [_as_models(member) for member in flat]
+    models = [form for form in forms if form is not None]
     if len(models) < 2:
         return converters
-    others = [convert for member, convert in zip(members, converters, strict=True) if member not in models]
-    return [*others, _model_converter(functools.reduce(operator.or_, models))]
+    others = [_converter(member) for member, form in zip(flat, forms, strict=True) if form is None]
+    return [*others, _model_converter(_union(models))]
+
+
+def _union(members: list[Any]) -> Any:
+    return functools.reduce(operator.or_, members)
+
+
+def _unwrapped(target: Any, aliases: tuple[Any, ...]) -> tuple[Any, tuple[Any, ...]]:
+    """What ``type`` aliases, ``NewType`` and ``Annotated`` stand for, and ``aliases`` with those met on the way.
+
+    An alias that is among ``aliases`` already, inside its own definition, is left as it is.
+    """
+    while True:
+        origin = typing.get_origin(target)
+        alias = target if isinstance(target, typing.TypeAliasType) else origin
+        if isinstance(alias, typing.TypeAliasType):
+            if alias in aliases:
+                return target, aliases
+            aliases = (*aliases, alias)
+            arguments = dict(zip(alias.__type_params__, typing.get_args(target), strict=False))
+            target = substitute(alias.__value__, arguments)
+        elif isinstance(target, typing.NewType):
+            target = target.__supertype__
+        elif origin is typing.Annotated:
+            target = typing.get_args(target)[0]
+        else:
+            return target, aliases
+
+
+def _union_members(target: Any, aliases: tuple[Any, ...] = ()) -> list[Any]:
+    """The members of a union, and of the unions among them, without ``None``; a list of any other type."""
+    inner, aliases = _unwrapped(target, aliases)
+    if typing.get_origin(inner) not in (typing.Union, types.UnionType):
+        return [target]
+    members = [arg for arg in typing.get_args(inner) if arg is not type(None)]
+    return [member for arg in members for member in _union_members(arg, aliases)]
+
+
+def _as_models(target: Any, aliases: tuple[Any, ...] = ()) -> Any:
+    """``target`` as pydantic is to read it, if it is a model, or a list, set or ``dict[str, ...]`` of models.
+
+    ``None`` for anything else, which pydantic may read otherwise than the converters here do.
+    """
+    target, aliases = _unwrapped(target, aliases)
+    origin, args = typing.get_origin(target), typing.get_args(target)
+    origin = _ABSTRACT_SEQUENCES.get(origin, origin)
+    if origin in (typing.Union, types.UnionType):
+        forms = [arg if arg is type(None) else _as_models(arg, aliases) for arg in args]
+        return None if None in forms else _union(forms)
+    if origin in (list, set, frozenset) or (origin is tuple and args[1:] == (...,)):
+        item = _as_models(args[0], aliases)
+        if item is None:
+            return None
+        return types.GenericAlias(origin, (item, ...) if origin is tuple else item)
+    if origin in (dict, Mapping, MutableMapping):
+        item = _as_models(args[1], aliases) if _key_type(args[0]) is str else None
+        return None if item is None else dict[str, item]
+    return target if origin is None and _is_model(target) else None
 
 
 def _is_model(target: Any) -> bool:
     pydantic = sys.modules.get("pydantic")
     return pydantic is not None and isinstance(target, type) and issubclass(target, pydantic.BaseModel)
-
-
-def _is_model_type(target: Any) -> bool:
-    """Whether ``target`` is a pydantic model, or a list, set or ``dict[str, ...]`` of one."""
-    origin, args = typing.get_origin(target), typing.get_args(target)
-    if origin in (list, set, frozenset) or (origin is tuple and args[1:] == (...,)):
-        return _is_model_type(args[0])
-    if origin is dict:
-        return args[0] is str and _is_model_type(args[1])
-    return origin is None and _is_model(target)
 
 
 def _literal_converter(args: tuple[Any, ...]) -> _Converter:
