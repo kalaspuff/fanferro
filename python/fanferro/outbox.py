@@ -499,10 +499,10 @@ class SqliteOutbox:
         def claim(db: sqlite3.Connection) -> None:
             now = time.time()
             rows = db.execute(
-                f"SELECT seq, id, message, attempts FROM {self.table} WHERE abandoned = 0 AND claimed_until <= ?1"
+                f"SELECT seq, id, message, attempts FROM {self.table} WHERE abandoned = 0 AND claimed_until <= ?"
                 " AND (fifo_group IS NULL OR fifo_group NOT IN (SELECT fifo_group"
-                f" FROM {self.table} WHERE fifo_group IS NOT NULL AND claimed_until > ?1)) ORDER BY seq LIMIT ?2",
-                (now, limit),
+                f" FROM {self.table} WHERE fifo_group IS NOT NULL AND claimed_until > ?)) ORDER BY seq LIMIT ?",
+                (now, now, limit),
             ).fetchall()
             db.executemany(
                 f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(now + self.lease, row[0]) for row in rows]

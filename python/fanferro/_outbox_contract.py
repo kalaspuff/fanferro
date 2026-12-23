@@ -71,6 +71,9 @@ _RULES: dict[OutboxRule, str] = {
 }
 
 
+_now = time.perf_counter
+"""Not ``time.monotonic``, whose 16 ms steps on Windows (Python 3.12) hide which of two claims came first."""
+
 _CALL_TIMEOUT = 10.0
 """Seconds, besides twice the lease, after which a call of the store counts as hanging."""
 
@@ -136,7 +139,7 @@ class _Check:
 
     def fail(self, rule: OutboxRule, what: str) -> None:
         if self.broken is None:
-            now = time.monotonic()
+            now = _now()
             held = [now - e.held_since for e in self.entries.values() if e.held_by is not None and not e.held_by.dead]
             longest = max([self.longest_hold, *held])
             if longest >= self.lease / 2:
@@ -150,7 +153,7 @@ class _Check:
         raise self.broken
 
     def claimed(self, relay: _Relay, records: Sequence[OutboxRecord], limit: int, started: float) -> None:
-        now = time.monotonic()
+        now = _now()
         if len(records) > limit:
             self.fail("oldest first", f"claim_batch({limit}) returned {len(records)} records")
         claimed: list[_Entry] = []
@@ -217,7 +220,7 @@ class _Check:
     def let_go(self, entry: _Entry, relay: _Relay) -> None:
         """The relay is about to end its claim (it ends some time before the call returns)."""
         if entry.held_by is relay:
-            self.longest_hold = max(self.longest_hold, time.monotonic() - entry.held_since)
+            self.longest_hold = max(self.longest_hold, _now() - entry.held_since)
             entry.held_by = None
 
     @property
@@ -263,7 +266,7 @@ class _Relay:
             self.idle.set()
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
-        started = time.monotonic()
+        started = _now()
         records = list(await self._call("claim_batch()", self.store.claim_batch(limit)))
         if self._store_release is not None and any(r.message.message_id not in self.check.entries for r in records):
             await self._store_release(records)  # someone's real records: the check fails, hands off
@@ -298,7 +301,7 @@ class _Relay:
         for entry in entries:
             entry.marking = False
             if entry.done is None:
-                entry.done, entry.done_at, entry.done_rule = done, time.monotonic(), rule
+                entry.done, entry.done_at, entry.done_rule = done, _now(), rule
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         if self.dead:
@@ -510,7 +513,7 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
 
     # A relay that dies after it published the first of its records: the rest is taken over.
     c1, c2, s6 = await added("c"), await added("c"), await added()
-    started = time.monotonic()
+    started = _now()
     mine = await _expect(first, 10, [c1, c2, s6], "oldest first")
     await published(first, mine[:1])
     first.dead = True
@@ -518,7 +521,7 @@ async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Call
     while check.unfinished:
         await published(second, await second.claim_batch(10))
         missing = [entry for entry in (c2, s6, c3) if entry.done is None]
-        waited = time.monotonic() - started
+        waited = _now() - started
         if missing and waited > check.lease * 1.5 + 2:
             check.fail(
                 "claims end",
@@ -537,7 +540,7 @@ async def _all_at_once(
     rng = random.Random(0)
     plan = ["dies", "is cancelled"]
     numbers = iter(range(3, 1_000_000))
-    progress = time.monotonic()
+    progress = _now()
     writing = True
 
     async def write() -> None:
@@ -567,8 +570,8 @@ async def _all_at_once(
                 if round_.cancelled():
                     break
                 if round_.result():
-                    progress = time.monotonic()
-                elif time.monotonic() - progress > check.lease * 1.5 + 2 and not writing:
+                    progress = _now()
+                elif _now() - progress > check.lease * 1.5 + 2 and not writing:
                     left = check.unfinished
                     entry = next((e for e in left if e.last_rule == "claims end"), left[0])
                     check.fail(
