@@ -437,7 +437,7 @@ A relay that dies between publishing and marking publishes those records again (
 the same `message.id`), and the records it had claimed wait until its lease ends. A round ends after
 `OutboxRelay(round_timeout=30)` seconds, also when AWS or the database hangs: keep it below the
 store's lease. A destination that accepts nothing is tried less and less often (up to
-10 seconds apart, 60 when it gives no answer), and the others go on. A record that is
+10 seconds apart, or twice the time a try takes), and the others go on. A record that is
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
 kept. Everything else waits until it can be published, a missing permission or topic included
 (logged as an error by `fanferro.outbox`): alert on the age of the oldest pending record.
