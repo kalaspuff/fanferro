@@ -616,7 +616,12 @@ class _Round:
                 self._waiting.add(record.id)
                 if group is not None:
                     groups.add(group)
+        limit = relay.batch_size + relay._waiting
         relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
+        # Records of others may be behind a claim that came back full: the next one looks further, at once.
+        all_seen = len(self.records) < limit or relay._waiting == _MAX_LOOKED_PAST
+        waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
+        relay._due = min((relay._troubles[name].until for name in waiting_for if all_seen), default=0.0)
 
     async def settle(self) -> None:
         """Marks what is published and releases the claims of the records not attempted."""
@@ -1129,6 +1134,8 @@ class OutboxRelay:
         """The destinations that accepted nothing when they were last tried."""
         self._waiting = 0
         """Records of such destinations in the last round: the next one claims as many more."""
+        self._due = 0.0
+        """When to try the first of the destinations that these wait for (monotonic), unless more is to be looked at."""
         self._unmarked: list[str] = []
         """Ids of records published in the last round that the store failed to mark."""
         self._settling: set[asyncio.Task[None]] = set()
@@ -1377,8 +1384,8 @@ class OutboxRelay:
 
         A ``poll_interval`` for each batch of them: each round claims them all, and releases them.
         """
-        due = min((trouble.until for trouble in self._troubles.values()), default=0.0) - time.monotonic()
-        return min(self.poll_interval * self._waiting / self.batch_size, _LONGEST_PAUSE, due)
+        rest = self.poll_interval * self._waiting / self.batch_size
+        return min(rest, _LONGEST_PAUSE, self._due - time.monotonic())
 
     def _half_a_round(self) -> float:
         """Seconds without an answer after which a record, or its destination, holds up the others."""
@@ -1499,9 +1506,10 @@ class OutboxRelay:
                 else:
                     failing, pause = False, self.poll_interval
                     self._give_up(self._store_error)
-                if count == 0 or self._unmarked:
+                if count == 0 or self._unmarked:  # marked again soon: the claims run out
+                    rest = pause if self._unmarked else max(pause, self._idle())
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._stopped.wait(), timeout=max(pause, self._idle()))
+                        await asyncio.wait_for(self._stopped.wait(), timeout=rest)
                 if failing:
                     pause = self._longer(pause)
         except asyncio.CancelledError:
