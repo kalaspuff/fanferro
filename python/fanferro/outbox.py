@@ -108,8 +108,10 @@ class OutboxStore(Protocol):
     (not part of the protocol, so that stores without it still type-check): the relay calls it
     when a round ends early (its task is cancelled, or an error stops it) for the records it had
     claimed but not attempted, and for records whose ``mark_published`` or ``mark_failed`` raised,
-    to end their claims; they stay pending and are not counted as attempts. Without it, the
-    relay calls :meth:`mark_failed` for them instead.
+    to end their claims; they stay pending and are not counted as attempts. It is also called for
+    records that wait for a destination that refuses every message (see :class:`OutboxRelay`).
+    Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
+    that wait to run out.
 
     A relay calls its store one call at a time. Delivery stays at least once whatever the store
     does: a relay that dies between publishing and marking has its records published again.
@@ -238,19 +240,25 @@ class _Round:
         """
         now = time.monotonic()
         refusing = self.relay._refusing
-        tried: set[str] = set()
         chosen: list[OutboxRecord] = []
-        room = self.relay.batch_size
+        waiting: dict[str, list[OutboxRecord]] = {}
         for record in self.records:
-            destination = _destination(record)
-            if destination in refusing:
-                if destination not in tried and refusing[destination] <= now:
-                    tried.add(destination)
-                    chosen.append(record)
-            elif room > 0:
-                room -= 1
+            if (destination := _destination(record)) in refusing:
+                waiting.setdefault(destination, []).append(record)
+            elif len(chosen) < self.relay.batch_size:
                 chosen.append(record)
+        chosen.extend(self._probe(records) for name, records in waiting.items() if refusing[name] <= now)
         return chosen
+
+    def _probe(self, records: list[OutboxRecord]) -> OutboxRecord:
+        """The oldest record that can tell whether the destination accepts messages again.
+
+        Not one that was refused for what it is, which would be refused either way, nor a later one of
+        its FIFO group, which must not go first; the oldest record if there is no other.
+        """
+        unfit = self.relay._failures
+        groups = {r.message.fifo_group for r in records if r.id in unfit} - {None}
+        return next((r for r in records if r.id not in unfit and r.message.fifo_group not in groups), records[0])
 
     async def run(self) -> None:
         records = self._attempted()
@@ -379,6 +387,8 @@ class _Round:
                     await release(unsettled_records)
                 else:
                     for record in unsettled_records:
+                        if _destination(record) in self.relay._refusing:
+                            continue  # its claim runs out by itself: a write for each, every round, would be many
                         await store.mark_failed(record, _NotAttempted("the relay round ended before this record"))
             except Exception:
                 _LOGGER.exception("outbox store failed to release %d claimed records", len(unsettled_records))
@@ -778,7 +788,7 @@ class OutboxRelay:
         failures = self._failures
         count = 0
         its_own_fault = getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION
-        if self.max_attempts is not None and its_own_fault and not getattr(error, "retryable", False):
+        if its_own_fault and not getattr(error, "retryable", False):
             count = failures.pop(record.id, 0) + 1
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:
