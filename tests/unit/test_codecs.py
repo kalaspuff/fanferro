@@ -24,6 +24,7 @@ from hypothesis import strategies as st
 from pydantic.alias_generators import to_camel
 
 import fanferro
+from fanferro._utils import by_identity, unwrap_alias
 from fanferro.codecs import (
     BytesCodec,
     Codec,
@@ -35,7 +36,6 @@ from fanferro.codecs import (
     ProtobufCodec,
     PydanticCodec,
     TextCodec,
-    _pydantic,
     is_json_content_type,
     to_jsonable,
 )
@@ -652,10 +652,24 @@ def test_equal_unions_in_another_order_are_read_in_their_own_order(registry: Cod
     assert registry.decode(b'{"way": {"n": 1}, "back": {"n": 1}}', Compass, None) == Compass(North(n=1), South(n=1))
 
 
-def test_types_written_out_for_each_message_do_not_pile_up() -> None:
+def test_what_is_remembered_by_identity_is_made_once_for_a_type_and_does_not_pile_up() -> None:
+    made: list[Any] = []
+    remembered = by_identity(lambda hint: made.append(hint) or len(made))
+    first, second = North | South, South | North
+    assert [remembered(first), remembered(second), remembered(first), remembered(second)] == [1, 2, 1, 2]
     for _ in range(2000):
-        assert PydanticCodec().decode(b"[1]", list[int], None) == [1]
-    assert len(_pydantic._ADAPTERS) <= _pydantic._MAX_ADAPTERS
+        remembered(list[int])
+    assert remembered.__closure__ is not None
+    (known,) = [cell.cell_contents for cell in remembered.__closure__ if isinstance(cell.cell_contents, dict)]
+    assert len(known) <= 512
+
+
+def test_a_generic_alias_stands_for_the_same_type_for_every_message(registry: CodecRegistry) -> None:
+    # A new one for each message was never found among the adapters, which made decoding slower.
+    target = Maybe[South | North]
+    assert unwrap_alias(target) is unwrap_alias(target)
+    assert registry.decode(b'{"n": 1}', target, None) == South(n=1)
+    assert registry.decode(b'{"n": 1}', Maybe[North | South], None) == North(n=1)
 
 
 def _parsed(loads: Callable[[bytes], Any], data: bytes) -> tuple[Any, ...]:
