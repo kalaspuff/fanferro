@@ -180,12 +180,14 @@ Leave the table to your migrations or to the application. A relay that is up fir
 exists, and one that starts while the database is locked waits for it; `create_table()` here would end it.
 
 The relay needs no topics or queues declared: a row holds the ARN or URL of its destination. It needs the
-region, credentials that may publish there, and `large_payloads=` like the application that prepares the
-messages, since the payload is uploaded when the row is published. That is also when the size is checked: without
-`large_payloads=`, a message that is too large is stored, refused and given up. Compare
-`len(prepared.wire.body)` with the [limits](publishing.md#size-limits) before the transaction, or give both
-processes a bucket. A topic or queue with a `large_payloads=` of its own must be created with it on the relay's
-client too (`client.topic("orders", large_payloads=...)`), or the client's applies.
+region, credentials that may publish there, and the application's `large_payloads=`, `bucket_prefix=`,
+`topic_prefix=` and `queue_prefix=`, since a large payload is uploaded when the row is published. The simplest is
+one function of yours that builds the client for both. Without `large_payloads=`, a message over the
+[size limits](publishing.md#size-limits) is stored, refused when it is published, and given up: give both a bucket.
+
+Only a topic or queue with a `large_payloads=` of its own must be declared on the relay's client as well. Create
+that client with `auto_provision=False` then, or it looks the topic up as it starts, and the process ends if AWS is
+away.
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
 both. On SIGTERM the consumers drain first; then the relay ends its round, makes one more for what their last
