@@ -853,7 +853,7 @@ class Queue(_Destination):
         self._record(report)
         if report.dead_letter is not None and self._dead_letter_queue is not None:
             await self._dead_letter_queue._adopt(report.dead_letter)
-        return await self._client._settle_report(report, self.provisioning)  # type: ignore[return-value]
+        return await self._client._settle_report(report, self.provisioning, queue_url=self._url)  # type: ignore[return-value]
 
     async def _adopt(self, report: ProvisioningReport) -> None:
         """Settles the report of this queue that the queue it is the dead-letter queue of got.
@@ -866,7 +866,7 @@ class Queue(_Destination):
             await self._dead_letter_queue._adopt(report.dead_letter)
         # A failure leaves this queue's own retry back-off alone: the next use of it looks it up again.
         try:
-            info = await self._client._settle_report(report, self.provisioning)
+            info = await self._client._settle_report(report, self.provisioning, queue_url=self._url)
         except Exception as error:
             self._adopted = error
             raise
@@ -1038,8 +1038,10 @@ class Queue(_Destination):
     ) -> RedriveResult:
         """Moves the messages of this (dead-letter) queue back to their source queue, or to ``to``.
 
-        SQS's own redrive (``StartMessageMoveTask``, "Start DLQ redrive" in the console) reports
-        success and leaves messages that fanferro dead-lettered where they are: use this instead.
+        Use this rather than SQS's own redrive (``StartMessageMoveTask``, "Start DLQ redrive" in the
+        console). For messages that fanferro dead-lettered, that one fails without a destination,
+        and with one it keeps ``fanferro.attempt``, so that a message that was requeued does not
+        get its full ``max_attempts`` again.
 
         Each message's source is, for messages SQS's redrive policy moved, the queue SQS recorded
         (``DeadLetterQueueSourceArn``), else the queue fanferro dead-lettered it from

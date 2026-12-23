@@ -181,8 +181,10 @@ the topic send, the topic's policy lets the account subscribe (or the topic's ow
 and the subscription is confirmed. It needs no confirmation when the queue's owner makes it, so
 prefer that way (AWS documents
 [both](https://docs.aws.amazon.com/sns/latest/dg/sns-send-message-to-sqs-cross-account.html)).
-SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner,
-unless the subscription has a dead-letter queue. In the examples, the topic is in account
+SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner.
+AWS documents that the subscription's dead-letter queue gets them, but in a run on AWS none had arrived
+after about 3 seconds. Set one, but don't rely on it for this: check that the queue's policy allows the
+topic. In the examples, the topic is in account
 `222222222222` and the queue in `111111111111`.
 
 ### The queue's team subscribes
@@ -291,6 +293,10 @@ A dead-letter queue's `redrive_allow_policy` says which queues may name it in th
 policy, also `byQueue` without ARNs and ARNs next to `allowAll` or `denyAll`. It also refuses a queue
 that names a dead-letter queue whose policy does not allow it, when creating the queue and when
 setting its `RedrivePolicy`. Either is a `ProvisioningError`, from the in-memory broker too.
+A queue that names the dead-letter queue already keeps its `RedrivePolicy` when the policy becomes
+`denyAll`, so provisioning succeeds as long as nothing about that changes. Creating the queue again fails
+until the policy allows it, and so does changing its `max_receive_count` (with `update`); the error says
+which ARN to add. Whether SQS still moves the queue's messages there is not known, so allow it anyway.
 Provisioning creates a dead-letter queue before its queue, so `byQueue` may name a source queue that
 does not exist yet (attributes given to a `DeadLetterQueue` replace its
 default 14-day `message_retention`):

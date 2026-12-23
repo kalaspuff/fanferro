@@ -18,8 +18,9 @@ described in the installed docstrings (`help(fanferro.Consumer)`, `help(fanferro
 `fanferro dlq stats|peek|redrive|delete --queue-url URL` (inspect a dead-letter queue, move its messages back
 or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `await dlq.redrive(types=[...])`,
 `await dlq.delete_messages(types=[...], dry_run=True)`). A message that fails again during a redrive stays in
-the dead-letter queue, in `result.not_moved` (`result.ok` is false). Never SQS's own "Start DLQ redrive" in the console
-(`StartMessageMoveTask`): it reports success and leaves messages fanferro dead-lettered where they are.
+the dead-letter queue, in `result.not_moved` (`result.ok` is false). Prefer these to SQS's own "Start DLQ redrive" in the
+console (`StartMessageMoveTask`): without a destination it fails for messages fanferro dead-lettered, and with one
+it moves them but leaves requeued ones the attempts they have used.
 
 ## Non-negotiables
 
