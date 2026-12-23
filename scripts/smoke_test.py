@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import platform
 import sys
+import sysconfig
 from importlib import resources
 
 import fanferro
@@ -52,7 +53,10 @@ async def main() -> None:
     guides = resources.files("fanferro") / "guides"
     assert "PostgreSQL" in (guides / "patterns.md").read_text(encoding="utf-8")
     assert "terminationGracePeriodSeconds" in (guides / "deployment.md").read_text(encoding="utf-8")
-    python = sys.version.split()[0]
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    if free_threaded and sys.version_info >= (3, 13):
+        assert not sys._is_gil_enabled(), "importing fanferro turned the GIL on"
+    python = sys.version.split()[0] + ("t" if free_threaded else "")
     print(f"fanferro {fanferro.__version__} OK on {platform.system()} {platform.machine()} Python {python}")
 
 

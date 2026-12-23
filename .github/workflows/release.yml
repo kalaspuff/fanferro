@@ -46,6 +46,8 @@ env:
   # Build tools, pinned to the versions the dev container uses (update together).
   MATURIN_VERSION: "1.15.0"
   ZIG_VERSION: "0.17.0"
+  # Free-threaded CPython cannot load the abi3 wheel: every version of it needs a wheel of its own.
+  FREE_THREADED: "3.14t 3.15t"
   TAG: ${{ inputs.tag || github.ref_name }}
   # What the jobs check out: the tag, or the pull request's merge commit (the default ref).
   REF: ${{ github.event_name != 'pull_request' && (inputs.tag || github.ref_name) || '' }}
@@ -140,6 +142,15 @@ jobs:
         with:
           enable-cache: false
       - run: uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --out dist
+      - name: Wheels for free-threaded CPython
+        # After the abi3 wheel, whose compiled dependencies they reuse.
+        # By version, not as interpreters of this machine: maturin would name the extension after its
+        # platform, and the target's Python would not find it. Nothing to install for that, and nothing
+        # that should be: uvx would run maturin on the new Python, and Cargo compile everything again.
+        run: |
+          for python in $FREE_THREADED; do
+            uvx --from "maturin==$MATURIN_VERSION" --with "ziglang==$ZIG_VERSION" maturin build --locked --profile dist --zig --target ${{ matrix.target }} --compatibility ${{ matrix.compatibility }} --interpreter "$python" --out dist
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
@@ -169,6 +180,15 @@ jobs:
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --out dist
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+      - name: Wheels for free-threaded CPython
+        # After the abi3 wheel, whose compiled dependencies they reuse.
+        run: |
+          for python in $FREE_THREADED; do
+            uv python install "$python"
+            uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --target ${{ matrix.target }} --interpreter "$(uv python find "$python")" --out dist
+          done
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.target }}
@@ -191,6 +211,13 @@ jobs:
         with:
           enable-cache: false
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - name: Wheels for free-threaded CPython
+        # After the abi3 wheel, whose compiled dependencies they reuse.
+        run: |
+          for python in $FREE_THREADED; do
+            uv python install "$python"
+            uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --interpreter "$(uv python find "$python")" --out dist
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-x86_64-pc-windows-msvc
@@ -216,11 +243,19 @@ jobs:
         with:
           enable-cache: false
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --out dist
+      - name: Wheels for free-threaded CPython
+        # After the abi3 wheel, whose compiled dependencies they reuse.
+        run: |
+          for python in $FREE_THREADED; do
+            uv python install "$python"
+            uvx --from "maturin==$MATURIN_VERSION" maturin build --locked --profile dist --interpreter "$(uv python find "$python")" --out dist
+          done
       - name: Smoke test
         run: |
-          for python in 3.12 3.15; do
+          for python in 3.12 3.15 $FREE_THREADED; do
+            uv python install "$python"  # or a 3.15t that is installed would do as 3.15
             uv venv --python "$python" "smoke-$python"
-            uv pip install --python "smoke-$python" dist/*.whl
+            uv pip install --python "smoke-$python" --no-index --find-links dist fanferro
             "smoke-$python/Scripts/python.exe" -I scripts/smoke_test.py
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -258,14 +293,13 @@ jobs:
           path: dist/*.tar.gz
 
   smoke-test:
-    name: Smoke test ${{ matrix.platform.wheel }} (Python ${{ matrix.python }})
+    name: Smoke test ${{ matrix.platform.wheel }}
     needs: [linux, macos, windows]
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.15"]
         platform:
           - { runner: ubuntu-latest, wheel: x86_64-unknown-linux-gnu }
           - { runner: ubuntu-24.04-arm, wheel: aarch64-unknown-linux-gnu }
@@ -286,23 +320,26 @@ jobs:
         with:
           enable-cache: false
       - name: Install the wheel and run the smoke test
+        # By name and from dist alone, so that the installer picks the wheel for each interpreter.
         run: |
-          uv venv --python ${{ matrix.python }} smoke
-          uv pip install --python smoke dist/*.whl
-          if [ -x smoke/bin/python ]; then py=smoke/bin/python; else py=smoke/Scripts/python.exe; fi
-          $py -I scripts/smoke_test.py
+          for python in 3.12 3.15 $FREE_THREADED; do
+            uv python install "$python"  # or a 3.15t that is installed would do as 3.15
+            uv venv --python "$python" "smoke-$python"
+            uv pip install --python "smoke-$python" --no-index --find-links dist fanferro
+            if [ -x "smoke-$python/bin/python" ]; then py="smoke-$python/bin/python"; else py="smoke-$python/Scripts/python.exe"; fi
+            "$py" -I scripts/smoke_test.py
+          done
 
   # musllinux wheels are tested in Alpine with `docker run` (JavaScript actions cannot run inside
-  # Alpine job containers on Arm runners).
+  # Alpine job containers on Arm runners). The python images have no free-threaded builds; uv does.
   smoke-test-musl:
-    name: Smoke test ${{ matrix.platform.wheel }} (Alpine, Python ${{ matrix.python }})
+    name: Smoke test ${{ matrix.platform.wheel }} (Alpine)
     needs: linux
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"]
         platform:
           - { runner: ubuntu-latest, wheel: x86_64-unknown-linux-musl }
           - { runner: ubuntu-24.04-arm, wheel: aarch64-unknown-linux-musl }
@@ -316,9 +353,19 @@ jobs:
         with:
           name: wheel-${{ matrix.platform.wheel }}
           path: dist
-      - run: >-
-          docker run --rm -v "$PWD:/work:ro" -w /work python:${{ matrix.python }}-alpine
-          sh -c 'pip install --quiet --root-user-action=ignore dist/*.whl && python -I scripts/smoke_test.py'
+      - name: Install the wheel and run the smoke test
+        run: |
+          for python in 3.12 3.14; do
+            docker run --rm -v "$PWD:/work:ro" -w /work "python:$python-alpine" sh -c '
+              pip install --quiet --root-user-action=ignore --no-index --find-links dist fanferro &&
+              python -I scripts/smoke_test.py'
+          done
+          for python in $FREE_THREADED; do
+            docker run --rm -v "$PWD:/work:ro" -w /work -e "PYTHON=$python" ghcr.io/astral-sh/uv:0.13.4-alpine sh -c '
+              uv venv --quiet --python "$PYTHON" /tmp/smoke &&
+              uv pip install --quiet --python /tmp/smoke --no-index --find-links dist fanferro &&
+              /tmp/smoke/bin/python -I scripts/smoke_test.py'
+          done
 
   github-release:
     name: GitHub release
