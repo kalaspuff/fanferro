@@ -403,7 +403,7 @@ async def test_the_outbox_relay_counts_only_failures_for_good(
 ) -> None:
     # Rounds of throttling (or of waiting behind an earlier record of a FIFO group) are attempts for
     # the store, but must not bring a record closer to being given up.
-    queue = memory_client.queue("outbox-later-gone")
+    queue = memory_client.queue("outbox-later-refused")
     outbox = InMemoryOutbox()
     errors: list[BaseException] = []
     throttled = fanferro.ThrottledError("Rate exceeded")
@@ -417,7 +417,7 @@ async def test_the_outbox_relay_counts_only_failures_for_good(
         outbox.add(await queue.prepare({"n": 1}))
         relay = OutboxRelay(memory_client, outbox, max_attempts=3)
         monkeypatch.setattr(memory_client, "publish_prepared_batch", fail)
-        errors.extend([throttled] * 5 + [fanferro.ResourceNotFoundError("gone")] * 3)
+        errors.extend([throttled] * 5 + [fanferro.ValidationError("refused")] * 3)
         for _ in range(7):
             await relay.run_once()
         assert outbox.abandoned == [], "two failures for good of three"
@@ -461,7 +461,9 @@ async def test_an_outbox_store_error_on_a_failed_record_does_not_end_the_round(m
         assert len(await drain(worker)) == 2
 
 
-async def test_an_outbox_store_error_marking_published_records_releases_them(memory_client: fanferro.Client) -> None:
+async def test_an_outbox_store_error_marking_published_records_publishes_nothing_twice(
+    memory_client: fanferro.Client,
+) -> None:
     class Store(InMemoryOutbox):
         blips = 1
 
@@ -477,9 +479,10 @@ async def test_an_outbox_store_error_marking_published_records_releases_them(mem
         record = outbox.add(await worker.prepare({"n": 1}))
         relay = OutboxRelay(memory_client, outbox)
         assert await relay.run_once() == 1
-        assert outbox.claimed == [], "released, to be published again (at least once)"
-        assert await relay.run_once() == 1
-        assert outbox.published == [record]
+        assert outbox.claimed == [record], "not released: the next round would publish it again"
+        assert await relay.run_once() == 0
+        assert (outbox.published, outbox.pending) == ([record], [])
+        assert len(await drain(worker)) == 1
 
 
 async def test_a_failing_prepared_batch_call_fails_its_records(

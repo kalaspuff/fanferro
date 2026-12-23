@@ -52,8 +52,11 @@ pub struct SnsInfo {
     pub kind: SnsMessageKind,
     /// SNS message id.
     pub message_id: String,
-    /// Topic the message was published to.
+    /// Topic the message was published to, as the document says.
     pub topic_arn: String,
+    /// Whether a signature of SNS proves that (`false` until it was checked; SNS signs no
+    /// notification of a FIFO topic).
+    pub verified: bool,
     /// Subject, when published with one.
     pub subject: Option<String>,
     /// Publish timestamp.
@@ -190,6 +193,7 @@ pub fn unwrap(body: &str, mode: SnsUnwrap) -> Result<Option<Unwrapped>> {
             kind,
             message_id: raw.message_id,
             topic_arn: raw.topic_arn,
+            verified: false,
             subject: raw.subject,
             timestamp: raw.timestamp.and_then(|t| OffsetDateTime::parse(&t, &Rfc3339).ok()),
             sequence_number: raw.sequence_number,

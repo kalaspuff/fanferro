@@ -146,6 +146,7 @@ class asyncpg:
 # The application's objects ---------------------------------------------------------------------
 
 client: fanferro.Client
+logger: logging.Logger
 topic: fanferro.Topic
 orders: fanferro.Topic
 orders_topic: fanferro.Topic

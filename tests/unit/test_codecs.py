@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import types
 import typing
 import uuid
 from collections.abc import Callable, Sequence
@@ -261,6 +262,9 @@ def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegis
 type MaybeKitten = Kitten | None
 type Maybe[T] = T | None
 type Maybes[T] = list[T | None]
+type OldMaybes[T] = typing.List[T | None]  # noqa: UP006
+type Noted[T] = Annotated[T | None, "a note"]
+type Marked[T] = Literal["none"] | T
 type Counted[T] = tuple[int, *tuple[T, ...]]
 
 
@@ -634,6 +638,14 @@ class South(pydantic.BaseModel):
 
 
 @dataclasses.dataclass
+class Held[T]:
+    held: T
+
+
+type Holder[T] = Held[T]
+
+
+@dataclasses.dataclass
 class Compass:
     way: North | South
     back: South | North
@@ -670,15 +682,35 @@ def test_a_generic_alias_stands_for_the_same_type_for_every_message(registry: Co
     # A new one for each message was never found among the adapters, which made decoding slower.
     target = Maybe[South | North]
     assert unwrap_alias(target) is unwrap_alias(target)
-    assert registry.decode(b'{"n": 1}', target, None) == South(n=1)
-    # Before Python 3.14, typing gave the same `T | None` for both orders of an equal `T`.
-    for first, second in ((North, South), (South, North)):
-        assert registry.decode(b'{"n": 1}', Maybe[first | second], None) == first(n=1)  # type: ignore[valid-type]
-        assert registry.decode(b'[{"n": 1}]', Maybes[first | second], None) == [first(n=1)]  # type: ignore[valid-type]
 
 
-def test_a_generic_alias_keeps_an_unpacked_tuple(registry: CodecRegistry) -> None:
+@pytest.mark.parametrize(
+    ("alias", "body"),
+    [
+        (Maybe, b'{"n": 1}'),
+        (Maybes, b'[{"n": 1}]'),
+        (OldMaybes, b'[{"n": 1}]'),
+        (Noted, b'{"n": 1}'),
+        (Marked, b'{"n": 1}'),
+        (Holder, b'{"held": {"n": 1}}'),
+    ],
+    ids=str,
+)
+def test_a_generic_alias_reads_unions_in_their_own_order(registry: CodecRegistry, alias: Any, body: bytes) -> None:
+    # Regression: `typing` finds what it made of `(T | None)[North | South]` for `[South | North]` too.
+    for first, second in ((North, South), (South, North), (North, South)):
+        decoded = registry.decode(body, alias[first | second], None)
+        while not isinstance(decoded, (North, South)):
+            decoded = decoded.held if isinstance(decoded, Held) else decoded[-1]
+        assert type(decoded) is first
+
+
+def test_a_generic_alias_is_filled_as_typing_does() -> None:
     assert unwrap_alias(Counted[str]) == tuple[int, *tuple[str, ...]]
+    assert unwrap_alias(Maybes[None]) == list[types.NoneType]
+    maybe: Any = Maybe
+    assert unwrap_alias(maybe["Kitten"]) == typing.Optional["Kitten"]
+    assert unwrap_alias(OldMaybes[int]) == typing.List[int | None]  # noqa: UP006
 
 
 def _parsed(loads: Callable[[bytes], Any], data: bytes) -> tuple[Any, ...]:

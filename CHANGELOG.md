@@ -8,6 +8,88 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
+This release fixes faults of 0.11.0 that lose, repeat or hold back messages. Most breaking changes are small, but read "Before you upgrade": what 0.11.0 has set aside does not come back by itself.
+
+**What may have hurt you on 0.11.0**
+
+- **FIFO topics:** consumers refused every SNS notification of a FIFO topic that arrived without raw message delivery, and dead-lettered it. SNS does not sign those notifications, which AWS does not document, and 0.11.0 began to require a signature. Subscriptions with raw delivery, fanferro's default, were not affected (#482).
+- **Outbox, records given up:** a missing permission, expired credentials, or a topic or queue that did not exist made `OutboxRelay` give up every waiting record after ten attempts, about ten seconds. Such records now wait until the cause is fixed (#447).
+- **Outbox, one bad row:** a stored row that could not be read, such as one written by a newer fanferro, stopped the whole outbox. The other records now go out (#483).
+- **Outbox, repeated sending:** records that were published but could not be marked as published were sent again at once, over and over: three became hundreds of messages within seconds. The relay now pauses and marks them again, and sends them again only when their lease ends (#483).
+- **Redrive and delete by type:** with a custom envelope in `accept_envelopes`, `delete_messages(types=...)` could delete, and `redrive(types=...)` move, messages of another type than the one asked for (#449).
+- **Redrive without end:** `redrive()` did not end while a consumer still rejected a message, and moved it again each time. It now moves each message once. 0.10.1 has this too (#456).
+- **Redrive that copies:** with a role that may send but not delete, `redrive()` copied the whole dead-letter queue to its source and returned normally. It now stops with an error after at most ten messages. Earlier versions have this too (#477).
+- **Retries without end:** with `RetryPolicy(strategy="requeue")`, whoever publishes to a topic could set the attempt count inside an SNS notification, so that a message that fails was retried forever. 0.10.1 has this too (#482).
+- **Messages close to the size limit:** a failing message that had no room left for the dead-letter metadata never reached the dead-letter queue by way of fanferro. It is now forwarded without the metadata. 0.10.1 has this too (#454).
+- **Lambda:** an invocation could return before all its events were delivered, so logs and hooks ran with the next invocation, or never (#478).
+- **Fork and exit:** a forked child could hang if another thread was using fanferro for the first time, and a process could hang at exit while other threads used it (#443, #453, #484). One rare hang of a forked child remains, in the random generator of the cryptography library (#475): fork before other threads use fanferro.
+
+### Before you upgrade
+
+1. **Redrive what consumers refused:** if queues are subscribed to a FIFO topic without raw delivery, upgrade their consumers, then run `await queue.dead_letter_queue.redrive()` to get the notifications 0.11.0 dead-lettered (#482).
+2. **Look for outbox records that were given up**, and let the relay publish them again. Records of the same FIFO group that went out meanwhile are not sent again, so these arrive after them (#447):
+
+   ```sql
+   UPDATE outbox SET abandoned = 0, attempts = 0 WHERE abandoned = 1;                       -- SqliteOutbox
+   UPDATE outbox SET abandoned_at = NULL, attempts = 0 WHERE abandoned_at IS NOT NULL;      -- the guide's PostgreSQL store
+   ```
+
+3. **Replace `claim_batch` in a copied PostgreSQL outbox store** with [the guide's new one](https://github.com/kalaspuff/fanferro/blob/v0.12.0/docs/guides/patterns.md#postgresql): upgrading fanferro does not fix a copy. It logs rows it cannot read, so the module needs a `logger`. The table stays as it is (#483).
+4. **Decide what a FIFO topic's name may prove:** whoever can send to a queue, or publish to a topic it subscribes to with raw delivery, can write a notification that names any FIFO topic. `message.topic_verified` is `False` for those. Restrict who may send to the queue, set `sns_unwrap=False` on consumers of queues that only get raw deliveries, and grant nothing by an unverified topic (#482).
+
+### Breaking changes
+
+- **outbox:** Records of a topic or queue that does not exist, or that you may not send to, wait instead of being given up. Alert on the age of the oldest pending record, and mark records abandoned yourself when their destination is gone for good. `OutboxRelay(max_attempts=...)` counts only refusals of the record itself, such as invalid attributes or too large a body. A disabled KMS key of the payload bucket still counts as one (#447, #479).
+- **outbox:** `fanferro.testing.check_outbox_store()` checks one more rule, that an unreadable record stops no other, and that a relay does not get its own claims again. A store of your own that fails needs a `claim_batch` that logs such a row, leaves it claimed and goes on, and claims that end by themselves. `PreparedMessage.from_json()` and `from_dict()` raise `ValueError` for anything that is not a prepared message, where some damaged ones raised `KeyError` or another error: catch `ValueError` (#483).
+- **events:** `queue` and `dead_letter_queue` hold the queue's name in every event of a consumer and its messages. In most of them, such as `message.acked` and `message.dead_lettered`, they held its URL. Change hooks, log searches and alerts that match a URL to match the name (#466).
+- **redrive:** `redrive()` and `delete_messages()` raise `RedriveError` or `DeleteMessagesError` when SQS refuses their calls for a missing permission, KMS key or queue, where they returned normally. Catch it: `error.result` says what was done, and `error.__cause__` why it stopped (#477).
+- **redrive:** Messages that fail again during a redrive stay in the dead-letter queue and are listed in `result.not_moved`, so `result.ok` is `False`. Fix their cause, then run the redrive again (#456).
+- **redrive:** With a custom envelope in `accept_envelopes`, runs limited to `types=` skip messages whose type only that envelope could tell: those that no built-in envelope before it reads and for which fanferro recorded no type. `result.skipped` counts them. Handle them without a filter, or by `reason` where one was recorded (#449).
+- **redrive:** When consumers hold as many messages as SQS allows in flight (about 120,000), a redrive or delete raises its error, and a peek `ThrottledError`, instead of taking the queue for empty. Both are retryable: run them again once some messages are settled (#440).
+- **client:** `async with client` goes on for up to 5 minutes while AWS throttles provisioning, where it raised after about 8 seconds. Set `Client(startup_patience=0)` for scripts and web applications that should fail at once. Other errors still raise at once (#455).
+- **lambda:** A handler cut off by the invocation's deadline has failed with `HandlerTimeoutError`: it is retried with the policy's backoff, and dead-lettered after its last attempt, where its message came back at once. It is reported as `message.failed`, no longer as `consumer.error`: change alerts on that (#460).
+- **errors:** `AwsError.kind` is `kms` for a disabled or unusable KMS key of a queue, and `access_denied` for `RequestExpired` (a wrong clock). Both were `invalid_request`. The attribute is typed as a `Literal`, so type checkers report a misspelt value (#477, #447, #469).
+- **testing:** The memory broker enforces queue and topic policies, as AWS does. This may fail tests of setups that would lose messages in production (#438):
+  - A subscription with `manage_queue_policy=False` receives nothing until something allows the topic: write the queue's policy with `QueueAttributes(policy=...)`, or let fanferro manage it.
+  - A client acts as the account of its `account_id`. Give clients that share queues the same one.
+  - Malformed policies, and those over AWS's quotas (20 statements in a queue's policy), are refused.
+  - `ConfirmSubscription` needs the token SNS sent.
+- **testing:** The memory broker does not sign the notifications of FIFO topics either, and hands out at most 120,000 messages of a queue at a time (`MemoryBroker(in_flight_limit=...)`) (#482, #440).
+
+### Features
+
+- **client:** `Client(startup_patience=...)` sets how long a client waits at startup while AWS throttles it. Health probes answer live but not ready meanwhile (#455)
+- **consumer:** `message.topic_verified` says whether SNS's signature proves `message.topic_arn` (#482)
+- **consumer:** The warning `receive.in_flight_limit` tells a queue that hands out nothing, because too many of its messages are in flight, from an empty one (#440)
+- **provisioning:** Subscribing to another account's topic needs only `sns:Subscribe` on it when the topic is declared with `Provisioning.assume()`. A subscription that waits for its confirmation is reported as drift (`PendingConfirmation`), and errors say what the other account has to allow. The provisioning guide says what each side sets up (#438)
+- **testing:** Two accounts can meet on one memory broker: `memory_client(broker=broker, account_id=...)` for each side, or `create_topic()` and `create_queue()` with `owner=` (#438)
+- **cli:** `fanferro guide <topic>` prints the full guides, which the wheel now contains. `fanferro guide -h` lists them (#452)
+- **types:** `fanferro.Duration` is the type of options in seconds: a number or a `timedelta` (#469)
+
+### Bug fixes
+
+- **codecs:** Dataclasses with pydantic models in them can be consumed. They could be published, but every such message was dead-lettered (#468)
+- **routing:** Handlers annotated with a type alias (`type AnyFunds = Deposited | Withdrawn`) get their messages, which failed to decode before. The error for a type imported only under `if TYPE_CHECKING:` names that cause (#446)
+- **codecs:** A union of pydantic models is read in its own order: `B | A` could be read in the order of an `A | B` used before. A generic alias over a union (`Maybe[A | B]`) can still be, on Python 3.12 and 3.13 (#481)
+- **codecs:** A deeply nested document raises `DecodeError` with a custom JSON parser too. The documentation no longer suggests orjson, which has unpatched vulnerabilities, but msgspec's JSON functions (#481)
+- **redrive:** A delete that fails for a moment is tried up to five times, so that the message does not stay in both queues (#450)
+- **redrive:** `result.unreleased` counts messages that may still be hidden because SQS's answers were lost, and a tiny `max_per_second` no longer panics (#451)
+- **consumer:** An SNS signature no longer verifies for a `TopicArn` with line breaks in it: a signed one has to be the ARN of one SNS topic (#482)
+- **health:** `fanferro.health.serve()` answers a probe that arrives just before a burst of connections, instead of closing it unread (#459)
+- **stores:** `InMemoryIdempotencyStore` and `InMemoryOutbox` keep their promises when event loops in several threads share them. The deployment guide says what threads may share (#444)
+- What a signal handler raises while fanferro's native code runs, such as `KeyboardInterrupt`, reaches the caller; it could be lost and the process hang (#470)
+- **telemetry:** OpenTelemetry counters no longer dip when another thread frees a client during a collection (#470)
+- In a forked child, settling a message that the parent received raises `ShutdownError`, where it never returned (#453)
+- **provisioning:** Queue policies with `ArnEquals` and `ArnLike` are read as IAM reads them, so a policy that only seemed to allow a topic gets the statement it lacks (#438)
+- **errors:** AWS errors name their causes instead of ending in dumps of the SDK's structs (#465)
+
+### Tests
+
+- Thread tests leave the workers time between garbage collections, and the test of an engine started after shutdown waits for the runtime to close (#480, #485)
+- **outbox:** The test of a store that locks lets its relays meet every time (#487)
+
 ## [0.11.0] - 2026-12-23
 
 This release closes several ways a crafted message could make a consumer do what its sender wanted, and fixes losses and duplicates that nothing reported. It also has many breaking changes, most of them small: read "Before you upgrade" below first.

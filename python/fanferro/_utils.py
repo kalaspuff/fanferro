@@ -33,28 +33,39 @@ type Duration = float | int | timedelta
 
 
 def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
-    """``hint`` with the type variables of a generic type replaced by its arguments."""
+    """``hint`` with the type variables of a generic type replaced by its arguments.
+
+    Members of unions keep their order. ``hint[arguments]`` would not do: ``typing`` answers it from a
+    cache, and may return what it made for an equal union in another order.
+    """
     if not types_by_parameter:
         return hint
     if isinstance(hint, typing.TypeVar):
         return types_by_parameter.get(hint, hint)
     parameters = getattr(hint, "__parameters__", ())
-    if parameters:
-        try:
-            # Built from its parts where possible: before Python 3.14, `(T | None)[A | B]` may be what typing
-            # made for the equal `(T | None)[B | A]`, whose order is another.
-            if typing.get_origin(hint) in (typing.Union, types.UnionType):
-                return functools.reduce(
-                    operator.or_, (substitute(arg, types_by_parameter) for arg in typing.get_args(hint))
-                )
-            if type(hint) is types.GenericAlias and all(isinstance(p, typing.TypeVar) for p in parameters):
-                origin: Any = hint.__origin__
+    if not parameters:
+        return hint
+    try:
+        if all(isinstance(parameter, typing.TypeVar) for parameter in parameters):
+            origin: Any = typing.get_origin(hint)
+            if origin in _UNIONS:
+                members = (substitute(member, types_by_parameter) for member in typing.get_args(hint))
+                return functools.reduce(operator.or_, (one for member in members for one in _members(member)))
+            if type(hint) is types.GenericAlias:
                 filled = types.GenericAlias(origin, tuple(substitute(arg, types_by_parameter) for arg in hint.__args__))
                 return next(iter(filled)) if hint.__unpacked__ else filled  # iterating gives `*tuple[...]`
-            return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
-        except TypeError:
-            return hint
-    return hint
+            if hasattr(hint, "copy_with"):  # those of `typing`: `List[T]`, `Annotated[T, ...]`, `Page[T]`
+                return hint.copy_with(tuple(substitute(arg, types_by_parameter) for arg in hint.__args__))
+        return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
+    except TypeError:
+        return hint
+
+
+_UNIONS = (typing.Union, types.UnionType)
+
+
+def _members(hint: Any) -> tuple[Any, ...]:
+    return typing.get_args(hint) if typing.get_origin(hint) in _UNIONS else (hint,)
 
 
 _MAX_REMEMBERED = 512
@@ -85,7 +96,10 @@ def by_identity[T](function: Callable[[Any], T]) -> Callable[[Any], T]:
 def _generic_alias_value(hint: Any) -> Any:
     """What a generic alias with arguments (``Pair[int]``) stands for: one object for all messages."""
     alias = typing.get_origin(hint)
-    return substitute(alias.__value__, dict(zip(alias.__type_params__, typing.get_args(hint), strict=False)))
+    # As `typing` reads them: `Pair[None]`, `Pair["Order"]`.
+    arguments = (typing.ForwardRef(arg) if isinstance(arg, str) else arg for arg in typing.get_args(hint))
+    given = (types.NoneType if arg is None else arg for arg in arguments)
+    return substitute(alias.__value__, dict(zip(alias.__type_params__, given, strict=False)))
 
 
 def unwrap_alias(hint: Any) -> Any:
