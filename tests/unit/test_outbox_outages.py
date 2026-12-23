@@ -525,24 +525,31 @@ async def test_a_group_that_publishes_slowly_is_not_postponed(
         assert not outbox.pending
 
 
+@pytest.mark.parametrize("outage", [0.5, 1.5])  # over before the destination is tried again, and later
 async def test_records_caught_in_an_outage_go_out_as_it_ends(
-    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+    outage: float, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     outbox = InMemoryOutbox()
     queue = memory_client.queue("outbox-caught")
     async with memory_client:
         publish = memory_client.publish_prepared_batch
         answers = asyncio.Event()
+        calls = most = 0
 
         async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            nonlocal calls, most
             await answers.wait()
+            calls += 1
+            most = max(most, calls)
+            await asyncio.sleep(0.001)
+            calls -= 1
             return await publish(messages)
 
         monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
         caught = {outbox.add(await queue.prepare({"n": n})) for n in range(50)}
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.3, poll_interval=0.01)
         async with _running(relay):
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(outage)
             assert not outbox.published
             answers.set()
             ended = asyncio.get_running_loop().time()
@@ -551,6 +558,7 @@ async def test_records_caught_in_an_outage_go_out_as_it_ends(
                 await asyncio.sleep(0.01)
             # Two round_timeouts, as the guide says, and room for a busy machine.
             assert asyncio.get_running_loop().time() - ended < 0.6 + 1
+        assert most <= 2 * 8  # those that were caught go one by one, eight at a time, beside the newer ones
 
 
 @pytest.mark.parametrize(
