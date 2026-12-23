@@ -154,7 +154,8 @@ fn validate_queue_attributes(
                 "DeduplicationScope" if fifo => matches!(value, "queue" | "messageGroup"),
                 "FifoThroughputLimit" if fifo => matches!(value, "perQueue" | "perMessageGroupId"),
                 "SqsManagedSseEnabled" => matches!(value, "true" | "false"),
-                "Policy" | "RedrivePolicy" | "RedriveAllowPolicy" | "KmsMasterKeyId" => true,
+                "RedriveAllowPolicy" => value.is_empty() || RedriveAllowPolicy::parse(value).is_some(),
+                "Policy" | "RedrivePolicy" | "KmsMasterKeyId" => true,
                 _ => return Err(unknown_queue_attribute(operation, name)),
             }
         };
@@ -634,9 +635,9 @@ impl RedrivePolicy {
         Ok(Self { target_arn, max_receive_count })
     }
 
-    /// Validates a policy set on a queue (FIFO or not) like SQS: its target must exist and be of
-    /// the same type.
-    fn validate(state: &State, operation: &'static str, raw: &str, fifo: bool) -> Result<()> {
+    /// Validates a policy set on the queue `source_arn` (FIFO or not) like SQS: its target must
+    /// exist, be of the same type and let the queue name it (its `RedriveAllowPolicy`).
+    fn validate(state: &State, operation: &'static str, raw: &str, fifo: bool, source_arn: &str) -> Result<()> {
         let reason = Self::parse(raw).and_then(|policy| {
             match state.queues.values().find(|queue| queue.arn == policy.target_arn) {
                 None => Err("Dead letter target does not exist.".to_string()),
@@ -644,12 +645,71 @@ impl RedrivePolicy {
                     // SQS's text, with its two full stops.
                     Err("Dead-letter queue must be same type of queue as the source..".to_string())
                 }
+                Some(target)
+                    if !target
+                        .attributes
+                        .get("RedriveAllowPolicy")
+                        .and_then(|allow| RedriveAllowPolicy::parse(allow))
+                        .is_none_or(|allow| allow.allows(source_arn)) =>
+                {
+                    Err("The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.".to_string())
+                }
                 Some(_) => Ok(()),
             }
         });
         reason.map_err(|reason| {
             invalid("sqs", operation, format!("Value {raw} for parameter RedrivePolicy is invalid. Reason: {reason}"))
         })
+    }
+}
+
+/// A dead-letter queue's `RedriveAllowPolicy`: which source queues may name it as their
+/// dead-letter queue in their `RedrivePolicy`.
+#[derive(Debug, PartialEq, Eq)]
+enum RedriveAllowPolicy {
+    /// Any queue (of the account and Region): the default.
+    AllowAll,
+    /// No queue.
+    DenyAll,
+    /// The queues of `sourceQueueArns` (at most 10).
+    ByQueue(Vec<String>),
+}
+
+impl RedriveAllowPolicy {
+    /// Most source queues a `byQueue` policy may name.
+    const MAX_SOURCE_QUEUES: usize = 10;
+
+    /// Parses a policy as SQS documents it: a JSON object whose `redrivePermission` is `allowAll`
+    /// (the default), `denyAll` or `byQueue`, with `sourceQueueArns` (up to 10) only for
+    /// `byQueue`. `None` when it is not valid.
+    fn parse(raw: &str) -> Option<Self> {
+        let policy: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let object = policy.as_object()?;
+        let sources = match object.get("sourceQueueArns") {
+            None => None,
+            Some(serde_json::Value::Array(arns)) => Some(
+                arns.iter()
+                    .map(|arn| arn.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|arns| arns.len() <= Self::MAX_SOURCE_QUEUES)?,
+            ),
+            Some(_) => return None,
+        };
+        match (object.get("redrivePermission").map(serde_json::Value::as_str), sources) {
+            (None | Some(Some("allowAll")), None) => Some(Self::AllowAll),
+            (Some(Some("denyAll")), None) => Some(Self::DenyAll),
+            (Some(Some("byQueue")), sources) => Some(Self::ByQueue(sources.unwrap_or_default())),
+            _ => None,
+        }
+    }
+
+    /// Whether the queue `source_arn` may name the dead-letter queue.
+    fn allows(&self, source_arn: &str) -> bool {
+        match self {
+            Self::AllowAll => true,
+            Self::DenyAll => false,
+            Self::ByQueue(sources) => sources.iter().any(|arn| arn == source_arn),
+        }
     }
 }
 
@@ -1407,7 +1467,8 @@ impl SqsApi for MemorySqs {
         validate_queue_attributes("CreateQueue", attributes, fifo_attribute, None)?;
         let mut state = self.0.state.lock();
         if let Some(policy) = attributes.get("RedrivePolicy") {
-            RedrivePolicy::validate(&state, "CreateQueue", policy, fifo_attribute)?;
+            let source_arn = arn::queue_arn(&self.0.region, &self.0.account, name);
+            RedrivePolicy::validate(&state, "CreateQueue", policy, fifo_attribute, &source_arn)?;
         }
         if state.deleted_queues.get(name).is_some_and(|at| at.elapsed() < SQS_COOLDOWN) {
             return Err(aws_error(
@@ -1476,12 +1537,12 @@ impl SqsApi for MemorySqs {
         self.0.faults.check("sqs", "SetQueueAttributes", Some(queue_name(queue_url)))?;
         let mut state = self.0.state.lock();
         let queue = state.queues.get(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
-        let fifo = queue.fifo;
+        let (fifo, source_arn) = (queue.fifo, queue.arn.clone());
         validate_queue_attributes("SetQueueAttributes", attributes, fifo, Some(&queue.attributes))?;
         if let Some(policy) = attributes.get("RedrivePolicy")
             && !policy.is_empty()
         {
-            RedrivePolicy::validate(&state, "SetQueueAttributes", policy, fifo)?;
+            RedrivePolicy::validate(&state, "SetQueueAttributes", policy, fifo, &source_arn)?;
         }
         let lag = state.attribute_lag;
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
