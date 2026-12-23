@@ -42,7 +42,8 @@ whatever happens to the run.
 * Filters are refused on queues with a redrive policy: the receive could push a skipped message out.
 * The type is read in the core: from `fanferro.dead-letter`, then the built-in envelopes, then the
   `fanferro.type` attribute. Custom envelopes are Python code that the core does not call; their type is in
-  the dead-letter metadata. A message whose type cannot be read never matches, so that nothing is deleted
+  the dead-letter metadata. Without it, a message that none of the envelopes before the first custom one claims has
+  no type, even when a later built-in envelope or the attribute has one: the custom envelope may read another. A message whose type cannot be read never matches, so that nothing is deleted
   by guess.
 * `Queue.delete_messages()` needs a filter; the command line needs `--yes` as well.
 
