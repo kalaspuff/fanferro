@@ -48,7 +48,7 @@ uv run python scripts/probe_backends.py compare probe-aws.json probe-memory.json
 * Real AWS needs a person with credentials of a test account: `iam-policy --account <id>` prints
   the least privilege a run needs, `run --target aws --region <region>` (with `AWS_PROFILE` or
   `--profile`) writes `probe-aws.json`, and `cleanup --target aws --region <region>` deletes what an
-  interrupted run left (every `ffprobe-*` queue, topic and bucket). Result files contain no
+  interrupted run left (every `ffprobe-*` queue, topic, bucket and EventBridge rule). Result files contain no
   credentials or account ids, so they can be shared and committed to an issue.
 * `--only <regex>` (repeatable) runs some scenarios and `--jobs 4` runs them side by side. "Questions for
   the next run" in `docs/parity/README.md` lists those no run on AWS has answered, with the command.
