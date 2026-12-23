@@ -11,6 +11,10 @@ Fork before other threads create their first client, or import what they need fi
 (`opentelemetry`, `pydantic`...): a module that another thread is importing at that moment can never be
 imported in the child, which is CPython's doing. So is a child that hangs in its first `asyncio.run()`
 because another thread was making its own first one: run one before you start the threads.
+Fork before other threads open connections to AWS, too: a child forked at the instant when one of them
+draws random bytes for a TLS handshake finds a lock of the cryptography library (aws-lc) taken, and
+hangs at its own first handshake, or as it exits (with `os._exit()` it does not). That takes bad luck,
+and the `spawn` and `forkserver` start methods of multiprocessing avoid it.
 fanferro's errors pickle, so one raised in a process pool worker or a multiprocessing child reaches
 the parent as itself, with its attributes (see the [error reference](../reference/errors.md)).
 
