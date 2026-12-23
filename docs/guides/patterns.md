@@ -10,6 +10,8 @@ database the source of truth:
    `prepared.message_id`, `prepared.to_json()` and `prepared.fifo_group` into a table in the
    transaction. `prepare` looks the topic up once, then needs no network: an event that needs a value
    from the transaction (a new balance) can be prepared inside it once the client is provisioned.
+   With `Provisioning.assume()` and `Client(account_id=...)`, starting the client and preparing need
+   no call to AWS at all, so the service also starts, and takes orders, while AWS is down.
 2. A relay publishes pending rows and marks them: `OutboxRelay(client, store).run()`. The store is
    a small class on your database: use the one below for PostgreSQL, `SqliteOutbox` for SQLite, or
    write one and [check it](#checking-a-store).
@@ -159,8 +161,8 @@ most runs, not in every one, and less often on a busy machine (`relays=6` finds 
 
 The check cannot see three things: records of one transaction that share a timestamp (order by a
 sequence); transactions that add to one FIFO group at the same time ([above](#postgresql)); and a
-lease shorter than a round, whose records another relay publishes too (a round of 50 records takes
-well under a minute, unless AWS throttles it).
+lease shorter than a round, whose records another relay publishes too (`round_timeout` of
+the relay ends a round after 30 seconds, so make the lease longer than that: 60 seconds is fine).
 
 ### What the relay does
 
@@ -186,7 +188,8 @@ do errors that would refuse any message: a missing permission, expired credentia
 topic or queue that does not exist. The relay logs such a destination once as an error
 (`fanferro.outbox`), tries it with one row every `poll_interval`, and publishes to the other
 destinations meanwhile, looking past up to 1,000 rows that wait. Alert on the age of the oldest
-pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
+pending row, which shows all of these. While nothing can be published at all, the pauses between rounds grow from
+`poll_interval` to 10 seconds. Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
 
 Runnable version: `examples/transactional_outbox.py`.

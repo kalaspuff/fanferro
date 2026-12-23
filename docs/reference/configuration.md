@@ -205,7 +205,7 @@ Durations in the policies (`Backoff`'s delays, `ShutdownPolicy`'s timeouts, `Hea
 `Batch.max_wait`), in `AwsRetry`, `Timeouts` and `LargePayloads.presign_ttl`, in
 `Retry(delay=...)`, `Requeue(delay=...)`, `message.retry()`, `message.requeue()`,
 `message.extend()`, `consumer.stop()` and `run_until_idle()`, `IdempotencyMiddleware`,
-`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=)`, the outbox stores,
+`InMemoryIdempotencyStore(sweep_interval=)`, `OutboxRelay(poll_interval=, round_timeout=)`, the outbox stores,
 `sqs_handler(timeout_margin=)` and a publish's `delay` are seconds or a `timedelta`; `Backoff`,
 `ShutdownPolicy`, `Batch` and `OutgoingMessage` keep them as float seconds, `Heartbeat`, `AwsRetry`,
 `Timeouts` and `LargePayloads` as given.

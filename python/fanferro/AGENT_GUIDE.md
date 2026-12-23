@@ -410,7 +410,8 @@ from its own SIGTERM handler, `loop.add_signal_handler(signal.SIGTERM, relay.sto
 `prepare()` encodes the message and needs no network call once the client has provisioned the
 topic (inside `async with client:`); the first prepare of a topic not yet resolved (a client never
 entered, `auto_provision=False`) resolves it first, so prepare before opening the database
-transaction, not inside it. `prepared.fifo_group` is a key of the destination and the group
+transaction, not inside it. With `Provisioning.assume()` and `Client(account_id=...)` nothing calls
+AWS before the relay does, so the service also starts and prepares while AWS is down. `prepared.fifo_group` is a key of the destination and the group
 (`"topic:ledger.fifo:acct-1"`), for the claim column, not the group id itself. A relay publishes up
 to eight FIFO groups at once: records keep their order within a group, not across groups. `record_published(client)` records messages when they are prepared, so in outbox tests
 look at the queues (`peek`, `drain`) to see what the relay published.

@@ -678,7 +678,7 @@ async def test_an_outbox_round_publishes_fifo_groups_at_once(
         assert await relay.run_once() == 10
         assert overlap.peak == 4, "the groups were not published at once"
         assert [r.id for r in outbox.pending] == records["c"][1:], "the failure held back only its own group"
-        assert [r.attempts for r in outbox.pending] == [1, 1]
+        assert [r.attempts for r in outbox.pending] == [1, 0], "a record held back was not attempted"
         received = [message.json() for message in await drain(fifo)]
     for group in ("a", "b", "d"):
         assert [body["n"] for body in received if body["group"] == group] == [0, 1, 2]

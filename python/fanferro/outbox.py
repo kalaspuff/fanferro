@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
-from fanferro._utils import Duration, seconds
+from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.errors import ConfigurationError
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 
@@ -155,6 +155,9 @@ _MAX_LOOKED_PAST = 1000
 
 _REFUSED_BY_DESTINATION = frozenset({"access_denied", "kms", "not_found"})
 """Kinds of AWS errors that would refuse any message: permissions, credentials, a key or a missing destination."""
+
+_LONGEST_PAUSE = 10.0
+"""Seconds between rounds of a relay that publishes nothing although records wait (or ``poll_interval``, if longer)."""
 
 _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups a relay round publishes at once (each group's records one after another)."""
@@ -305,9 +308,10 @@ class _Round:
                 await self.failed_attempt(record, error)
                 if _destination(record) in self._refused:
                     return
-                for held_back in records[position + 1 :]:
-                    await self.failed_attempt(held_back, _HeldBack("an earlier message of the group failed"))
-                return
+                if getattr(self.relay.store, "release", None) is None:
+                    for held_back in records[position + 1 :]:
+                        await self.failed_attempt(held_back, _HeldBack("an earlier message of the group failed"))
+                return  # the rest is released, not attempted
             self._published(record)
 
     def _published(self, record: OutboxRecord) -> None:
@@ -725,7 +729,13 @@ class OutboxRelay:
         store: The outbox store.
         batch_size: Records claimed per round (default 50).
         poll_interval: Pause after an empty or failed round, in seconds or a ``timedelta``
-            (default 1 second).
+            (default 1 second). While records wait and none can be published, the pauses double up to
+            10 seconds.
+        round_timeout: How long a round may take from its claim on, in seconds or a ``timedelta`` (default
+            30 seconds; ``None``: no limit). One that takes longer, because AWS does not answer, ends
+            and releases what it has not published, which a later round publishes. Keep it well below the
+            lease of the store: once a claim runs out while its relay still publishes, another relay
+            publishes the same records, and those of a FIFO group out of order.
         max_attempts: Attempts refused for what the record is before it is given up (default 10;
             ``None``: retry it forever).
     """
@@ -737,6 +747,7 @@ class OutboxRelay:
         *,
         batch_size: int = 50,
         poll_interval: Duration = 1.0,
+        round_timeout: Duration | None = 30.0,
         max_attempts: int | None = 10,
     ) -> None:
         if max_attempts is not None and max_attempts < 1:
@@ -745,6 +756,9 @@ class OutboxRelay:
         self.store = store
         self.batch_size = batch_size
         self.poll_interval: float = seconds(poll_interval, "poll_interval")
+        self.round_timeout: float | None = optional_seconds(round_timeout, "round_timeout")
+        if self.round_timeout == 0:
+            raise ConfigurationError("round_timeout must be more than 0 seconds (or None)")
         self.max_attempts = max_attempts
         self._stopped = asyncio.Event()
         self._warned_store = False
@@ -757,6 +771,8 @@ class OutboxRelay:
         """Seconds between two tries of such a destination: ``poll_interval`` in :meth:`run`, 0 for single rounds."""
         self._waiting = 0
         """Records of such destinations in the last round: the next one claims as many more."""
+        self._stuck = False
+        """Whether the last round found records and could publish none."""
         self._settling: set[asyncio.Future[None]] = set()
 
     async def run_once(self) -> int:
@@ -767,13 +783,27 @@ class OutboxRelay:
         stopped by an error. An error of the store while recording one record's failure is logged
         and does not end the round.
         """
+        started = time.monotonic()
+        self._stuck = False
         records = list(await self.store.claim_batch(self.batch_size + self._waiting))
         if not records:
             self._waiting = 0
             return 0
         round_ = _Round(self, records)
+        limit = None if self.round_timeout is None else max(0.0, self.round_timeout - (time.monotonic() - started))
+        clock = asyncio.timeout(limit)
         try:
-            await round_.run()
+            async with clock:
+                await round_.run()
+        except TimeoutError:
+            if not clock.expired():
+                raise
+            _LOGGER.warning(
+                "outbox round ended after %g s (round_timeout): %d of %d records published, the others are released",
+                self.round_timeout,
+                len(round_.published),
+                len(records),
+            )
         finally:
             # Shielded: a cancelled round (relay.run() cancelled at shutdown) still marks what it
             # published and releases the rest, and a second cancellation lets that finish.
@@ -781,6 +811,7 @@ class OutboxRelay:
             self._settling.add(settle)
             settle.add_done_callback(self._settling.discard)
             await asyncio.shield(settle)
+        self._stuck = not round_.published
         return len(round_.published)
 
     async def _failed(self, record: OutboxRecord, error: BaseException) -> None:
@@ -820,16 +851,17 @@ class OutboxRelay:
     async def run(self) -> None:
         """Publishes continuously until :meth:`stop` is called."""
         self._stopped.clear()
-        self._refused_pause = self.poll_interval
+        self._refused_pause = pause = self.poll_interval
         while not self._stopped.is_set():
             try:
                 count = await self.run_once()
             except Exception:
                 _LOGGER.exception("outbox relay round failed")
-                count = 0
+                count, self._stuck = 0, True
             if count == 0:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
+                    await asyncio.wait_for(self._stopped.wait(), timeout=pause)
+            pause = min(pause * 2, max(_LONGEST_PAUSE, self.poll_interval)) if self._stuck else self.poll_interval
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""

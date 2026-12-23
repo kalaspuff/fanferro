@@ -139,6 +139,10 @@ def test_outbox_and_store_intervals_take_timedelta(value: float | timedelta) -> 
     client = fanferro.testing.memory_client()
     relay = OutboxRelay(client, InMemoryOutbox(), poll_interval=value)
     assert relay.poll_interval == 2.5
+    assert OutboxRelay(client, InMemoryOutbox(), round_timeout=value).round_timeout == 2.5
+    assert OutboxRelay(client, InMemoryOutbox(), round_timeout=None).round_timeout is None
+    with pytest.raises(fanferro.ConfigurationError, match="round_timeout must be more than 0"):
+        OutboxRelay(client, InMemoryOutbox(), round_timeout=0)
     assert InMemoryIdempotencyStore(sweep_interval=value)._sweep_interval == 2.5
     with pytest.raises(ValueError, match="poll_interval"):
         OutboxRelay(client, InMemoryOutbox(), poll_interval=timedelta(seconds=-1))
