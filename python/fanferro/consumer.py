@@ -664,6 +664,7 @@ class Consumer:
         self._stop_event: asyncio.Event | None = None
         self._force_stop = False
         self._dead_letter_url: str | None = None
+        self._dead_letter_name: str | None = None
         self._fifo = queue.fifo
         self._sequenced = False  # FIFO per-group sequencing (resolved on start)
         self._unwrap_with: tuple[Envelope, ...] = ()  # envelopes tried (resolved on start)
@@ -957,7 +958,7 @@ class Consumer:
         client = self._client
         info = await self.queue.resolve()
         await client._provision_subscriptions_for(self.queue)
-        self._dead_letter_url = await self._resolve_dead_letter_url(info)
+        self._dead_letter_name, self._dead_letter_url = await self._resolve_dead_letter_queue(info)
         visibility = self.visibility_timeout if self.visibility_timeout is not None else info.visibility_timeout or 30
         self._fit_batches()
         heartbeat: dict[str, Any]
@@ -969,6 +970,7 @@ class Consumer:
             heartbeat = {"enabled": True}
         config = {
             "queue_url": info.url,
+            "queue_name": self.queue.name,
             "queue_arn": info.arn,
             "fifo": info.fifo,
             "max_in_flight": self.concurrency + self.prefetch,
@@ -986,6 +988,7 @@ class Consumer:
             "heartbeat": heartbeat,
             "settle": {"linger": float(self.settle_linger)},
             "dead_letter_queue_url": self._dead_letter_url,
+            "dead_letter_queue_name": self._dead_letter_name,
             # It may be of the other type (DeadLetterPolicy(queue=...)): FIFO needs a group id.
             "dead_letter_fifo": self._dead_letter_url.endswith(".fifo") if self._dead_letter_url else None,
             "sns_unwrap": "auto" if self.sns_unwrap else "never",
@@ -1101,12 +1104,15 @@ class Consumer:
                 "messages may be redelivered while still being processed",
             )
 
-    async def _resolve_dead_letter_url(self, info: Any) -> str | None:
+    async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
+        """The name of the dead-letter queue, as the application calls it, and its URL."""
         client = self._client
+        queue = self.queue.dead_letter_queue
         if self.dead_letter_policy.queue is not None:
-            return (await client.queue(self.dead_letter_policy.queue).resolve()).url
-        if self.queue.dead_letter_queue is not None:
-            return (await self.queue.dead_letter_queue.resolve()).url
+            queue = client.queue(self.dead_letter_policy.queue)
+        if queue is not None:
+            found = await queue.resolve()
+            return found.name, found.url  # another name than declared if a fallback took its place
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
         if isinstance(target, str) and target.count(":") >= 5:
@@ -1117,8 +1123,10 @@ class Consumer:
             )
             resource = report.get("resource")
             if resource:
-                return resource["url"]
-        return None
+                url = resource["url"]
+                declared = (queue.name for queue in client._queues.values() if queue._url == url)
+                return next(declared, parts[5]), url
+        return None, None
 
     def request_stop(self) -> None:
         """Asks :meth:`run` to stop (safe to call from signal handlers).

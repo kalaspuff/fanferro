@@ -166,20 +166,34 @@ well under a minute, unless AWS throttles it).
 
 A round marks the rows it published as soon as it knows, also when it fails or its task is
 cancelled at shutdown, and releases the claims of the rows it did not attempt with the optional
-`release(records)` (without the method the relay calls `mark_failed` for them). An error of the store while recording one row's failure is logged
-and does not end the round. A row may be marked published more than once.
+`release(records)`. Without that method the relay calls `mark_failed` for them, which counts an
+attempt, and leaves the claims of rows that wait for a destination that refuses every message
+(below) to run out with their lease. An error of the store while recording one row's failure is
+logged and does not end the round. A row may be marked published more than once.
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers
 (below). Rows for standard destinations go out in one batch per destination, the destinations at
 once. FIFO rows are relayed one by one in order within their message group, up to eight groups at
 once, and a failure holds back the rest of its group. The relay calls the store one call at a time.
-A row that cannot be published (its topic was deleted, the destination refuses it) is given up
-after `OutboxRelay(max_attempts=10)` attempts that failed for good, with `mark_abandoned`, so that
-it does not hold back the rows behind it; a FIFO group then continues with its next row. Errors
-that may pass (throttling, timeouts, network errors) and rounds spent behind an earlier row of a
-FIFO group do not count. Inspect given-up rows, and reset
-`abandoned_at` (and `attempts`) to relay them again. Runnable version: `examples/transactional_outbox.py`.
+
+A row that is refused for what it is (an invalid attribute, too large) is given up after
+`OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`, so that it does not hold back
+the rows behind it; a FIFO group then continues with its next row. Inspect given-up rows, and reset
+`abandoned_at` (and `attempts`) to relay them again.
+
+Every other row waits until it is published, however long that takes. Throttling, timeouts, network
+errors and rounds spent behind an earlier row of a FIFO group do not count as attempts, and neither
+do errors that would refuse any message: a missing permission, expired credentials, a KMS key, a
+topic or queue that does not exist. The relay logs such a destination once as an error
+(`fanferro.outbox`), tries it with one row every `poll_interval` (with a store that has no
+`release`, a FIFO group may have to wait for its lease), and publishes to the other destinations
+meanwhile, looking past up to 1,000 rows that wait. Rows whose large payload S3 refuses wait in the
+same way, and hold back no others but those of their FIFO group. Alert on the age of the oldest
+pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
+them abandoned yourself.
+
+Runnable version: `examples/transactional_outbox.py`.
 
 ## Idempotent consumer (inbox)
 

@@ -867,24 +867,24 @@ async def test_prepared_messages_use_the_large_payload_settings_of_their_destina
         assert [message.json() for message in await drain(queue)] == [big, big]
 
 
-async def test_the_outbox_relay_gives_up_on_records_it_cannot_publish(client_factory: ClientFactory, name: Any) -> None:
-    # Records for a deleted queue at the head of the outbox were claimed again every round, so the
-    # relay never got to the records behind them.
+async def test_the_outbox_relay_looks_past_a_destination_that_is_gone(client_factory: ClientFactory, name: Any) -> None:
+    # Records for a deleted queue at the head of the outbox must not keep the relay from the records
+    # behind them, nor be given up: the queue may be created again.
     client = client_factory()
     gone = client.queue(name("outbox-gone"))
     worker = client.queue(name("outbox-worker"))
     outbox = InMemoryOutbox()
     async with client:
-        lost = [outbox.add(await gone.prepare({"n": i})) for i in range(3)]
+        waiting = [outbox.add(await gone.prepare({"n": i})) for i in range(3)]
         kept = outbox.add(await worker.prepare({"n": 3}))
         await gone.delete()
         relay = OutboxRelay(client, outbox, batch_size=2, max_attempts=3)
-        for _ in range(10):
+        for _ in range(6):
             await relay.run_once()
-            if not outbox.pending:
-                break
         assert outbox.published == [kept]
-        assert [(record.id, record.attempts) for record in outbox.abandoned] == [(i, 3) for i in lost]
+        assert outbox.abandoned == []
+        assert [record.id for record in outbox.pending] == waiting
+        assert outbox.claimed == []
         assert [message.json() for message in await drain(worker)] == [{"n": 3}]
 
 
