@@ -494,8 +494,10 @@ class Client:
         self._closed = True  # not ready from now on, see health()
         for closed in self._starting:
             closed.set()
-        if self._stop_gracefully is not None:
-            self._stop_gracefully()  # run() may still be starting its consumers, and starts nothing more
+        if self._stop_gracefully is not None and self._run_targets:
+            # run() may still be starting its consumers, and starts nothing more. Without consumers it ends with its
+            # relays, which wait below for those that the application started.
+            self._stop_gracefully()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
@@ -1203,12 +1205,12 @@ class Client:
     async def run(self, *targets: Consumer | OutboxRelay, install_signal_handlers: bool = True) -> None:
         """Runs consumers and outbox relays until SIGINT/SIGTERM or :meth:`stop`, then ends them gracefully.
 
-        Runs every consumer and :class:`~fanferro.outbox.OutboxRelay` created with this client unless some
-        are given (but no relay that the application drives with ``run_once()``). The relays stop once the
-        consumers have drained and with one more round, so that what the last handlers added to the outbox goes
-        out too, and each marks what it published before ``run()`` returns. A second signal (or a second
-        :meth:`stop`) skips the drain: handlers are cancelled, long polls aborted and rounds cut off, whose
-        records are released.
+        Runs every consumer and :class:`~fanferro.outbox.OutboxRelay` created with this client unless some are
+        given (but no relay that the application drives with ``run_once()``). The relays stop once the
+        consumers have drained and with one more round, so that what the last handlers added to the outbox
+        goes out too (up to ``batch_size`` records, the rest waits for the next relay), and each marks what it
+        published before ``run()`` returns. A second signal (or a second :meth:`stop`) skips the drain:
+        handlers are cancelled, long polls aborted and rounds cut off, whose records are released.
 
         One that stops by itself stops the others too, and ``run()`` raises its error: a consumer whose
         receives keep failing (``max_receive_failures``) or a relay whose store does (``max_store_failures``).
@@ -1236,18 +1238,20 @@ class Client:
                     " not tell them apart, pass OutboxRelay(name=...)"
                 )
         stop = asyncio.Event()
-        force = False
+        asked = force = False
         started: list[Consumer] = []
         relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
 
         def request_stop() -> None:
-            nonlocal force
-            if stop.is_set() and not force:
+            nonlocal asked, force
+            if asked and not force:
                 force = True
                 for consumer in started:
                     consumer._hurry_stop(0, True)
                 for task in relaying.values():
-                    task.cancel()
+                    if not task.cancelling():  # by the end of run(): once more would leave its marking behind
+                        task.cancel()
+            asked = True
             stop.set()
 
         def relay_ended(task: asyncio.Task[None]) -> None:
@@ -1530,7 +1534,10 @@ def _current(relays: Sequence[OutboxRelay]) -> list[OutboxRelay]:
         relay
         for position, relay in enumerate(relays)
         if not relay._driven
-        and not (relay.state == "stopped" and _place(relay) in {_place(later) for later in relays[position + 1 :]})
+        and not (
+            relay.state == "stopped"
+            and _place(relay) in {_place(later) for later in relays[position + 1 :] if not later._driven}
+        )
     ]
 
 
