@@ -33,7 +33,7 @@ pub use s3::AwsObjectStore;
 pub use sns::AwsSns;
 pub use sqs::AwsSqs;
 
-use super::{Backend, BackendKind, HttpFetch, IdentityApi};
+use super::{Backend, BackendKind, HttpFetch, IN_FLIGHT_LIMIT, IdentityApi};
 use crate::error::{Error, Result};
 use crate::util::duration_from_secs;
 
@@ -252,6 +252,7 @@ pub async fn connect(config: &AwsConfig) -> Result<Backend> {
         region,
         endpoint_url: config.endpoint_url.clone(),
         orphaned_polls: true,
+        in_flight_limit: IN_FLIGHT_LIMIT,
         sqs: Arc::new(AwsSqs::new(sqs_client)),
         sns: Arc::new(AwsSns::new(sns_client)),
         objects: Arc::new(AwsObjectStore::new(s3_client)),

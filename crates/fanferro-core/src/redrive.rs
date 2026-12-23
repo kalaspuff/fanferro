@@ -30,7 +30,8 @@
 //!   message behind one that stays is not moved to a FIFO queue, which would change the group's
 //!   order; deleting it does not.
 //! * SQS allows about 120,000 messages in flight and then returns none, as if the queue were empty.
-//!   A run stops with an error once it holds [`MAX_HELD`].
+//!   A run stops with an error once it holds [`MAX_HELD`], and when a receive returned nothing while
+//!   the queue's counts say that it is at that limit, because consumers hold messages too.
 //! * Every receive counts. On a queue that has a redrive policy of its own, looking at messages
 //!   could move them on, so filters are refused there.
 //!
@@ -52,6 +53,7 @@ use self::hold::Hold;
 use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
 use crate::client::Client;
 use crate::error::{Error, Result};
+use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
@@ -176,13 +178,14 @@ pub struct RedriveReport {
     /// How many messages the filter did not take: they stay in the queue as they were.
     pub skipped: usize,
     /// About how many messages could not be received because an earlier message of their FIFO group
-    /// stayed (`None` when SQS did not say). Whether the filter takes them is not known.
+    /// stayed, or because the queue had as many messages in flight as SQS allows (`None` when SQS
+    /// did not say). Whether the filter takes them is not known.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
     pub unreleased: usize,
     /// The error that stopped the redrive before the queue was empty (a receive that failed, too
-    /// many messages held), if one did.
+    /// many messages held or in flight), if one did.
     pub error: Option<Error>,
 }
 
@@ -223,7 +226,8 @@ impl Client {
     ///
     /// The messages are received (which counts as a receive in their `ApproximateReceiveCount`,
     /// and so towards the `maxReceiveCount` of a redrive policy the queue may have), held hidden
-    /// until enough are collected or a receive returns none, then made visible again.
+    /// until enough are collected or a receive returns none, then made visible again. When none was
+    /// received because the queue has as many messages in flight as SQS allows, that is an `Err`.
     pub async fn peek(&self, queue_url: &str, options: &PeekOptions) -> Result<Vec<ReceivedMessage>> {
         validate_receive(options.visibility_timeout, options.wait_time)?;
         let sqs = &self.backend().sqs;
@@ -247,6 +251,13 @@ impl Client {
             }
         }
         release(self, queue_url, messages.iter().map(|message| message.receipt_handle.clone()).collect()).await;
+        if messages.is_empty() && options.limit > 0 && received.as_ref().err().is_none_or(is_over_limit) {
+            match self.queue_counts(queue_url).await {
+                Ok(Some(counts)) if counts.at_limit() => return Err(counts.error()),
+                Ok(Some(counts)) if counts.visible == 0 => return Ok(messages),
+                _ => {}
+            }
+        }
         received.map(|()| messages)
     }
 
@@ -287,7 +298,7 @@ impl Client {
             let mut run = Redrive::new(&client, &url, &options, scan);
             let result = run.run().await;
             let mut report = run.report;
-            report.unreached = run.scan.unreached().await;
+            report.unreached = run.scan.unreached;
             report.error = result.err();
             report
         })
@@ -367,8 +378,9 @@ struct Scan<'a> {
     max_held: usize,
     /// Receives in a row that returned only messages held already.
     repeats: usize,
-    /// A receive returned nothing.
-    exhausted: bool,
+    /// About how many messages were out of reach when a receive returned nothing (see
+    /// [`RedriveReport::unreached`]).
+    unreached: Option<usize>,
 }
 
 impl<'a> Scan<'a> {
@@ -389,7 +401,7 @@ impl<'a> Scan<'a> {
             wait_time,
             max_held: MAX_HELD,
             repeats: 0,
-            exhausted: false,
+            unreached: Some(0),
         }
     }
 
@@ -398,8 +410,9 @@ impl<'a> Scan<'a> {
     }
 
     /// Up to `max` messages not seen before, in the order received; none at the end of the queue. An
-    /// error once the run was cancelled, also for messages that a receive in progress still brought:
-    /// they are held, so they are released.
+    /// error when SQS returns none though the queue has some (its limit of messages in flight), and
+    /// once the run was cancelled, also for messages that a receive in progress still brought: they
+    /// are held, so they are released.
     async fn next(&mut self, max: usize) -> Result<Vec<ReceivedMessage>> {
         loop {
             self.check_cancelled()?;
@@ -418,11 +431,12 @@ impl<'a> Scan<'a> {
                 visibility_timeout: Some(self.visibility_timeout),
                 attempt_id: None,
             };
-            let mut batch = self.client.backend().sqs.receive_messages(request).await?;
-            if batch.is_empty() {
-                self.exhausted = true;
-                return Ok(batch);
-            }
+            let mut batch = match self.client.backend().sqs.receive_messages(request).await {
+                Ok(batch) if !batch.is_empty() => batch,
+                Ok(nothing) => return self.end(None).await.map(|()| nothing),
+                Err(error) if is_over_limit(&error) => return self.end(Some(error)).await.map(|()| Vec::new()),
+                Err(error) => return Err(error),
+            };
             batch.retain(|message| self.hold.take(message));
             self.check_cancelled()?;
             if !batch.is_empty() {
@@ -448,14 +462,24 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    /// About how many messages of a FIFO queue were out of reach behind the held ones: what SQS still
-    /// counts as visible once a receive returned nothing (called before the release).
-    async fn unreached(&self) -> Option<usize> {
-        if !(self.fifo() && self.exhausted && self.hold.len() > 0) {
-            return Some(0);
+    /// Takes stock once a receive returned nothing (or failed with `over_limit`, as a short poll does
+    /// whether or not there is a message left): whether that is the end of the queue. What SQS still
+    /// counts as visible is, on a FIFO queue, behind the held messages.
+    async fn end(&mut self, over_limit: Option<Error>) -> Result<()> {
+        let counts = self.client.queue_counts(self.queue_url).await.ok().flatten();
+        if let Some(counts) = counts.filter(QueueCounts::at_limit) {
+            self.unreached = Some(counts.visible);
+            return Err(counts.error());
         }
-        let attributes = self.client.backend().sqs.get_queue_attributes(self.queue_url).await.ok()?;
-        attributes.get("ApproximateNumberOfMessages")?.parse().ok()
+        if let Some(error) = over_limit
+            && counts.is_none_or(|counts| counts.visible > 0)
+        {
+            return Err(error);
+        }
+        if self.fifo() && self.hold.len() > 0 {
+            self.unreached = counts.map(|counts| counts.visible);
+        }
+        Ok(())
     }
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.

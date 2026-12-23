@@ -110,6 +110,8 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                     if extra {
                         break;
                     }
+                    drop(permits);
+                    inner.explain_empty_receive().await;
                     // A short poll of an empty queue returns at once: do not call again right away.
                     if inner.settings.wait_time.is_zero()
                         && !sleep_or_cancel(EMPTY_SHORT_POLL_PAUSE, &inner.receive_token).await
