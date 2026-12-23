@@ -9,6 +9,7 @@ import decimal
 import enum
 import functools
 import json
+import operator
 import types
 import typing
 import uuid
@@ -16,6 +17,7 @@ from collections.abc import (
     Callable,
     Collection,
     Iterable,
+    Iterator,
     Mapping,
     MutableMapping,
     MutableSequence,
@@ -196,51 +198,59 @@ def _is_named_tuple(target: Any) -> bool:
 
 def _union_converter(target: Any, args: tuple[Any, ...]) -> _Converter:
     nullable = type(None) in args
-    members = [_converter(arg) for arg in args if arg is not type(None)]
+    # Models come last: they ignore unknown fields, so that one may fit what was sent as another type. Of
+    # several, the first that fits may be the wrong one too, and pydantic knows which fits best.
+    others: list[Any] = []
+    models: list[Any] = []
+    for member in _union_members(args):
+        (models if _is_model_type(member) else others).append(member)
+    converters = [_converter(member) for member in others]
+    if models:
+        converters.append(_model_converter(functools.reduce(operator.or_, models)))
 
     def convert_union(value: Any, path: _Path) -> Any:
         if value is None and nullable:
             return None
         errors = []
-        best: Any = None
-        fewest: int | None = None  # keys of the value that the best member so far leaves out
-        for position, member in enumerate(members):
+        for convert_member in converters:
             try:
-                converted = member(value, path)
+                return convert_member(value, path)
             except DecodeError as error:
                 errors.append(str(error))
-                continue
-            if not isinstance(value, dict | list) or (fewest is None and position == len(members) - 1):
-                return converted
-            # Dataclasses and models ignore unknown fields, so a `Dog` is a valid `Cat` too: the member
-            # that keeps the most of the value is meant, the first of them if several do.
-            left_out = _left_out(value, converted)
-            if left_out == 0:
-                return converted
-            if fewest is None or left_out < fewest:
-                best, fewest = converted, left_out
-        if fewest is not None:
-            return best
         raise DecodeError(f"{_render(path)}: value matches no member of {target}: {'; '.join(errors)}")
 
     return convert_union
 
 
-def _left_out(value: Any, converted: Any) -> int:
-    """How many keys of the JSON data ``value`` are not in what it was converted into."""
-    left_out = _missing_keys(value, to_jsonable(converted))
-    dump = getattr(converted, "model_dump", None)
-    if left_out and callable(dump):  # a pydantic model, read by its aliases but written by its names
-        left_out = min(left_out, _missing_keys(value, dump(mode="json", by_alias=True)))
-    return left_out
+def _union_members(args: Iterable[Any]) -> Iterator[Any]:
+    """The members of a union but ``None``, those of unions behind ``type`` aliases included."""
+    for arg in args:
+        value = arg.__value__ if isinstance(arg, typing.TypeAliasType) else arg
+        if typing.get_origin(value) in (typing.Union, types.UnionType):
+            yield from _union_members(typing.get_args(value))
+        elif arg is not type(None):
+            yield arg
 
 
-def _missing_keys(value: Any, written: Any) -> int:
-    if isinstance(value, dict) and isinstance(written, dict):
-        return sum(_missing_keys(item, written[key]) if key in written else 1 for key, item in value.items())
-    if isinstance(value, list) and isinstance(written, list):
-        return sum(map(_missing_keys, value, written))
-    return 0
+def _is_model(target: Any) -> bool:
+    return isinstance(target, type) and callable(getattr(target, "model_validate_json", None))
+
+
+def _is_model_type(target: Any, aliases: tuple[Any, ...] = ()) -> bool:
+    """Whether ``target`` is a pydantic model, a union of them, or a list, tuple, set or dict of one."""
+    if isinstance(target, typing.TypeAliasType):
+        if target in aliases:  # it refers to itself
+            return False
+        aliases = (*aliases, target)
+        target = target.__value__
+    origin, args = typing.get_origin(target), typing.get_args(target)
+    if origin in (list, tuple, set, frozenset, dict):
+        return _is_model_type(next((arg for arg in reversed(args) if arg is not ...), None), aliases)
+    if origin is typing.Annotated:
+        return _is_model_type(args[0], aliases)
+    if origin in (typing.Union, types.UnionType):
+        return all(_is_model_type(arg, aliases) for arg in args if arg is not type(None))
+    return _is_model(target)
 
 
 def _literal_converter(args: tuple[Any, ...]) -> _Converter:
@@ -482,15 +492,18 @@ _PARSERS: dict[type, Callable[[Any], Any]] = {
 
 
 def _model_converter(target: Any) -> _Converter:
-    """The converter of a pydantic model in a dataclass, which ``to_jsonable`` writes as a model's body."""
-    from fanferro.codecs._pydantic import validate_model
+    """The converter of a pydantic model in a dataclass, which ``to_jsonable`` writes as a model's body.
+
+    ``target`` may be a union of models, or of lists or dicts of them.
+    """
+    from fanferro.codecs._pydantic import validator
+
+    validate = validator(target)
 
     def convert_model(value: Any, path: _Path) -> Any:
-        if isinstance(value, target):  # a default, or converted before
-            return value
         try:
             # As JSON: strict models take text for a datetime or a UUID only there.
-            return validate_model(target, json.dumps(value))
+            return validate(json.dumps(value))
         except DecodeError as error:
             raise DecodeError(f"{_render(path)}: {error}") from None
 
@@ -498,7 +511,7 @@ def _model_converter(target: Any) -> _Converter:
 
 
 def _class_converter(target: type) -> _Converter:
-    if callable(getattr(target, "model_validate_json", None)):
+    if _is_model(target):
         return _model_converter(target)
     if issubclass(target, enum.Enum):
 

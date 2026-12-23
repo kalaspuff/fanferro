@@ -161,40 +161,58 @@ class Puppy(pydantic.BaseModel):
     pet_breed: str = ""
 
 
+class Lizard(pydantic.BaseModel):
+    name: str
+    scale: str = pydantic.Field(default="", validation_alias="lizardScale", serialization_alias="lizardScale")
+
+
 @dataclasses.dataclass
 class Bird:
     name: str
-    wings: int = 2
+    wings: int
 
 
-@dataclasses.dataclass
-class Fish:
-    name: str
+type Furry = Kitten | Puppy
+type Nest = dict[str, Nest] | list[Nest] | Kitten
 
 
 @dataclasses.dataclass
 class Owner:
-    pet: Kitten | Puppy | Fish | Bird
-    pets: list[Kitten] | list[Puppy]
-    labels: Kitten | dict[str, str]
+    pet: Kitten | Puppy | Lizard | None = None
+    pets: list[Kitten] | list[Puppy] | None = None
+    by_name: dict[str, Kitten] | dict[str, Puppy] | None = None
+    flying: Kitten | Bird | None = None
+    furry_or_flying: Furry | Bird | None = None
+    furry_or_flying_by_name: dict[str, Furry] | dict[str, Bird] | None = None
+    labels: Kitten | dict[str, str] | None = None
+    nest: Nest | None = None
 
 
 @pytest.mark.parametrize(
-    "pet", [Kitten(name="a"), Puppy(name="a", petBreed="b"), Bird("a")], ids=["cat", "dog", "bird"]
+    ("data", "owner"),
+    [
+        ('{"pet": {"name": "a"}}', Owner(pet=Kitten(name="a"))),
+        ('{"pet": {"name": "a", "petBreed": "b", "new": 1}}', Owner(pet=Puppy(name="a", petBreed="b"))),
+        ('{"pet": {"name": "a", "lizardScale": "b"}}', Owner(pet=Lizard(name="a", lizardScale="b"))),
+        ('{"pets": [{"name": "a", "petBreed": "b"}]}', Owner(pets=[Puppy(name="a", petBreed="b")])),
+        ('{"by_name": {"a": {"name": "a", "petBreed": "b"}}}', Owner(by_name={"a": Puppy(name="a", petBreed="b")})),
+        # Dataclasses and plain types read what they did before models could be read at all.
+        ('{"flying": {"name": "a", "wings": 2}}', Owner(flying=Bird("a", 2))),
+        ('{"flying": {"name": "a"}}', Owner(flying=Kitten(name="a"))),
+        ('{"furry_or_flying": {"name": "a", "wings": 2}}', Owner(furry_or_flying=Bird("a", 2))),
+        (
+            '{"furry_or_flying_by_name": {"a": {"name": "a", "wings": 2}}}',
+            Owner(furry_or_flying_by_name={"a": Bird("a", 2)}),
+        ),
+        (
+            '{"nest": [{"name": "a"}, {"b": [{"name": "c"}]}]}',
+            Owner(nest=[Kitten(name="a"), {"b": [Kitten(name="c")]}]),
+        ),
+        ('{"labels": {"name": "a", "color": "red"}}', Owner(labels={"name": "a", "color": "red"})),
+    ],
 )
-def test_a_union_takes_the_member_that_keeps_the_most_of_the_message(
-    registry: CodecRegistry, pet: Kitten | Puppy | Bird
-) -> None:
-    # The first member that fits was taken: a Puppy is a valid Kitten, whose unknown fields are ignored.
-    owner = Owner(pet=pet, pets=[Puppy(name="a", petBreed="b")], labels={"name": "a", "color": "red"})
-    encoded = registry.encode(owner)
-    assert registry.decode(encoded.data, Owner, encoded.content_type) == owner
-
-
-def test_a_union_reads_aliases_and_fields_no_member_knows(registry: CodecRegistry) -> None:
-    data = b'{"pet": {"name": "a", "petBreed": "b", "new": 1}, "pets": [], "labels": {"name": "a"}}'
-    owner = registry.decode(data, Owner, None)
-    assert owner == Owner(pet=Puppy(name="a", petBreed="b"), pets=[], labels=Kitten(name="a"))
+def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegistry, data: str, owner: Owner) -> None:
+    assert registry.decode(data.encode(), Owner, None) == owner
 
 
 class Account(pydantic.BaseModel):
