@@ -290,9 +290,11 @@ BUSY_THREADS = """
     from fanferro.testing import memory_client
 
     warnings.simplefilter("ignore", DeprecationWarning)  # fork() with threads
-    # Not fanferro's to fix: a daemon thread that CPython stops for good while it logs keeps the
-    # handler's lock, and finalizing then waits for it to log an exception nobody retrieved.
-    logging.getLogger("asyncio").disabled = True
+    # Not fanferro's to fix: a daemon thread that CPython stops for good while it logs keeps
+    # logging's locks and stderr's. Finalizing then waits for the first to log an exception nobody
+    # retrieved, or aborts on the second ("could not acquire lock for <_io.BufferedWriter
+    # name='<stderr>'> at interpreter shutdown"). So nothing logs here, nor takes a lock to decide.
+    logging.Logger.isEnabledFor = lambda logger, level: False
     delay = float(sys.argv[1])
     working = threading.Semaphore(0)
 
