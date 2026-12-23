@@ -205,6 +205,12 @@ other fanferro exceptions in tests to stand in for them: their constructors are 
 (an `AwsError` made in Python has no code, status or retry classification), and a fault gives the
 real exception with every attribute set.
 
+### Outbox stores
+
+`fanferro.testing.check_outbox_store` runs an [outbox store](patterns.md#checking-a-store) of your
+own through the contract of `fanferro.outbox.OutboxStore` on its real database, and names the rule
+it breaks.
+
 ### Health probes
 
 How [health probes](deployment.md#health-checks) answer can be tested with faults too. Shorten
