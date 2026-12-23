@@ -97,6 +97,9 @@ impl Default for SettleConfig {
 pub struct ConsumerConfig {
     /// Queue URL.
     pub queue_url: String,
+    /// The name events call the queue by (defaults to the one in its URL).
+    #[serde(default)]
+    pub queue_name: Option<String>,
     /// Queue ARN (used in dead-letter metadata).
     #[serde(default)]
     pub queue_arn: Option<String>,
@@ -159,6 +162,9 @@ pub struct ConsumerConfig {
     /// Dead-letter queue for explicit dead-lettering.
     #[serde(default)]
     pub dead_letter_queue_url: Option<String>,
+    /// The name events call the dead-letter queue by (defaults to the one in its URL).
+    #[serde(default)]
+    pub dead_letter_queue_name: Option<String>,
     /// Whether the dead-letter queue is FIFO (defaults to the queue's type).
     #[serde(default)]
     pub dead_letter_fifo: Option<bool>,
@@ -198,6 +204,7 @@ fn default_receive_backoff() -> RetrySettings {
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
     pub queue_url: String,
+    pub queue_name: String,
     pub queue_arn: Option<String>,
     pub fifo: bool,
     pub max_in_flight: usize,
@@ -220,6 +227,7 @@ pub(crate) struct Settings {
     pub settle_retry: RetrySettings,
     pub settle_backoff: Backoff,
     pub dead_letter_queue_url: Option<String>,
+    pub dead_letter_queue_name: Option<String>,
     pub dead_letter_fifo: bool,
     pub sns_unwrap: SnsUnwrap,
     pub auto_confirm_subscriptions: bool,
@@ -232,12 +240,12 @@ pub(crate) struct Settings {
 impl Settings {
     /// The queue's name, which events carry.
     pub fn queue_name(&self) -> &str {
-        queue_name(&self.queue_url)
+        &self.queue_name
     }
 }
 
 /// The name at the end of a queue's URL.
-pub(crate) fn queue_name(url: &str) -> &str {
+fn name_in(url: &str) -> &str {
     url.trim_end_matches('/').rsplit('/').next().unwrap_or(url)
 }
 
@@ -351,6 +359,7 @@ impl ConsumerConfig {
         }
         Ok(Settings {
             queue_url: self.queue_url.clone(),
+            queue_name: self.queue_name.clone().unwrap_or_else(|| name_in(&self.queue_url).to_string()),
             queue_arn: self.queue_arn.clone(),
             fifo: self.fifo,
             max_in_flight: self.max_in_flight,
@@ -377,6 +386,10 @@ impl ConsumerConfig {
             settle_retry: self.settle.retry.clone(),
             settle_backoff: self.settle.retry.backoff()?,
             dead_letter_queue_url: self.dead_letter_queue_url.clone(),
+            dead_letter_queue_name: self
+                .dead_letter_queue_name
+                .clone()
+                .or_else(|| self.dead_letter_queue_url.as_deref().map(|url| name_in(url).to_string())),
             dead_letter_fifo: self.dead_letter_fifo.unwrap_or(self.fifo),
             sns_unwrap: self.sns_unwrap,
             auto_confirm_subscriptions: self.auto_confirm_subscriptions,
@@ -401,6 +414,7 @@ impl ConsumerConfig {
     pub fn new(queue_url: impl Into<String>) -> Self {
         Self {
             queue_url: queue_url.into(),
+            queue_name: None,
             queue_arn: None,
             fifo: false,
             max_in_flight: d10(),
@@ -417,6 +431,7 @@ impl ConsumerConfig {
             heartbeat: HeartbeatConfig::default(),
             settle: SettleConfig::default(),
             dead_letter_queue_url: None,
+            dead_letter_queue_name: None,
             dead_letter_fifo: None,
             sns_unwrap: SnsUnwrap::Auto,
             auto_confirm_subscriptions: false,

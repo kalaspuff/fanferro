@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::EngineInner;
-use super::config::{MAX_VISIBILITY, queue_name};
+use super::config::MAX_VISIBILITY;
 use super::settle::{Reply, SettleCommand, SettleKind};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
@@ -466,18 +466,19 @@ impl Lease {
         self.finish(Outcome::DeadLettered, &result);
         let message_id = self.message.message_id.as_str();
         let queue = self.inner.settings.queue_name();
+        let dead_letter_queue = self.inner.settings.dead_letter_queue_name.as_deref().unwrap_or(&dlq_url);
         match &result {
             Ok(()) => self.inner.client.events().emit(EventKind::MessageDeadLettered, || {
                 Event::new(EventKind::MessageDeadLettered, format!("message dead-lettered: {reason}"))
                     .field("queue", queue)
-                    .field("dead_letter_queue", queue_name(&dlq_url))
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
                 Event::new(EventKind::MessageDeadLetterFailed, "failed to forward message to the dead-letter queue")
                     .field("queue", queue)
-                    .field("dead_letter_queue", queue_name(&dlq_url))
+                    .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)
                     .field("reason", reason)
                     .error(error)

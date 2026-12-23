@@ -1123,3 +1123,27 @@ async def test_events_of_a_consumer_name_its_queue(client_factory: ClientFactory
     assert {event.fields["queue"] for event in events if "queue" in event.fields} == {queue.name}
     dead = [event.fields["dead_letter_queue"] for event in events if event.kind == "message.dead_lettered"]
     assert dead == [queue.dead_letter_queue.name]
+
+
+async def test_events_name_a_queue_declared_with_a_url_as_the_application_does(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    owner = client_factory()
+    dead = await owner.queue(name("prod-orders-dlq")).resolve()
+    live = await owner.queue(name("prod-orders")).resolve()
+    client = client_factory()
+    queue = client.queue("orders", url=live.url)
+    client.queue("orders-dlq", url=dead.url)
+    events: list[fanferro.Event] = []
+    client.on(["message.*", "consumer.*"], events.append)
+    consumer = client.consumer(queue, wait_time=1, dead_letter=fanferro.DeadLetterPolicy(queue="orders-dlq"))
+
+    async def handle(body: dict[str, Any]) -> None:
+        raise fanferro.Reject("no")
+
+    consumer.default(handle)
+    async with client, consumer:
+        await queue.send({"n": 1})
+        await wait_for(lambda: "message.dead_lettered" in {event.kind for event in events})
+    assert {event.fields["queue"] for event in events if "queue" in event.fields} == {"orders"}
+    assert [e.fields["dead_letter_queue"] for e in events if e.kind == "message.dead_lettered"] == ["orders-dlq"]
