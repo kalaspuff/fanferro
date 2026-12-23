@@ -540,7 +540,7 @@ async def test_a_slow_claim_hides_no_destination_that_gives_no_answer(
                 await asyncio.Event().wait()
             return await publish(messages)
 
-        async def slow_claim(limit: int) -> list[OutboxRecord]:
+        async def slow_claim(limit: int) -> Sequence[OutboxRecord]:
             await asyncio.sleep(0.12)
             return await claim(limit)
 
