@@ -15,8 +15,9 @@ enums must list the same kinds **in the same order** (checked by `scripts/check_
 2. `python/fanferro/events.py`: add `MY_THING = "category.my_thing"` at the same position in
    `EventKind` and its level in `_DEFAULT_LEVELS`.
 3. Emit it:
-   - Rust: `client.events().emit(EventKind::MyThing, || Event::new(EventKind::MyThing, "text").field("queue", url))`
-     (the closure only runs when the kind is enabled).
+   - Rust: `client.events().emit(EventKind::MyThing, || Event::new(EventKind::MyThing, "text").field("queue", name))`
+     (the closure only runs when the kind is enabled). `queue` is the queue's name, never its URL: in
+     the consumer, `settings.queue_name()`.
    - Python: `client.events.emit(EventKind.MY_THING, "text", queue=name, exception=error)` or
      `consumer._emit(...)` inside the consumer (adds consumer/queue/message context).
    Use the conventional field names: `queue`, `topic`, `destination`, `message_id`, `sqs_message_id`,

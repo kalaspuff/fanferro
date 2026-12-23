@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 import fanferro
 from fanferro import outbox as outbox_module
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
-from fanferro.testing import wait_for
+from fanferro.testing import drain, wait_for
+from fanferro.testing import memory_client as make_client
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -184,6 +186,234 @@ async def test_the_relay_does_not_pause_after_a_round_that_published(memory_clie
             await asyncio.wait_for(task, 5)
 
 
+async def test_the_relay_pauses_when_published_records_cannot_be_marked(memory_client: fanferro.Client) -> None:
+    # It used to publish the same records again at once: three became 1,146 messages in five seconds.
+    class Store(_CountingStore):
+        marks = 0
+        works = False
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if not self.works:
+                raise PermissionError("DELETE is not allowed")
+            await super().mark_published(ids)
+
+    store = Store()
+    queue = memory_client.queue("outbox-unmarked")
+    async with memory_client:
+        records = [store.add(await queue.prepare({"n": n})) for n in range(3)]
+        relay = OutboxRelay(memory_client, store, poll_interval=0.02)
+        task = asyncio.create_task(relay.run())
+        try:
+            await wait_for(lambda: store.claims >= 5, timeout=5, interval=0.001)
+            assert store.marks == 2, "once more before the next round, then the claims run out"
+            assert store.claimed == records
+            assert len(await drain(queue)) == 3
+            store._claimed.clear()  # they do, and marking works for the later ones
+            store.works = True
+            await wait_for(lambda: store.published == records, timeout=5)
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+        assert len(await drain(queue)) == 3, "published again once per lease"
+
+
+@pytest.mark.parametrize("end", ["stop", "cancel", "cancel while marking again"])
+async def test_a_relay_that_ends_marks_again(end: str, memory_client: fanferro.Client) -> None:
+    # Else what it published goes out again once the lease ends.
+    class Store(_CountingStore):
+        marks = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.again = asyncio.Event()
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            self.again.set()
+            await _turns()
+            await super().mark_published(ids)
+
+    store = Store()
+    queue = memory_client.queue("outbox-ends")
+    async with memory_client:
+        record = store.add(await queue.prepare({"n": 1}))
+        while_marking = end == "cancel while marking again"
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01 if while_marking else 60)
+        task = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay._unmarked == [record], timeout=5, interval=0.001)
+        if end == "stop":
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+        else:
+            if while_marking:
+                await asyncio.wait_for(store.again.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        assert (store.published, store.marks) == ([record], 2)
+
+
+async def test_the_relay_pauses_before_it_marks_again(memory_client: fanferro.Client) -> None:
+    class Store(_CountingStore):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            raise PermissionError("DELETE is not allowed")
+
+    store = Store()
+    queue = memory_client.queue("outbox-unmarked-pause")
+    async with memory_client:
+        for n in range(3):
+            store.add(await queue.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, store, batch_size=1, poll_interval=60)
+        task = asyncio.create_task(relay.run())
+        try:
+            await wait_for(lambda: len(relay._unmarked) == 1, timeout=5, interval=0.001)
+            await _turns()
+            assert store.claims == 1
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+
+
+@pytest.mark.parametrize("code", ["AuthorizationError", "ExpiredToken", "RequestExpired", "KMSDisabled", "NotFound"])
+async def test_a_mistake_that_refuses_every_message_gives_no_record_up(
+    code: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A missing permission used to give the whole backlog up after ten rounds, about ten seconds.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    topic, queue = client.topic("refused.fifo"), client.queue("refused-worker.fifo")
+    client.subscription(topic, queue)
+    outbox = InMemoryOutbox()
+    caplog.set_level(logging.INFO, "fanferro.outbox")
+    async with client:
+        for n in range(12):
+            outbox.add(await topic.prepare({"n": n}, group_id=f"g{n % 3}"))
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        with broker.fail("sns:Publish", code=code):
+            for _ in range(5):
+                assert await relay.run_once() == 0
+        assert (len(outbox.pending), outbox.abandoned, outbox.claimed) == (12, [], [])
+        while outbox.pending:
+            assert await relay.run_once() > 0
+        received = [message.json()["n"] for message in await drain(queue)]
+    for group in range(3):
+        assert [n for n in received if n % 3 == group] == list(range(group, 12, 3))
+    records = [r.getMessage() for r in caplog.records if r.name == "fanferro.outbox"]
+    assert [("cannot publish to refused.fifo" in r, "to refused.fifo again" in r) for r in records] == [
+        (True, False),
+        (False, True),
+    ], "one error when it starts, and a line when it ends"
+
+
+async def test_a_refusing_destination_is_tried_with_one_record_and_looked_past(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    refusing, other = client.queue("outbox-refusing"), client.queue("outbox-other")
+    outbox = InMemoryOutbox()
+    async with client:
+        waiting = [outbox.add(await refusing.prepare({"n": n})) for n in range(7)]
+        others = [outbox.add(await other.prepare({"n": n})) for n in range(3)]
+        relay = OutboxRelay(client, outbox, batch_size=2)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            for _ in range(8):
+                await relay.run_once()
+        assert outbox.published == others
+        attempts = [record.attempts for record in outbox.pending]
+        assert [record.id for record in outbox.pending] == waiting
+        assert sum(attempts) == 2 + 7, "the first batch of two, then one record a round"
+        for _ in range(6):
+            await relay.run_once()
+        assert outbox.published == [*others, *waiting]
+
+        # No further than the limit, so that a round never claims a whole backlog.
+        monkeypatch.setattr(outbox_module, "_MAX_LOOKED_PAST", 3)
+        for n in range(7):
+            outbox.add(await refusing.prepare({"n": n}))
+        behind = outbox.add(await other.prepare({"n": 0}))
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            for _ in range(8):
+                await relay.run_once()
+                assert relay._waiting <= 3
+        assert behind not in outbox.published
+
+
+@pytest.mark.parametrize("fifo", [False, True], ids=["standard", "fifo"])
+async def test_a_record_refused_for_itself_does_not_hide_that_its_destination_recovered(
+    fifo: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The oldest record is too large: trying the destination with it would never succeed.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    queue = client.queue(
+        "outbox-recovers.fifo" if fifo else "outbox-recovers",
+        attributes=fanferro.QueueAttributes(max_message_size=1024),
+    )
+    outbox = InMemoryOutbox()
+    async with client:
+
+        async def add(body: dict[str, object], group: str) -> str:
+            return outbox.add(await (queue.prepare(body, group_id=group) if fifo else queue.prepare(body)))
+
+        too_large = await add({"blob": "x" * 2000}, "a")
+        behind = await add({"n": 0}, "a")
+        others = [await add({"n": n}, f"g{n}") for n in range(1, 5)]
+        relay = OutboxRelay(client, outbox, batch_size=3, max_attempts=None)
+        with broker.fail("sqs:SendMessage", code="AccessDenied"):
+            for _ in range(5):
+                assert await relay.run_once() == 0
+        for _ in range(6):
+            await relay.run_once()
+        # Behind a failing record of its FIFO group, a record waits.
+        assert sorted(outbox.published) == (others if fifo else [behind, *others])
+        assert outbox.pending[0].id == too_large
+    assert sum("cannot publish to" in r.getMessage() for r in caplog.records) == 1
+
+
+async def test_records_that_wait_cost_a_store_without_release_no_writes() -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    refusing, other = client.queue("outbox-refusing"), client.queue("outbox-other")
+    store = _NoRelease()
+    store.inner.lease = 0.2
+    async with client:
+        waiting = [store.inner.add(await refusing.prepare({"n": n})) for n in range(20)]
+        behind = store.inner.add(await other.prepare({"n": 0}))
+        relay = OutboxRelay(client, store, batch_size=5)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            for _ in range(8):
+                await relay.run_once()
+        assert store.inner.published == [behind]
+        assert sum(record.attempts for record in store.inner.pending) <= 5 + 7, "only what was tried is counted"
+
+        async def recovered() -> bool:
+            await relay.run_once()
+            return not store.inner.pending
+
+        await wait_for(recovered, timeout=10)
+        assert store.inner.published == [behind, *waiting]
+
+
+async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interval() -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    refusing, other = client.queue("outbox-refusing"), client.queue("outbox-other")
+    outbox = InMemoryOutbox()
+    async with client:
+        first = outbox.add(await refusing.prepare({"n": 0}))
+        for n in range(20):
+            outbox.add(await other.prepare({"n": n}))
+        relay = OutboxRelay(client, outbox, batch_size=2, poll_interval=60)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-refusing"):
+            task = asyncio.create_task(relay.run())
+            await wait_for(lambda: len(outbox.published) == 20, timeout=5)
+            assert [(r.id, r.attempts) for r in outbox.pending] == [(first, 1)]
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+
+
 def test_the_relay_defaults_are_the_documented_ones() -> None:
     relay = OutboxRelay(fanferro.testing.memory_client(), InMemoryOutbox())
     assert (relay.batch_size, relay.poll_interval, relay.max_attempts) == (50, 1.0, 10)
@@ -192,3 +422,166 @@ def test_the_relay_defaults_are_the_documented_ones() -> None:
         assert documented in doc
     for guide in ("docs/guides/patterns.md", "python/fanferro/AGENT_GUIDE.md"):
         assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text(encoding="utf-8")
+
+
+def _large_payload_client(broker: fanferro.MemoryBroker) -> fanferro.Client:
+    return make_client(broker=broker, large_payloads=fanferro.LargePayloads(bucket="payloads", threshold=2000))
+
+
+LARGE = "x" * 5000
+
+
+@pytest.mark.parametrize("name", ["outbox-uploads", "outbox-uploads.fifo"], ids=["standard", "fifo"])
+async def test_a_refused_upload_holds_back_no_small_message(name: str) -> None:
+    # Only large records need the bucket: small ones to the same queue waited behind them for good.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue(name)
+
+    async def add(n: int, text: str) -> str:
+        group = f"g{n}" if queue.fifo else None
+        return outbox.add(await queue.prepare({"n": n, "text": text}, group_id=group))
+
+    async with client:
+        large = [await add(n, LARGE) for n in range(4)]
+        small = [await add(n, "") for n in range(4, 9)]
+        relay = OutboxRelay(client, outbox, batch_size=2, max_attempts=1)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(12):
+                await relay.run_once()
+            assert sorted(outbox.published) == small
+            assert [record.id for record in outbox.pending] == large
+            assert outbox.abandoned == []
+        for _ in range(6):
+            await relay.run_once()
+        assert sorted(outbox.published) == large + small
+
+
+async def test_a_group_waits_for_its_record_whose_upload_is_refused() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-order.fifo")
+
+    async def add(group: str, n: int, text: str = "") -> str:
+        body = {"n": n, "text": text}
+        return outbox.add(await queue.prepare(body, group_id=group, deduplication_id=f"{group}{n}"))
+
+    async with client:
+        a = [await add("a", 0), await add("a", 1, LARGE), await add("a", 2), await add("a", 3, LARGE)]
+        b = [await add("b", 0, LARGE), await add("b", 1)]
+        c = [await add("c", n) for n in range(3)]
+        relay = OutboxRelay(client, outbox, batch_size=3)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(12):
+                await relay.run_once()
+            assert sorted(outbox.published) == sorted([a[0], *c])
+        for _ in range(12):
+            await relay.run_once()
+        assert outbox.pending == []
+        for group in (a, b, c):
+            assert [record for record in outbox.published if record in group] == group
+
+
+async def test_a_busy_relay_with_a_store_without_release_keeps_trying_a_refusing_destination() -> None:
+    # Rounds follow each other while others publish: the tried record was claimed again too early to be
+    # tried, and then kept until its lease ran out.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    store = _NoRelease()
+    outbox = store.inner
+    refusing, working = client.queue("outbox-busy-refusing"), client.queue("outbox-busy-working")
+    async with client:
+        first = outbox.add(await refusing.prepare({"n": 0}))
+        outbox.add(await refusing.prepare({"n": 1}))
+        message = await working.prepare({"n": 0})
+        relay = OutboxRelay(client, store, batch_size=1, poll_interval=0.05)
+        loop = asyncio.get_running_loop()
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-busy-refusing"):
+            task = asyncio.create_task(relay.run())
+            until = loop.time() + 0.5
+            while loop.time() < until:  # rounds that publish, one right after the other
+                outbox.add(message)
+                await asyncio.sleep(0.001)
+        try:
+            await wait_for(lambda: first in outbox.published, timeout=5)
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+
+
+async def test_records_behind_a_refused_upload_take_no_room_from_others() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    fifo, other = client.queue("outbox-room.fifo"), client.queue("outbox-room-other")
+    async with client:
+        behind = [
+            outbox.add(await fifo.prepare({"text": LARGE if n == 0 else "", "n": n}, group_id="g")) for n in range(8)
+        ]
+        others = [outbox.add(await other.prepare({"n": n})) for n in range(5)]
+        relay = OutboxRelay(client, outbox, batch_size=3)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(10):
+                await relay.run_once()
+            assert outbox.published == others
+        for _ in range(10):
+            await relay.run_once()
+        assert outbox.published == [*others, *behind]
+
+
+async def test_a_recovered_destination_is_not_tried_with_a_record_behind_a_refused_upload() -> None:
+    # Both permissions were lost and one came back: the oldest small record can go nowhere before the
+    # large one of its group, so another has to find out.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-partly-recovered.fifo")
+    async with client:
+        for text in (LARGE, ""):
+            outbox.add(await queue.prepare({"text": text}, group_id="g"))
+        free = [outbox.add(await queue.prepare({"n": n}, group_id=f"h{n}")) for n in range(3)]
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            with broker.fail("sqs:SendMessage", code="AccessDenied"):
+                for _ in range(3):
+                    await relay.run_once()
+            for _ in range(4):
+                await relay.run_once()
+            assert sorted(outbox.published) == free
+
+
+async def test_records_behind_a_refused_upload_cost_a_store_without_release_no_writes() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    store = _NoRelease()
+    queue = client.queue("outbox-behind.fifo")
+    async with client:
+        for n in range(20):
+            store.inner.add(await queue.prepare({"text": LARGE if n == 0 else "", "n": n}, group_id="g"))
+        relay = OutboxRelay(client, store, batch_size=50)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(5):
+                await relay.run_once()
+    assert [record.attempts for record in store.inner.pending] == [1] + [0] * 19
+
+
+async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-log")
+    caplog.set_level(logging.INFO, "fanferro.outbox")
+    async with client:
+        relay = OutboxRelay(client, outbox)
+        for _ in range(2):
+            refused = outbox.add(await queue.prepare({"text": LARGE}))
+            with broker.fail("s3:PutObject", code="AccessDenied"):
+                await relay.run_once()
+            await outbox.mark_published([refused])  # by another relay
+            outbox.add(await queue.prepare({"text": LARGE}))
+            await relay.run_once()
+    texts = [record.getMessage() for record in caplog.records if record.name == "fanferro.outbox"]
+    assert sum("cannot publish to outbox-upload-log (large payloads)" in text for text in texts) == 2
+    assert sum("uploads large payloads for outbox-upload-log again" in text for text in texts) == 2

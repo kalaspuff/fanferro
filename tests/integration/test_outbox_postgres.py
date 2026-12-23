@@ -8,6 +8,7 @@ Skipped without a server and asyncpg (a CI job has both)::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import uuid
@@ -19,7 +20,7 @@ import pytest
 
 from fanferro import PreparedMessage
 from fanferro.outbox import OutboxRecord
-from fanferro.testing import OutboxContractError, check_outbox_store
+from fanferro.testing import OutboxContractError, check_outbox_store, memory_client
 
 URL = os.environ.get("FANFERRO_TEST_POSTGRES_URL")
 if not URL:
@@ -54,6 +55,7 @@ def _store_class(source: str) -> Any:
         "OutboxRecord": OutboxRecord,
         "PreparedMessage": PreparedMessage,
         "Sequence": Sequence,
+        "logger": logging.getLogger("application"),
     }
     exec(source, names)  # the guide's code
     return names["MyPostgresOutbox"]
@@ -76,6 +78,31 @@ async def test_the_store_of_the_guide_keeps_the_contract(pool: Any, relays: int)
     await _check(pool, _store_class(_block("python", "class MyPostgresOutbox")), relays)
     assert await pool.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL AND abandoned_at IS NULL") == 0
     assert await pool.fetchval("SELECT count(*) FROM outbox WHERE claimed_until IS NOT NULL") == 0
+
+
+async def test_rows_that_cannot_be_read_hide_no_others(pool: Any) -> None:
+    store = _store_class(_block("python", "class MyPostgresOutbox"))(pool, lease=60)
+    client = memory_client()
+    fifo, standard = client.queue("stuck.fifo"), client.queue("moving")
+    async with client:
+        group = [await fifo.prepare({"n": n}, group_id="g") for n in range(12)]
+        unreadable = [await standard.prepare({"n": n}) for n in range(10)]
+        others = [await standard.prepare({"n": n}) for n in range(4)]
+    for message in [*group, *unreadable, *others]:
+        damaged = message is group[1] or message in unreadable
+        await pool.execute(
+            "INSERT INTO outbox (id, message, fifo_group) VALUES ($1, $2, $3)",
+            message.message_id,
+            "{}" if damaged else message.to_json(),
+            message.fifo_group,
+        )
+    first = await store.claim_batch(3)
+    assert [r.id for r in first] == [group[0].message_id]
+    await store.release(first)  # its destination refuses it: the group waits, more rows than a claim takes
+    ids = [m.message_id for m in others]
+    assert [r.id for r in await store.claim_batch(3)] == ids[:2], "behind ten rows that cannot be read"
+    assert [r.id for r in await store.claim_batch(3)] == ids[2:]
+    assert await store.claim_batch(3) == []
 
 
 async def test_without_the_advisory_lock_two_relays_get_one_group(pool: Any) -> None:

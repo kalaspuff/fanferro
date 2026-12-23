@@ -32,3 +32,4 @@ wheelhouse/
 # Local emulator state
 .ministack/
 .venv-*/
+/python/fanferro/guides/

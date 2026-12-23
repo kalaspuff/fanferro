@@ -208,8 +208,9 @@ class SqsEventHandler:
         Args:
             event: The event Lambda invoked the function with (``{"Records": [...]}``).
             context: Lambda's context object: handlers still running ``timeout_margin`` seconds
-                before the invocation times out are cancelled, and their records reported as
-                failed. ``None`` sets no limit.
+                before the invocation times out are cancelled, which counts as a failure: their
+                records are reported as failed and come back after the retry policy's backoff.
+                ``None`` sets no limit.
 
         Returns:
             ``{"batchItemFailures": [{"itemIdentifier": <SQS message id>}, ...]}``.
@@ -291,10 +292,7 @@ class SqsEventHandler:
         """Dispatches the events of the invocation and waits for running hooks (Lambda freezes after it)."""
         client = self._client
         client._release_pump()
-        task = client._pump_task
-        if client._pump_users == 0 and task is not None and not task.done():
-            await asyncio.wait({task}, timeout=5.0)
-        client._drain_core_events()
+        await client._flush_core_events()
         await client.events.flush()
 
     def __repr__(self) -> str:
@@ -360,6 +358,8 @@ def sqs_handler(
         auto_ack: Ack messages whose handler returned without settling them; with ``False`` such
             records are reported as failed.
         sns_unwrap: Unwrap SNS notifications (subscriptions without raw delivery).
+            Turn it off for queues that only get raw deliveries: SNS does not sign the notifications
+            of FIFO topics, so whoever may send to the queue can write one.
         auto_confirm_subscriptions: Confirm SNS subscription requests that arrive on the queue.
         delete_offloaded_payloads: Delete a message's offloaded payload once it was acked.
 

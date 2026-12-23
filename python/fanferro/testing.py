@@ -229,6 +229,7 @@ class FakeDelivery:
             else {
                 "message_id": new_message_id(),
                 "topic_arn": topic_arn,
+                "verified": not topic_arn.endswith(".fifo"),  # SNS does not sign those of FIFO topics
                 "subject": None,
                 "timestamp": self.sent_at,
                 "sequence_number": None,

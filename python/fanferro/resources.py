@@ -1038,7 +1038,10 @@ class Queue(_Destination):
         from this queue only once it was sent. Messages that cannot be moved stay here and are
         listed in :attr:`RedriveResult.not_moved <fanferro.RedriveResult.not_moved>`.
 
-        Runs until the queue has no visible messages left or ``limit`` messages were moved. FIFO
+        Each message is moved once: one that fails again and comes back while the redrive runs stays
+        here and is listed in ``not_moved`` too, also when it failed for another ``reason`` this time.
+
+        Runs until the queue has no other visible messages left or ``limit`` messages were moved. FIFO
         messages keep their message group; within a group they are moved in order.
 
         With ``types`` or ``reason`` only the messages they match are moved::
@@ -1078,10 +1081,12 @@ class Queue(_Destination):
             wait_time: Long polling wait of each receive.
 
         Raises:
-            RedriveError: When receiving from this queue fails (its cause), a filter holds 100,000
-                messages that stay, the queue hands out no more because it has as many messages in
-                flight as SQS allows (about 120,000), or the client is closed meanwhile: the messages
-                moved until then stay moved, and its ``result`` says what the redrive did.
+            RedriveError: When receiving from this queue fails (its cause), SQS refuses every delete,
+                or every send to ``to`` or to all of the sources (a missing permission, KMS key or
+                queue), a filter holds 100,000 messages that stay, the queue hands out no more
+                because it has as many messages in flight as SQS allows (about 120,000), or the
+                client is closed meanwhile: the messages moved until then stay moved, and its
+                ``result`` says what the redrive did.
             ValidationError: For invalid arguments, or a filter on a queue with a redrive policy.
         """
         filters = self._message_filter(types, reason)

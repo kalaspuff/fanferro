@@ -85,6 +85,8 @@ _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
+_DEADLINE_GRACE = 0.25
+"""Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
 
@@ -123,7 +125,7 @@ class _Postpone(HandlerAction):
 
 
 class _Release(HandlerAction):
-    """Hands a message of a batch that was never handed to its handler back (the consumer stops)."""
+    """Hands back a message that never reached its handler (the consumer stops, an invocation ends)."""
 
 
 def _report_error(message: Message[Any], text: str, error: BaseException) -> None:
@@ -530,6 +532,8 @@ class Consumer:
             settled until its visibility timeout runs out, then SQS delivers it again).
         settle_linger: Seconds a batch of acks waits to fill up (0-1).
         sns_unwrap: Unwrap SNS notification JSON from subscriptions without raw message delivery.
+            Turn it off for queues that only get raw deliveries: SNS does not sign the notifications
+            of FIFO topics, so whoever may send to the queue can write one.
         auto_confirm_subscriptions: Confirm SNS subscription confirmations that arrive on the
             queue (signed by SNS) for the topics the client subscribes the queue to
             (``client.subscription(topic, queue)``); confirmations of other topics are dropped with
@@ -662,6 +666,7 @@ class Consumer:
         self._stop_event: asyncio.Event | None = None
         self._force_stop = False
         self._dead_letter_url: str | None = None
+        self._dead_letter_name: str | None = None
         self._fifo = queue.fifo
         self._sequenced = False  # FIFO per-group sequencing (resolved on start)
         self._unwrap_with: tuple[Envelope, ...] = ()  # envelopes tried (resolved on start)
@@ -691,6 +696,7 @@ class Consumer:
         self._batchers: dict[int, _Batcher] = {}  # of the batch routes, by Route.order (created on use)
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
+        self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
 
     # -- routing shortcuts -----------------------------------------------------------------
@@ -915,9 +921,11 @@ class Consumer:
 
         Returns the receipt handles of the records that left the queue (acked, discarded,
         dead-lettered, requeued): whoever received them deletes them. Handlers still running after
-        ``timeout`` seconds are cancelled; their records stay in the queue.
+        ``timeout`` seconds fail with a :class:`~fanferro.errors.HandlerTimeoutError`, so that the
+        retry policy spaces their retries out; records whose handler did not start are released.
         """
         engine = self._engine
+        self._deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
         deliveries = await engine.accept_records(records)
         self._last_activity = time.monotonic()
         self._client._telemetry.record_consumed(self.queue.name, len(deliveries))
@@ -926,7 +934,9 @@ class Consumer:
         del deliveries
         tasks = set(self._tasks)
         if tasks:
-            _done, pending = await asyncio.wait(tasks, timeout=timeout)
+            # The handlers' own deadline comes first; what is left then did not start, or ignores it.
+            limit = None if timeout is None else timeout + _DEADLINE_GRACE
+            _done, pending = await asyncio.wait(tasks, timeout=limit)
             if pending:
                 self._emit(
                     EventKind.CONSUMER_ERROR,
@@ -950,7 +960,7 @@ class Consumer:
         client = self._client
         info = await self.queue.resolve()
         await client._provision_subscriptions_for(self.queue)
-        self._dead_letter_url = await self._resolve_dead_letter_url(info)
+        self._dead_letter_name, self._dead_letter_url = await self._resolve_dead_letter_queue(info)
         visibility = self.visibility_timeout if self.visibility_timeout is not None else info.visibility_timeout or 30
         self._fit_batches()
         heartbeat: dict[str, Any]
@@ -962,6 +972,7 @@ class Consumer:
             heartbeat = {"enabled": True}
         config = {
             "queue_url": info.url,
+            "queue_name": self.queue.name,
             "queue_arn": info.arn,
             "fifo": info.fifo,
             "max_in_flight": self.concurrency + self.prefetch,
@@ -979,6 +990,7 @@ class Consumer:
             "heartbeat": heartbeat,
             "settle": {"linger": float(self.settle_linger)},
             "dead_letter_queue_url": self._dead_letter_url,
+            "dead_letter_queue_name": self._dead_letter_name,
             # It may be of the other type (DeadLetterPolicy(queue=...)): FIFO needs a group id.
             "dead_letter_fifo": self._dead_letter_url.endswith(".fifo") if self._dead_letter_url else None,
             "sns_unwrap": "auto" if self.sns_unwrap else "never",
@@ -1094,12 +1106,15 @@ class Consumer:
                 "messages may be redelivered while still being processed",
             )
 
-    async def _resolve_dead_letter_url(self, info: Any) -> str | None:
+    async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
+        """The name of the dead-letter queue, as the application calls it, and its URL."""
         client = self._client
+        queue = self.queue.dead_letter_queue
         if self.dead_letter_policy.queue is not None:
-            return (await client.queue(self.dead_letter_policy.queue).resolve()).url
-        if self.queue.dead_letter_queue is not None:
-            return (await self.queue.dead_letter_queue.resolve()).url
+            queue = client.queue(self.dead_letter_policy.queue)
+        if queue is not None:
+            found = await queue.resolve()
+            return found.name, found.url  # another name than declared if a fallback took its place
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
         if isinstance(target, str) and target.count(":") >= 5:
@@ -1110,8 +1125,10 @@ class Consumer:
             )
             resource = report.get("resource")
             if resource:
-                return resource["url"]
-        return None
+                url = resource["url"]
+                declared = (queue.name for queue in client._queues.values() if queue._url == url)
+                return next(declared, parts[5]), url
+        return None, None
 
     def request_stop(self) -> None:
         """Asks :meth:`run` to stop (safe to call from signal handlers).
@@ -1738,8 +1755,9 @@ class Consumer:
                 # like a cancellation, the message stays unfinished.
                 raise
             except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
-                error = exc
-                telemetry.mark_error(span, exc)
+                if not isinstance(exc, _Release):  # handed back before its handler started: no error
+                    error = exc
+                    telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
             finally:
                 telemetry.record_process(self.queue.name, monotonic() - started, error)
@@ -1775,6 +1793,22 @@ class Consumer:
         finally:
             slot.release()
             self._dispatches -= 1
+
+    def _handler_limit(self) -> tuple[float, str]:
+        """How long a handler that starts now may run, and what its error says when it runs longer.
+
+        Raises:
+            _Release: If the invocation (:meth:`_process_records`) has no time left for it.
+        """
+        limit = self.handler_timeout
+        if self._deadline is not None:
+            left = self._deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                raise _Release("the invocation's time ran out before the handler started")
+            if limit is None or left < limit:
+                return left, "was still running when the invocation's time ran out"
+        assert limit is not None
+        return limit, f"exceeded {limit} seconds"
 
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
@@ -1819,14 +1853,16 @@ class Consumer:
         else:
             call = final
         try:
-            if self.handler_timeout is not None and not batch:
+            if (self.handler_timeout is not None or self._deadline is not None) and not batch:
+                limit, exceeded = self._handler_limit()
+                clock = asyncio.timeout(limit)
                 try:
-                    async with asyncio.timeout(self.handler_timeout):
+                    async with clock:
                         await call(message)
                 except TimeoutError as error:
-                    raise HandlerTimeoutError(
-                        f"handler {route.name} exceeded {self.handler_timeout} seconds"
-                    ) from error
+                    if not clock.expired():
+                        raise  # the handler's own, e.g. of a call it made
+                    raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
             else:
                 await call(message)
         except asyncio.CancelledError as error:
@@ -1952,14 +1988,16 @@ class Consumer:
             outcomes: list[_Failure | None]
             try:
                 try:
-                    if self.handler_timeout is not None:
+                    if self.handler_timeout is not None or self._deadline is not None:
+                        limit, exceeded = self._handler_limit()
+                        clock = asyncio.timeout(limit)
                         try:
-                            async with asyncio.timeout(self.handler_timeout):
+                            async with clock:
                                 result = await route.invoke_batch(messages)
                         except TimeoutError as error:
-                            raise HandlerTimeoutError(
-                                f"handler {route.name} exceeded {self.handler_timeout} seconds"
-                            ) from error
+                            if not clock.expired():
+                                raise
+                            raise HandlerTimeoutError(f"handler {route.name} {exceeded}") from error
                     else:
                         result = await route.invoke_batch(messages)
                     outcomes = _batch_outcomes(route, messages, result)

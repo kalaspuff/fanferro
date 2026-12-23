@@ -54,7 +54,7 @@ use super::{
 };
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::transport::SQS_MAX_BATCH_SIZE;
-use crate::transport::sns_signature::SignedDocument;
+use crate::transport::sns_signature::{SignedDocument, is_fifo_topic};
 use crate::types::attributes::BaseType;
 use crate::types::attributes::{
     MAX_ATTRIBUTES, NumberRefusal, attributes_encoded_len, md5_of_attributes, md5_of_body, number_refusal,
@@ -379,6 +379,7 @@ struct Inner {
     account: String,
     options: MemoryOptions,
     faults: Faults,
+    signing: sns_signing::Signing,
 }
 
 /// How many resources a [`MemoryBroker`] holds (see [`MemoryBroker::resource_counts`]).
@@ -465,6 +466,7 @@ impl MemoryBroker {
                 account: account.into(),
                 options,
                 faults: Faults::default(),
+                signing: sns_signing::Signing::of_process(),
             }),
         }
     }
@@ -537,14 +539,14 @@ impl MemoryBroker {
 
     /// Signs an SNS document (a notification or subscription confirmation, as JSON) as the broker
     /// signs those it delivers, so that consumers of its clients accept it: for tests that craft
-    /// SNS messages.
+    /// SNS messages. (Notifications of FIFO topics are accepted without: SNS does not sign them.)
     pub fn sign_sns_document(document: &str) -> Result<String> {
         let mut document: serde_json::Value = serde_json::from_str(document)
             .map_err(|err| Error::validation(format!("an SNS document must be a JSON object: {err}")))?;
         if !document.is_object() {
             return Err(Error::validation("an SNS document must be a JSON object"));
         }
-        sns_signing::sign(&mut document);
+        sns_signing::sign(&mut document, &sns_signing::Signing::of_process());
         Ok(document.to_string())
     }
 
@@ -1964,25 +1966,27 @@ fn format_timestamp(time: OffsetDateTime) -> String {
 
 /// What every notification of one publish shares: SNS gives them the same `MessageId` and
 /// `Timestamp`, and so the same signature, which the broker makes once (outside its lock when the
-/// topic had a subscription without raw delivery as the publish began).
+/// topic had a subscription without raw delivery as the publish began). Those of FIFO topics have none.
 struct Notification {
     message_id: String,
     timestamp: String,
     signature: Option<sns_signing::Signature>,
+    signing: sns_signing::Signing,
 }
 
 impl Notification {
-    fn new() -> Self {
+    fn new(inner: &Inner) -> Self {
         Self {
             message_id: uuid::Uuid::new_v4().to_string(),
             timestamp: format_timestamp(OffsetDateTime::now_utc()),
             signature: None,
+            signing: inner.signing.clone(),
         }
     }
 
     /// A notification of `request`, signed now if a subscription of the topic delivers documents.
     fn prepare(inner: &Inner, topic_arn: &str, request: &PublishRequest) -> Self {
-        let mut notification = Self::new();
+        let mut notification = Self::new(inner);
         let wrapped = {
             let state = inner.state.lock();
             state
@@ -1990,7 +1994,7 @@ impl Notification {
                 .values()
                 .any(|s| s.topic_arn == topic_arn && s.protocol == "sqs" && s.confirmed && !s.raw())
         };
-        if wrapped && !request.message.is_empty() {
+        if wrapped && !request.message.is_empty() && !is_fifo_topic(topic_arn) {
             notification.sign(topic_arn, request);
         }
         notification
@@ -1998,7 +2002,7 @@ impl Notification {
 
     fn sign(&mut self, topic_arn: &str, request: &PublishRequest) -> &sns_signing::Signature {
         self.signature.get_or_insert_with(|| {
-            sns_signing::Signature::of(&SignedDocument {
+            let fields = SignedDocument {
                 kind: "Notification".into(),
                 message: Some(request.message.clone()),
                 message_id: self.message_id.clone(),
@@ -2006,7 +2010,8 @@ impl Notification {
                 timestamp: Some(self.timestamp.clone()),
                 topic_arn: topic_arn.to_string(),
                 ..SignedDocument::default()
-            })
+            };
+            sns_signing::Signature::of(&fields, &self.signing)
         })
     }
 }
@@ -2044,7 +2049,10 @@ fn notification_body(
     if !attributes.is_empty() {
         document["MessageAttributes"] = serde_json::Value::Object(attributes);
     }
-    notification.sign(topic_arn, request).add_to(&mut document);
+    // SNS does not sign these (docs/parity S12).
+    if !is_fifo_topic(topic_arn) {
+        notification.sign(topic_arn, request).add_to(&mut document);
+    }
     document.to_string()
 }
 
@@ -2474,7 +2482,7 @@ impl SnsApi for MemorySns {
             }
             let existing = existing.clone();
             if !existing.confirmed {
-                delivery::send_notice(&mut state, &self.inner.region, &existing, Notice::SubscriptionConfirmation);
+                delivery::send_notice(&mut state, &self.inner, &existing, Notice::SubscriptionConfirmation);
             }
             return Ok(existing.arn.clone());
         }
@@ -2504,7 +2512,7 @@ impl SnsApi for MemorySns {
         });
         state.subscriptions.insert(subscription_arn.clone(), subscription.clone());
         if !confirmed {
-            delivery::send_notice(&mut state, &self.inner.region, &subscription, Notice::SubscriptionConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &subscription, Notice::SubscriptionConfirmation);
         }
         Ok(subscription_arn)
     }
@@ -2620,7 +2628,7 @@ impl SnsApi for MemorySns {
         if let Some(removed) = state.subscriptions.remove(subscription_arn).filter(|_| !owner) {
             let confirmation = notify.then(Confirmation::request);
             let removed = Subscription { confirmation, ..Arc::unwrap_or_clone(removed) };
-            delivery::send_notice(&mut state, &self.inner.region, &removed, Notice::UnsubscribeConfirmation);
+            delivery::send_notice(&mut state, &self.inner, &removed, Notice::UnsubscribeConfirmation);
             state.unsubscribed.push((Instant::now(), removed));
         }
         Ok(())
@@ -2799,8 +2807,8 @@ impl ObjectStoreApi for MemoryObjects {
 #[async_trait]
 impl HttpFetch for MemoryHttp {
     async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
-        if let Some(certificate) = sns_signing::certificate_at(url) {
-            return Ok(Bytes::from_static(certificate.as_bytes()));
+        if let Some(certificate) = self.0.signing.certificate_at(url) {
+            return Ok(certificate);
         }
         let Some(rest) = url.strip_prefix("memory://s3/") else {
             return Err(Error::Http("the in-memory backend can only fetch memory:// URLs".into()));

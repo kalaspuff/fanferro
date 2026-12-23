@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
 from typing import Any
 
@@ -233,6 +235,48 @@ async def test_types_are_read_from_every_builtin_envelope(client_factory: Client
         assert len(await dlq.peek(wait_time=0)) == 2
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("strategy", ["visibility", "requeue", "requeue without ids", "sqs"])
+async def test_a_redrive_ends_while_its_messages_fail_again(
+    client_factory: ClientFactory, name: Any, strategy: str, filtered: bool
+) -> None:
+    # They came back to the dead-letter queue as new messages, and were moved over and over (#448).
+    client = client_factory()
+    receives = 1 if strategy == "sqs" else 50
+    queue = client.queue(name("failing"), dead_letter=fanferro.DeadLetterQueue(name("dlq"), max_receive_count=receives))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    retry = fanferro.RetryPolicy(
+        max_attempts=99 if strategy == "sqs" else 2,
+        backoff=FAST_RETRY,
+        strategy="requeue" if strategy.startswith("requeue") else "visibility",
+    )
+    # Messages of another producer may have no id but SQS's, which a requeued copy does not keep.
+    envelope = Raw(id_attribute=None) if strategy == "requeue without ids" else None
+    consumer = client.consumer(queue, wait_time=1, retry=retry, shutdown=POLITE)
+    handled: list[int] = []
+
+    @consumer.route(OrderCreated)
+    async def handle(message: fanferro.Message[OrderCreated]) -> None:
+        handled.append(message.body.order_id)
+        raise ValueError("still broken")
+
+    async with client:
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(3)], envelope=envelope)
+        await consumer.start()
+
+        async def dead_lettered() -> bool:
+            return (await dlq.approximate_count()).visible == 3
+
+        await wait_for(dead_lettered, timeout=20)
+        result = await asyncio.wait_for(dlq.redrive(types=[OrderCreated] if filtered else None, wait_time=2), 30)
+        await wait_for(dead_lettered, timeout=20)
+        await consumer.stop()
+        assert result.moved == 3
+        assert all("failed again" in str(failure.error) for failure in result.not_moved)
+        assert len(handled) == (6 if strategy == "sqs" else 12)
+
+
 class VersionedEnvelope:
     """An application's envelope: a raw message whose type carries the version in an attribute."""
 
@@ -371,13 +415,126 @@ async def test_messages_that_cannot_be_deleted_are_reported(name: Any) -> None:
     dlq = client.queue(name("undeleted-dlq"))
     async with client:
         await dlq.send(OrderCreated(order_id=1))
-        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
+        with broker.fail("sqs:DeleteMessage", code="InvalidParameterValue"):
             result = await dlq.delete_messages(types=[OrderCreated])
         assert (result.deleted, result.matched, result.ok) == (0, {"test.order_created.v1": 1}, False)
         [failure] = result.not_deleted
         assert failure.destination is None
         assert isinstance(failure.error, fanferro.AwsError)
         assert len(await dlq.peek()) == 1
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "AccessDenied",
+        "KmsAccessDenied",
+        "KMS.DisabledException",
+        "KMS.AccessDeniedException",
+        "AWS.SimpleQueueService.NonExistentQueue",
+    ],
+)
+async def test_a_run_stops_when_every_delete_or_send_is_refused(name: Any, code: str) -> None:
+    # Without sqs:DeleteMessage, a redrive copied the whole dead-letter queue, and again each time (#457).
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = queue_with_dlq(client, name("refused"))
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    async with client:
+        await dlq.send_batch([OrderCreated(order_id=n) for n in range(35)])
+        with broker.fail("sqs:SendMessage", code=code), pytest.raises(fanferro.RedriveError) as raised:
+            await dlq.redrive(queue)
+        assert isinstance(raised.value.__cause__, fanferro.AwsError)
+        assert (raised.value.retryable, raised.value.result.moved) == (False, 0)
+        assert len(raised.value.result.not_moved) == 10
+
+        with broker.fail("sqs:DeleteMessage", code=code):
+            with pytest.raises(fanferro.DeleteMessagesError, match="after deleting 0 message") as undeleted:
+                await dlq.delete_messages(types=[OrderCreated])
+            assert len(undeleted.value.result.not_deleted) == 10
+            with pytest.raises(fanferro.RedriveError, match="after moving 10 message") as raised:
+                await dlq.redrive(queue)
+        assert (raised.value.result.moved, len(raised.value.result.not_deleted)) == (10, 10)
+        # At most a batch is in both queues, and nothing stays hidden.
+        assert (await queue.approximate_count()).visible == 10
+        assert (await dlq.approximate_count()).visible == 35
+
+
+async def _dead_lettered(client: fanferro.Client, name: Any, order: list[str]) -> dict[str, fanferro.Queue]:
+    """Queues that share a dead-letter queue, which holds a message of each queue named in ``order``."""
+    shared = fanferro.DeadLetterQueue(name("shared-dlq"), max_receive_count=50)
+    queues = {kind: client.queue(name(kind), dead_letter=shared) for kind in sorted(set(order))}
+
+    async def broken(message: fanferro.Message[Any]) -> None:
+        raise ValueError("broken")
+
+    retry = fanferro.RetryPolicy(max_attempts=1)
+    for kind, group in itertools.groupby(order):
+        await queues[kind].send_batch([OrderCreated(order_id=n) for n, _ in enumerate(group)])
+        await client.consumer(queues[kind], broken, wait_time=1, retry=retry).run_until_idle(pending=True)
+    return queues
+
+
+@pytest.mark.parametrize("options", [{}, {"limit": 5}, {"max_per_second": 1000}, {"types": [OrderCreated]}])
+@pytest.mark.parametrize("first", ["refusing", "accepting"])
+async def test_a_queue_that_refuses_messages_does_not_keep_those_of_others(
+    name: Any, first: str, options: dict[str, Any]
+) -> None:
+    # More than a batch in front: a run that stopped there would stop there each time.
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    other = "accepting" if first == "refusing" else "refusing"
+    async with client:
+        queues = await _dead_lettered(client, name, [first] * 12 + [other] * 5 + [first] * 3)
+        dlq = queues[first].dead_letter_queue
+        assert dlq is not None
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource=queues["refusing"].name) as fault:
+            result = await dlq.redrive(**options)
+        accepted = options.get("limit", 5 if first == "refusing" else 15)
+        assert result.destinations == {queues["accepting"].url: accepted}
+        assert fault.failures <= 1, "not asked again"
+        assert all(isinstance(failure.error, fanferro.AccessDeniedError) for failure in result.not_moved)
+        if "limit" not in options:
+            assert result.moved + len(result.not_moved) == 20
+        assert (await dlq.approximate_count()).visible == 20 - accepted
+
+
+@pytest.mark.parametrize("accepted", [0, 1])
+async def test_a_redrive_whose_queues_all_refuse_messages_raises(name: Any, accepted: int) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    async with client:
+        queues = await _dead_lettered(client, name, ["a"] * 12 + ["b"] * 12 + ["a"] * 12 + ["b"] * 12)
+        dlq = queues["a"].dead_letter_queue
+        assert dlq is not None
+        with contextlib.ExitStack() as faults:
+            for queue in queues.values():
+                fault = broker.fail("sqs:SendMessage", code="AccessDenied", resource=queue.name, after=accepted)
+                faults.enter_context(fault)
+            with pytest.raises(fanferro.RedriveError) as raised:
+                await dlq.redrive()
+        assert isinstance(raised.value.__cause__, fanferro.AccessDeniedError)
+        result = raised.value.result
+        assert (result.moved > 0, result.moved + len(result.not_moved)) == (accepted > 0, 48)
+        assert (await dlq.approximate_count()).visible == 48 - result.moved
+
+
+async def test_a_redrive_does_not_raise_when_another_queue_failed_for_a_moment(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = memory_client(broker=broker)
+    async with client:
+        queues = await _dead_lettered(client, name, ["a"] * 2 + ["b"] * 3)
+        dlq = queues["a"].dead_letter_queue
+        assert dlq is not None
+        with (
+            broker.fail("sqs:SendMessage", code="AccessDenied", resource=queues["a"].name),
+            broker.fail("sqs:SendMessage", code="Throttling", resource=queues["b"].name, times=1),
+        ):
+            result = await dlq.redrive()
+            assert (result.moved, len(result.not_moved)) == (0, 5)
+            result = await dlq.redrive()
+        assert (result.moved, len(result.not_moved)) == (3, 2)
 
 
 @pytest.mark.parametrize("operation", ["redrive", "delete"])

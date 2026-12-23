@@ -146,6 +146,7 @@ class asyncpg:
 # The application's objects ---------------------------------------------------------------------
 
 client: fanferro.Client
+logger: logging.Logger
 topic: fanferro.Topic
 orders: fanferro.Topic
 orders_topic: fanferro.Topic
@@ -156,6 +157,7 @@ dlq: fanferro.Queue
 jobs: fanferro.Queue
 consumer: fanferro.Consumer
 router: fanferro.Router
+loop: asyncio.AbstractEventLoop
 envelope: fanferro.Envelope
 order: OrderPlaced
 job: Job

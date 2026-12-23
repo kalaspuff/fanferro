@@ -64,7 +64,7 @@ async def test_failures_dead_letter_into_the_prefixed_queue(client_factory: Clie
         await consume_until(consumer, lambda: len(dead) == 1)
     assert queue.dead_letter_queue is not None
     assert queue.dead_letter_queue.name == f"staging-{base}-dlq"
-    assert dead[0].fields["dead_letter_queue"].endswith(f"/staging-{base}-dlq")
+    assert dead[0].fields["dead_letter_queue"] == f"staging-{base}-dlq"
     redrive = (await queue.resolve()).redrive_policy
     assert redrive is not None
     assert redrive["deadLetterTargetArn"].endswith(f":staging-{base}-dlq")

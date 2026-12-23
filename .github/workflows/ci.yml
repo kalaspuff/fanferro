@@ -322,6 +322,10 @@ jobs:
         # and then deletes target/<triple>/release with every crate built for the target (#169).
         run: touch target/aarch64-unknown-linux-musl/CACHEDIR.TAG
       - run: ls -l dist
+      - name: Check that the wheel and the sdist have the guides (`fanferro guide <topic>`)
+        run: |
+          unzip -l dist/*.whl fanferro/guides/patterns.md
+          tar -tzf dist/*.tar.gz | grep -E '^fanferro-[^/]+/docs/guides/patterns.md$'
 
   # The one check the "main branch" ruleset requires (with the pull request title's), so that jobs
   # can be renamed, added or split into matrices without changing the ruleset. It runs even when a

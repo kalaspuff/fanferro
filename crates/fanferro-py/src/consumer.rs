@@ -42,8 +42,9 @@ impl PyConsumerEngine {
 
 fn deliveries_to_py(py: Python<'_>, deliveries: Vec<Delivery>) -> PyResult<Py<PyAny>> {
     let list = PyList::empty(py);
+    let pid = std::process::id();
     for delivery in deliveries {
-        list.append(Py::new(py, PyDelivery { inner: Arc::new(delivery) })?)?;
+        list.append(Py::new(py, PyDelivery { inner: Arc::new(delivery), pid })?)?;
     }
     list.into_py_any(py)
 }
@@ -53,7 +54,8 @@ impl PyConsumerEngine {
     /// Starts receiving.
     fn start(&self) -> PyResult<()> {
         let engine = self.engine()?;
-        let _guard = handle().enter();
+        let runtime = handle()?;
+        let _guard = runtime.enter();
         engine.start().map_err(to_py_err)
     }
 
@@ -218,9 +220,30 @@ impl PyConsumerEngine {
 #[pyclass(name = "Delivery", module = "fanferro._core", frozen)]
 pub struct PyDelivery {
     inner: Arc<Delivery>,
+    pid: u32,
+}
+
+impl Drop for PyDelivery {
+    fn drop(&mut self) {
+        if std::process::id() != self.pid {
+            // The lease is the parent's, and its lock may be held for good: leak it.
+            std::mem::forget(self.inner.clone());
+        }
+    }
 }
 
 impl PyDelivery {
+    /// The delivery, to settle it or ask for its lease, unless this process is a child forked after
+    /// it was received: the parent holds the lease and settles it.
+    fn leased(&self) -> PyResult<&Arc<Delivery>> {
+        if std::process::id() != self.pid {
+            return Err(ShutdownError::new_err(
+                "this message was received before fork(); only the parent process can settle it",
+            ));
+        }
+        Ok(&self.inner)
+    }
+
     /// Starts a settlement in the background (tracked by the engine) and returns an asyncio
     /// future that is resolved with its outcome, batched with other completed settlements.
     fn settle<'py, Settle, Fut>(&self, py: Python<'py>, settle: Settle) -> PyResult<Bound<'py, PyAny>>
@@ -228,8 +251,9 @@ impl PyDelivery {
         Settle: FnOnce(Arc<Delivery>) -> Fut + Send + 'static,
         Fut: Future<Output = fanferro_core::Result<()>> + Send + 'static,
     {
+        let delivery = self.leased()?;
         let (future, pending) = pending_future(py)?;
-        self.inner.spawn_settlement(settle, move |result| pending.complete(result));
+        delivery.spawn_settlement(settle, move |result| pending.complete(result));
         Ok(future)
     }
 }
@@ -327,6 +351,7 @@ impl PyDelivery {
         let dict = PyDict::new(py);
         dict.set_item("message_id", &info.message_id)?;
         dict.set_item("topic_arn", &info.topic_arn)?;
+        dict.set_item("verified", info.verified)?;
         dict.set_item("subject", info.subject.clone())?;
         dict.set_item("timestamp", message_time_to_py(py, info.timestamp)?)?;
         dict.set_item("sequence_number", info.sequence_number.clone())?;
@@ -396,51 +421,55 @@ impl PyDelivery {
 
     /// Lease state: buffered, active, settling, lost, expired or settled.
     #[getter]
-    fn lease_status(&self) -> &'static str {
-        self.inner.lease.status().as_str()
+    fn lease_status(&self) -> PyResult<&'static str> {
+        Ok(self.leased()?.lease.status().as_str())
     }
 
     /// Whether settlement has happened (or started).
     #[getter]
-    fn settled(&self) -> bool {
-        self.inner.lease.is_settled()
+    fn settled(&self) -> PyResult<bool> {
+        Ok(self.leased()?.lease.is_settled())
     }
 
     /// Seconds until the message becomes visible to other consumers.
     #[getter]
-    fn remaining_visibility(&self) -> f64 {
-        self.inner.lease.remaining_visibility().as_secs_f64()
+    fn remaining_visibility(&self) -> PyResult<f64> {
+        Ok(self.leased()?.lease.remaining_visibility().as_secs_f64())
     }
 
     /// Marks the message as being processed.
-    fn mark_active(&self) {
-        self.inner.lease.mark_active();
+    fn mark_active(&self) -> PyResult<()> {
+        self.leased()?.lease.mark_active();
+        Ok(())
     }
 
     /// Notes that a handler (or a FIFO message group) waits for the next settlement;
     /// `waiting_handlers`: how many settlements are awaited when everything that could settle
     /// waits (the batch is then sent once it holds all of them).
     #[pyo3(signature = (waiting_handlers=None))]
-    fn mark_awaited(&self, waiting_handlers: Option<usize>) {
-        self.inner.lease.mark_awaited(waiting_handlers);
+    fn mark_awaited(&self, waiting_handlers: Option<usize>) -> PyResult<()> {
+        self.leased()?.lease.mark_awaited(waiting_handlers);
+        Ok(())
     }
 
     /// Stops protecting the message without settling it: heartbeats stop and it becomes visible
     /// again when its visibility timeout runs out (it can still be settled until then).
-    fn leave(&self) {
-        self.inner.lease.leave();
+    fn leave(&self) -> PyResult<()> {
+        self.leased()?.lease.leave();
+        Ok(())
     }
 
     /// Deletes the message in the background (not awaitable; the engine tracks the delete and
     /// reports failures as events and metrics).
     fn ack_in_background(&self) -> PyResult<()> {
-        self.inner.ack_in_background().map_err(to_py_err)
+        self.leased()?.ack_in_background().map_err(to_py_err)
     }
 
     /// Deletes the message (awaitable).
     fn ack<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let delivery = self.leased()?;
         let (future, pending) = pending_future(py)?;
-        self.inner.spawn_ack(move |result| pending.complete(result));
+        delivery.spawn_ack(move |result| pending.complete(result));
         Ok(future)
     }
 
@@ -485,7 +514,7 @@ impl PyDelivery {
         Ok(Repr::new(py, "Delivery")
             .field("sqs_message_id", message.message_id.as_str())?
             .field("receive_count", message.system.approximate_receive_count)?
-            .field("lease_status", self.inner.lease.status().as_str())?
+            .field("lease_status", self.lease_status().unwrap_or("received before fork()"))?
             .finish())
     }
 }

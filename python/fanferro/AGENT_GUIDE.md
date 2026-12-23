@@ -2,11 +2,16 @@
 
 fanferro is an asyncio library for Amazon SNS + SQS with a Rust core. This guide is the canonical,
 compact reference for writing applications with it. Print it with `fanferro guide` (or
-`python -m fanferro guide`). Full docs: https://github.com/kalaspuff/fanferro/tree/main/docs
+`python -m fanferro guide`), and with `fanferro guide <topic>` the full guide on one topic, installed
+with fanferro too: read the one your task is about, such as `patterns` (the PostgreSQL outbox store,
+inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisioning`,
+`failure-handling`, `consuming`, `testing`, `large-payloads`, `observability` or
+`aws-notifications` (`fanferro guide -h` lists them).
 
 ## Rules of thumb
 
-1. **One `fanferro.Client` per process**, created after any `fork()`, used as `async with client:`.
+1. **One `fanferro.Client` per process** (per event loop, if threads run several: rule 8), created
+   after any `fork()`, used as `async with client:`.
 2. **Declare resources once** (`client.topic`, `client.queue`, `client.subscription`) next to the
    client, with an explicit `Provisioning` policy. Use `Provisioning.ensure()` only where the
    application owns the infrastructure (dev, tests, self-contained services); otherwise
@@ -27,6 +32,9 @@ compact reference for writing applications with it. Print it with `fanferro guid
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
    no route matches are dead-lettered too (`DeadLetterPolicy`).
 8. **Do not block the event loop** in handlers: use async clients or `await asyncio.to_thread(...)`.
+   A client, its queues and its messages belong to one event loop: with several loops in threads,
+   give each its own client, and reach one from another thread with
+   `asyncio.run_coroutine_threadsafe(...)`.
 9. **Attributes are for routing and filtering, not for data**: at most 100 per message, of which
    fanferro uses 1-2 by default for JSON bodies and up to 4 for binary ones such as protobuf (`fanferro.id`, plus `fanferro.type` for typed messages,
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
@@ -121,7 +129,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Connect | `fanferro.Client(region=..., endpoint_url=..., credentials=fanferro.Credentials(...))`; without `endpoint_url=` the SDK reads `AWS_ENDPOINT_URL` like boto3; an emulator (MiniStack, LocalStack) also needs `verify_sns_signatures=False`: it does not sign SNS notifications |
 | Network | consumers fetch the certificate of SNS signatures over HTTPS from `sns.<region>.amazonaws.com`: a private subnet needs a NAT gateway or an SNS interface VPC endpoint, else SNS-wrapped messages are released and retried (`sns.certificate_unavailable` event, `consumer.health()`); `verify_sns_signatures=False` only when nothing but your topics may send to the queue |
 | Declare | `client.topic(name, attributes=TopicAttributes(...))`, `client.queue(name, attributes=QueueAttributes(...), dead_letter=DeadLetterQueue(...))`, `client.subscription(topic, queue, filter_policy=...)` (raw message delivery by default: the queue gets the message as published, attributes included) |
-| Provision now | `async with client:` or `await client.provision()` |
+| Provision now | `async with client:` (waits while AWS throttles, up to `startup_patience`, 5 minutes: no retry loop of your own) or `await client.provision()` |
 | Publish | `await topic.publish(obj, **options)`, `await queue.send(obj, **options)` (typed: `TopicPublishOptions`/`QueuePublishOptions`; not with an `OutgoingMessage`) |
 | Batch | `await topic.publish_batch([...])`, `await queue.send_batch([...])` |
 | Prepare (outbox) | `prepared = await topic.prepare(obj)`, `prepared.to_json()`, `await client.publish_prepared(prepared)` |
@@ -131,9 +139,9 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Type names | `client.types.name_of(InvoicePaid)` (`"billing.invoice_paid.v1"`, for filter policies) |
 | Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
-| Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`; the messages are invisible while the peek runs, and each peek counts as a receive), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget (`to=`, `limit=`, `reset_attempts=False`; a failed receive raises `RedriveError`, whose `.result` says what was moved); only some messages: `await dlq.redrive(types=[OrderPlaced, "billing.invoice_paid.v1"], reason="retries exhausted")`, `await dlq.delete_messages(types=[...], dry_run=True)`, then without `dry_run` (the others are counted in `.skipped`, hidden while it runs; on a FIFO queue check `.unreached`); shell: `fanferro dlq stats\|peek\|redrive\|delete --queue-url URL` (`--type T`, repeatable; `delete` only shows what it would delete without `--yes`). Not SQS's own "Start DLQ redrive" (`StartMessageMoveTask`): it reports `COMPLETED` and leaves messages fanferro dead-lettered in the dead-letter queue |
+| Dead-letter queue | `await queue.dead_letter_queue.peek(limit=20)` (`message.dead_letter_info`, `message.source`; the messages are invisible while the peek runs, and each peek counts as a receive), `await dlq.redrive(max_per_second=50)` back to each message's source (the one SQS recorded, or a recorded `source` whose redrive policy names the DLQ) with a fresh retry budget, each once: a message that fails again while it runs stays in the dead-letter queue and is listed in `.not_moved`, so `.ok` is false (`to=`, `limit=`, `reset_attempts=False`; a failed receive, or SQS refusing the deletes or every send (a missing permission or KMS key), raises `RedriveError`, whose `.result` says what was moved; grant `sqs:DeleteMessage` on the DLQ before another run, since each run without it copies up to ten more messages); only some messages: `await dlq.redrive(types=[OrderPlaced, "billing.invoice_paid.v1"], reason="retries exhausted")`, `await dlq.delete_messages(types=[...], dry_run=True)`, then without `dry_run` (the others are counted in `.skipped`, hidden while it runs; on a FIFO queue check `.unreached`); shell: `fanferro dlq stats\|peek\|redrive\|delete --queue-url URL` (`--type T`, repeatable; `delete` only shows what it would delete without `--yes`). Not SQS's own "Start DLQ redrive" (`StartMessageMoveTask`): it reports `COMPLETED` and leaves messages fanferro dead-lettered in the dead-letter queue |
 | Observe | `client.on("message.*", hook)`, `LoggingConfig(...)`, `Telemetry(...)`, `client.metrics().consumers[name].engine.messages_acked`, `consumer.stats().processed` (`.failed` counts handler calls that raised, `Retry` included; `.retried`, `.discarded`), `(await queue.approximate_count()).visible` (typed objects; `.as_dict()` for a dict) |
-| Health checks | `async with fanferro.health.serve(client, port=8080), client: await client.run()` answers `/livez` (or `/healthz`: no restart needed) and `/readyz` (consumers running and receiving) with 200 or 503, from before provisioning until the consumers stopped; ECS command checks: `fanferro.health.touch_file(client, path="/tmp/fanferro-live")` and a command that checks the file's age (`docs/guides/deployment.md`). Put them around the client; don't write a server of your own. In code: `client.health().healthy()` / `.problems()` and `.ready()` / `.not_ready()` (why not), `consumer.health().last_error`, `.receive_gap`. A throttled consumer stays live but is not ready; `max_receive_failures=N` makes `run()` raise a receive error that is not retryable instead of retrying forever |
+| Health checks | `async with fanferro.health.serve(client, port=8080), client: await client.run()` answers `/livez` (or `/healthz`: no restart needed) and `/readyz` (consumers running and receiving) with 200 or 503, from before provisioning until the consumers stopped; ECS command checks: `fanferro.health.touch_file(client, path="/tmp/fanferro-live")` and a command that checks the file's age (`fanferro guide deployment`). Put them around the client; don't write a server of your own. In code: `client.health().healthy()` / `.problems()` and `.ready()` / `.not_ready()` (why not), `consumer.health().last_error`, `.receive_gap`. A throttled consumer stays live but is not ready; `max_receive_failures=N` makes `run()` raise a receive error that is not retryable instead of retrying forever |
 | Test | `fanferro.testing.memory_client()`, `fanferro.testing.build_message(obj)`, `consumer.run_until_idle(pending=True)` (also waits for retries and delays), `testing.drain(queue)`, `testing.consume_until(consumer, cond)`, `testing.wait_for(cond)`, `testing.record_published(client)`, `testing.peek(queue)` |
 | Consume in AWS Lambda | `handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue)` (SQS event source mapping with `ReportBatchItemFailures`); test with `fanferro.testing.invoke_sqs_handler(handler, queue)` |
 
@@ -151,7 +159,7 @@ Type checkers: fanferro is tested with pyright (strict), mypy (`--strict`), ty a
 supertype, `Message[Any]` or a union: the body is still decoded into `OrderPlaced`, so one handler
 of `Message[A | B]` can serve `route(A)` and `route(B)`) and type checkers reject others; the decorated handler is a positional
 callable to them (`await on_order(order)` in tests). Install stubs of message classes' packages
-(`types-protobuf`). Details: `docs/guides/type-checkers.md`.
+(`types-protobuf`). Details: `fanferro guide type-checkers`.
 
 Consumer options: `concurrency`, `prefetch`, `batch_size`, `min_receive_batch`,
 `receive_batch_wait`, `wait_time`, `pollers`, `max_pollers`, `rate_limit`, `visibility_timeout`,
@@ -287,7 +295,7 @@ router = fanferro.Router()
 router.route(OrderV2, when=m.header("schemaversion") >= 2, priority=10)(handle_v2)
 router.route(OrderV1)(handle_v1)
 router.route(when=(m.attribute("tenant") == "acme") & m.body("order.express").exists())(express)
-router.route(when=m.topic() == "returns")(from_returns_topic)
+router.route(when=m.topic() == "returns")(from_returns_topic)  # not with raw delivery, see below
 router.default(log_unknown)
 consumer = client.consumer(queue, router)
 ```
@@ -295,6 +303,14 @@ consumer = client.consumer(queue, router)
 Matchers compare two texts as text, ordering included (`"10" < "9"`, `"007" != "7"`), and by value
 when either side is a number (text that reads as a number included): compare a version with a
 number, `m.header("schemaversion") >= 2`, not with `"2"`.
+
+SNS names the topic (`m.topic()`, `message.topic_arn`) only in deliveries of subscriptions without raw
+delivery (`raw_message_delivery=False`). It signs the notifications of standard topics, which consumers
+verify, but not those of FIFO topics: there `message.topic_verified` is `False`, and whoever may send to
+the queue, or publish to a topic it subscribes to with raw delivery, can have written the name. Don't
+grant anything by it; pass `sns_unwrap=False` to consumers of queues that only get raw deliveries (they
+then confirm no subscriptions either). A verified topic can still be one of the same name in another
+account: compare the whole ARN where that matters.
 
 Typed routes match by message type name (and aliases). Messages without a type (from boto3 or
 other producers) only match `when=` routes and the default route.
@@ -380,7 +396,7 @@ asyncio.create_task(relay.run())  # next to the consumers; a relay-only process:
 
 Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
 (`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
-`docs/guides/patterns.md` has the table and class for PostgreSQL, and `InMemoryOutbox` is for tests. For
+`fanferro guide patterns` has the table and class for PostgreSQL, and `InMemoryOutbox` is for tests. For
 another database, implement `OutboxStore` (`help(fanferro.outbox.OutboxStore)` has its rules:
 `claim_batch(limit)`, `mark_published(ids)`, `mark_failed(record, error)`,
 `mark_abandoned(record, error)` and the optional `release(records)`). Test any store you copy or
@@ -418,8 +434,10 @@ to eight FIFO groups at once: records keep their order within a group, not acros
 look at the queues (`peek`, `drain`) to see what the relay published.
 
 A relay that dies between publishing and marking publishes those records again (at least once, with
-the same `message.id`), and the records it had claimed wait until its lease ends. Records whose
-attempts failed for good `OutboxRelay(max_attempts=10)` times are given up and kept.
+the same `message.id`), and the records it had claimed wait until its lease ends. A record that is
+refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
+kept. Everything else waits until it can be published, a missing permission or topic included
+(logged as an error by `fanferro.outbox`): alert on the age of the oldest pending record.
 
 ## Idempotency
 
@@ -609,15 +627,16 @@ backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin` (1 s before Lambda's deadline by default: handlers still running then are
-cancelled and their records listed), and the consumer's `concurrency`, `retry`, `dead_letter`, `handler_timeout`,
-`ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
+cancelled and retried with backoff like other failures; a lower `handler_timeout` leaves the
+batch's other records their time), and the consumer's `concurrency`, `retry`, `dead_letter`,
+`handler_timeout`, `ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,
 besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with
 `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry backoff), `sqs:SendMessage` on the
 dead-letter queue (and the queue, for `Requeue`), `s3:GetObject` on payload buckets and
 `kms:Decrypt` for encrypted queues. Permissions and details:
-[deployment guide](https://github.com/kalaspuff/fanferro/blob/main/docs/guides/deployment.md#lambda).
+`fanferro guide deployment`.
 
 ## Common mistakes
 
@@ -627,7 +646,7 @@ dead-letter queue (and the queue, for `Requeue`), `s3:GetObject` on payload buck
   queue instead, write the queue policy yourself (`QueueAttributes(policy=...)`), declare the
   subscription with `Provisioning.assume()` and consume with `auto_confirm_subscriptions=True`; nothing
   is delivered before that. Their side uses `queue(name, owner_account_id=...)` and
-  `manage_queue_policy=False`. docs/guides/provisioning.md has both policies.
+  `manage_queue_policy=False`. `fanferro guide provisioning` has both policies.
 * Publishing before subscriptions exist: declare subscriptions on the client and enter it (`async with
   client:`) before publishing, or messages published to a topic with no subscribers are lost.
   Subscriptions declared inside `async with client:` are resolved before their topic's next publish;

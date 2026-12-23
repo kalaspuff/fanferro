@@ -9,6 +9,7 @@ mod consumer;
 mod convert;
 mod envelopes;
 mod errors;
+mod once;
 mod runtime;
 mod types;
 
@@ -104,6 +105,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(reserved_attributes, m)?)?;
     m.add_function(wrap_pyfunction!(_reset_after_fork, m)?)?;
+    runtime::prepare(m)?;
     let shutdown = wrap_pyfunction!(_shutdown, m)?;
     m.add_function(shutdown.clone())?;
     // Runs before the interpreter finalizes (and after atexit hooks registered later, which
