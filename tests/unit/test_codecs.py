@@ -260,6 +260,8 @@ def test_a_union_with_models_takes_the_member_that_was_sent(registry: CodecRegis
 
 type MaybeKitten = Kitten | None
 type Maybe[T] = T | None
+type Maybes[T] = list[T | None]
+type Counted[T] = tuple[int, *tuple[T, ...]]
 
 
 @dataclasses.dataclass
@@ -669,7 +671,14 @@ def test_a_generic_alias_stands_for_the_same_type_for_every_message(registry: Co
     target = Maybe[South | North]
     assert unwrap_alias(target) is unwrap_alias(target)
     assert registry.decode(b'{"n": 1}', target, None) == South(n=1)
-    assert registry.decode(b'{"n": 1}', Maybe[North | South], None) == North(n=1)
+    # Before Python 3.14, typing gave the same `T | None` for both orders of an equal `T`.
+    for first, second in ((North, South), (South, North)):
+        assert registry.decode(b'{"n": 1}', Maybe[first | second], None) == first(n=1)  # type: ignore[valid-type]
+        assert registry.decode(b'[{"n": 1}]', Maybes[first | second], None) == [first(n=1)]  # type: ignore[valid-type]
+
+
+def test_a_generic_alias_keeps_an_unpacked_tuple(registry: CodecRegistry) -> None:
+    assert unwrap_alias(Counted[str]) == tuple[int, *tuple[str, ...]]
 
 
 def _parsed(loads: Callable[[bytes], Any], data: bytes) -> tuple[Any, ...]:

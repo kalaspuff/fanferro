@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import operator
+import types
 import typing
 import weakref
 from datetime import timedelta
@@ -39,6 +41,16 @@ def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
     parameters = getattr(hint, "__parameters__", ())
     if parameters:
         try:
+            # Built from its parts where possible: before Python 3.14, `(T | None)[A | B]` may be what typing
+            # made for the equal `(T | None)[B | A]`, whose order is another.
+            if typing.get_origin(hint) in (typing.Union, types.UnionType):
+                return functools.reduce(
+                    operator.or_, (substitute(arg, types_by_parameter) for arg in typing.get_args(hint))
+                )
+            if type(hint) is types.GenericAlias and all(isinstance(p, typing.TypeVar) for p in parameters):
+                origin: Any = hint.__origin__
+                filled = types.GenericAlias(origin, tuple(substitute(arg, types_by_parameter) for arg in hint.__args__))
+                return next(iter(filled)) if hint.__unpacked__ else filled  # iterating gives `*tuple[...]`
             return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
         except TypeError:
             return hint
