@@ -275,6 +275,10 @@ class _Round:
         """The records the round chose to publish."""
         self._sending: dict[str, OutboxRecord] = {}
         """Records whose publish has no result yet: AWS did not answer for them, if the round is over."""
+        self._sent_at: dict[str, float] = {}
+        """When each record was sent."""
+        self._last_answered: dict[str, float] = {}
+        """When the last record that each destination accepted was sent."""
         self._postponed = 0
         """Records left out because they had no answer lately, and others of their destination wait."""
         self._unrecorded: list[tuple[OutboxRecord, BaseException]] = []
@@ -313,6 +317,7 @@ class _Round:
         room = self.relay.batch_size
         room_of = dict(self.relay._room_of)
         held: set[str] = set()
+        postponed: set[str] = set()
         # Those that failed come last, in turn (a FIFO group keeps its order), so that none keeps the others back.
         failed = self.relay._failed_last
         turns = {key: position for position, key in enumerate(failed)}
@@ -321,6 +326,7 @@ class _Round:
         for record in records:
             group = record.message.fifo_group
             if group is not None and group in held:
+                self._postponed += group in postponed
                 continue
             destination = self.relay._destination(record)
             waits = destination in refusing
@@ -329,6 +335,7 @@ class _Round:
                 self._postponed += 1
                 if group is not None:
                     held.add(group)
+                    postponed.add(group)
                 continue
             if attempted := record.id in probes or (not waits and room > 0 and room_of.get(destination, 1) > 0):
                 chosen.append(record)
@@ -342,17 +349,18 @@ class _Round:
     def _probe(self, records: list[OutboxRecord]) -> OutboxRecord:
         """The oldest record that can tell whether the destination accepts messages again.
 
-        Not one that was refused for what it is, which would be refused either way, nor a later one of
-        its FIFO group, which must not go first. If there is no other, they take turns: what was wrong
-        with one of them may have passed.
+        Not one that was refused for what it is, which would be refused either way, or that had no answer, nor
+        a later one of its FIFO group, which must not go first. If there is no other, they take turns: what was
+        wrong with one of them may have passed.
         """
+        last = self.relay._failed_last
         unfit = self.relay._failures
         groups = {r.message.fifo_group for r in records if r.id in unfit} - {None}
         for record in records:
-            if record.id not in unfit and record.message.fifo_group not in groups:
+            if record.id not in unfit and record.message.fifo_group not in groups and _turn(record) not in last:
                 return record
-        failed = {identifier: position for position, identifier in enumerate(unfit)}  # the last to fail is last
-        return min(records, key=lambda record: failed.get(record.id, len(failed)))
+        turns = {key: position for position, key in enumerate(last)}  # the last to fail is last
+        return min(records, key=lambda record: turns.get(_turn(record), -1))
 
     async def run(self) -> None:
         standard: dict[str, list[OutboxRecord]] = {}
@@ -382,7 +390,7 @@ class _Round:
 
         async def publish(records: list[OutboxRecord]) -> None:
             async with limit:
-                self._sending.update((record.id, record) for record in records)
+                self._sends(records)
                 try:
                     batch = await self.relay.client.publish_prepared_batch([r.message for r in records])
                 except Exception as error:  # noqa: BLE001 - every record of the batch failed
@@ -413,7 +421,7 @@ class _Round:
         for position, record in enumerate(records):
             if self.relay._destination(record) in self._refused:
                 return  # released, not attempted: another group was refused for a reason that holds for this one
-            self._sending[record.id] = record
+            self._sends([record])
             try:
                 result = await self.relay.client.publish_prepared(record.message)
             except Exception as error:  # noqa: BLE001 - record and hold back the rest of the group
@@ -425,6 +433,22 @@ class _Round:
                 return
             self._published(record, result)
 
+    def _sends(self, records: Sequence[OutboxRecord]) -> None:
+        now = time.monotonic()
+        for record in records:
+            self._sending[record.id] = record
+            self._sent_at[record.id] = now
+
+    def _slow(self, record: OutboxRecord) -> bool:
+        """Whether ``record``, not its destination, is why there was no answer in time.
+
+        It then had half of the round to be answered, and one sent with it or later was.
+        """
+        sent = self._sent_at[record.id]
+        answered = self._last_answered.get(self.relay._destination(record))
+        waited = time.monotonic() - sent
+        return answered is not None and answered >= sent and waited >= (self.relay.round_timeout or 0.0) / 2
+
     def _answered(self, record: OutboxRecord) -> OutboxRecord:
         """Notes that publishing ``record`` had a result, or failed."""
         self._sending.pop(record.id, None)
@@ -432,6 +456,8 @@ class _Round:
 
     def _published(self, record: OutboxRecord, result: PublishResult) -> None:
         self._answered(record)
+        destination, sent = self.relay._destination(record), self._sent_at[record.id]
+        self._last_answered[destination] = max(sent, self._last_answered.get(destination, sent))
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
         self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)
@@ -509,12 +535,14 @@ class _Round:
         """Lets a destination that accepted nothing try one record at a time, and twice as many after each success.
 
         The records left out are looked past, as those of a refusing destination. Records that failed go behind
-        the others, and one without an answer is left out for ten rounds' time while there are others: a round
-        that tries it takes ``round_timeout``.
+        the others, and one without an answer is tried alone. If others of its destination were answered in two
+        rounds in a row and it was not, it is left out for ten rounds' time while there are others: a round that
+        tries it takes ``round_timeout``. (In an outage none is answered: its records go out as it ends.)
         """
         relay = self.relay
         last = relay._failed_last
-        later = time.monotonic() + 10 * (relay.round_timeout or 0.0)
+        limited = set(relay._room_of)
+        now = time.monotonic()
         published = set(self.published)
         worked: set[str] = set()
         failed: set[str] = set()
@@ -525,8 +553,9 @@ class _Round:
                 last.pop(_turn(record), None)
             elif self.timed_out and record.id in self._sending:
                 failed.add(destination)
-                last.pop(_turn(record), None)
-                last[_turn(record)] = later
+                before = last.pop(_turn(record), None)
+                pause = 10 * (relay.round_timeout or 0.0) if before else 0.0
+                last[_turn(record)] = now + pause if self._slow(record) else 0.0
         for record, error in self.failed:
             if not isinstance(error, _HeldBack) and getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION:
                 last.pop(_turn(record), None)
@@ -543,11 +572,14 @@ class _Round:
                     relay._room_of[destination] = room
                 else:
                     del relay._room_of[destination]
+        # Of one that has all its room again too: the next round would otherwise claim the oldest only, which may
+        # all wait behind one that gets no answer.
+        limited.update(relay._room_of)
         tried = {record.id for record in self._tried}
         relay._left_out = self._postponed
         if getattr(relay.store, "release", None) is not None:  # else each costs a write per round
             relay._left_out += sum(
-                record.id not in tried and relay._destination(record) in relay._room_of for record in self.records
+                record.id not in tried and relay._destination(record) in limited for record in self.records
             )
 
     async def settle(self) -> None:

@@ -482,3 +482,119 @@ async def test_a_fifo_group_keeps_its_order_while_groups_take_turns(
         order = [m.json()["n"] for m in await drain(queue)]
     for group in ("a", "b", "c"):
         assert [n for n in order if n[0] == group] == [f"{group}{n}" for n in range(4)]
+
+
+async def test_a_refusing_destination_is_tried_with_a_record_that_gets_an_answer(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its oldest record has none, for a reason of its own: the destination's recovery was never noticed.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-refused-slow")
+    assert memory_client.broker is not None
+    async with memory_client:
+        records = [outbox.add(await queue.prepare({"n": n})) for n in range(21)]
+        _slow_batches(memory_client, monkeypatch, {0})
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
+        with memory_client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            for _ in range(3):
+                await relay.run_once()
+        for _ in range(12):
+            await relay.run_once()
+        assert [record.id for record in outbox.pending] == records[:1]
+
+
+async def test_a_hanging_fifo_group_with_a_backlog_is_looked_past(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-hanging-group.fifo")
+    async with memory_client:
+        for n in range(200):
+            outbox.add(await queue.prepare({"n": n}, group_id="dead"))
+        for n in range(100):
+            outbox.add(await queue.prepare({"n": n}, group_id=f"alive-{n % 10}"))
+        publish = memory_client.publish_prepared
+        hung = 0
+
+        async def answer(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+            nonlocal hung
+            if message.group_id == "dead":
+                hung += 1
+                await asyncio.sleep(3600)
+            return await publish(message)
+
+        monkeypatch.setattr(memory_client, "publish_prepared", answer)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.5)
+        rounds = 0
+        while len(outbox.pending) > 200:
+            await relay.run_once()
+            rounds += 1
+            assert rounds < 30
+        assert hung <= 8
+
+
+async def test_one_missed_answer_postpones_nothing(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-missed-once")
+    async with memory_client:
+        for n in range(20):
+            outbox.add(await queue.prepare({"n": n}))
+        slow = {3}
+        _slow_batches(memory_client, monkeypatch, slow)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.5)
+        assert await relay.run_once() == 10
+        slow.clear()
+        outbox.add(await queue.prepare({"n": 20}))
+        assert await relay.run_once() == 11
+
+
+async def test_a_group_that_publishes_slowly_is_not_postponed(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each round ends while one of its records is being sent: that says nothing about the group.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-steady-group.fifo")
+    async with memory_client:
+        for n in range(12):
+            outbox.add(await queue.prepare({"n": n}, group_id="steady"))
+        for n in range(80):
+            outbox.add(await queue.prepare({"n": n}, group_id=f"other-{n % 8}"))
+        publish = memory_client.publish_prepared
+
+        async def slowly(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+            await asyncio.sleep(0.12 if message.group_id == "steady" else 0.05)
+            return await publish(message)
+
+        monkeypatch.setattr(memory_client, "publish_prepared", slowly)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.5)
+        for _ in range(12):
+            await relay.run_once()
+        assert not outbox.pending
+
+
+async def test_records_caught_in_an_outage_go_out_as_it_ends(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-caught")
+    async with memory_client:
+        publish = memory_client.publish_prepared_batch
+        answers = asyncio.Event()
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            await answers.wait()
+            return await publish(messages)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        caught = {outbox.add(await queue.prepare({"n": n})) for n in range(50)}
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.2)
+        for _ in range(4):
+            assert await relay.run_once() == 0
+        answers.set()
+        for n in range(10):  # newer ones keep coming
+            for _ in range(20):
+                outbox.add(await queue.prepare({"n": n}))
+            await relay.run_once()
+        assert not caught & {record.id for record in outbox.pending}
