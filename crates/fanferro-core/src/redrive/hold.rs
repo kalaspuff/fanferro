@@ -106,7 +106,8 @@ impl Hold {
                 // `None`: SQS did not say whether it applied the change.
                 let extended: Vec<Option<bool>> = match tokio::time::timeout(patience, change).await {
                     Ok(Ok(results)) => results.into_iter().map(|result| Some(result.is_ok())).collect(),
-                    Ok(Err(error)) if !may_have_applied(&error) => return,
+                    // Refused, or throttled: nothing was applied.
+                    Ok(Err(error)) if !error.is_retryable() || !may_have_applied(&error) => return,
                     Ok(Err(_)) | Err(_) => vec![None; batch.len()],
                 };
                 let now = Instant::now();

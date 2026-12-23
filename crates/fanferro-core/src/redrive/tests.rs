@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use super::hold::HELD_PER_SECOND;
 use super::*;
-use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::testing::{FailingVisibility, LostVisibilityAnswers};
+use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
 
@@ -1039,33 +1040,41 @@ async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
 }
 
+/// Runs a filtered redrive that holds one message for about 70 s, longer than the visibility timeout,
+/// and returns how many messages it says may still be hidden, and how many are.
+async fn unreleased_and_hidden(wrap: impl FnOnce(Arc<dyn SqsApi>) -> Arc<dyn SqsApi>) -> (usize, usize) {
+    let (broker, plain) = client();
+    let mut backend = broker.backend();
+    backend.sqs = wrap(backend.sqs.clone());
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
+        let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
+        let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
+        plain.backend().sqs.send_message(&dlq, request).await.unwrap();
+    }
+    let options = RedriveOptions {
+        to: Some(to),
+        filter: Some(MessageFilter::of_types(["move"])),
+        limit: Some(7),
+        max_per_second: Some(1.0 / 11.0),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+    (report.unreleased, hidden)
+}
+
 #[tokio::test(start_paused = true)]
 async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
     // SQS applied the extensions, but their answers were lost: the run took the messages for visible.
     for lost in [1, 4, 6, 100] {
-        let (broker, plain) = client();
-        let mut backend = broker.backend();
-        backend.sqs = Arc::new(crate::backend::testing::LostVisibilityAnswers::new(backend.sqs.clone(), lost));
-        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
-        let (dlq, _) = queue(&plain, "dlq").await;
-        let (to, _) = queue(&plain, "to").await;
-        for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
-            let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
-            let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
-            plain.backend().sqs.send_message(&dlq, request).await.unwrap();
-        }
-        // About 70 s, longer than the visibility timeout.
-        let options = RedriveOptions {
-            to: Some(to),
-            filter: Some(MessageFilter::of_types(["move"])),
-            limit: Some(7),
-            max_per_second: Some(1.0 / 11.0),
-            ..options()
-        };
-        let report = client.redrive(&dlq, &options).await.unwrap();
-        let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
-        assert!(report.unreleased >= hidden, "{lost} lost, {hidden} hidden: {report:?}");
+        let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
+        assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
     }
+    // Refused ones applied nothing: the message is visible, and not counted.
+    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
 }
 
 #[tokio::test(start_paused = true)]
