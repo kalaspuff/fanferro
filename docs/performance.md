@@ -13,14 +13,14 @@ Python 3.14.8, Linux aarch64 (4 CPUs, a VM on Apple silicon), MiniStack 1.6.4.
 
 | Scenario | CPU per message, in-memory broker | CPU per message, MiniStack over HTTP | Messages per second, in-memory broker |
 | --- | ---: | ---: | ---: |
-| `publish`: `await queue.send(...)`, one after another | 65 µs | 150 µs | 13,000 |
-| `publish-concurrent`: 64 sends at a time | 27 µs | 140 µs | 54,000 |
-| `publish-batch-10`: `send_batch()` of 10 messages | 17 µs | 26 µs | 56,000 |
-| `publish-batch-100`: `send_batch()` of 100 messages | 12 µs | 19 µs | 84,000 |
-| `consume`: handler taking `fanferro.Message`, concurrency 100 | 20 µs | 43 µs | 81,000 |
-| `consume-typed`: body decoded into a dataclass | 22 µs | 48 µs | 65,000 |
+| `publish`: `await queue.send(...)`, one after another | 59 µs | 150 µs | 13,000 |
+| `publish-concurrent`: 64 sends at a time | 25 µs | 140 µs | 57,000 |
+| `publish-batch-10`: `send_batch()` of 10 messages | 16 µs | 25 µs | 58,000 |
+| `publish-batch-100`: `send_batch()` of 100 messages | 11 µs | 18 µs | 91,000 |
+| `consume`: handler taking `fanferro.Message`, concurrency 100 | 16 µs | 42 µs | 92,000 |
+| `consume-typed`: body decoded into a dataclass | 20 µs | 46 µs | 70,000 |
 | `consume --sns`: SNS notifications, without raw message delivery | 46 µs | - | 84,000 |
-| `publish --offload`: 1 MB bodies, stored in S3 | 1,200 µs | 930 µs | 800 |
+| `publish --offload`: 1 MB bodies, stored in S3 | 1,300 µs | 940 µs | 790 |
 | `consume --offload`: 1 MB bodies, read from S3 | 530 µs | 1,600 µs | 6,500 |
 
 | Receive loops, 15 ms per call to SQS | Messages per second |

@@ -195,8 +195,10 @@ def replace_numbers(page: str, numbers: str) -> str:
 
 
 def compare(results: dict[str, Samples]) -> str:
-    """Every build side by side: median and quartiles of each series."""
-    lines = [f"{'':28}" + "".join(f"{build[-30:]:>32}" for build in results)]
+    """Every build side by side: median and quartiles of each series. Wheels go by directory and version."""
+    wheels = {build: Path(build) for build in results if build.endswith(".whl")}
+    names = {build: f"{path.resolve().parent.name}/{path.name.split('-')[1]}" for build, path in wheels.items()}
+    lines = [f"{'':28}" + "".join(f"{names.get(build, build)[-30:]:>32}" for build in results)]
     for series in next(iter(results.values())):
         for value, unit in (("cpu", "CPU µs/msg"), ("rate", "msg/s")):
             cells = ""
