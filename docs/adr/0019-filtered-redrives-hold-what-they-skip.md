@@ -26,6 +26,12 @@ whatever happens to the run.
   a run that still has a caller raises.
 * A run stops with an error at 100,000 held messages. Beyond SQS's limit a long poll returns nothing, which
   looks like the end of the queue.
+* Consumers and other runs hold messages too, so a run, with a filter or without, reads the queue's
+  counts once a receive returns nothing. It stops with a retryable error, and counts what is still visible as
+  `unreached`, when messages are visible and at least nine tenths of the limit are in flight (#427): both
+  the limit and the counts are approximate. When the counts cannot be read, a long poll's empty answer counts as
+  the end of the queue, as before, and `OverLimit` as an error. A visible count alone does not stop a run on a standard queue:
+  it lags behind the messages just moved, and new messages arrive.
 * FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message
   behind one that stays is not moved to a FIFO queue, and the result counts what was out of reach
   (`unreached`). A call to a FIFO queue carries one message of each group, since SQS can fail an entry and

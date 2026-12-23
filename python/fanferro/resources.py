@@ -998,7 +998,7 @@ class Queue(_Destination):
             wait_time: Long polling wait of each receive (``0`` may miss messages on SQS).
 
         Raises:
-            ThrottlingError: When the queue has messages but hands out none, because it has as many in
+            ThrottledError: When the queue has messages but hands out none, because it has as many in
                 flight as SQS allows (about 120,000).
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:

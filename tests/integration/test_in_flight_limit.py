@@ -25,7 +25,8 @@ async def busy_consumer(client: fanferro.Client, queue: fanferro.Queue, count: i
         await done.wait()
 
     async with client.consumer(queue, wait, name="busy", concurrency=count, prefetch=0, wait_time=1) as consumer:
-        await wait_for(lambda: consumer.active == count, timeout=10)
+        await wait_for(lambda: consumer.in_flight == count, timeout=10)
+        consumer.pause()  # it takes no others once these are done
         yield done
         done.set()
 
@@ -46,19 +47,18 @@ async def test_a_consumer_says_that_the_limit_keeps_messages_from_it() -> None:
     handled: list[int] = []
 
     async def handle(message: fanferro.Message[int]) -> None:
-        handled.append(message.data)
+        handled.append(message.body)
 
     async with client:
         for number in range(5):
             await queue.send(number)
-        async with busy_consumer(client, queue, 3) as done:
-            async with client.consumer(queue, handle, wait_time=1):
-                await wait_for(lambda: warnings, timeout=10)
-                assert (warnings[0].fields["visible"], warnings[0].fields["in_flight"]) == (2, 3)
-                assert "about 3 messages in flight" in warnings[0].message
-                assert handled == []
-                done.set()
-                await wait_for(lambda: len(handled) == 2, timeout=10)
+        async with busy_consumer(client, queue, 3) as done, client.consumer(queue, handle, wait_time=1):
+            await wait_for(lambda: bool(warnings), timeout=10)
+            assert (warnings[0].fields["visible"], warnings[0].fields["in_flight"]) == (2, 3)
+            assert "about 3 messages in flight" in warnings[0].message
+            assert handled == []
+            done.set()
+            await wait_for(lambda: len(handled) == 2, timeout=10)
 
 
 async def test_a_short_polling_consumer_gets_over_limit() -> None:
@@ -74,9 +74,10 @@ async def test_a_short_polling_consumer_gets_over_limit() -> None:
             busy_consumer(client, queue, 3),
             client.consumer(queue, handle, wait_time=0) as consumer,
         ):
-            await wait_for(lambda: consumer.health().last_error, timeout=10)
+            await wait_for(lambda: consumer.health().last_error is not None, timeout=10)
             failure = consumer.health().last_error
-            assert failure is not None and failure.code == "OverLimit" and failure.retryable
+            assert failure is not None
+            assert (failure.code, failure.retryable) == ("OverLimit", True)
             assert consumer.health().healthy()  # a restart does not help
 
 
@@ -91,8 +92,9 @@ async def test_redrives_deletes_and_peeks_do_not_take_the_limit_for_an_empty_que
             with pytest.raises(fanferro.RedriveError, match="3 messages in flight") as redrive:
                 await dlq.redrive(to=orders, wait_time=wait_time)
             assert (redrive.value.result.moved, redrive.value.result.unreached) == (0, 2)
-            assert redrive.value.retryable and isinstance(redrive.value.__cause__, fanferro.ThrottlingError)
+            assert redrive.value.retryable
+            assert isinstance(redrive.value.__cause__, fanferro.ThrottledError)
             with pytest.raises(fanferro.DeleteMessagesError, match="3 messages in flight"):
                 await dlq.delete_messages(types=["orders.placed"], wait_time=wait_time)
-            with pytest.raises(fanferro.ThrottlingError, match="3 messages in flight"):
+            with pytest.raises(fanferro.ThrottledError, match="3 messages in flight"):
                 await dlq.peek(wait_time=wait_time)

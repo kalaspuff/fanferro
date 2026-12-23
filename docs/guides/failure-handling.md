@@ -204,7 +204,11 @@ sent time (retention goes on counting from it). This has consequences:
   would move them on because of it, so a filter on one is a `ValidationError`.
 * **SQS allows about 120,000 messages in flight** per queue, then returns no more. A run that holds
   100,000 stops with a `RedriveError` or `DeleteMessagesError` (`result` says what it did) instead of
-  passing for finished: move or delete some of the messages that stay first.
+  passing for finished: move or delete some of the messages that stay first. So does any run, with a
+  filter or without, that gets no more messages because consumers or other runs hold them:
+  `result.unreached` says about how many it did not look at, and the error is retryable (its cause is a
+  `ThrottledError`), as the messages come back within reach once some are deleted or released. A
+  peek that gets none for that reason raises the `ThrottledError`.
 * **On a FIFO queue, a message that stays hides those behind it.** SQS returns no further messages of
   a group while one is hidden, and releasing it does not help, as it comes first again. A redrive to a
   FIFO queue never moves a message past an earlier one of its group that stays: those received with it
@@ -260,7 +264,28 @@ would keep.
   `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
   received messages and of messages sent to standard queues are verified.
 * The receive loop backs off on errors (1 s → 30 s) and recovers by itself (`receive.failed`).
+* A queue that hands out nothing because too many of its messages are in flight is reported
+  (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched and retried; failures emit
   `message.ack_failed` (the message will be redelivered - handlers must be idempotent).
 * Publishing uses stable message ids, so retries are deduplicated on FIFO destinations and by
   idempotent consumers on standard ones.
+
+### Too many messages in flight
+
+SQS lets a queue have about 120,000 messages in flight: received, not deleted yet and not visible
+again. At that limit it hands out no more until some are deleted or released, and a long poll returns
+nothing, exactly as if the queue were empty. On a standard queue only a short poll (`wait_time=0`)
+fails, with `OverLimit` (`receive.failed`); a FIFO queue never says so.
+
+A consumer handles at most `concurrency` + `prefetch` messages at a time, but others wait in flight too:
+`RetryPolicy` keeps a failed one in flight for its backoff, so many failures with long delays add up, and
+so do handlers that leave messages unsettled with a long visibility timeout. When a receive returns
+nothing, a consumer therefore looks at the queue's counts, at most every five minutes, and emits a
+`receive.in_flight_limit` warning (fields `queue`, `visible` and `in_flight`) when messages are visible and
+at least nine tenths of the limit are in flight. That takes `sqs:GetQueueAttributes`, which consumers
+have anyway to resolve their queue; without it the consumer goes on and does not ask again.
+
+To get below the limit, shorten the backoff, let `Requeue` take the retries that wait long (their copies
+are delayed, not in flight), or dead-letter what cannot succeed.
+CloudWatch's `ApproximateNumberOfMessagesNotVisible` is the metric to alert on before it happens.
