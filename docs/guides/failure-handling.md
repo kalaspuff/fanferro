@@ -209,7 +209,9 @@ sent time (retention goes on counting from it). This has consequences:
   `result.unreached` says about how many it did not look at, and the error is retryable (its cause is a
   `ThrottledError`), as others come within reach once consumers have deleted or released some. When it is
   what the run itself skips that fills the queue, move or delete some of that first. A peek that gets
-  none for that reason raises the `ThrottledError`; one that gets some returns those.
+  none for that reason raises the `ThrottledError`; one that gets some returns those. On a FIFO queue
+  just below the limit nothing tells whether that was the reason or the groups in flight: the run ends
+  without an error, `unreached` counts what is still visible and `result.ok` is false.
 * **On a FIFO queue, a message that stays hides those behind it.** SQS returns no further messages of
   a group while one is hidden, and releasing it does not help, as it comes first again. A redrive to a
   FIFO queue never moves a message past an earlier one of its group that stays: those received with it

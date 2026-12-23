@@ -38,9 +38,15 @@ impl QueueCounts {
     /// not, and visible messages may be out of reach below it too, behind others of their group. A
     /// queue well above the limit has a higher one (AWS raises it on request), which nothing tells.
     pub(crate) fn at_limit(&self) -> bool {
+        self.near_limit() && (!self.fifo || self.in_flight >= self.limit)
+    }
+
+    /// Whether the limit may be why a receive returned nothing: within a tenth of it. Below it, a
+    /// FIFO queue leaves open whether it was (the counts are read after the receive, and are
+    /// approximate) or the visible messages are behind others of their group.
+    pub(crate) fn near_limit(&self) -> bool {
         let tenth = self.limit / 10;
-        let least = if self.fifo { self.limit } else { self.limit - tenth };
-        self.visible > 0 && (least..=self.limit + tenth.max(10)).contains(&self.in_flight)
+        self.visible > 0 && (self.limit - tenth..=self.limit + tenth.max(10)).contains(&self.in_flight)
     }
 
     /// The error of a run that ends for it: throttling, like the `OverLimit` a short poll gets, as
@@ -92,8 +98,10 @@ mod tests {
         assert!(!at_limit(1, 107_999, 120_000), "far enough from the approximate limit");
         assert!(!at_limit(0, 120_000, 120_000), "nothing is left to receive");
         assert!(at_limit(1, 132_000, 120_000) && !at_limit(1, 132_001, 120_000), "a queue with a higher limit");
-        let fifo = |in_flight| QueueCounts { visible: 1, in_flight, limit: 120_000, fifo: true }.at_limit();
-        assert!(fifo(120_000) && !fifo(119_999), "messages behind others of their group are visible too");
+        let fifo = |in_flight| QueueCounts { visible: 1, in_flight, limit: 120_000, fifo: true };
+        assert!(fifo(120_000).at_limit());
+        assert!(!fifo(119_999).at_limit(), "messages behind others of their group are visible too");
+        assert!(fifo(108_000).near_limit() && !fifo(107_999).near_limit());
         // The low limits of tests are exact.
         assert!(at_limit(1, 5, 5) && !at_limit(1, 4, 5));
     }

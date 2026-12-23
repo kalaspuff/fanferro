@@ -30,7 +30,8 @@ whatever happens to the run.
   counts once a receive returns nothing. It stops with a retryable error, and counts what is still visible as
   `unreached`, when messages are visible and as many as SQS allows are in flight (#427): nine tenths of
   the limit on a standard queue, where it is approximate, all of it on a FIFO queue, whose visible messages may
-  also be behind others of their group. A queue well above the limit has a raised quota, and is not taken for one at it. When the counts cannot be read, a long poll's empty answer counts as
+  also be behind others of their group. A run on a FIFO queue within a tenth of the limit cannot tell the two
+  apart: it ends without an error, and `unreached` counts what is still visible. A queue well above the limit has a raised quota, and is not taken for one at it. When the counts cannot be read, a long poll's empty answer counts as
   the end of the queue, as before, and `OverLimit` as an error. A visible count alone does not stop a run on a standard queue:
   it lags behind the messages just moved, and new messages arrive.
 * FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message

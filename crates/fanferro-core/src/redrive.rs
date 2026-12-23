@@ -468,7 +468,7 @@ impl<'a> Scan<'a> {
 
     /// Takes stock once a receive returned nothing (or failed with `over_limit`, as a short poll does
     /// whether or not there is a message left): whether that is the end of the queue. What SQS still
-    /// counts as visible is, on a FIFO queue, behind the held messages.
+    /// counts as visible is, on a FIFO queue, behind the held messages, or those that consumers hold.
     async fn end(&mut self, over_limit: Option<Error>) -> Result<()> {
         let counts = self.client.queue_counts(self.queue_url).await.ok().flatten();
         if let Some(counts) = counts.filter(QueueCounts::at_limit) {
@@ -480,7 +480,7 @@ impl<'a> Scan<'a> {
         {
             return Err(error);
         }
-        if self.fifo() && self.hold.len() > 0 {
+        if self.fifo() && (self.hold.len() > 0 || counts.is_some_and(|counts| counts.near_limit())) {
             self.unreached = counts.map(|counts| counts.visible);
         }
         Ok(())

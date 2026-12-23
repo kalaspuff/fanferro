@@ -1010,6 +1010,20 @@ async fn a_peek_the_in_flight_limit_cuts_short_returns_what_it_got() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_fifo_queue_just_below_the_in_flight_limit_does_not_pass_for_empty() {
+    // Consumers hold 19 of the 20 messages it may have in flight, and one of them was deleted since
+    // the receive that returned nothing: whether the limit or the groups hid the rest is not known.
+    let (_, client) = limited(20);
+    let messages = (0..38).map(|i| grouped(&format!("m{i}"), "x", &format!("g{}", i % 19)));
+    let (dlq, target) = filled(&client, ".fifo", messages).await;
+    hold_elsewhere(&client, &dlq, 19).await;
+    let options = RedriveOptions { to: Some(target), wait_time: Duration::ZERO, ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!((report.moved, report.unreached), (0, Some(19)), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     // 95 groups of two, of which the filter leaves the first: the rest is out of reach, with room
     // for five more in flight.
