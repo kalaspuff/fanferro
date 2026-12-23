@@ -177,6 +177,31 @@ async def test_an_outage_begins_with_the_first_round_that_could_publish_nothing(
         assert relay.health().failing == {}
 
 
+async def test_a_destination_without_records_hides_no_later_outage(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Another relay published what waited for the first: its outage grows no more, the second's does.
+    now = time.monotonic()
+    monkeypatch.setattr(outbox_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep))
+    store = InMemoryOutbox()
+    first, second = memory_client.queue("health-first"), memory_client.queue("health-second")
+    assert memory_client.broker is not None
+    async with memory_client:
+        relay = OutboxRelay(memory_client, store)
+        gone = store.add(await first.prepare({"n": 1}))
+        with memory_client.broker.fail("sqs:SendMessage", code="ThrottlingException", status=400):
+            await relay.run_once()
+            now += 5
+            store.add(await second.prepare({"n": 1}))
+            await relay.run_once()
+            await store.mark_published([gone])
+            now += 70
+            await relay.run_once()
+        health = relay.health()
+        assert list(health.failing) == ["health-second", "health-first"]
+        assert health.publish_gap == pytest.approx(70, abs=1)
+
+
 async def test_an_outage_of_the_bucket_is_named() -> None:
     client = fanferro.testing.memory_client(large_payloads=fanferro.LargePayloads(bucket="payloads", threshold=2000))
     store = InMemoryOutbox()
