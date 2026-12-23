@@ -316,6 +316,34 @@ async def test_a_destination_in_trouble_makes_no_pause_longer(memory_client: fan
                 await wait_for(lambda: record in outbox.published, timeout=0.6)
 
 
+async def test_a_long_outage_with_many_records_does_not_keep_the_store_busy(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-everything")
+    claims: list[int] = []
+    claim = outbox.claim_batch
+
+    async def counted(limit: int) -> Sequence[OutboxRecord]:
+        records = await claim(limit)
+        claims.append(len(records))
+        return records
+
+    monkeypatch.setattr(outbox, "claim_batch", counted)
+    assert memory_client.broker is not None
+    async with memory_client:
+        for n in range(200):
+            outbox.add(await queue.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, outbox, batch_size=10, poll_interval=0.05)
+        with memory_client.broker.fail("sqs:SendMessage", code="ThrottlingException", status=400):
+            async with _running(relay):
+                await asyncio.sleep(2)
+                # As many a second as a batch in each poll_interval, and some for the tries as it began.
+                assert sum(claims) < 2 * (10 / 0.05) + 5 * 200
+        async with _running(relay):
+            await wait_for(lambda: not outbox.pending, timeout=5)
+
+
 @pytest.mark.parametrize(("lease", "warned"), [(20, True), (30, True), (60, False)])
 async def test_a_round_timeout_longer_than_the_lease_is_warned_about(
     lease: float, warned: bool, memory_client: fanferro.Client
