@@ -344,9 +344,10 @@ impl Client {
             };
             let listed = std::mem::take(&mut policy);
             policy = policy_doc::for_writing(&listed, queue_arn);
-            policy_doc::check_quota(&policy, read, queue_arn)?;
-            let merge_action = policy_doc::merge_action(read, queue_arn);
-            let room_action = policy_doc::room_action(&listed, &policy, queue_arn);
+            policy_doc::check_quota(&policy, read, queue_arn, Some(topic_arn))?;
+            let last = self.inner.queue_policies.listed(queue_arn);
+            let merge_action = policy_doc::merge_action(read, last.as_deref(), queue_arn);
+            let room_action = policy_doc::room_action(read, last.as_deref(), &listed, &policy, queue_arn);
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
@@ -504,10 +505,12 @@ impl Client {
         {
             return Ok(false);
         }
+        let read = attributes.get("Policy").cloned();
         self.inner.queue_policies.merge_into(queue_arn, &mut attributes, Topics::Listed);
         let policy = attributes.remove("Policy").unwrap_or_default();
         let policy = policy_doc::without_topic_permission(&policy, queue_arn, topic_arn).unwrap_or(policy);
         let policy = policy_doc::for_writing(&policy, queue_arn);
+        policy_doc::check_quota(&policy, read.as_deref(), queue_arn, None)?;
         let update = StringMap::from([("Policy".to_string(), policy.clone())]);
         let before = self.inner.queue_policies.revoking(queue_arn, topic_arn, &policy);
         if let Err(err) = self.backend().sqs.set_queue_attributes(&queue_url, &update).await {

@@ -66,7 +66,7 @@ write that is due anyway merges them into the list (the report's actions say so)
 drift reported, only because of how the topics are grouped. An older version may go on sharing the queue: it
 takes the listed topics for allowed. Its `subscription.delete()` and `prune_topic_permissions()` leave the
 permission of a listed topic behind, and for two minutes after it subscribed a topic itself, it may write a
-statement for that topic once more when it provisions a queue with a `policy`.
+statement for that topic once more when it changes the policy (another topic, or a queue's `policy`).
 
 `client.provision()` (and so `async with client`) resolves the buckets, topics and queues
 concurrently, up to 8 at a time, and then the subscriptions, so a service's startup waits for a few
@@ -114,7 +114,8 @@ What remains possible:
 * **A topic another process removes within two minutes of this client writing the policy** is
   allowed again when this client next changes it. That is harmless without a subscription, and
   `queue.prune_topic_permissions()` removes it. For the same reason, a policy that was full stays so for
-  this client for up to two minutes after another process made room in it: provision again then.
+  this client for up to two minutes after another process made room in it, for provisioning as well as for
+  `subscription.delete()` and `queue.prune_topic_permissions()`; the error says so. Try again then.
 * Other attributes (`RedrivePolicy`, KMS settings, topic and subscription attributes) are written
   whole from the spec rather than changed from what is read, so a stale read only repeats a write.
 

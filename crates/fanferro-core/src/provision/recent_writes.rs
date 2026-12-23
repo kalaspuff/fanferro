@@ -58,10 +58,30 @@ pub(crate) struct Written {
     policy: Option<(Instant, policy_doc::SpecStatements)>,
     /// The topics this client allowed, and when.
     granted: Vec<(Instant, String)>,
-    /// All topics the last policy this client wrote lists, others' included, and when it wrote it.
-    listed: Option<(Instant, Vec<String>)>,
+    /// The topics of the last policy this client wrote.
+    listed: Option<Listed>,
     /// The topics this client removed.
     removed: Vec<Removed>,
+}
+
+/// The topics of a policy this client wrote.
+#[derive(Clone, Debug)]
+struct Listed {
+    at: Instant,
+    /// All that fanferro's statements list, others' included.
+    topics: Vec<String>,
+    /// Those that statements with an id of fanferro's name which somebody had changed by then.
+    in_changed: Vec<String>,
+}
+
+impl Listed {
+    fn of(policy: &str, queue_arn: &str) -> Self {
+        Self {
+            at: Instant::now(),
+            topics: policy_doc::managed_topics(policy, queue_arn),
+            in_changed: policy_doc::topics_of_changed_statements(policy, queue_arn),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,7 +97,7 @@ impl Written {
     fn expire(&mut self, now: Instant) {
         let fresh = |at: &Instant| now.saturating_duration_since(*at) < PROPAGATION;
         self.policy = self.policy.take().filter(|(at, _)| fresh(at));
-        self.listed = self.listed.take().filter(|(at, _)| fresh(at));
+        self.listed = self.listed.take().filter(|listed| fresh(&listed.at));
         self.granted.retain(|(at, _)| fresh(at));
         self.removed.retain(|removed| fresh(&removed.at));
     }
@@ -93,7 +113,7 @@ pub(crate) enum Topics {
     /// Those it allowed itself and the policy does not allow in another way: what is missing from
     /// the policy, for telling whether to write.
     Missing,
-    /// Those it allowed itself, less those SQS confirmed it removed: what there is to remove.
+    /// Those it allowed itself: what there is to remove.
     Own,
     /// All that its last write listed: what a policy it writes must not drop.
     Listed,
@@ -116,17 +136,22 @@ impl QueuePolicies {
             !queue.is_empty()
         });
         let Some(queue) = written.get(queue_arn) else { return };
-        let listed = queue.listed.iter().filter(|_| topics == Topics::Listed).flat_map(|(_, topics)| topics);
-        let mut added: Vec<&str> =
-            queue.granted.iter().map(|(_, topic)| topic).chain(listed).map(String::as_str).collect();
-        let spec = queue.policy.as_ref().map(|(_, spec)| spec);
-        let removed: Vec<&str> = queue
-            .removed
-            .iter()
-            .filter(|removed| removed.confirmed || topics != Topics::Own)
-            .map(|removed| removed.topic.as_str())
-            .collect();
         let read = attributes.get("Policy").map(String::as_str);
+        let mut added: Vec<&str> = queue.granted.iter().map(|(_, topic)| topic.as_str()).collect();
+        if let Some(listed) = queue.listed.as_ref().filter(|_| topics == Topics::Listed) {
+            // A topic of others that somebody has since put into a statement of their own making out of
+            // fanferro's (narrowed the list, say) is theirs to allow.
+            let changed = read.map(|policy| policy_doc::topics_of_changed_statements(policy, queue_arn));
+            let taken = |topic: &String| {
+                changed.as_ref().is_some_and(|changed| changed.contains(topic)) && !listed.in_changed.contains(topic)
+            };
+            added.extend(listed.topics.iter().filter(|topic| !taken(topic)).map(String::as_str));
+        }
+        let spec = queue.policy.as_ref().map(|(_, spec)| spec);
+        // One that SQS did not confirm may not have applied, and another process may count on the
+        // topic since: it is removed when that is tried again, not along with another change.
+        let removed: Vec<&str> =
+            queue.removed.iter().filter(|removed| removed.confirmed).map(|removed| removed.topic.as_str()).collect();
         if topics == Topics::Missing {
             added.retain(|topic| !read.is_some_and(|policy| policy_doc::policy_allows(policy, queue_arn, topic)));
         }
@@ -145,10 +170,7 @@ impl QueuePolicies {
         let earlier = queue.policy.as_ref().map(|(_, spec)| spec);
         let spec = policy_doc::SpecStatements::after_write(earlier, before, policy);
         queue.policy = Some((now, spec));
-        let topics = policy_doc::managed_topics(policy, queue_arn);
-        if !topics.is_empty() {
-            queue.listed = Some((now, topics));
-        }
+        queue.listed = Some(Listed::of(policy, queue_arn));
     }
 
     /// Leaves out of `attributes` (as read) what this client removed recently, topics and the
@@ -189,7 +211,7 @@ impl QueuePolicies {
         let now = Instant::now();
         queue.granted.retain(|(_, topic)| topic != topic_arn);
         queue.granted.push((now, topic_arn.to_string()));
-        queue.listed = Some((now, policy_doc::managed_topics(policy, queue_arn)));
+        queue.listed = Some(Listed::of(policy, queue_arn));
         before
     }
 
@@ -217,7 +239,7 @@ impl QueuePolicies {
         queue.granted.retain(|(_, topic)| topic != topic_arn);
         queue.removed.retain(|removed| removed.topic != topic_arn);
         queue.removed.push(Removed { at: now, topic: topic_arn.to_string(), confirmed: false });
-        queue.listed = Some((now, policy_doc::managed_topics(policy, queue_arn)));
+        queue.listed = Some(Listed::of(policy, queue_arn));
         before
     }
 
@@ -228,6 +250,14 @@ impl QueuePolicies {
                 removed.confirmed = true;
             }
         }
+    }
+
+    /// The topics of the policy this client wrote last, if it did so recently: a read that shows them
+    /// otherwise may be from before that.
+    pub(crate) fn listed(&self, queue_arn: &str) -> Option<Vec<String>> {
+        let written = self.written.lock();
+        let listed = written.get(queue_arn)?.listed.as_ref()?;
+        (Instant::now().saturating_duration_since(listed.at) < PROPAGATION).then(|| listed.topics.clone())
     }
 
     /// Whether this client recently wrote another queue spec's policy than `policy`: a read that shows

@@ -38,10 +38,12 @@ back, and a read may be up to a minute old (#425).
 * **A client remembers all topics of the policy it wrote last**, those of other processes too, for the
   two minutes it remembers its own. They go into its next write, but are no reason to write: whether to add
   or remove something is decided from the policy as read and the client's own changes. Only topic ARNs are
-  remembered, not a pattern somebody added to the list, nor a topic in a statement somebody changed.
+  remembered, not a pattern somebody added to the list. A topic of another process that somebody has since
+  moved into an edited statement (narrowed the list, say) is not listed again.
 * A write that SQS refused is forgotten: merged into the next one, it could make SQS refuse that too. One
-  without an answer may have applied or not, so neither is assumed: a topic counts as allowed again, or as
-  removed, only once SQS confirmed the write.
+  without an answer may have applied or not, so neither is assumed: a topic counts as allowed again only once
+  SQS confirmed the write, and one whose removal failed is not removed along with a later change, since
+  another process may count on it by then.
 
 ## Two writers
 
@@ -71,10 +73,10 @@ subscription, and `prune_topic_permissions()` removes it; a lost one loses messa
 * An older fanferro takes the listed topics for allowed, and adds a statement for each new one of its own,
   which the next write of a newer one merges. Its `subscription.delete()` and `prune_topic_permissions()` do
   not see the list, so they leave the permission; a newer fanferro's prune removes it. For two minutes after
-  it subscribed a topic, it may write that topic's statement again beside the list, with a queue `policy`.
+  it subscribed a topic, it may write that topic's statement again beside the list when it changes the policy.
 * A `Deny` is not evaluated, as before: a topic it refuses counts as allowed when the list has it.
-* A client that found the policy full still finds it so for up to two minutes after another process made room:
-  an error that says so, rather than a guess at what the other removed.
+* A client that knew the policy full still finds it so for up to two minutes after another process made room,
+  when it removes a topic as well: an error that says so, rather than a guess at what the other removed.
 * No run on AWS has shown yet that SQS takes a list of more than a few topics. The quota of 10 conditions
   could count values, though nothing says so. SQS would then refuse the write with an error; no permission
   would be lost. The scenario `sns.topic_lists` of `scripts/probe_backends.py` asks.

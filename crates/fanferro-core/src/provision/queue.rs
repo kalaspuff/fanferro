@@ -219,6 +219,7 @@ impl Client {
             // with those this client added or removed recently, which a stale read may not show
             // (see `recent_writes`). Drift is what SQS answered, not the merge.
             let mut merged = current.clone();
+            let spec_policy = desired.get("Policy").cloned();
             if let Some(queue_arn) = &queue_arn_read {
                 self.inner.queue_policies.merge_into(queue_arn, &mut merged, Topics::Missing);
                 if let (Some(wanted), Some(actual)) = (desired.get("Policy"), merged.get("Policy"))
@@ -253,24 +254,28 @@ impl Client {
                 let mut updates: StringMap =
                     drift.iter().filter(|d| d.mutable).map(|d| (d.attribute.clone(), d.expected.clone())).collect();
                 let mut policy_actions = Vec::new();
-                if let (Some(policy), Some(queue_arn)) = (updates.get_mut("Policy"), &queue_arn_read) {
-                    // What is written holds all that this client's last write listed, in one statement.
+                if let (Some(policy), Some(spec_policy), Some(queue_arn)) =
+                    (updates.get_mut("Policy"), spec_policy, &queue_arn_read)
+                {
+                    // What is written holds all that this client's last write listed, in one statement. It
+                    // starts from the spec's policy like the wanted one above, whose statements may
+                    // have been merged: one in the queue that the spec replaces would seem to be missing.
                     let read = current.get("Policy").map(String::as_str);
                     let mut known = current.clone();
                     self.inner.queue_policies.merge_into(queue_arn, &mut known, Topics::Listed);
-                    if let Some(known) = known.get("Policy")
-                        && let Some(merged) = policy_doc::with_managed_statements(policy, known, queue_arn)
-                    {
-                        *policy = merged;
-                    }
-                    let listed = std::mem::take(policy);
+                    let listed = known
+                        .get("Policy")
+                        .and_then(|known| policy_doc::with_managed_statements(&spec_policy, known, queue_arn))
+                        .unwrap_or(spec_policy);
                     *policy = policy_doc::for_writing(&listed, queue_arn);
-                    if let Err(err) = policy_doc::check_quota(policy, read, queue_arn) {
+                    if let Err(err) = policy_doc::check_quota(policy, read, queue_arn, None) {
                         report.drift.extend(drift);
                         return Ok(report.failed(err));
                     }
-                    policy_actions.extend(policy_doc::merge_action(read, queue_arn));
-                    policy_actions.extend(policy_doc::room_action(&listed, policy, queue_arn));
+                    let last = self.inner.queue_policies.listed(queue_arn);
+                    let last = last.as_deref();
+                    policy_actions.extend(policy_doc::merge_action(read, last, queue_arn));
+                    policy_actions.extend(policy_doc::room_action(read, last, &listed, policy, queue_arn));
                 }
                 if !updates.is_empty() {
                     if let Err(err) = self.backend().sqs.set_queue_attributes(&url, &updates).await {

@@ -430,9 +430,7 @@ pub fn with_recent_writes(
     if !removed.is_empty() {
         document.remove_topics(queue_arn, |topic| removed.contains(&topic));
     }
-    // A topic in a statement of fanferro's that somebody changed (narrowed, say) is theirs to allow.
-    let changed = document.topics_of_changed_statements(queue_arn);
-    document.add_topics(queue_arn, added.iter().copied().filter(|topic| !changed.iter().any(|known| known == topic)));
+    document.add_topics(queue_arn, added.iter().copied());
     (document.statements != original).then(|| document.into_text())
 }
 
@@ -489,10 +487,22 @@ pub fn for_writing(policy: &str, queue_arn: &str) -> String {
     document.into_text()
 }
 
-/// What a report says when [`for_writing`] left topics out of the list to make room; `None` when not.
-pub fn room_action(policy: &str, written: &str, queue_arn: &str) -> Option<String> {
-    let kept = listed_topics(written, queue_arn);
-    let left_out = listed_topics(policy, queue_arn).iter().filter(|topic| !kept.contains(topic)).count();
+/// What a report says when [`for_writing`] took topics out of the list that `read` had, to make room:
+/// `policy` is what was to be written, `written` what is, and `last` the topics of this client's last
+/// write, if that may be newer than `read`. `None` when it took none.
+pub fn room_action(
+    read: Option<&str>,
+    last: Option<&[String]>,
+    policy: &str,
+    written: &str,
+    queue_arn: &str,
+) -> Option<String> {
+    let (wanted, kept) = (listed_topics(policy, queue_arn), listed_topics(written, queue_arn));
+    let left_out = listed_topics(read?, queue_arn)
+        .iter()
+        .filter(|topic| wanted.contains(topic) && !kept.contains(topic))
+        .filter(|topic| last.is_none_or(|last| last.contains(topic)))
+        .count();
     let topics = if left_out == 1 { "topic" } else { "topics" };
     (left_out > 0).then(|| {
         format!(
@@ -538,6 +548,12 @@ pub fn without_topic_permission(policy: &str, queue_arn: &str, topic_arn: &str) 
     Some(document.into_text())
 }
 
+/// The topics that statements of `policy` name which have an id of fanferro's but are not as it
+/// writes them: somebody changed those.
+pub fn topics_of_changed_statements(policy: &str, queue_arn: &str) -> Vec<String> {
+    Document::parse(Some(policy)).map(|document| document.topics_of_changed_statements(queue_arn)).unwrap_or_default()
+}
+
 /// Everything fanferro's statements in the policy of `queue_arn` list.
 pub fn listed_topics(policy: &str, queue_arn: &str) -> Vec<String> {
     Document::parse(Some(policy)).map(|document| document.topics(queue_arn)).unwrap_or_default()
@@ -550,11 +566,17 @@ pub fn managed_topics(policy: &str, queue_arn: &str) -> Vec<String> {
 }
 
 /// What a report says when writing fanferro's list of topics merged the statements for each topic
-/// that `read` had; `None` when it had none.
-pub fn merge_action(read: Option<&str>, queue_arn: &str) -> Option<String> {
+/// that `read` had; `None` when it had none. Those of topics that this client's `last` write listed do
+/// not count: that merged them, and the read is older.
+pub fn merge_action(read: Option<&str>, last: Option<&[String]>, queue_arn: &str) -> Option<String> {
     let document = Document::parse(read)?;
-    let single = |statement: &&Value| !statement_sid(statement).is_some_and(is_topics_sid);
-    let count = document.statements.iter().filter(|s| topics_of(s, queue_arn).is_some()).filter(single).count();
+    let count = document
+        .statements
+        .iter()
+        .filter(|statement| !statement_sid(statement).is_some_and(is_topics_sid))
+        .filter_map(|statement| topics_of(statement, queue_arn))
+        .filter(|topics| !last.is_some_and(|last| topics.iter().all(|topic| last.contains(topic))))
+        .count();
     let statements = if count == 1 { "statement" } else { "statements" };
     (count > 0).then(|| {
         format!("merged {count} single-topic {statements} in the policy of {queue_arn} into its list of topics")
@@ -564,13 +586,35 @@ pub fn merge_action(read: Option<&str>, queue_arn: &str) -> Option<String> {
 /// Refuses a policy that exceeds SQS's quotas before it is written, saying what to change: SQS
 /// would refuse it. SQS decides when the queue's policy as `read` exceeds them too, since it took that
 /// one, and when no topic of fanferro's is in it, since the policy is the application's then.
-pub fn check_quota(policy: &str, read: Option<&str>, queue_arn: &str) -> Result<()> {
+/// `added` is the topic the write is for, if it adds one.
+pub fn check_quota(policy: &str, read: Option<&str>, queue_arn: &str, added: Option<&str>) -> Result<()> {
     match over_quota(policy) {
         Some(size) if read.and_then(over_quota).is_none() && !listed_topics(policy, queue_arn).is_empty() => {
-            Err(Error::validation(quota_note(policy, &size, queue_arn)))
+            Err(Error::validation(format!(
+                "{}{}",
+                quota_note(policy, &size, queue_arn),
+                remembered_note(policy, read, queue_arn, added)
+            )))
         }
         _ => Ok(()),
     }
+}
+
+/// What to add when a `policy` that does not fit holds topics that are not in the `read` it was made
+/// from, but for the one to be `added`: those of this client's last write.
+fn remembered_note(policy: &str, read: Option<&str>, queue_arn: &str, added: Option<&str>) -> String {
+    let known = read.map(|read| listed_topics(read, queue_arn)).unwrap_or_default();
+    let remembered = listed_topics(policy, queue_arn)
+        .iter()
+        .filter(|topic| !known.contains(topic) && Some(topic.as_str()) != added)
+        .count();
+    if remembered == 0 {
+        return String::new();
+    }
+    format!(
+        ". {remembered} of the topics are not in the policy as SQS returned it, but this client wrote them in the last \
+         two minutes: if another process has removed them since, try again two minutes from now"
+    )
 }
 
 /// What to change about a `policy` of `size` that exceeds SQS's quotas.
