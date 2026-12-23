@@ -3,7 +3,7 @@
 use aws_credential_types::provider::error::CredentialsError;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::Response as HttpResponse;
-use aws_smithy_types::error::metadata::ProvideErrorMetadata;
+use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use aws_types::request_id::RequestId;
 
 use crate::error::{AwsError, AwsErrorKind, Error};
@@ -31,7 +31,9 @@ where
             let service_error = context.err();
             let code = service_error.code().map(str::to_string);
             let mut message = service_error.message().map(str::to_string);
-            if code.is_none() && message.is_none() {
+            // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
+            let empty = service_error.source().is_some_and(|source| source.is::<ErrorMetadata>());
+            if code.is_none() && message.is_none() && !empty {
                 // Not an answer of AWS's, such as a proxy's page: say what the SDK made of it.
                 message = Some(describe(service_error));
             }
@@ -259,6 +261,35 @@ mod tests {
             assert!(message.contains(expected), "{message}");
             assert!(!message.contains(" { ") && !message.contains("DispatchFailure("), "{message}");
         }
+    }
+
+    /// S3 answers `HeadBucket` without a body: what the SDK makes of it is a struct of request ids.
+    #[tokio::test]
+    async fn an_empty_answer_adds_no_message() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let answer = b"HTTP/1.1 403 Forbidden\r\nx-amz-request-id: R1\r\nx-amz-id-2: I2\r\n\
+                    content-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let config = aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .credentials_provider(aws_credential_types::Credentials::new("a", "b", None, None, "test"))
+            .retry_config(RetryConfig::disabled())
+            .build();
+        let error = aws_sdk_s3::Client::from_conf(config).head_bucket().bucket("b").send().await.unwrap_err();
+        let error = map_sdk_error("s3", "HeadBucket", error);
+        let aws = error.aws().unwrap();
+        assert_eq!((aws.kind, aws.status, aws.message.as_deref()), (AwsErrorKind::AccessDenied, Some(403), None));
+        assert_eq!(aws.request_id.as_deref(), Some("R1"));
     }
 
     #[tokio::test]
