@@ -124,10 +124,10 @@ class OutboxStore(Protocol):
 
     A store may also define ``async def release(self, records: Sequence[OutboxRecord]) -> None``
     (not part of the protocol, so that stores without it still type-check): the relay calls it
-    when a round ends early (its task is cancelled, or an error stops it) for the records it had
+    when a round ends early (its time is over, its task is cancelled, or an error stops it) for the records it had
     claimed but not attempted, and for records whose ``mark_failed`` raised,
     to end their claims; they stay pending and are not counted as attempts. It is also called for
-    records that wait for a destination that refuses every message (see :class:`OutboxRelay`).
+    records that wait for a destination that accepts nothing (see :class:`OutboxRelay`).
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
@@ -256,9 +256,9 @@ class _Trouble:
     until: float = 0.0
     """When to try it again, with one record (monotonic)."""
     wait: float = 0.0
-    """Seconds between the last two tries."""
-    silent: bool = False
-    """Whether it gave no answer at all."""
+    """The pause after the last try, unless that took long: twice the one before, up to 10 seconds."""
+    took: float = 0.0
+    """Seconds the last try took, up to the end of the round."""
     refusing: bool = False
     """Whether it refuses every message (a missing permission, topic or key)."""
     failure: RelayFailure | None = None
@@ -329,8 +329,8 @@ class _Round:
         """The records the round chose to publish."""
         self._sending: dict[str, float] = {}
         """Ids of the records whose publish has no result yet, and when they were sent."""
-        self._answered_turns: set[str] = set()
-        """Records and FIFO groups of which one was accepted this round."""
+        self._took: dict[str, float] = {}
+        """Seconds until the result of each record, or until the end of the round."""
         self._unrecorded: list[tuple[OutboxRecord, BaseException]] = []
         """Failures of batches that the store has not been told of."""
 
@@ -364,8 +364,9 @@ class _Round:
         due = {
             name for name in waiting if troubles[name].until <= now or self.relay._state not in ("running", "stopping")
         }
-        if any(troubles[name].silent for name in due):  # together: taking turns, they would hold up every round
-            due.update(name for name in waiting if troubles[name].silent)
+        slow = {name for name in waiting if troubles[name].took >= self.relay._half_a_round()}
+        if due & slow:  # together: taking turns, they would hold up every round
+            due |= slow
         probes = {self._probe(waiting[name], troubles[name]) for name in due}
         chosen: list[OutboxRecord] = []
         room = self.relay.batch_size
@@ -412,13 +413,14 @@ class _Round:
             async with limit:
                 await self._publish_group(records)
 
-        # Of the destination: one that does not answer takes no turns from the others, nor do the records
-        # that go alone, which have turns of their own.
+        # Of the destination: one that does not answer takes no turns from the others. Nor do records that go
+        # alone: they share a limit until one gets no answer, and then have one each.
         limits: dict[str, asyncio.Semaphore] = {}
 
         def limit(record: OutboxRecord, calls: int) -> asyncio.Semaphore:
-            alone = _turn(record) in self.relay._alone
-            name = _destination(record) + " alone" if alone else self.relay._destination(record)
+            name = self.relay._destination(record)
+            if _turn(record) in self.relay._alone and name not in self.relay._troubles:
+                name = _destination(record) + " alone"
             return limits.setdefault(name, asyncio.Semaphore(calls))
 
         work = [
@@ -477,7 +479,8 @@ class _Round:
 
     def _answered(self, record: OutboxRecord) -> OutboxRecord:
         """Notes that publishing ``record`` had a result, or failed: it need not go alone any more."""
-        self._sending.pop(record.id, None)
+        if (sent := self._sending.pop(record.id, None)) is not None:
+            self._took[record.id] = time.monotonic() - sent
         if _turn(record) in self.relay._alone:
             self.relay._troubles.pop(self.relay._destination(record), None)
             del self.relay._alone[_turn(record)]
@@ -485,7 +488,6 @@ class _Round:
 
     def _published(self, record: OutboxRecord, result: PublishResult) -> None:
         self._answered(record)
-        self._answered_turns.add(_turn(record))
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
         self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)
@@ -542,31 +544,36 @@ class _Round:
         relay = self.relay
         relay._forget_troubles()  # one of long ago is not the same
         now = time.monotonic()
+        self._took.update({identifier: now - sent for identifier, sent in self._sending.items()})
+        published = set(self.published)
+        accepted = {_turn(record) for record in self._tried if record.id in published}
         # Had half of the round to be answered, and nothing else of its FIFO group was.
         slow = {
             record.id
             for record in self._tried
             if self.timed_out
-            and now - self._sending.get(record.id, now) >= (relay.round_timeout or 0.0) / 2
-            and _turn(record) not in self._answered_turns
+            and record.id in self._sending
+            and self._took[record.id] >= relay._half_a_round()
+            and _turn(record) not in accepted
         }
-        published = set(self.published)
         working = {relay._destination(record) for record in self._tried if record.id in published}
         for record in self._tried:
             if record.id in slow and relay._destination(record) in working:
                 relay._alone[_turn(record)] = None  # it is slow, not its destination: from now on one of its own
-        if len(relay._alone) > _MAX_FAILING_RECORDS:
+        while len(relay._alone) > _MAX_FAILING_RECORDS:
             del relay._alone[next(iter(relay._alone))]
         errors = {
             relay._destination(record): (relay._named(record), error)
             for record, error in reversed(self.failed)
             if _may_pass(error)
         }
+        took: dict[str, float] = {}
         for record in self._tried:
+            destination = relay._destination(record)
+            took[destination] = max(took.get(destination, 0.0), self._took.get(record.id, 0.0))
             if record.id in slow:
                 name = "" if _turn(record) in relay._alone else relay._named(record)
-                errors[relay._destination(record)] = (name, TimeoutError("no answer within round_timeout"))
-        silent = {relay._destination(record) for record in self._tried if record.id in slow}
+                errors[destination] = (name, TimeoutError("no answer within round_timeout"))
         errors.update(self._refused)
         for destination, (name, error) in errors.items():
             if destination in working:
@@ -583,9 +590,10 @@ class _Round:
             trouble.refusing = trouble.refusing or destination in self._refused
             trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
             trouble.seen = now
-            trouble.silent = destination in silent
-            trouble.wait = relay._wait(trouble.wait, answered=not trouble.silent)
-            trouble.until = now + trouble.wait
+            trouble.wait = relay._longer(trouble.wait)
+            trouble.took = took.get(destination, 0.0)
+            # The others get twice the time that trying it takes.
+            trouble.until = now + max(trouble.wait, 2 * trouble.took)
         for record in self._tried:
             if record.id in slow and (trouble := relay._troubles.get(relay._destination(record))) is not None:
                 trouble.tried[_turn(record)] = True
@@ -602,11 +610,10 @@ class _Round:
 
     async def settle(self) -> None:
         """Marks what is published and releases the claims of the records not attempted."""
+        await self.mark_published()
         if self.timed_out:
-            await self.mark_published()
             await self._record_failures()
         self._note_troubles()
-        await self.mark_published()
         unsettled_records = list(self._unsettled.values())
         store = self.relay.store
         if unsettled_records:
@@ -1023,7 +1030,7 @@ class OutboxRelay:
 
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
-    double from ``poll_interval`` to 10 seconds, or after two ``round_timeout`` when it gave no answer; one
+    double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took; one
     accepted record ends that. A record or FIFO group that had no answer while others of its destination had
     is treated as a destination of its own, and records whose payload S3 does not take as one for the bucket.
     (Rounds of :meth:`run_once` that you run yourself try every destination each time.)
@@ -1377,11 +1384,9 @@ class OutboxRelay:
         """The name to report ``record``'s destination by."""
         return record.message.destination_name + (" (large payloads)" if record.id in self._uploads_refused else "")
 
-    def _wait(self, last: float, *, answered: bool) -> float:
-        """How long to leave a destination in trouble alone, after ``last`` seconds the time before."""
-        if not answered:  # trying it takes round_timeout: the others get twice that for themselves
-            return 2 * (self.round_timeout or 0.0)
-        return self._longer(last)
+    def _half_a_round(self) -> float:
+        """Seconds without an answer after which a record, or its destination, holds up the others."""
+        return (self.round_timeout or 2 * _LONGEST_PAUSE) / 2
 
     def _longer(self, pause: float) -> float:
         """The pause after one of ``pause`` seconds that did not help."""

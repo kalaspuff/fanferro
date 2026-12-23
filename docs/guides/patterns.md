@@ -217,11 +217,12 @@ row. Inspect given-up rows, and reset `abandoned_at` (and `attempts`) to relay t
 **A destination in trouble holds up no other.** One that accepted nothing when it was last tried is in trouble,
 whatever the reason: it refuses every message, AWS throttles or fails, or there was no answer. Its rows then
 wait, and the relay looks past up to 1,000 of them for those of other destinations. It is tried again with one
-row, after pauses that double from `poll_interval` to 10 seconds, or after two `round_timeout`s when it gave no
-answer, so that rounds that hang leave the larger part of the time to the others. One row that is accepted ends
-the trouble. So what waits goes out at most 10 seconds after the trouble ends, or three `round_timeout`s if
-there was no answer. A row (or FIFO group) that gets no answer while others of its destination do is treated as
-a destination of its own from then on, and rows whose large payload S3 does not take as one for the bucket.
+row, after pauses that double from `poll_interval` to 10 seconds, and last at least twice as long as the last try
+took, so that tries that hang leave the larger part of the time to the others. One row that is accepted ends the
+trouble. So what waits goes out at most 10 seconds after the trouble ends, or three `round_timeout`s if there was
+no answer, and one `round_timeout` later when another destination gives no answer then. A row (or FIFO group) that gets no answer while others of its destination do is treated as
+a destination of its own from then on, and rows whose large payload S3 does not take as one for the bucket
+(while S3 gives no answer, each new one holds up one round first).
 
 **An error of the store ends no relay.** It pauses for longer after each round that fails, up to 10 seconds. Rows
 that were published but could not be marked are marked again after `poll_interval`; if that fails too, they are
