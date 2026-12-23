@@ -22,6 +22,8 @@
 * :func:`record_published` - records every message a client publishes (destination, body, type,
   attributes, group id) for assertions.
 * :func:`peek` - what a queue of the in-memory broker holds, without receiving it.
+* :func:`check_outbox_store` - checks that an application's outbox store keeps the contract of
+  :class:`~fanferro.outbox.OutboxStore`, against its real database.
 * :meth:`MemoryBroker.fail() <fanferro.MemoryBroker.fail>` - makes calls of an IAM action
   (``"sns:Publish"``, ``"sqs:SendMessage"``, ``"s3:PutObject"``...) fail with an AWS error code,
   ``times`` times, ``after`` some calls succeed, for one queue, topic or bucket (``resource``):
@@ -61,6 +63,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self, Unpack, cast
 
 from fanferro._core import AttributeValue, Delivery, InjectedFault, MemoryBroker, Payload, new_message_id
+from fanferro._outbox_contract import OutboxContractError, OutboxRule, check_outbox_store
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.client import Client
 from fanferro.codecs import CodecRegistry
@@ -95,11 +98,14 @@ __all__ = [
     "FakeDelivery",
     "InjectedFault",
     "MemoryBroker",
+    "OutboxContractError",
+    "OutboxRule",
     "PublishRecorder",
     "PublishedMessage",
     "QueuedMessage",
     "RecordingSettler",
     "build_message",
+    "check_outbox_store",
     "consume_until",
     "dispatch",
     "dispatch_batch",

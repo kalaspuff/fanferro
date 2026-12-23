@@ -6,62 +6,166 @@ Publishing directly after a database commit loses messages when the process dies
 publishing before the commit sends messages for changes that roll back. The outbox makes the
 database the source of truth:
 
-1. In the business transaction, store the encoded message: `prepared = await topic.prepare(event)`
-   then `INSERT INTO outbox (id, message, fifo_group) VALUES (prepared.message_id,
-   prepared.to_json(), prepared.fifo_group)`.
-   `prepare` does no network I/O for the message (only the cached topic lookup).
-2. A relay publishes pending rows and marks them: `OutboxRelay(client, store).run()`.
+1. Encode the message before the transaction, `prepared = await topic.prepare(event)`, and insert
+   `prepared.message_id`, `prepared.to_json()` and `prepared.fifo_group` into a table in the
+   transaction. `prepare` looks the topic up once, then needs no network: an event that needs a value
+   from the transaction (a new balance) can be prepared inside it once the client is provisioned.
+2. A relay publishes pending rows and marks them: `OutboxRelay(client, store).run()`. The store is
+   a small class on your database: use the one below for PostgreSQL, `SqliteOutbox` for SQLite, or
+   write one and [check it](#checking-a-store).
+
+### PostgreSQL
 
 ```sql
 CREATE TABLE outbox (
-    id         text PRIMARY KEY,
+    seq        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,  -- the order: rows of one transaction share now()
+    id         text NOT NULL UNIQUE,
     message    jsonb NOT NULL,
     fifo_group text,              -- prepared.fifo_group: NULL for standard destinations
     created_at timestamptz NOT NULL DEFAULT now(),
     attempts   int NOT NULL DEFAULT 0,
+    claimed_until timestamptz,    -- the lease of the relay that publishes the row
     published_at timestamptz,
     abandoned_at timestamptz
 );
-CREATE INDEX outbox_pending ON outbox (created_at) WHERE published_at IS NULL AND abandoned_at IS NULL;
+CREATE INDEX outbox_pending ON outbox (seq) WHERE published_at IS NULL AND abandoned_at IS NULL;
+CREATE INDEX outbox_claimed ON outbox (fifo_group) WHERE claimed_until IS NOT NULL;
 ```
 
 ```python
-class PostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
-    def __init__(self, pool: asyncpg.Pool) -> None:
+class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
+    def __init__(self, pool: asyncpg.Pool, lease: float = 60) -> None:
         self.pool = pool
+        self.lease = lease   # seconds: longer than a round takes, and how long the rows of a dead relay wait
 
     async def claim_batch(self, limit: int) -> list[OutboxRecord]:
-        # Run the relay in a transaction per round, or use a lease column. SKIP LOCKED lets several
-        # relays work in parallel without publishing the same row twice, and the advisory lock
-        # (held until the round's transaction ends) gives each FIFO group to one relay at a time,
-        # so that its rows stay in order.
-        rows = await self.pool.fetch(
-            "SELECT id, message, attempts FROM outbox WHERE published_at IS NULL AND abandoned_at IS NULL "
-            "AND (fifo_group IS NULL OR pg_try_advisory_xact_lock(hashtext(fifo_group))) "
-            "ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED", limit)
+        async with self.pool.acquire() as connection, connection.transaction():
+            # One claim at a time: two at once would both find a FIFO group free.
+            await connection.execute("SELECT pg_advisory_xact_lock(hashtext('outbox'))")
+            rows = await connection.fetch(
+                """
+                UPDATE outbox SET claimed_until = statement_timestamp() + $2 * interval '1 second'
+                WHERE seq IN (
+                    SELECT seq FROM outbox AS pending
+                    WHERE published_at IS NULL AND abandoned_at IS NULL
+                      AND (claimed_until IS NULL OR claimed_until <= statement_timestamp())
+                      AND (fifo_group IS NULL OR NOT EXISTS (
+                          SELECT FROM outbox AS held
+                          WHERE held.fifo_group = pending.fifo_group AND held.claimed_until > statement_timestamp()))
+                    ORDER BY seq LIMIT $1)
+                RETURNING seq, id, message, attempts
+                """, limit, self.lease)
+        rows.sort(key=lambda row: row["seq"])   # RETURNING keeps no order
         return [OutboxRecord(r["id"], PreparedMessage.from_json(r["message"]), r["attempts"]) for r in rows]
 
     async def mark_published(self, ids: Sequence[str]) -> None:
-        await self.pool.execute("UPDATE outbox SET published_at = now() WHERE id = ANY($1)", list(ids))
+        await self.pool.execute(
+            "UPDATE outbox SET published_at = now(), claimed_until = NULL WHERE id = ANY($1)", list(ids))
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
-        await self.pool.execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = $1", record.id)
+        await self.pool.execute(
+            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL WHERE id = $1", record.id)
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         await self.pool.execute(
-            "UPDATE outbox SET attempts = attempts + 1, abandoned_at = now() WHERE id = $1", record.id)
+            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL, abandoned_at = now() WHERE id = $1",
+            record.id)
+
+    async def release(self, records: Sequence[OutboxRecord]) -> None:
+        await self.pool.execute(
+            "UPDATE outbox SET claimed_until = NULL WHERE id = ANY($1)", [record.id for record in records])
 ```
 
-Several relays and FIFO destinations need claims that are exclusive per message group: with
-`SKIP LOCKED` alone, a second relay claims the later rows of a group while the first still sends
-the earlier ones, and the group arrives out of order. The advisory lock above does that (a hash
-collision only makes two groups wait for each other); without such a claim, run a single relay for
-FIFO destinations. `InMemoryOutbox` claims the same way.
+`FOR UPDATE SKIP LOCKED` is not enough here. Its locks end with the transaction of the claim, before
+the relay publishes anything, and it lets a second relay take the later rows of a FIFO group while
+the first still sends the earlier ones. The lease in `claimed_until` outlasts the call and runs
+out by itself when a relay dies; the advisory lock takes claims one at a time, each a few
+milliseconds. Delete published rows from time to time (`published_at < now() - interval '7 days'`).
+
+`seq` is handed out by the `INSERT`, not by the commit. When two transactions add events of one FIFO
+group at the same time, the relay may see and send the later number first. Let them run one at a
+time: lock the row the events are about (`SELECT ... FOR UPDATE`, or the `UPDATE` itself) before
+the insert. SQLite has one writer at a time anyway.
+
+A table you have already works too. The store needs a number that orders the rows, the message as
+JSON, its FIFO group, the attempts, when the claim ends, and whether the row is published or given
+up. `OutboxRecord.id` is a text of your choice that finds the row again (`str(row["id"])` for a
+`bigint`, `int(...)` on the way back): `mark_published(ids)` gets these, not message ids. Sort by the
+number, not by that text, where `"10"` comes before `"9"`.
+
+### SQLite
+
+`fanferro.outbox.SqliteOutbox` is a complete store in a table of your database, for any number of
+relays, in one process or several. `add` uses your connection, inside your transaction; the
+relay's side has connections of its own and runs in threads:
+
+```python
+outbox = fanferro.outbox.SqliteOutbox("shop.db")
+await outbox.create_table()   # or outbox.schema in your migrations
+
+prepared = await orders.prepare(OrderPlaced(order_id="o-1"))
+with contextlib.closing(sqlite3.connect("shop.db")) as connection, connection:   # one transaction
+    connection.execute("INSERT INTO orders (id) VALUES (?)", ("o-1",))
+    outbox.add(connection, prepared)
+
+relay = fanferro.outbox.OutboxRelay(client, outbox)
+```
+
+Prepare before the transaction, not inside it: another writer would wait for the topic lookup.
+Published rows are deleted; rows given up stay with `abandoned = 1` and their last `error`.
+
+### Checking a store
+
+A store that passes a test with one relay can still lose or reorder messages with two.
+`fanferro.testing.check_outbox_store` runs a store of yours on its real database through the whole
+contract, with several relays, one of which dies in the middle of a batch. It takes a few seconds
+and publishes nothing:
+
+```python
+async def test_outbox_store(pool: asyncpg.Pool) -> None:   # a test database, with an empty outbox
+    async def add(message: PreparedMessage) -> None:       # as the application inserts it
+        await pool.execute(
+            "INSERT INTO outbox (id, message, fifo_group) VALUES ($1, $2, $3)",
+            message.message_id, message.to_json(), message.fifo_group)
+
+    await fanferro.testing.check_outbox_store(lambda: MyPostgresOutbox(pool, lease=2), add, lease=2)
+```
+
+A failure (`OutboxContractError`, an `AssertionError`) names the rule and what happened:
+
+```text
+the outbox store breaks the rule "one relay per FIFO group": relay 2 claimed a-2, a-3 while relay 1 held a-1 of the same group.
+```
+
+| Rule | What breaks it |
+| --- | --- |
+| messages come back unchanged | a message rebuilt from columns rather than `PreparedMessage.from_json(...)` |
+| oldest first | ordering by a timestamp, by a number as text, by nothing (`UPDATE ... RETURNING`), or moving a failed row to the end |
+| exclusive claims | `FOR UPDATE SKIP LOCKED` in a transaction that ends with `claim_batch`, or no lock around the claim |
+| one relay per FIFO group | no `fifo_group` condition, or one that two claims at once both pass |
+| a busy group holds up no other | a `LIMIT` applied before that condition |
+| claims end | a claim without an expiry: the rows of a relay that died are never published |
+| published for good | a mark that only ends the claim |
+| marking twice is harmless | an error, or a rollback, for an id that is marked already |
+| failed attempts are released and counted | a `mark_failed` that leaves the lease running |
+| given up for good | an abandoned row that is claimed again, or still blocks its group |
+| releases are not attempts | a `release` that does nothing, or counts an attempt |
+| calls succeed | errors such as "database is locked" once several relays call the store |
+
+The rules in full are in the docstring of `fanferro.outbox.OutboxStore`. Create the table anew for the
+check: numbers sorted as text show only where they get another digit. Two claims that race show in
+most runs, not in every one, and less often on a busy machine (`relays=6` finds more).
+
+The check cannot see three things: records of one transaction that share a timestamp (order by a
+sequence); transactions that add to one FIFO group at the same time ([above](#postgresql)); and a
+lease shorter than a round, whose records another relay publishes too (a round of 50 records takes
+well under a minute, unless AWS throttles it).
+
+### What the relay does
 
 A round marks the rows it published as soon as it knows, also when it fails or its task is
 cancelled at shutdown, and releases the claims of the rows it did not attempt with the optional
-`release(records)` (the lease-column variant clears the lease there; without the method the relay
-calls `mark_failed` for them). An error of the store while recording one row's failure is logged
+`release(records)` (without the method the relay calls `mark_failed` for them). An error of the store while recording one row's failure is logged
 and does not end the round. A row may be marked published more than once.
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is

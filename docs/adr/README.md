@@ -26,3 +26,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0018](0018-timedeltas-are-iso-8601-durations.md) | Timedeltas are written as ISO 8601 durations, exact to the microsecond, as pydantic and msgspec write them; seconds are still read |
 | [0019](0019-filtered-redrives-hold-what-they-skip.md) | Filtered redrives and deletes hold every message they skip until they end, in a task of their own |
 | [0020](0020-liveness-is-what-a-restart-can-fix.md) | Liveness fails only for what a restart can fix; readiness for everything that keeps a consumer from working |
+| [0021](0021-outbox-claims-are-leases.md) | Outbox claims are leases that cover the FIFO group, and `check_outbox_store` holds stores to it |
