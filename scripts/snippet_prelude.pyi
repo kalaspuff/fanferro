@@ -131,6 +131,11 @@ class AvroRecord:
 class asyncpg:
     """The parts of asyncpg (not installed) that the snippets use."""
 
+    @staticmethod
+    def create_pool(
+        dsn: str, *, min_size: int = 10, command_timeout: float | None = None
+    ) -> contextlib.AbstractAsyncContextManager[asyncpg.Pool]: ...
+
     class Record:
         def __getitem__(self, key: str) -> Any: ...
 

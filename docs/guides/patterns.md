@@ -132,10 +132,13 @@ with contextlib.closing(sqlite3.connect("shop.db")) as connection, connection:  
 
 Prepare before the transaction, not inside it: another writer would wait for the topic lookup.
 Published rows are deleted; rows given up stay with `abandoned = 1` and their last `error`. The rows that a relay
-held when it was killed wait until their claims end, `SqliteOutbox(lease=60)` seconds later. A call waits up to
-`timeout=30` seconds for another writer, also at shutdown: keep that, like `round_timeout`, below the grace period
-of the process. WAL mode (`PRAGMA journal_mode=WAL`, once per database) lets readers and the writer go on beside
-each other.
+held when it was killed wait until their claims end, `SqliteOutbox(lease=60)` seconds later. WAL mode (`PRAGMA
+journal_mode=WAL`, once per database) lets readers and the writer go on beside each other.
+
+A call waits up to `timeout=30` seconds for another writer. At shutdown that adds up with the round in progress
+(`round_timeout`): on a locked database, marking, releasing and marking again wait one after the other. If
+writers of yours hold the database for long, choose both so that `round_timeout` and three times `timeout` fit into
+the [grace period](deployment.md#graceful-shutdown): a relay that is killed publishes again what it had not marked.
 
 ### Running the relay
 
@@ -161,14 +164,26 @@ logging.basicConfig(level=logging.INFO)
 asyncio.run(main())
 ```
 
+With PostgreSQL, let the pool open its connections when they are needed, or the process ends when the database is
+away as it starts, and give calls a limit, or a database that hangs holds up the relay:
+
+```python
+async def relay_from_postgres(url: str) -> None:
+    client = fanferro.Client()
+    async with asyncpg.create_pool(url, min_size=0, command_timeout=30) as pool:
+        fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))
+        async with fanferro.health.serve(client, port=8080), client:
+            await client.run()
+```
+
 Leave the table to your migrations or to the application. A relay that is up first is not ready until the table
 exists, and one that starts while the database is locked waits for it; `create_table()` here would end it.
 
 The relay needs no topics or queues declared: a row holds the ARN or URL of its destination. It needs the
 region, credentials that may publish there, and `large_payloads=` like the application that prepares the
-messages, since the payload is uploaded when the row is published. That is also when AWS checks the size: without
-`large_payloads=`, a message that is too large is stored, refused and given up. Check the size of what your users
-send before the transaction, or give both processes a bucket.
+messages, since the payload is uploaded when the row is published. That is also when the size is checked: without
+`large_payloads=`, a message that is too large is stored, refused and given up. Compare `len(prepared.wire.body)` with the
+[limits](publishing.md#size-limits) before the transaction, or give both processes a bucket.
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
 both. On SIGTERM the consumers drain first; then the relay ends its round, makes one more for what their last
@@ -179,10 +194,13 @@ A web application that has to start while AWS is out takes `Provisioning.assume(
 web server has the signals:
 
 ```python
+fanferro.outbox.OutboxRelay(client, outbox)
+
 @contextlib.asynccontextmanager
 async def lifespan(app: object) -> AsyncGenerator[None]:   # of FastAPI, Starlette, ...
     async with client:
         running = asyncio.create_task(client.run(install_signal_handlers=False))
+        await asyncio.sleep(0)   # it begins: client.stop() does nothing before
         try:
             yield
         finally:
@@ -190,14 +208,24 @@ async def lifespan(app: object) -> AsyncGenerator[None]:   # of FastAPI, Starlet
             await running
 ```
 
+Its readiness must not depend on the relay, or it leaves the load balancer when a destination refuses messages that
+it could still take: answer that probe from `client.health().connected`
+([health checks](deployment.md#health-checks)).
+
 Any number of relays may share a table. Don't restart a relay or watch it with code of your own: nothing that
 AWS or the database does ends it, unless you ask for that with `OutboxRelay(max_store_failures=N)`; then
-`client.run()` raises the store's error after that many failed rounds in a row, and the process ends.
+`client.run()` raises the store's error after that many failed rounds in a row, and a relay process ends. In the web
+application above the health tells (not live), and the error comes with `await running`. `client.close()` waits for the
+relay's last round, whoever runs it.
 
 ### What the relay does
 
 **It publishes at least once.** A crash between publishing and marking publishes a row again, with the same
-message id: FIFO destinations deduplicate it, standard ones need [idempotent consumers](#idempotent-consumer-inbox).
+message id: FIFO destinations deduplicate it for five minutes. After that, and on standard ones, only
+[idempotent consumers](#idempotent-consumer-inbox) do.
+
+**It publishes soon.** Without rows to publish it looks for new ones every `OutboxRelay(poll_interval=1)` second, and
+claims up to `batch_size=50` at once.
 
 **It keeps the order of FIFO groups.** Their rows go out one by one, up to eight groups of a destination at
 once, and a row that fails holds back the rest of its group. Rows for standard destinations go out in batches
@@ -218,11 +246,12 @@ that AWS accepted without an answer is sent again, as after any timeout.
 **A row waits until it is published**, however long that takes. Throttling, timeouts, network errors, rounds
 spent behind an earlier row of its group, and errors that would refuse any message (a missing permission,
 expired credentials, a KMS key, a topic or queue that does not exist) do not count as attempts. Rows of a
-destination that is gone for good wait too: mark them abandoned yourself.
+destination that is gone for good wait too: set `abandoned_at` (`abandoned = 1`) yourself.
 
 **Only a row that is refused for what it is** (an invalid attribute, too large) is given up, after
 `OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`; its FIFO group then goes on with its next
-row. Inspect given-up rows, and reset `abandoned_at` (and `attempts`) to relay them again.
+row. Inspect given-up rows, and reset `abandoned_at` (`abandoned = 0` in a `SqliteOutbox`) to relay them again: a row
+of a FIFO group then goes out after later ones of its group.
 
 **A destination in trouble holds up no other.** One that accepted nothing when it was last tried is in trouble,
 whatever the reason: it refuses every message, AWS throttles or fails, or there was no answer. Its rows then
@@ -237,7 +266,7 @@ group) that gets no answer while others of its destination do is treated as a de
 on, and rows whose large payload S3 does not take as one for the bucket (while S3 gives no answer, each new one
 holds up one round first).
 
-**An error of the store ends no relay.** It pauses for longer after each round that fails, up to 10 seconds. Rows
+**An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after each round that fails, up to 10 seconds. Rows
 that were published but could not be marked are marked again after `poll_interval`; if that fails too, they are
 published again when their lease ends, not before. So a row may be marked published more than once.
 
@@ -268,22 +297,23 @@ health.not_ready()                       # e.g. ("outbox relay outbox cannot pub
 health.oldest_pending_at                 # when the oldest row that the relay could not publish was prepared, or None
 ```
 
-What needs you is also an event, with an entry in the log (`fanferro.outbox`): a destination that refuses every message
-and its recovery, a store that fails, and a row given up. [Observability](observability.md#outbox-relays) has
-their fields and the OpenTelemetry metrics. An outage that passes by itself is none: the relay is not ready while
-it lasts.
+What needs you is also an event, with an entry in the log (`fanferro.outbox`): a destination that refuses every
+message and its recovery, a store that fails, and a row given up.
+[Observability](observability.md#outbox-relays) has their fields and the OpenTelemetry metrics. An outage that
+passes by itself is none, apart from a `publish.failed` for each try: the relay is not ready after a minute of it.
 
 ```python
 @client.on("outbox.*")
 async def alert(event: fanferro.Event) -> None:
-    await page_on_call(event.message, event.fields)
+    if event.kind != "outbox.destination_recovered":
+        await page_on_call(event.message, event.fields)
 ```
 
 Alert on readiness and on the age of the oldest row (`fanferro.outbox.oldest_pending_age`), which also tells of
-single rows that go nowhere in a relay that is ready. The age needs nothing from the store: the message ids that fanferro gives tell when they were made (a message with an id of your own
-counts from the `created_at` that the store puts into `OutboxRecord`, or else from its latest claim). It knows
-the rows that the relay claims, which are the oldest ones, but not those another relay holds or that cannot be
-read. To count every row, query the table.
+single rows that go nowhere in a relay that is ready. The age needs nothing from the store: the message ids that
+fanferro gives tell when they were made (a message with an id of your own counts from the `created_at` that the
+store puts into `OutboxRecord`, or else from its latest claim). It knows the rows that the relay claims, which are
+the oldest ones, but not those another relay holds or that cannot be read. To count every row, query the table.
 
 A relay that ended stays in the health, not ready, until another of its `name` (`"outbox"` unless you give one)
 runs: name them when a client has several. One that you drive with `run_once()` yourself, as in tests, is not

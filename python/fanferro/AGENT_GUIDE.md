@@ -398,7 +398,8 @@ async with fanferro.health.serve(client, port=8080), client:
 Don't run the relay in a task of your own or restart it: `client.run()` does, retries through outages of AWS
 and the database, and marks the last round before the client closes. A web application that runs the
 relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`
-and calls `client.stop()` before it awaits that task.
+and calls `client.stop()` before it awaits that task (once the task has begun: `stop()` does nothing before).
+Its readiness is `client.health().connected`, not that of the relay.
 
 Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
 (`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
