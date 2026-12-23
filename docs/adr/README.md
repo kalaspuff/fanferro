@@ -29,3 +29,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0021](0021-outbox-claims-are-leases.md) | Outbox claims are leases that cover the FIFO group, and `check_outbox_store` holds stores to it |
 | [0022](0022-the-memory-broker-enforces-resource-policies.md) | The memory broker evaluates queue and topic policies for SNS deliveries and between accounts; a client acts as its `account_id` |
 | [0023](0023-free-threaded-cpython.md) | Free-threaded CPython has builds of its own; a client still belongs to one event loop, on every build |
+| [0024](0024-one-statement-for-the-topics-of-a-queue.md) | One statement of a queue's policy lists the topics fanferro allows; everything goes by topic, not by statement |

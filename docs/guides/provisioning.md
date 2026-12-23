@@ -40,14 +40,33 @@ For every resource: **lookup** (`GetQueueUrl`, `GetTopicAttributes` by ARN deriv
 id, `ListSubscriptionsByTopic`) → **verify** (read attributes and tags, compute drift) →
 **update** drifted mutable attributes and tags (if `update`) → **create** when missing (if
 `create`). Queues provision their dead-letter queue first and set `RedrivePolicy`. Subscriptions
-also make sure the queue policy lets the topic send (`manage_queue_policy`, a statement with
-`aws:SourceArn`), including the subscription's own dead-letter queue. A queue `policy` in
-`QueueAttributes` is compared and updated together with those statements, so provisioning the
-queue never revokes a subscription's permission. SQS allows
-[20 statements](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
-in a queue's policy, so for more than 20 topics write one statement for all of them into the queue's
-`policy` (`"Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:orders-*"}}`):
-provisioning adds none for a topic the policy already allows.
+also make sure the queue policy lets the topic send (`manage_queue_policy`), including the
+subscription's own dead-letter queue: one statement, `fanferro-sns-topics`, lists the queue's topics
+under `aws:SourceArn`. A queue `policy` in `QueueAttributes` is compared and updated together with
+that statement, so provisioning the queue never revokes a subscription's permission.
+
+SQS allows
+[8,192 bytes](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-policies.html)
+in a queue's policy, which is room for about 100 topics with names of 40 characters (134 with names of
+20, 26 with names of 256), less what the queue's own `policy` takes. A topic that does not fit is a
+`ProvisioningError`, before that queue's policy is written, and the topic is not subscribed. (When the policy
+that is full is that of the subscription's own dead-letter queue, the subscription itself was made.) For more
+topics, write one statement for all of them into the queue's `policy`
+(`"Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:orders-*"}}`): provisioning lists no
+topic that the policy already allows. When the statement does not fit beside the list, as many of the topics
+it allows as that takes leave the list, and the report's actions say how many. **Removing the statement
+again cuts off the topics that only it allows**, and SNS drops their messages, until their subscriptions are
+provisioned again: do that in the same run.
+
+Only statements that allow are looked at. A topic that a `Deny` in the policy refuses counts as allowed when
+fanferro's list has it, and its messages are dropped.
+
+Versions up to 0.12 added a statement for each topic, of which SQS allows 20. They still count, and the next
+write that is due anyway merges them into the list (the report's actions say so); nothing is written, and no
+drift reported, only because of how the topics are grouped. An older version may go on sharing the queue: it
+takes the listed topics for allowed. Its `subscription.delete()` and `prune_topic_permissions()` leave the
+permission of a listed topic behind, and for two minutes after it subscribed a topic itself, it may write a
+statement for that topic once more when it changes the policy (another topic, or a queue's `policy`).
 
 `client.provision()` (and so `async with client`) resolves the buckets, topics and queues
 concurrently, up to 8 at a time, and then the subscriptions, so a service's startup waits for a few
@@ -61,18 +80,18 @@ different resources may arrive in any order.
 A subscription rewrites the policy of its queue (and of its own dead-letter queue)
 read-modify-write, so the client lets one subscription at a time do so for each queue, however it
 is resolved: by `client.provision()`, `subscription.resolve()`, a consumer starting, or a publish
-resolving late subscriptions. Two at once could otherwise drop the statement the other has just
+resolving late subscriptions. Two at once could otherwise drop the topic the other has just
 added, and SNS would silently drop that topic's messages.
 
 SQS can answer a read of a queue's attributes with their values from before a recent change: AWS
 documents that a change "can take up to 60 seconds for most of the attributes to propagate". A
-policy read that way and written back with another statement would drop the statement added just
-before. So a client remembers for two minutes the statements it added to each queue's policy, the
-ids of those it removed, and the statements of the queue spec's `policy` it wrote (with those that
-policy replaced), and merges them into every policy it writes, keeping the statements of other
-tools; a subscription granted before subscribing is not read again. Whether to write is still
-decided from the policy as SQS answered (a statement this client removed recently counts as
-missing): a statement missing from it is written again (a repeated write when the read was stale,
+policy read that way and written back with another topic would drop the topic added just
+before. So a client remembers for two minutes the topics of the policy it wrote last to each queue
+(its own and those of other processes), the topics it removed, and the statements of the queue spec's
+`policy` it wrote (with those that policy replaced), and merges them into every policy it writes,
+keeping the statements of other tools; a subscription granted before subscribing is not read again. Whether to write is still
+decided from the policy as SQS answered (a topic this client removed recently counts as
+missing): a topic of this client's missing from it is written again (a repeated write when the read was stale,
 a repair when another process dropped it), and a verify-only run reports what SQS answered.
 Deleting a queue with `queue.delete()` forgets what was written to it. Within one client, any
 number of subscriptions, deletions, prunings, consumers starting and queue updates in a row keep
@@ -81,7 +100,7 @@ every topic's permission.
 What remains possible:
 
 * **Two processes changing one queue's policy within a minute of each other** can drop each other's
-  statements: SQS has no conditional write, and a read cannot tell a stale policy from one another
+  topics: SQS has no conditional write, and a read cannot tell a stale policy from one another
   process wrote. Replicas of one service subscribe the same topics, and their last write holds all
   of them, so they converge; services that subscribe *different* topics to a shared queue, or a
   queue `policy` changed in one deployment while another subscribes, can race. Provision a queue's
@@ -89,22 +108,28 @@ What remains possible:
   provision again a minute later: each run adds back what is missing, and a `verify`-only run
   (`Provisioning(create=False, update=False)`) reports a missing permission as drift
   (`QueuePolicy(<queue arn>)`).
-* **A statement another process adds within two minutes of this client removing it** (the same
-  topic subscribed again elsewhere right after `subscription.delete()` here) is removed again when
-  this client next changes that queue's policy; provisioning the other process again restores it.
+* **A topic another process allows within two minutes of this client removing it** (subscribed
+  again elsewhere right after `subscription.delete()` here) is removed again when this client next
+  changes that queue's policy; provisioning the other process again restores it.
+* **A topic another process removes within two minutes of this client writing the policy** is
+  allowed again when this client next changes it. That is harmless without a subscription, and
+  `queue.prune_topic_permissions()` removes it. For the same reason, a policy that was full stays so for
+  this client for up to two minutes after another process made room in it, for provisioning as well as for
+  `subscription.delete()` and `queue.prune_topic_permissions()`; the error says so. Try again then.
 * Other attributes (`RedrivePolicy`, KMS settings, topic and subscription attributes) are written
   whole from the spec rather than changed from what is read, so a stale read only repeats a write.
 
-`subscription.delete()` unsubscribes and, with `manage_queue_policy`, removes the statements that
-subscribing added for its topic, from its queue and its dead-letter queue, unless another
+`subscription.delete()` unsubscribes and, with `manage_queue_policy`, takes its topic out of
+fanferro's statement in the policies of its queue and its dead-letter queue, unless another
 subscription of that topic still delivers to the queue (as its endpoint or its dead-letter queue):
 a topic the application stopped listening to cannot deliver to the queue again if someone
 subscribes the queue to it once more (the owner of a topic in another account can, and
-`auto_confirm_subscriptions` would confirm it). Provisioning keeps the statements of subscriptions
+`auto_confirm_subscriptions` would confirm it). Provisioning keeps the topics of subscriptions
 that are no longer declared, since another process may own them; `await
-queue.prune_topic_permissions()` removes those whose topic SNS no longer lists a subscription to
+queue.prune_topic_permissions()` removes those that SNS no longer lists a subscription to
 the queue for (no longer declared, removed by another tool, or of a deleted topic) and returns
-their topic ARNs. Statements the application wrote itself are never touched.
+their ARNs. Statements that somebody else wrote are never touched, nor is one of fanferro's that
+somebody changed.
 
 ## Policies
 
@@ -194,8 +219,8 @@ client.topic(
 )
 ```
 
-The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning adds the
-statement to the queue's policy and subscribes, and nothing has to be confirmed:
+The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning allows
+the topic in the queue's policy and subscribes, and nothing has to be confirmed:
 
 ```python
 orders = client.topic(arn="arn:aws:sns:eu-north-1:222222222222:orders")

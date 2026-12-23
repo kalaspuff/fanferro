@@ -1019,7 +1019,7 @@ class Client:
         """Holds the locks of the given queues, so one subscription at a time rewrites each queue's policy.
 
         Subscriptions write the ``Policy`` of their queue (and of their dead-letter queue)
-        read-modify-write: two at once could drop the statement the other has just added, and SNS
+        read-modify-write: two at once could drop the topic the other has just added, and SNS
         would then silently drop that topic's messages. The locks are taken in a fixed order.
         """
         locks = self._queue_policy_locks.get()
