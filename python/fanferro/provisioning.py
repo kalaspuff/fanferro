@@ -316,8 +316,8 @@ class QueueAttributes:
         policy: Access policy document.
         redrive_allow_policy: Which source queues may use this queue as a dead-letter queue:
             ``{"redrivePermission": "allowAll"}`` (the default), ``"denyAll"``, or ``"byQueue"``
-            with up to 10 ``"sourceQueueArns"``. SQS refuses a ``RedrivePolicy`` naming this
-            queue from any other queue.
+            with 1 to 10 ``"sourceQueueArns"`` of the same account and region. SQS refuses
+            a ``RedrivePolicy`` naming this queue from any other queue.
         extra: Raw attributes for anything not modelled here (passed through verbatim).
     """
 
