@@ -424,7 +424,9 @@ async def test_messages_that_cannot_be_deleted_are_reported(name: Any) -> None:
         assert len(await dlq.peek()) == 1
 
 
-@pytest.mark.parametrize("code", ["AccessDenied", "KmsAccessDenied", "AWS.SimpleQueueService.NonExistentQueue"])
+@pytest.mark.parametrize(
+    "code", ["AccessDenied", "KmsAccessDenied", "KMS.DisabledException", "AWS.SimpleQueueService.NonExistentQueue"]
+)
 async def test_a_run_stops_when_every_delete_or_send_is_refused(name: Any, code: str) -> None:
     # Without sqs:DeleteMessage, a redrive copied the whole dead-letter queue, and again each time (#457).
     broker = fanferro.MemoryBroker()

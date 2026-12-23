@@ -91,6 +91,8 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
     let short = full.rsplit('.').next().unwrap_or(full);
     let message_lower = message.unwrap_or_default().to_ascii_lowercase();
     match short {
+        // SQS's codes for the queue's key: "KMS.DisabledException", and "KMS.NotFoundException" is not about the queue.
+        c if full.starts_with("KMS.") && !c.contains("Throttl") => AwsErrorKind::Kms,
         "QueueDoesNotExist"
         | "NonExistentQueue"
         | "NotFound"
@@ -318,7 +320,10 @@ mod tests {
         assert_eq!(classify(Some("NotFound"), None, Some(404)), AwsErrorKind::NotFound);
         assert_eq!(classify(Some("ThrottlingException"), None, Some(400)), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("KMSThrottlingException"), None, None), AwsErrorKind::Throttling);
-        assert_eq!(classify(Some("KmsDisabled"), None, None), AwsErrorKind::Kms);
+        for code in ["KmsDisabled", "KMS.DisabledException", "KMS.InvalidStateException", "KMS.NotFoundException"] {
+            assert_eq!(classify(Some(code), None, Some(400)), AwsErrorKind::Kms, "{code}");
+        }
+        assert_eq!(classify(Some("KMS.ThrottlingException"), None, None), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("AuthorizationError"), None, Some(403)), AwsErrorKind::AccessDenied);
         assert_eq!(classify(Some("ReceiptHandleIsInvalid"), None, None), AwsErrorKind::ReceiptHandleInvalid);
         assert_eq!(
