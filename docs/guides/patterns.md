@@ -219,8 +219,9 @@ whatever the reason: it refuses every message, AWS throttles or fails, or there 
 wait, and the relay looks past up to 1,000 of them for those of other destinations. It is tried again with one
 row, after pauses that double from `poll_interval` to 10 seconds, and last at least twice as long as the last try
 took, so that tries that hang leave the larger part of the time to the others. One row that is accepted ends the
-trouble. So what waits goes out at most 10 seconds after the trouble ends, or three `round_timeout`s if there was
-no answer, and one `round_timeout` later when another destination gives no answer then. A row (or FIFO group) that gets no answer while others of its destination do is treated as
+trouble. So what waits goes out at most 10 seconds after the trouble ends, or twice the time the last try took if
+that is longer (three `round_timeout`s in all if there was no answer), and one `round_timeout` later when another
+destination gives no answer then. A row (or FIFO group) that gets no answer while others of its destination do is treated as
 a destination of its own from then on, and rows whose large payload S3 does not take as one for the bucket
 (while S3 gives no answer, each new one holds up one round first).
 

@@ -1512,7 +1512,7 @@ def _place(relay: OutboxRelay) -> tuple[object, ...]:
     """What a relay that replaces another has in common with it (as far as stores can be told apart)."""
     store = relay.store
     names = [getattr(store, attribute, None) for attribute in ("path", "table")]
-    return relay.name, type(store), *(name if isinstance(name, str) else None for name in names)
+    return relay.name, type(store), *(str(name) if isinstance(name, str | os.PathLike) else None for name in names)
 
 
 def _by_name[T](items: list[tuple[str, T]]) -> dict[str, T]:

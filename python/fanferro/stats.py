@@ -607,8 +607,8 @@ class RelayHealth(_HealthSnapshot):
         failing: Destinations that accept nothing for a reason that may pass (AWS throttles, fails or does not
             answer), by name, with their latest errors, the one that records waited for longest first. One stays while
             rounds find no records for it, since another relay may hold them, and is forgotten after two minutes
-            of that (longer with a long ``poll_interval`` or ``round_timeout``). A record refused for what it is,
-            or too slow by itself, does not count: see :attr:`oldest_pending_at`.
+            of that. A record refused for what it is, or too slow by itself, does not count: see
+            :attr:`oldest_pending_at`.
         publish_gap: Seconds that records have waited for the first of :attr:`failing`; 0 if there is none. Two
             outages of a destination count as one if rounds had no record for it in between.
         consecutive_store_failures: Rounds in which a call of the store failed since one without an error. When it
