@@ -56,16 +56,14 @@ def environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, aws: FakeAws) -
 @asynccontextmanager
 async def connect(services: FakeServices, *, attempts: int = 1, **options: Any) -> AsyncIterator[fanferro.Client]:
     """A client whose events are in its ``seen``: those about credentials."""
-    client = fanferro.Client(
-        **{
-            "region": "eu-west-1",
-            "endpoint_url": services.url,
-            "account_id": "123456789012",
-            "provisioning": fanferro.Provisioning.assume(),
-            "aws_retry": fanferro.AwsRetry(max_attempts=attempts, initial_backoff=0.01),
-            **options,
-        }
-    )
+    defaults: dict[str, Any] = {
+        "region": "eu-west-1",
+        "endpoint_url": services.url,
+        "account_id": "123456789012",
+        "provisioning": fanferro.Provisioning.assume(),
+        "aws_retry": fanferro.AwsRetry(max_attempts=attempts, initial_backoff=0.01),
+    }
+    client = fanferro.Client(**(defaults | options))
     client.on("credentials.*", seen_by(client).append)
     async with client:
         yield client
