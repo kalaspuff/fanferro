@@ -1176,15 +1176,12 @@ class Client:
         return [relay for relay in known if relay is not None]
 
     def _register_relay(self, relay: OutboxRelay) -> None:
-        """Lists ``relay``, which as it runs takes the place of those of its name that stopped."""
-        takes_over = relay.state == "running"  # one only created may be for single rounds: the stopped one is missed
-        listed = [
-            other
-            for other in self.relays
-            if other is relay or not (takes_over and other.name == relay.name and other.state == "stopped")
-        ]
+        """Lists ``relay``. One that stopped leaves once another that runs has taken its place."""
+        listed = self.relays
         if relay not in listed:
             listed.append(relay)
+        running = {_place(other) for other in listed if other.state == "running"}
+        listed = [other for other in listed if other.state != "stopped" or _place(other) not in running]
         self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
@@ -1509,6 +1506,12 @@ async def _end_relays(relays: Iterable[OutboxRelay], tasks: Collection[asyncio.T
                 task.cancel()
             await asyncio.wait(tasks)
             raise
+
+
+def _place(relay: OutboxRelay) -> tuple[object, ...]:
+    """What a relay that replaces another has in common with it (as far as stores can be told apart)."""
+    store = relay.store
+    return relay.name, type(store), getattr(store, "path", None), getattr(store, "table", None)
 
 
 def _by_name[T](items: list[tuple[str, T]]) -> dict[str, T]:

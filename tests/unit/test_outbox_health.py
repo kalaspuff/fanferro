@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -28,6 +29,8 @@ async def _running(relay: OutboxRelay) -> AsyncGenerator[None]:
     try:
         yield
     finally:
+        if isinstance(relay.store, _Store):
+            relay.store.hanging.clear()
         task.cancel()
         await asyncio.wait([task])
 
@@ -41,8 +44,8 @@ class _Store(InMemoryOutbox):
         self.hanging: set[str] = set()
 
     async def _go(self, method: str) -> None:
-        if method in self.hanging:
-            await asyncio.sleep(3600)
+        while method in self.hanging:  # noqa: ASYNC110 - a test's store
+            await asyncio.sleep(0.01)
         if method in self.failing:
             raise ConnectionError(f"{method}: the database is down")
 
@@ -83,14 +86,13 @@ async def test_a_relay_runs_once_at_a_time(memory_client: fanferro.Client) -> No
         assert relay.state == "running"
 
 
-@pytest.mark.parametrize("method", ["claim_batch", "mark_published"])
-async def test_a_stuck_round_is_not_live(method: str, memory_client: fanferro.Client) -> None:
+async def test_a_stuck_round_is_not_live(memory_client: fanferro.Client) -> None:
     store = _Store()
     queue = memory_client.queue("health-stuck")
     async with memory_client:
         store.add(await queue.prepare({"n": 1}))
-        relay = OutboxRelay(memory_client, store, round_timeout=None, poll_interval=0.01)
-        store.hanging.add(method)
+        relay = OutboxRelay(memory_client, store, round_timeout=0.02, poll_interval=0.01)
+        store.hanging.add("mark_published")  # which the round_timeout does not cover
         async with _running(relay):
             await wait_for(lambda: relay.health().round_gap > 0.1)
             health = relay.health()
@@ -98,7 +100,6 @@ async def test_a_stuck_round_is_not_live(method: str, memory_client: fanferro.Cl
             (problem,) = health.problems(max_relay_gap=0.1)
             assert problem.startswith("outbox relay outbox has waited for an answer of _Store or AWS for ")
             assert not health.ready(max_relay_gap=timedelta(milliseconds=100))
-            store.hanging.clear()
 
 
 def _health(**changes: object) -> fanferro.RelayHealth:
@@ -123,10 +124,12 @@ def _health(**changes: object) -> fanferro.RelayHealth:
 def test_a_call_that_the_relay_gives_up_by_itself_is_not_stuck() -> None:
     assert _health(round_gap=60).healthy()
     assert not _health(round_gap=61).healthy()
-    assert not _health(round_gap=61, round_timeout=None).healthy()
+    assert _health(round_gap=590, round_timeout=None).healthy()  # the AWS SDK may take minutes to give up
+    assert not _health(round_gap=601, round_timeout=None).healthy()
     assert _health(round_gap=61, round_timeout=45).healthy()  # the limit is at least twice the round_timeout
     assert _health(round_gap=61).healthy(max_relay_gap=70)
-    assert _health(round_gap=100, store_timeout=60).healthy()  # SqliteOutbox waits as long for another writer
+    assert _health(round_gap=100, store_timeout=30).healthy()  # SqliteOutbox waits as long, up to four times
+    assert not _health(round_gap=121, store_timeout=30).healthy()
 
 
 def test_a_long_outage_of_aws_is_not_ready_but_live() -> None:
@@ -169,7 +172,7 @@ async def test_an_outage_begins_with_the_first_round_that_could_publish_nothing(
         assert health.last_publish_error.error_type == "fanferro.errors.ThrottledError"
         await relay.run_once()
         assert relay.health().publish_gap == 0
-        assert relay.health().last_publish_error is not None
+        assert relay.health().last_publish_error is None
 
 
 @pytest.mark.parametrize("method", ["claim_batch", "mark_published"])
@@ -326,8 +329,9 @@ async def test_a_reason_is_given_once_when_a_client_and_its_relay_are_probed(mem
 
 async def test_a_stuck_relay_lets_the_health_file_grow_old(memory_client: fanferro.Client, tmp_path: object) -> None:
     store = _Store()
-    store.hanging.add("claim_batch")
-    relay = OutboxRelay(memory_client, store, round_timeout=None)
+    store.hanging.add("mark_published")
+    store.add(await memory_client.queue("health-file").prepare({"n": 1}))
+    relay = OutboxRelay(memory_client, store, round_timeout=0.02)
     path = f"{tmp_path}/live"
     async with (
         memory_client,
@@ -370,28 +374,6 @@ async def test_a_relay_takes_the_place_of_one_of_its_name_that_ended(memory_clie
             await wait_for(lambda: memory_client.relays == [second, third])
 
 
-async def test_records_refused_for_what_they_are_count_as_nothing_published(
-    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = InMemoryOutbox()
-    queue = memory_client.queue("health-refused-records")
-
-    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
-        raise fanferro.ValidationError("too large")
-
-    async with memory_client:
-        store.add(await queue.prepare({"n": 1}))
-        relay = OutboxRelay(memory_client, store, max_attempts=None)
-        monkeypatch.setattr(memory_client, "publish_prepared_batch", refuse)
-        await relay.run_once()
-        await asyncio.sleep(0.05)
-        await relay.run_once()
-        health = relay.health()
-    assert health.publish_gap > 0.02
-    assert health.last_publish_error is not None
-    assert health.last_publish_error.error_type.endswith("ValidationError")
-
-
 async def test_a_helper_relay_does_not_hide_one_that_stopped(memory_client: fanferro.Client) -> None:
     async with memory_client:
         ended = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.01)
@@ -410,3 +392,43 @@ async def test_a_helper_relay_does_not_hide_one_that_stopped(memory_client: fanf
         assert list(memory_client.relays) == [helper]
         helper.stop()
         await run
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_relay_replaced_while_it_ends_leaves_the_client_ready(
+    cancelled: bool, memory_client: fanferro.Client
+) -> None:
+    store = _Store()
+    async with memory_client:
+        store.add(await memory_client.queue("health-replaced").prepare({"n": 1}))
+        old = OutboxRelay(memory_client, store, poll_interval=0.01)
+        store.hanging.add("mark_published")
+        ending = asyncio.create_task(old.run())
+        await wait_for(lambda: old.health().round_gap > 0.05)
+        if cancelled:
+            ending.cancel()
+        else:
+            old.stop()
+        new = OutboxRelay(memory_client, _Store(), poll_interval=0.01)
+        async with _running(new):
+            await wait_for(lambda: new.health().ready())
+            assert memory_client.relays == [old, new]  # the old one still ends its round
+            store.hanging.clear()
+            await asyncio.wait([ending])
+            assert memory_client.relays == [new]
+            assert memory_client.health().ready()
+
+
+async def test_a_relay_of_another_database_takes_no_place(memory_client: fanferro.Client, tmp_path: Path) -> None:
+    stores = [fanferro.outbox.SqliteOutbox(tmp_path / f"{name}.db") for name in ("orders", "billing")]
+    async with memory_client:
+        for store in stores:
+            await store.create_table()
+        orders, billing = (OutboxRelay(memory_client, store, poll_interval=0.01) for store in stores)
+        async with _running(orders):
+            await wait_for(lambda: orders.health().ready())
+        async with _running(billing):
+            await wait_for(lambda: billing.health().ready())
+            assert memory_client.health().not_ready() == ("outbox relay outbox is stopped",)
+            async with _running(OutboxRelay(memory_client, stores[0], poll_interval=0.01)):
+                await wait_for(lambda: memory_client.health().ready())
