@@ -265,8 +265,8 @@ async def alert(event: fanferro.Event) -> None:
     await page_on_call(event.message, event.fields)
 ```
 
-Alert on readiness, or on the age of the oldest row (`fanferro.outbox.oldest_pending_age`). That needs nothing
-from the store: the message ids that fanferro gives tell when they were made (a message with an id of your own
+Alert on readiness and on the age of the oldest row (`fanferro.outbox.oldest_pending_age`), which also tells of
+single rows that go nowhere in a relay that is ready. The age needs nothing from the store: the message ids that fanferro gives tell when they were made (a message with an id of your own
 counts from the `created_at` that the store puts into `OutboxRecord`, or else from its latest claim). It knows
 the rows that the relay claims, which are the oldest ones, but not those another relay holds or that cannot be
 read. To count every row, query the table.
