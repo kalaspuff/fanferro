@@ -264,6 +264,8 @@ class _Trouble:
     failure: RelayFailure | None = None
     seen: float = 0.0
     """When a round last had a record for it (monotonic)."""
+    missing: float | None = None
+    """When a round first had none since."""
     tried: dict[str, bool] = field(default_factory=dict[str, bool])
     """Records and FIFO groups it was tried with, and whether they had no answer: they take turns."""
 
@@ -546,7 +548,7 @@ class _Round:
     def _note_troubles(self) -> None:
         """Remembers the destinations that accepted nothing, and how many records wait for them."""
         relay = self.relay
-        relay._forget_troubles()  # one of long ago is not the same
+        relay._forget_troubles(self.records)
         now = time.monotonic()
         published = set(self.published)
         accepted = {_turn(record) for record in self._tried if record.id in published}
@@ -1034,7 +1036,8 @@ class OutboxRelay:
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
     double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took; one
-    accepted record ends that. A record or FIFO group that had no answer while others of its destination had
+    accepted record ends that. While many records wait, rounds without one to publish are up to 10 seconds
+    apart, to spare the store. A record or FIFO group that had no answer while others of its destination had
     is treated as a destination of its own, and records whose payload S3 does not take as one for the bucket.
     (Rounds of :meth:`run_once` that you run yourself try every destination each time.)
 
@@ -1211,16 +1214,19 @@ class OutboxRelay:
         kind = EventKind.OUTBOX_DESTINATION_RECOVERED
         self._emit(kind, text.format(destination), destination=destination, reason=reason)
 
-    def _forgotten_after(self) -> float:
-        """:data:`_FORGOTTEN_AFTER`, or longer where two rounds may be further apart than that."""
-        round_timeout = 300.0 if self.round_timeout is None else self.round_timeout
-        return max(_FORGOTTEN_AFTER, 2 * (self.poll_interval + round_timeout))
-
-    def _forget_troubles(self) -> None:
-        """Forgets the destinations in trouble that no record has waited for in a while."""
+    def _forget_troubles(self, claimed: Sequence[OutboxRecord] = ()) -> None:
+        """Forgets the destinations in trouble that rounds have had no record for in a while."""
         now = time.monotonic()
+        present = {self._destination(record) for record in claimed}
         for destination, trouble in list(self._troubles.items()):
-            if now - trouble.seen > self._forgotten_after():
+            forgotten = trouble.missing is not None and now - trouble.missing > _FORGOTTEN_AFTER
+            if destination in present:
+                if forgotten:  # one of long ago is not the same
+                    trouble.since = now
+                trouble.missing = None
+            elif trouble.missing is None:
+                trouble.missing = now
+            elif forgotten:
                 del self._troubles[destination]
                 if trouble.refusing:
                     self._recovered(trouble.name, "nothing waits")
@@ -1267,7 +1273,7 @@ class OutboxRelay:
         self._last_round_at = datetime.now(UTC)
         # What was published and could not be marked stays claimed, so that the next rounds are empty: they do not
         # tell that marking works again.
-        if self._marks_fail is None or time.monotonic() - self._marks_fail > self._forgotten_after():
+        if self._marks_fail is None or time.monotonic() - self._marks_fail > _FORGOTTEN_AFTER:
             self._store_failures = 0
         return count
 
@@ -1315,10 +1321,11 @@ class OutboxRelay:
         if round_.timed_out:
             unanswered = round_.unanswered
             _LOGGER.warning(
-                "outbox round ended after %g s (round_timeout): %d of %d records published; no answer for %d (%s)",
+                "outbox round ended after %g s (round_timeout): %d of the %d records tried were published;"
+                " no answer for %d (%s)",
                 self.round_timeout,
                 len(round_.published),
-                len(records),
+                len(round_._tried),
                 len(unanswered),
                 ", ".join(unanswered[:10]) + (", ..." if len(unanswered) > 10 else ""),
             )
@@ -1386,6 +1393,14 @@ class OutboxRelay:
     def _named(self, record: OutboxRecord) -> str:
         """The name to report ``record``'s destination by."""
         return record.message.destination_name + (" (large payloads)" if record.id in self._uploads_refused else "")
+
+    def _idle(self) -> float:
+        """How long to leave the store alone when records of destinations in trouble wait, until one is due.
+
+        A ``poll_interval`` for each batch of them: each round claims them all, and releases them.
+        """
+        due = min((trouble.until for trouble in self._troubles.values()), default=0.0) - time.monotonic()
+        return min(self.poll_interval * self._waiting / self.batch_size, _LONGEST_PAUSE, due)
 
     def _half_a_round(self) -> float:
         """Seconds without an answer after which a record, or its destination, holds up the others."""
@@ -1507,7 +1522,8 @@ class OutboxRelay:
 
     async def _run(self) -> None:
         self._task = asyncio.current_task()
-        self._forget_troubles()
+        for trouble in self._troubles.values():  # no round has looked since the relay stopped
+            trouble.missing = trouble.seen
         pause = self.poll_interval
         cancelled = False
         try:
@@ -1524,7 +1540,7 @@ class OutboxRelay:
                     self._give_up(self._store_error)
                 if count == 0 or self._unmarked:
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._stopped.wait(), timeout=pause)
+                        await asyncio.wait_for(self._stopped.wait(), timeout=max(pause, self._idle()))
                 if failing:
                     pause = self._longer(pause)
         except asyncio.CancelledError:

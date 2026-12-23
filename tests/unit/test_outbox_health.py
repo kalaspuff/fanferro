@@ -8,7 +8,7 @@ import dataclasses
 import gc
 import json
 import time
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -329,12 +329,46 @@ async def test_a_refusing_destination_without_records_is_forgotten(
         now = time.monotonic()
         clock = SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep)
         monkeypatch.setattr(outbox_module, "time", clock)
+        await relay.run_once()
         now += 119
         await relay.run_once()
         assert list(relay.health().refusing) == ["health-forgotten"]
         now += 2
         await relay.run_once()
         assert relay.health().refusing == {}
+
+
+async def test_rounds_minutes_apart_take_turns_with_the_records_of_a_destination(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A cron job that runs rounds: the oldest record was tried every time, however often it had failed by itself.
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(outbox_module, "time", clock)
+    store = InMemoryOutbox()
+    queue = memory_client.queue("health-cron")
+    async with memory_client:
+        publish = memory_client.publish_prepared_batch
+        first = await queue.prepare({"n": 0})
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if outage or first in messages:
+                raise throttled
+            return await publish(messages)
+
+        throttled = fanferro.ThrottledError("Rate exceeded")
+        throttled.retryable = True  # as raised by the core
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        stuck, *others = [store.add(message) for message in (first, *[await queue.prepare({"n": n}) for n in (1, 2)])]
+        relay = OutboxRelay(memory_client, store)
+        outage = True
+        await relay.run_once()
+        outage = False
+        for _ in range(6):
+            now += 300
+            await relay.run_once()
+        assert store.published == others
+        assert [record.id for record in store.pending] == [stuck]
 
 
 async def test_the_oldest_pending_record_is_known_without_the_store(memory_client: fanferro.Client) -> None:
@@ -509,8 +543,13 @@ async def test_a_relay_replaced_while_it_ends_leaves_the_client_ready(
             assert memory_client.health().ready()
 
 
-async def test_a_relay_of_another_database_takes_no_place(memory_client: fanferro.Client, tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", [str, Path])  # SqliteOutbox has a text; one of the application may have a Path
+async def test_a_relay_of_another_database_takes_no_place(
+    path: Callable[[Path], str | Path], memory_client: fanferro.Client, tmp_path: Path
+) -> None:
     stores = [fanferro.outbox.SqliteOutbox(tmp_path / f"{name}.db") for name in ("orders", "billing")]
+    for store in stores:
+        vars(store)["path"] = path(Path(store.path))
     async with memory_client:
         for store in stores:
             await store.create_table()
