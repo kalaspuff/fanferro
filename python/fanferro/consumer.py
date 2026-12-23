@@ -1745,8 +1745,9 @@ class Consumer:
                 # like a cancellation, the message stays unfinished.
                 raise
             except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
-                error = exc
-                telemetry.mark_error(span, exc)
+                if not isinstance(exc, _Release):  # handed back before its handler started: no error
+                    error = exc
+                    telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
             finally:
                 telemetry.record_process(self.queue.name, monotonic() - started, error)
