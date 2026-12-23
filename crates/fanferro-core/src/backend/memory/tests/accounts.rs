@@ -257,18 +257,22 @@ async fn what_a_queue_does_not_take_goes_to_the_subscriptions_dead_letter_queue(
     let document: Value = serde_json::from_str(&shared.take(&dlq)[0]).unwrap();
     assert_eq!(document["Message"], "the queue is gone");
 
-    // It belongs to the subscription's account and Region.
-    for target in [
-        "arn:aws:sqs:us-east-1:222222222222:undelivered",
-        "arn:aws:sqs:eu-west-1:111111111111:undelivered",
-        "arn:aws:sns:us-east-1:111111111111:undelivered",
-        "undelivered",
+    // It belongs to the subscription's account and Region. The first text is AWS's (docs/parity X3).
+    for (target, reason) in [
+        ("arn:aws:sqs:us-east-1:222222222222:undelivered", "must belong to the same account as the subscription"),
+        ("arn:aws:sqs:eu-west-1:111111111111:undelivered", "must be in the same Region as the subscription"),
+        ("arn:aws:sns:us-east-1:111111111111:undelivered", "must be the ARN of an SQS queue"),
+        ("undelivered", "must be the ARN of an SQS queue"),
     ] {
+        let refused = |prefix: &str| {
+            let text = format!("Invalid parameter: {prefix}RedrivePolicy: deadLetterTargetArn {reason}");
+            ("InvalidParameter".to_string(), text)
+        };
         let set = shared.own.sns.set_subscription_attribute(&subscription, "RedrivePolicy", &redrive(target)).await;
-        assert_eq!(code_and_message(&set.unwrap_err()).0, "InvalidParameter", "{target}");
+        assert_eq!(code_and_message(&set.unwrap_err()), refused(""), "{target}");
         let settings = attributes(&[("RedrivePolicy", &redrive(target))]);
         let subscribed = shared.own.sns.subscribe(TOPIC, "sqs", DLQ, &settings).await;
-        assert_eq!(code_and_message(&subscribed.unwrap_err()).0, "InvalidParameter", "{target}");
+        assert_eq!(code_and_message(&subscribed.unwrap_err()), refused("Attributes Reason: "), "{target}");
     }
     let missing = shared.own.sns.set_subscription_attribute(&subscription, "RedrivePolicy", "{}").await;
     assert_eq!(code_and_message(&missing.unwrap_err()).0, "InvalidParameter");

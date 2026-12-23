@@ -1779,8 +1779,8 @@ async fn a_long_number_does_not_keep_a_message_out_of_its_dead_letter_queue() {
 
 #[tokio::test(start_paused = true)]
 async fn messages_carry_at_most_a_hundred_attributes() {
-    // docs/parity M13: SQS took 11 on 2026-12-22 and documents 100. SNS documents that it discards a
-    // message with more for its raw subscriptions, and delivers it wrapped.
+    // docs/parity M13: SQS refuses 101. SNS takes them, drops the message for its raw subscriptions,
+    // and delivers it wrapped with all of them.
     let (_, backend) = broker();
     let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
     let raw = backend.sqs.create_queue("raw", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -1801,8 +1801,16 @@ async fn messages_carry_at_most_a_hundred_attributes() {
         let request = PublishRequest { message, attributes: with(count), ..PublishRequest::default() };
         backend.sns.publish(&topic, request).await.unwrap();
     }
+    // SQS fails the entry, not the call.
+    let entries = [100, 101].map(|count| SendRequest { attributes: with(count), ..send("batch") }).to_vec();
+    let results = backend.sqs.send_message_batch(&raw, entries).await.unwrap();
+    let error = results[1].as_ref().unwrap_err();
+    assert_eq!((error.code.as_str(), error.message.as_deref()), ("InvalidParameterValue", Some(text)));
     let received = backend.sqs.receive_messages(receive(&raw, 10, None)).await.unwrap();
-    assert_eq!(received.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), ["published with 100"]);
+    assert_eq!(
+        received.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(),
+        ["published with 100", "batch"]
+    );
     assert_eq!(received[0].attributes.len(), 100);
     assert_eq!(backend.sqs.receive_messages(receive(&wrapped, 10, None)).await.unwrap().len(), 2);
 }
@@ -1832,8 +1840,47 @@ async fn batch_totals_are_limited_per_call_on_queues_and_by_the_topic() {
     let results = backend.sns.publish_batch(&topic, vec![publish(512); 2]).await.unwrap();
     assert!(results.iter().all(std::result::Result::is_ok));
     let err = backend.sns.publish_batch(&topic, vec![publish(512), publish(513)]).await.unwrap_err();
-    assert_eq!(code_and_message(&err).0, "BatchRequestTooLong");
+    let text = "The length of all the messages put together is more than the limit.";
+    assert_eq!(code_and_message(&err), ("BatchRequestTooLong".to_string(), text.to_string()));
     assert!(!err.is_retryable());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_of_a_mebibyte_arrives_as_a_notification() {
+    // docs/parity M14: the notification is longer than the 1 MiB SQS takes from senders.
+    let (broker, backend) = broker();
+    let mebibyte = attributes(&[("MaximumMessageSize", "1048576")]);
+    let topic = backend.sns.create_topic("t", &mebibyte, &StringMap::new()).await.unwrap();
+    let url = backend.sqs.create_queue("wrapped", &mebibyte, &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &url).await;
+    let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+    backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
+    let publish = |size: usize| PublishRequest { message: "x".repeat(size), ..PublishRequest::default() };
+    backend.sns.publish(&topic, publish(1_048_576)).await.unwrap();
+    assert!(backend.sns.publish(&topic, publish(1_048_577)).await.is_err());
+    let messages = broker.queue_messages(&url).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].body.len() > 1_048_576);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_invalid_number_fails_its_entry_on_queues_and_the_whole_call_on_topics() {
+    // docs/parity M12
+    let (_, backend) = broker();
+    let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let number = |value: &str| MessageAttributes::from([("n".to_string(), AttributeValue::number(value))]);
+    let entries = ["1", "1E+127"].map(|value| SendRequest { attributes: number(value), ..send("x") }).to_vec();
+    let results = backend.sqs.send_message_batch(&url, entries).await.unwrap();
+    assert!(results[0].is_ok() && results[1].as_ref().is_err_and(|error| error.code == "InvalidParameterValue"));
+    let entries = ["1", "1E+127"].map(|value| PublishRequest {
+        message: "x".into(),
+        attributes: number(value),
+        ..PublishRequest::default()
+    });
+    let err = backend.sns.publish_batch(&topic, entries.to_vec()).await.unwrap_err();
+    let text = "Message attribute 'n' number value [1E+127] scale must be 10^-128 and 10^126.";
+    assert_eq!(code_and_message(&err), ("ParameterValueInvalid".to_string(), text.to_string()));
 }
 
 /// Receipt handles of earlier receives the broker holds, over all queues.

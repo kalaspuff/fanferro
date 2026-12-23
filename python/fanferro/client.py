@@ -235,7 +235,8 @@ class Client:
         timeouts: Timeouts of AWS calls.
         publish_retry_attempts: Attempts for batch entries the service reports as failed with a
             retryable error (or leaves out of its response), and for checksum mismatches. A batch
-            call that fails as a whole is retried by the AWS SDK only (``aws_retry``).
+            call that fails as a whole is retried by the AWS SDK only (``aws_retry``), except that the
+            entries of one SNS refuses as invalid are sent one by one.
         verify_md5: Verify SQS MD5 digests of sent and received messages (opt-in; TLS already
             protects messages in transit).
         verify_sns_signatures: Verify the signatures of SNS notifications (subscriptions without
@@ -1035,8 +1036,13 @@ class Client:
         self._drain_core_events()
         return ProvisioningReport.from_core(raw)
 
-    async def _settle_report(self, report: ProvisioningReport, policy: Provisioning) -> Any:
-        """Applies the policy's failure modes to a provisioning report; returns the resource info."""
+    async def _settle_report(
+        self, report: ProvisioningReport, policy: Provisioning, *, queue_url: str | None = None
+    ) -> Any:
+        """Applies the policy's failure modes to a provisioning report; returns the resource info.
+
+        ``queue_url`` is the URL a queue was declared with.
+        """
         if report.status == "failed":
             mode, reason, kind = policy.on_error, "error", EventKind.RESOURCE_FAILED
         elif report.status == "missing":
@@ -1045,7 +1051,7 @@ class Client:
             mode, reason, kind = policy.on_drift, "drift", EventKind.RESOURCE_DRIFT
         else:
             return report.resource
-        description = self._describe_failure(report, reason)
+        description = self._describe_failure(report, reason, queue_url)
         if mode != "ignore":
             self.events.emit(
                 kind,
@@ -1073,7 +1079,7 @@ class Client:
         return report.resource if reason == "drift" else None
 
     @staticmethod
-    def _describe_failure(report: ProvisioningReport, reason: str) -> str:
+    def _describe_failure(report: ProvisioningReport, reason: str, queue_url: str | None = None) -> str:
         if reason == "missing":
             return f"{report.kind} {report.name} does not exist (enable Provisioning(create=True) to create it)"
         if reason == "drift":
@@ -1089,14 +1095,25 @@ class Client:
                 "enable Provisioning(update=True) to fix it"
             )
         description = f"provisioning {report.kind} {report.name} failed: {report.error}"
-        dead_letter = report.dead_letter.resource if report.dead_letter else None
-        if isinstance(dead_letter, QueueInfo) and "RedriveAllowPolicy attribute prevents" in str(report.error):
-            arn = f"{dead_letter.arn.rpartition(':')[0]}:{report.name}"
+        dead_letter = report.dead_letter
+        if (
+            dead_letter is None
+            or not isinstance(dead_letter.resource, QueueInfo)
+            or "RedriveAllowPolicy attribute prevents" not in str(report.error)
+        ):
+            return description
+        if any(d.attribute == "RedriveAllowPolicy" for d in dead_letter.drift):
             return (
-                f"{description} The redrive_allow_policy of {dead_letter.name} must allow this queue: add {arn} to its "
-                "sourceQueueArns (byQueue), or set it to allowAll"
+                f"{description}; the redrive_allow_policy of {dead_letter.name} differs from its spec: "
+                "enable Provisioning(update=True) to apply it"
             )
-        return description
+        # A queue given by its URL may have another name here.
+        name = queue_url.rpartition("/")[2] if queue_url else report.name
+        arn = f"{dead_letter.resource.arn.rpartition(':')[0]}:{name}"
+        return (
+            f"{description}; the redrive_allow_policy of {dead_letter.name} must allow this queue: add {arn} to its "
+            "sourceQueueArns (byQueue, at most 10), or set it to allowAll"
+        )
 
     # -- consumers -------------------------------------------------------------------------
 

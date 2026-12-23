@@ -86,7 +86,7 @@ One observation, without attributes: the sum over the clients of the meter provi
 | `ClientCounters` field | Instrument | Unit | Description |
 | --- | --- | --- | --- |
 | `payloads_offloaded` | `fanferro.client.payloads_offloaded` | `{payload}` | Payloads offloaded to external storage. |
-| `publish_retries` | `fanferro.client.publish_retries` | `{message}` | Batch entries retried after partial failures. |
+| `publish_retries` | `fanferro.client.publish_retries` | `{message}` | Batch entries sent again after they, or their call, failed. |
 | `bytes_published` | `fanferro.client.bytes_published` | `By` | Encoded bytes published (body plus attributes). |
 | `bytes_offloaded` | `fanferro.client.bytes_offloaded` | `By` | Bytes offloaded to external storage. |
 

@@ -35,7 +35,7 @@ async def test_a_dead_letter_queue_admits_the_source_queues_it_names(client_fact
         await stranger.resolve()
     # The error says what to change.
     assert f"add {arn_prefix}:{stranger.name} to its sourceQueueArns" in str(refused.value)
-    assert f"The redrive_allow_policy of {dead_letter} must allow this queue" in str(refused.value)
+    assert f"the redrive_allow_policy of {dead_letter} must allow this queue" in str(refused.value)
 
 
 async def test_a_dead_letter_queue_that_denies_all_cannot_be_named(memory_client: fanferro.Client, name: Any) -> None:
@@ -65,3 +65,29 @@ async def test_a_queue_keeps_a_dead_letter_queue_that_was_closed_to_it(name: Any
     await provision(3)
     with pytest.raises(fanferro.ProvisioningError, match=r"or set it to allowAll"):
         await provision(5)
+
+
+async def test_a_policy_that_was_not_applied_is_what_the_error_names(memory_client: fanferro.Client, name: Any) -> None:
+    # The code lets both queues use the dead-letter queue, which has the policy of an earlier version.
+    first, second, dead_letter = name("first"), name("second"), name("dlq")
+    prefix = "arn:aws:sqs:us-east-1:000000000000:"
+
+    def allow(*sources: str) -> fanferro.DeadLetterQueue:
+        arns = [prefix + source for source in sources]
+        return _dead_letter(dead_letter, {"redrivePermission": "byQueue", "sourceQueueArns": arns})
+
+    await memory_client.queue(first, dead_letter=allow(first)).resolve()
+    async with fanferro.testing.memory_client(broker=memory_client.broker) as later:
+        create_only = fanferro.Provisioning.create_missing()
+        queue = later.queue(second, dead_letter=allow(first, second), provisioning=create_only)
+        with pytest.raises(fanferro.ProvisioningError, match=rf"{dead_letter} differs from its spec: .*update=True"):
+            await queue.resolve()
+
+
+async def test_the_arn_to_add_is_that_of_the_url(memory_client: fanferro.Client, name: Any) -> None:
+    source = name("source")
+    url = (await memory_client.queue(source).resolve()).url
+    async with fanferro.testing.memory_client(broker=memory_client.broker) as client:
+        dlq = _dead_letter(name("dlq"), {"redrivePermission": "denyAll"})
+        with pytest.raises(fanferro.ProvisioningError, match=rf"add arn:aws:sqs:us-east-1:000000000000:{source} to"):
+            await client.queue("jobs", url=url, dead_letter=dlq, provisioning=fanferro.Provisioning.ensure()).resolve()
