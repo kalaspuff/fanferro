@@ -10,7 +10,7 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [0.11.0] - 2026-12-23
 
-fanferro 0.11.0 is the release to be on: it closes several ways a crafted message could make a consumer do what its sender wanted, and fixes losses and duplicates that nothing reported. It also has many breaking changes, most of them small. Read [Before you upgrade](#before-you-upgrade) first.
+This release closes several ways a crafted message could make a consumer do what its sender wanted, and fixes losses and duplicates that nothing reported. It also has many breaking changes, most of them small: read "Before you upgrade" below first.
 
 **Why upgrade from 0.10.1**
 
@@ -73,7 +73,7 @@ fanferro 0.11.0 is the release to be on: it closes several ways a crafted messag
 
 - **provisioning:** `DeadLetterQueue.max_receive_count` defaults to 20 on FIFO queues (still 5 on standard ones), so that messages behind a failing one are not dead-lettered without being handled. A FIFO queue declared without a value shows drift until it is updated (#323).
 - **consumer:** `visibility_timeout=0` is refused; it was ignored (#311).
-- Options of the wrong type raise `TypeError`, and unknown choices or values out of bounds `ConfigurationError`, where they are given. Some were ignored before, such as `DeadLetterPolicy(on_exhausted="dead-letter")` (#345).
+- Options of the wrong type raise `TypeError`, and unknown choices or values out of bounds `ConfigurationError`, where they are given. Before, some failed only later or did something else: `DeadLetterPolicy(on_exhausted="dead-letter")` left exhausted messages to SQS (#345).
 - **redrive:** `Queue.redrive()` moves a message that fanferro dead-lettered back only to a queue whose redrive policy names this dead-letter queue, since a sender could forge the recorded source; for other setups pass `to=`. It also needs `sqs:GetQueueAttributes` on the dead-letter queue and on the source queues (#313).
 - **redrive:** A redrive that a failed receive stops raises `RedriveError`, whose `result` says what was moved and whose `__cause__` is the AWS error that was raised before (#363).
 
@@ -130,7 +130,7 @@ Publishing:
 Consuming:
 
 - **consumer:** A release or retry whose answer was lost is not sent again, which could hand a message to a second consumer while the first handled it (#334)
-- **consumer:** A handler's own `CancelledError`, or another `BaseException`, counts as a failure, with backoff and `max_attempts`, instead of bringing the message back at once without end (#375, #390)
+- **consumer:** A handler's own `CancelledError`, or another `BaseException`, counts as a failure, with backoff and `max_attempts`, instead of bringing the message back at once (#375, #390)
 - **consumer:** Settling a message in a thread without an event loop raises `RuntimeError`; it did nothing, and the message stayed held (#376)
 - **codecs:** Dict keys of `NewType`, `Annotated`, alias and `Literal` types decode again, and whole numbers decode into `float` (#343)
 - **idempotency:** `InMemoryIdempotencyStore` forgets expired keys before live ones when it is full (#354)
