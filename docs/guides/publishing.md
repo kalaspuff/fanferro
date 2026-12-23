@@ -50,7 +50,8 @@ await topic.publish(
 At most **100 attributes** per message, including fanferro's (`fanferro.id` with the default raw
 envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
 is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
-offloaded payload). Names starting with `fanferro.` are reserved. Header integers fit in 64 bits
+offloaded payload). SQS refuses more, and SNS would take them and drop the message for its raw
+subscriptions without an error. Names starting with `fanferro.` are reserved. Header integers fit in 64 bits
 (send larger ones as text). An empty body (`b""` or `""` with the raw envelope) is refused too, as
 SQS and SNS refuse it. Violations raise `ValidationError` before any network call.
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves
@@ -88,7 +89,9 @@ message of a group fails (in a call, or before it was sent: validation, an uploa
 messages are not sent: they fail with its error. Send a group's failed messages again in order, from the first that failed.
 A call that fails as a whole (throttling, a timeout, a 5xx) has been retried by the AWS SDK already
 (`aws_retry`) and is not retried again: its error becomes the result of each of its entries, as
-`publish()` raises it. If some entries still fail, `BatchPublishError` is raised after the others
+`publish()` raises it. A call that SNS refuses as invalid is the exception: SNS refuses all of a call for
+one entry it finds invalid (a subject with a line break, say), where SQS fails that entry. Its
+entries are sent again one by one, so that only those SNS refuses fail. If some entries still fail, `BatchPublishError` is raised after the others
 were sent (`error.result.failed` lists them).
 Pass `raise_on_failure=False` to inspect `result.failed`. Cancelling a `send()`, `publish()` or batch
 (a timeout, a cancelled task) does not take back what was under way: messages whose call had started
