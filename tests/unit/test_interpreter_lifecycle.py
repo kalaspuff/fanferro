@@ -32,6 +32,12 @@ print("done")
 ROUNDS = int(os.environ.get("FANFERRO_THREAD_ROUNDS", "3"))
 
 
+on_linux = pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(os, "fork"),
+    reason="fork() of a multi-threaded process is only dependable on Linux",
+)
+
+
 def run_python(code: str, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", textwrap.dedent(code), *args],
@@ -132,10 +138,7 @@ def test_awaitables_fail_cleanly_after_shutdown() -> None:
     assert "ShutdownError: fanferro is shut down" in result.stdout, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(os, "fork"),
-    reason="fork() of a multi-threaded process is only dependable on Linux",
-)
+@on_linux
 def test_fork_child_gets_a_fresh_runtime() -> None:
     result = run_python("""
         import asyncio
@@ -175,10 +178,7 @@ def test_fork_child_gets_a_fresh_runtime() -> None:
     ], result.stdout + result.stderr
 
 
-@pytest.mark.skipif(
-    sys.platform != "linux" or not hasattr(os, "fork"),
-    reason="fork() of a multi-threaded process is only dependable on Linux",
-)
+@on_linux
 def test_fork_while_runtime_threads_complete_futures_does_not_hang_the_child() -> None:
     # Regression: the child closed the event loop bridges it inherited, which takes a lock that a
     # runtime thread of the parent may have held at fork() (it queues finished futures there). That
@@ -362,7 +362,7 @@ def test_exiting_while_threads_use_fanferro_does_not_crash_or_hang() -> None:
         assert "panicked" not in result.stderr
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@on_linux
 def test_a_forked_child_finds_no_lock_of_fanferro_held() -> None:
     # Regression: a client created in one thread while another forked left the lock of the shared
     # OpenTelemetry instruments held in the child, whose first client then waited for it forever.
@@ -408,7 +408,7 @@ def test_a_forked_child_finds_no_lock_of_fanferro_held() -> None:
     assert (result.returncode, result.stdout.strip()) == (0, "True 0"), result.stdout + result.stderr
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@on_linux
 def test_forking_while_threads_use_fanferro_leaves_the_child_working() -> None:
     code = (
         BUSY_THREADS
@@ -445,7 +445,7 @@ def test_forking_while_threads_use_fanferro_leaves_the_child_working() -> None:
         assert (result.returncode, result.stdout.strip()) == (0, "done"), result.stdout + result.stderr[-3000:]
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@on_linux
 def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -> None:
     # Regressions: a child forked while another thread created what fanferro makes once, on first
     # use, waited for that thread forever: Python objects of the binding, and the key that signs the
@@ -463,6 +463,7 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
                 queue.subscribe_to(topic, raw_message_delivery=False)
                 await queue.send(b"x", type="t", attributes={"n": 1, "b": b"1"})
                 await topic.publish({"n": 1}, type="t")
+                await queue.send_batch([b"y", b"z"], type="t")
 
         memory_client()  # imports what is imported lazily: CPython's import locks do not survive fork()
         thread = threading.Thread(target=lambda: asyncio.run(use()))
@@ -484,7 +485,7 @@ def test_forking_while_a_thread_uses_fanferro_first_leaves_the_child_working() -
         assert (result.returncode, result.stdout.strip()) == (0, "[0, 0, 0, 0, 0]"), result.stdout + result.stderr
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+@on_linux
 def test_a_forked_child_leaves_the_messages_and_faults_of_its_parent_alone() -> None:
     # Regression: acking a message of the parent in a child never resolved (no runtime thread of the
     # child settles it), and some methods of a parent's MemoryBroker took a lock that may be held.
