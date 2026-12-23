@@ -331,3 +331,90 @@ def test_the_relay_defaults_are_the_documented_ones() -> None:
         assert documented in doc
     for guide in ("docs/guides/patterns.md", "python/fanferro/AGENT_GUIDE.md"):
         assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text(encoding="utf-8")
+
+
+def _large_payload_client(broker: fanferro.MemoryBroker) -> fanferro.Client:
+    return make_client(broker=broker, large_payloads=fanferro.LargePayloads(bucket="payloads", threshold=2000))
+
+
+LARGE = "x" * 5000
+
+
+@pytest.mark.parametrize("name", ["outbox-uploads", "outbox-uploads.fifo"], ids=["standard", "fifo"])
+async def test_a_refused_upload_holds_back_no_small_message(name: str) -> None:
+    # Only large records need the bucket: small ones to the same queue waited behind them for good.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue(name)
+
+    async def add(n: int, text: str) -> str:
+        group = f"g{n}" if queue.fifo else None
+        return outbox.add(await queue.prepare({"n": n, "text": text}, group_id=group))
+
+    async with client:
+        large = [await add(n, LARGE) for n in range(4)]
+        small = [await add(n, "") for n in range(4, 9)]
+        relay = OutboxRelay(client, outbox, batch_size=2, max_attempts=1)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(12):
+                await relay.run_once()
+            assert sorted(outbox.published) == small
+            assert [record.id for record in outbox.pending] == large
+            assert outbox.abandoned == []
+        for _ in range(6):
+            await relay.run_once()
+        assert sorted(outbox.published) == large + small
+
+
+async def test_a_group_waits_for_its_record_whose_upload_is_refused() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-order.fifo")
+
+    async def add(group: str, n: int, text: str = "") -> str:
+        body = {"n": n, "text": text}
+        return outbox.add(await queue.prepare(body, group_id=group, deduplication_id=f"{group}{n}"))
+
+    async with client:
+        a = [await add("a", 0), await add("a", 1, LARGE), await add("a", 2), await add("a", 3, LARGE)]
+        b = [await add("b", 0, LARGE), await add("b", 1)]
+        c = [await add("c", n) for n in range(3)]
+        relay = OutboxRelay(client, outbox, batch_size=3)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(12):
+                await relay.run_once()
+            assert sorted(outbox.published) == sorted([a[0], *c])
+        for _ in range(12):
+            await relay.run_once()
+        assert outbox.pending == []
+        for group in (a, b, c):
+            assert [record for record in outbox.published if record in group] == group
+
+
+async def test_a_busy_relay_with_a_store_without_release_keeps_trying_a_refusing_destination() -> None:
+    # Rounds follow each other while others publish: the tried record was claimed again too early to be
+    # tried, and then kept until its lease ran out.
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    store = _NoRelease()
+    outbox = store.inner
+    refusing, working = client.queue("outbox-busy-refusing"), client.queue("outbox-busy-working")
+    async with client:
+        first = outbox.add(await refusing.prepare({"n": 0}))
+        outbox.add(await refusing.prepare({"n": 1}))
+        message = await working.prepare({"n": 0})
+        relay = OutboxRelay(client, store, batch_size=1, poll_interval=0.05)
+        loop = asyncio.get_running_loop()
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="outbox-busy-refusing"):
+            task = asyncio.create_task(relay.run())
+            until = loop.time() + 0.5
+            while loop.time() < until:  # rounds that publish, one right after the other
+                outbox.add(message)
+                await asyncio.sleep(0.001)
+        try:
+            await wait_for(lambda: first in outbox.published, timeout=5)
+        finally:
+            relay.stop()
+            await asyncio.wait_for(task, 5)

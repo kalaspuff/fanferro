@@ -188,7 +188,8 @@ do errors that would refuse any message: a missing permission, expired credentia
 topic or queue that does not exist. The relay logs such a destination once as an error
 (`fanferro.outbox`), tries it with one row every `poll_interval` (with a store that has no
 `release`, a FIFO group may have to wait for its lease), and publishes to the other destinations
-meanwhile, looking past up to 1,000 rows that wait. Alert on the age of the oldest
+meanwhile, looking past up to 1,000 rows that wait. Rows whose large payload S3 refuses wait in the
+same way, and hold back no others but those of their FIFO group. Alert on the age of the oldest
 pending row, which shows all of these. Rows of a destination that is gone for good wait too: mark
 them abandoned yourself.
 
