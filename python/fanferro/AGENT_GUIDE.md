@@ -430,11 +430,14 @@ topic (inside `async with client:`); the first prepare of a topic not yet resolv
 entered, `auto_provision=False`) resolves it first, so prepare before opening the database
 transaction, not inside it. `prepared.fifo_group` is a key of the destination and the group
 (`"topic:ledger.fifo:acct-1"`), for the claim column, not the group id itself. A relay publishes up
-to eight FIFO groups at once: records keep their order within a group, not across groups. `record_published(client)` records messages when they are prepared, so in outbox tests
+to eight FIFO groups of a destination at once: records keep their order within a group, not across groups. `record_published(client)` records messages when they are prepared, so in outbox tests
 look at the queues (`peek`, `drain`) to see what the relay published.
 
 A relay that dies between publishing and marking publishes those records again (at least once, with
-the same `message.id`), and the records it had claimed wait until its lease ends. A record that is
+the same `message.id`), and the records it had claimed wait until its lease ends. A round ends after
+`OutboxRelay(round_timeout=30)` seconds, also when AWS or the database hangs: keep it below the
+store's lease. A destination that accepts nothing is tried less and less often (up to
+10 seconds apart, or twice the time a try takes), and the others go on. A record that is
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
 kept. Everything else waits until it can be published, a missing permission or topic included
 (logged as an error by `fanferro.outbox`): alert on the age of the oldest pending record.

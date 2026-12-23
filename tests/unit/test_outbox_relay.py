@@ -324,7 +324,9 @@ async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
         record = store.add(await queue.prepare({"n": 1}))
         store.add(await refusing.prepare({"n": 2}))
         relay = OutboxRelay(memory_client, store, batch_size=2, poll_interval=60)
-        relay._refusing[(await refusing.resolve()).url] = float("inf")  # its record is released, not tried
+        relay._troubles[(await refusing.resolve()).url] = outbox_module._Trouble(
+            until=float("inf")
+        )  # its record is released, not tried
         task = asyncio.create_task(relay.run())
         await asyncio.wait_for(store.settling.wait(), 5)
         for _ in range(cancels):
@@ -527,7 +529,8 @@ async def test_records_that_wait_cost_a_store_without_release_no_writes() -> Non
             return not store.inner.pending
 
         await wait_for(recovered, timeout=10)
-        assert store.inner.published == [behind, *waiting]
+        assert store.inner.published[0] == behind
+        assert sorted(store.inner.published[1:]) == waiting
 
 
 async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interval() -> None:
@@ -550,12 +553,14 @@ async def test_a_running_relay_tries_a_refusing_destination_once_per_poll_interv
 
 def test_the_relay_defaults_are_the_documented_ones() -> None:
     relay = OutboxRelay(fanferro.testing.memory_client(), InMemoryOutbox())
-    assert (relay.batch_size, relay.poll_interval, relay.max_attempts) == (50, 1.0, 10)
+    assert (relay.batch_size, relay.poll_interval, relay.round_timeout, relay.max_attempts) == (50, 1.0, 30.0, 10)
     doc = OutboxRelay.__doc__ or ""
-    for documented in ("(default 50)", "(default 1 second)", "(default 10;"):
+    for documented in ("(default 50)", "(default 1 second)", "(default 30 seconds;", "(default 10;"):
         assert documented in doc
     for guide in ("docs/guides/patterns.md", "python/fanferro/AGENT_GUIDE.md"):
-        assert "OutboxRelay(max_attempts=10)" in (ROOT / guide).read_text(encoding="utf-8")
+        text = (ROOT / guide).read_text(encoding="utf-8")
+        assert "OutboxRelay(max_attempts=10)" in text
+        assert "OutboxRelay(round_timeout=30)" in text
 
 
 def _large_payload_client(broker: fanferro.MemoryBroker) -> fanferro.Client:
@@ -616,6 +621,33 @@ async def test_a_group_waits_for_its_record_whose_upload_is_refused() -> None:
         assert outbox.pending == []
         for group in (a, b, c):
             assert [record for record in outbox.published if record in group] == group
+
+
+async def test_a_group_goes_out_in_order_when_uploads_work_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    # What waited for the bucket and the rest of its group were taken for two groups, sent side by side.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-parts.fifo")
+    publish = client.publish_prepared
+
+    async def slow_uploads(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        await asyncio.sleep(0.1 if len(message.wire.body) > 2000 else 0)
+        return await publish(message)
+
+    monkeypatch.setattr(client, "publish_prepared", slow_uploads)
+    async with client:
+        first = outbox.add(await queue.prepare({"text": LARGE}, group_id="a"))
+        group = [outbox.add(await queue.prepare({"text": text}, group_id="b")) for text in (LARGE, "", "")]
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(3):
+                await relay.run_once()
+        assert outbox.published == []
+        for _ in range(3):
+            await relay.run_once()
+        assert sorted(outbox.published) == [first, *group]
+        assert [record for record in outbox.published if record in group] == group
 
 
 async def test_a_busy_relay_with_a_store_without_release_keeps_trying_a_refusing_destination() -> None:
@@ -718,4 +750,4 @@ async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCapture
             await relay.run_once()
     texts = [record.getMessage() for record in caplog.records if record.name == "fanferro.outbox"]
     assert sum("cannot publish to outbox-upload-log (large payloads)" in text for text in texts) == 2
-    assert sum("uploads large payloads for outbox-upload-log again" in text for text in texts) == 2
+    assert sum("publishes to outbox-upload-log (large payloads) again" in text for text in texts) == 2
