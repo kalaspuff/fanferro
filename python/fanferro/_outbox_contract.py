@@ -235,8 +235,9 @@ class _Relay:
         """Awaits a call of the store: errors (and calls that hang) are failures of the check."""
         limit = 2 * self.check.lease + _CALL_TIMEOUT
         self.idle.clear()
+        timeout = asyncio.timeout(limit)
         try:
-            async with asyncio.timeout(limit) as timeout:
+            async with timeout:
                 return await call
         except Exception as error:
             if self.check.broken is None:
