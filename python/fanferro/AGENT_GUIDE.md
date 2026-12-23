@@ -390,7 +390,7 @@ async with db.transaction():
         prepared.fifo_group,  # None for standard topics and queues
     )
 
-relay = fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # implements OutboxStore
+fanferro.outbox.OutboxRelay(client, MyPostgresOutbox(pool))  # any OutboxStore; belongs to the client from now on
 async with fanferro.health.serve(client, port=8080), client:
     await client.run()  # runs the relay beside the consumers, or alone; SIGTERM ends both in order
 ```
@@ -398,7 +398,10 @@ async with fanferro.health.serve(client, port=8080), client:
 Don't run the relay in a task of your own or restart it: `client.run()` does, retries through outages of AWS
 and the database, and marks the last round before the client closes. A web application that runs the
 relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`
-and calls `client.stop()` before it awaits that task.
+and calls `client.stop()` before it awaits that task (once the task has begun: `stop()` does nothing before).
+Its readiness is `client.health().connected`, not that of the relay.
+A process that only relays creates its client like the application's (`large_payloads=`, prefixes), with
+`auto_provision=False`, so that it starts while AWS is away.
 
 Don't design the store yourself: `fanferro.outbox.SqliteOutbox("shop.db")` is one for SQLite
 (`await outbox.create_table()`, then `outbox.add(connection, prepared)` in your transaction),
@@ -443,9 +446,11 @@ the same `message.id`), and the records it had claimed wait until its lease ends
 store's lease. A destination that accepts nothing is tried less and less often (up to
 10 seconds apart, or twice the time a try takes), and the others go on. A record that is
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
-kept. Everything else waits until it can be published, a missing permission or topic included
-(logged as an error by `fanferro.outbox`). `relay.health()` tells: `not_ready()` why it does not publish,
-`oldest_pending_at` since when a record waits; `client.health()` and the probes include it.
+kept. Everything else waits until it can be published, a missing permission or topic included.
+A record given up, a destination that refuses every message and a store that fails are events
+(`client.on("outbox.*")`) and logged; OpenTelemetry gets `fanferro.outbox.oldest_pending_age`,
+`refusing`, `store_failures` and `abandoned`. `relay.health()` tells: `not_ready()` why it does not
+publish, `oldest_pending_at` since when a record waits; `client.health()` and the probes include it.
 
 ## Idempotency
 

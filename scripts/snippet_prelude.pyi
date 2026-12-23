@@ -17,6 +17,7 @@ import sqlite3 as sqlite3
 import threading as threading
 import time as time
 import types as types
+from collections.abc import AsyncGenerator as AsyncGenerator
 from collections.abc import Sequence as Sequence
 from contextvars import ContextVar as ContextVar
 from datetime import datetime as datetime
@@ -130,6 +131,11 @@ class AvroRecord:
 class asyncpg:
     """The parts of asyncpg (not installed) that the snippets use."""
 
+    @staticmethod
+    def create_pool(
+        dsn: str, *, min_size: int = 10, command_timeout: float | None = None
+    ) -> contextlib.AbstractAsyncContextManager[asyncpg.Pool]: ...
+
     class Record:
         def __getitem__(self, key: str) -> Any: ...
 
@@ -146,6 +152,7 @@ class asyncpg:
 # The application's objects ---------------------------------------------------------------------
 
 client: fanferro.Client
+outbox: fanferro.outbox.SqliteOutbox
 relay: fanferro.outbox.OutboxRelay
 logger: logging.Logger
 topic: fanferro.Topic
