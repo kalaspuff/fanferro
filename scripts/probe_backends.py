@@ -1464,7 +1464,7 @@ async def receive_until_dead_lettered(probe: Probe, queue: fanferro.Queue, dlq: 
         await asyncio.to_thread(receive)
 
 
-@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=420)
+@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=600)
 async def sqs_message_move_task(probe: Probe) -> None:
     """SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter
     queue, which SQS's redrive policy did not move there: to their source, and to a named queue."""
@@ -1905,10 +1905,7 @@ async def sns_deleted_topic(probe: Probe) -> None:
     await probe.outcome("delete_again", topic.delete())
 
 
-# -- large payloads --------------------------------------------------------------------------------
-
-
-# -- limits and redrive policies that no recorded run has answered (docs/parity, "Open questions") ----
+# -- limits and redrives: questions for the next run on AWS (docs/parity) ------------------------
 
 
 async def raw_call(probe: Probe, key: str, function: Callable[..., Any], **arguments: Any) -> Any:
@@ -2166,7 +2163,7 @@ async def limits_batches(probe: Probe) -> None:
         probe.fact(f"{name}.received", sorted(set(collector.labels(received)) - _canaries(collector, received)))
 
 
-@scenario("sns.signatures")
+@scenario("sns.signatures", timeout=480)
 async def sns_signatures(probe: Probe) -> None:
     """Wrapped notifications of standard and FIFO topics with both signature versions, received by a
     client that verifies their signatures (on AWS and memory: emulators do not sign)."""
@@ -2213,7 +2210,7 @@ async def sns_signatures(probe: Probe) -> None:
             probe.fact(f"info.{key}.certificate", notification.get("SigningCertURL"))
 
 
-REDRIVE_REFUSALS: dict[str, dict[str, Any]] = {
+REDRIVE_ALLOW_POLICIES: dict[str, dict[str, Any]] = {
     "allow_all": {"redrivePermission": "allowAll"},
     "deny_all": {"redrivePermission": "denyAll"},
     "by_queue_listed": {"redrivePermission": "byQueue", "sourceQueueArns": ["<created>", "<set>"]},
@@ -2232,21 +2229,24 @@ async def redrive_allow_policy(probe: Probe) -> None:
     def arn(name: str) -> str:
         return f"arn:aws:sqs:{probe.target.region}:{account}:{name}"
 
-    for key, policy in REDRIVE_REFUSALS.items():
+    created: dict[str, dict[str, str]] = {}
+    for key, policy in REDRIVE_ALLOW_POLICIES.items():
         short = key.replace("_", "")
         names = {use: probe.name(f"allow-{short}-{use}") for use in ("dlq", "created", "set", "other")}
         allow = dict(policy)
         if "sourceQueueArns" in allow:  # queues that do not exist yet
             allow["sourceQueueArns"] = [arn(names[use.strip("<>")]) for use in allow["sourceQueueArns"]]
         dlq = probe.client().queue(names["dlq"], attributes={"RedriveAllowPolicy": json.dumps(allow)})
-        if await probe.outcome(f"{key}.dead_letter_queue", dlq.resolve()) is None:
-            continue
+        if await probe.outcome(f"{key}.dead_letter_queue", dlq.resolve()) is not None:
+            await probe.client().queue(names["set"]).resolve()
+            created[key] = names
+    if probe.target.real:
+        await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
+    for key, names in created.items():
         redrive = {"RedrivePolicy": json.dumps({"deadLetterTargetArn": arn(names["dlq"]), "maxReceiveCount": 3})}
-        created = probe.client().queue(names["created"], attributes=redrive)
-        await probe.outcome(f"{key}.create_source", created.resolve())
-        await probe.client().queue(names["set"]).resolve()
-        existing = probe.client().queue(names["set"], attributes=redrive)
-        await probe.outcome(f"{key}.set_source", existing.resolve())
+        for use in ("created", "set"):
+            source = probe.client().queue(names[use], attributes=redrive)
+            await probe.outcome(f"{key}.source_{use}", source.resolve())
 
 
 @scenario("redrive.allow_policy_malformed")
@@ -2297,13 +2297,13 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     dlq = queue.dead_letter_queue
     assert dlq is not None
     sqs = probe.target.boto3_client("sqs")
-    policy = json.dumps({"deadLetterTargetArn": dlq.arn, "maxReceiveCount": 1})
     deny = {"RedriveAllowPolicy": json.dumps({"redrivePermission": "denyAll"})}
     await raw_call(probe, "tighten", sqs.set_queue_attributes, QueueUrl=dlq.url, Attributes=deny)
     if probe.target.real:
         await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
     attributes = await asyncio.to_thread(sqs.get_queue_attributes, QueueUrl=queue.url, AttributeNames=["RedrivePolicy"])
-    probe.fact("source_keeps_policy", "RedrivePolicy" in attributes.get("Attributes", {}))
+    policy = attributes.get("Attributes", {}).get("RedrivePolicy")
+    probe.fact("source_keeps_policy", policy is not None)
     sources = await raw_call(probe, "list_sources", sqs.list_dead_letter_source_queues, QueueUrl=dlq.url)
     probe.fact("listed_sources", len((sources or {}).get("queueUrls", [])))
     await queue.send({"label": "moved"})
@@ -2311,8 +2311,9 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     probe.fact("sqs_moves_after_tightening", (await dlq.approximate_count()).visible)
     await move_task(probe, dlq, "move_task", None, expect=1)
     await moved_messages(probe, client, queue, "move_task", expect=1)
-    name = queue.name
-    await raw_call(probe, "create_source_again", sqs.create_queue, QueueName=name, Attributes={"RedrivePolicy": policy})
+    if policy is not None:  # as SQS returns it: other text is a different value for CreateQueue
+        same = {"RedrivePolicy": policy}
+        await raw_call(probe, "create_source_again", sqs.create_queue, QueueName=queue.name, Attributes=same)
     for key, count in (("same", 1), ("other", 2)):
         changed = json.dumps({"deadLetterTargetArn": dlq.arn, "maxReceiveCount": count})
         await raw_call(
@@ -2324,30 +2325,35 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
         )
 
 
-@scenario("redrive.allow_policy_subscription", timeout=360)
+@scenario("redrive.allow_policy_subscription", timeout=480)
 async def redrive_allow_policy_subscription(probe: Probe) -> None:
-    """A subscription's dead-letter queue under ``denyAll``: whether SNS accepts it, and whether it
-    gets a message whose queue is gone."""
+    """A subscription's dead-letter queue under ``denyAll``, next to one without a policy: whether SNS
+    accepts it, and whether it gets a message whose queue is gone."""
     client = probe.client()
     topic = client.topic(probe.name("allowsub-topic"))
-    queue = client.queue(probe.name("allowsub"))
-    witness = client.queue(probe.name("allowsub-witness"))
-    denying = QueueAttributes(redrive_allow_policy={"redrivePermission": "denyAll"})
-    dlq = client.queue(probe.name("allowsub-dlq"), attributes=denying)
-    client.subscription(topic, witness)
-    subscription = client.subscription(topic, queue, dead_letter_queue=dlq)
-    for name, resource in (("queue", queue), ("dead_letter_queue", dlq)):
-        await probe.outcome(name, resource.resolve())
-    if await probe.outcome("subscribe", subscription.resolve()) is None:
-        return
-    async with Collector(probe, client, [queue, witness]) as collector:
-        await warm_up(probe, topic, collector, queue)
-    await queue.delete()
+    policies = {
+        "without_policy": None,
+        "deny_all": QueueAttributes(redrive_allow_policy={"redrivePermission": "denyAll"}),
+    }
+    pairs: dict[str, tuple[fanferro.Queue, fanferro.Queue]] = {}
+    for key, attributes in policies.items():
+        queue = client.queue(probe.name(f"allowsub-{key}"))
+        dlq = client.queue(probe.name(f"allowsub-{key}-dlq"), attributes=attributes)
+        subscription = client.subscription(topic, queue, dead_letter_queue=dlq)
+        if await probe.outcome(f"{key}.subscribe", subscription.resolve()) is not None:
+            pairs[key] = (queue, dlq)
+    async with Collector(probe, client, [queue for queue, _ in pairs.values()]) as collector:
+        for queue, _ in pairs.values():
+            await warm_up(probe, topic, collector, queue)
+    for queue, _ in pairs.values():
+        await queue.delete()
     if probe.target.real:
         await asyncio.sleep(65)  # a deleted queue may go on taking messages for up to a minute
     await topic.publish({"label": "undeliverable"})
-    messages = await collect(probe, client, dlq, 1)
-    probe.fact("dead_letter_queue_received", sorted({label_of(m) for m in messages} & {"undeliverable"}))
+    async with Collector(probe, client, [dlq for _, dlq in pairs.values()]) as collector:
+        await collector.wait(lambda: all("undeliverable" in collector.labels(dlq) for _, dlq in pairs.values()))
+    for key, (_, dlq) in pairs.items():
+        probe.fact(f"{key}.dead_lettered", "undeliverable" in collector.labels(dlq))
 
 
 def describe_filtered(result: fanferro.RedriveResult | fanferro.DeleteMessagesResult) -> dict[str, Any]:
@@ -2424,6 +2430,9 @@ async def redrive_filtered(probe: Probe) -> None:
             if kind == "fifo":
                 groups = {g: [label_of(m) for m in messages if m.group_id == g] for g in "gh"}
                 probe.fact(f"{kind}.{name}_by_group", groups)
+
+
+# -- large payloads --------------------------------------------------------------------------------
 
 
 @scenario("payloads.roundtrip", timeout=360)

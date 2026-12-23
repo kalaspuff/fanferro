@@ -198,6 +198,28 @@ a control with messages that SQS's own redrive policy moved.
 
 None of the first run's questions is still open; the findings they led to are in the tables above.
 
+## Questions for the next run
+
+These scenarios ask real AWS what no recorded run has answered. To run them, some at a time side by side:
+
+```bash
+uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 4 \
+  --only '^(limits|redrive)\.' --only '^sns\.signatures$' --only '^sqs\.message_move_task'
+```
+
+| Scenario | Question |
+| --- | --- |
+| `limits.numbers` | Does the rule for `Number` values hold for numbers of 39 and more digits that end in zeros, for `1E+40`, `9.9E+125`, `1.5E-128` and `0.<38 zeros>1`, and for zeros with an exponent, on SQS and SNS? Does an invalid number fail its entry or the whole batch? |
+| `limits.attributes` | Is 100 the limit of attributes on SQS and SNS (M13), what is the error for 101, and does SNS discard 101 for a raw subscription? |
+| `limits.batches` | Is a queue batch limited to 1 MiB in all and a topic batch to the topic's `MaximumMessageSize` (M14), with which code and text, also for topics with 1 KiB and 1 MiB? What becomes of a 1 MiB message for a wrapped subscription? |
+| `sns.signatures` | Do the signatures of wrapped notifications verify for FIFO topics, and with `SignatureVersion` 2 (S12)? |
+| `sqs.message_move_task`, `sqs.message_move_task_native` | Does SQS's own redrive move messages that fanferro sent to the dead-letter queue when the task names a destination (M15)? The second is the control: messages that SQS moved there itself |
+| `redrive.filtered` | Do `Queue.redrive()` and `Queue.delete_messages()` by type and reason (#424) leave what they skip visible at once, and in order on FIFO queues? Memory and MiniStack answer alike |
+| `redrive.allow_policy` | Which sources does a dead-letter queue's `RedriveAllowPolicy` refuse, when the source is created and when it gets its redrive policy? May `byQueue` name queues that do not exist, or no queue at all? |
+| `redrive.allow_policy_malformed` | Which policies does SQS refuse, with which text? Does it take ARNs of another account or region? |
+| `redrive.allow_policy_tightened` | When a policy becomes `denyAll` while a source uses the queue: does the source keep its redrive policy, do SQS and a move task still move messages, and does `CreateQueue` of the source still succeed? |
+| `redrive.allow_policy_subscription` | Does `denyAll` keep SNS from using the queue as a subscription's dead-letter queue? Memory and MiniStack never dead-letter what SNS cannot deliver, with or without a policy |
+
 ## Emulator differences fanferro's tests must not rely on
 
 MiniStack, used by fanferro's end-to-end tests, differs (as recorded with 1.5.27) from AWS in: queue attribute and
@@ -214,7 +236,7 @@ runs, apart from fanferro's own changes and new scenarios, in this: the missing-
 unsubscribed-subscription texts and two SNS error codes (`InvalidParameter`) are now AWS's, and
 subscribing again with other attributes is refused (S4). 1.6.2 already answered so.
 
-Neither probe covers a dead-letter queue's `RedriveAllowPolicy` yet, on AWS either. MiniStack 1.6.4
+No run on AWS covers a dead-letter queue's `RedriveAllowPolicy` yet. MiniStack 1.6.4
 refuses a source that a `byQueue` policy does not list, on `CreateQueue` and `SetQueueAttributes`, and
 shows the refused policy as `RedrivePolicy(maxReceiveCount=3, deadLetterTargetArn=...)` rather than the
 JSON it was sent. It accepts sources under `denyAll`, and every malformed policy: invalid JSON, an
