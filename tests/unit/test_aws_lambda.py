@@ -202,14 +202,17 @@ async def test_sns_documents_that_sns_did_not_sign_are_not_unwrapped() -> None:
 
     client = memory_client()
     client.queue("orders")
-    records_of = [{**SNS, "messageId": name, "body": json.dumps(body)} for name, body in bodies.items()]
+    records_of = [
+        {**SNS, "messageId": name, "receiptHandle": f"AQEB{name}==", "body": json.dumps(body)}
+        for name, body in bodies.items()
+    ]
     response = await fanferro.aws_lambda.sqs_handler(client, note).handle({"Records": [*records_of, SNS]})
     failed = sorted(item["itemIdentifier"] for item in response["batchItemFailures"])
     assert failed == ["certificate", "empty", "version"]
     assert sorted(verified, key=repr) == [
-        (None, None),  # "number": no notification that SNS writes, passed on as it is
         ("arn:aws:sns:us-east-1:000000000000:orders", True),
         ("arn:aws:sns:us-east-1:000000000000:orders.fifo", False),
+        (None, None),  # "number": no notification that SNS writes, passed on as it is
     ]
     await client.close()
 
