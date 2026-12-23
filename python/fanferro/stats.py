@@ -591,7 +591,7 @@ class RelayHealth(_HealthSnapshot):
     cannot give up the call by itself), or the relay stopped by itself (``max_store_failures``).
     :meth:`ready` is the readiness verdict: ``True`` while the relay does its work. It is ``False`` before the
     relay runs and once it stops, while its store fails, while a destination refuses every message, and
-    when records waited for long without one being published. A restart would not help these, so such a
+    when one has accepted none for long. A restart would not help these, so such a
     relay stays healthy. :meth:`problems` and :meth:`not_ready` say why.
 
     Attributes:
@@ -604,11 +604,12 @@ class RelayHealth(_HealthSnapshot):
         round_gap: Seconds the relay has waited for an answer of its store or AWS; 0 while it pauses.
         round_timeout: The relay's ``round_timeout``.
         store_timeout: The ``timeout`` of the store, if it has one, as ``SqliteOutbox`` does.
-        publish_gap: Seconds that records have waited for a destination that accepts nothing (AWS throttles, fails
-            or does not answer), of the one in trouble for longest; 0 while each accepts some. It stays while rounds
-            find no such records, since another relay may hold them, and is forgotten after two minutes of that.
-            A record refused for what it is, or too slow by itself, does not count: see :attr:`oldest_pending_at`.
-        last_publish_error: The latest error of that destination (``None`` if there is none).
+        failing: Destinations that accept nothing for a reason that may pass (AWS throttles, fails or does not
+            answer), by name, with their latest errors, the one in trouble for longest first. One stays while
+            rounds find no records for it, since another relay may hold them, and is forgotten after two minutes
+            of that (longer with a long ``poll_interval`` or ``round_timeout``). A record refused for what it is,
+            or too slow by itself, does not count: see :attr:`oldest_pending_at`.
+        publish_gap: Seconds that records have waited for the first of :attr:`failing`; 0 if there is none.
         consecutive_store_failures: Rounds in which a call of the store failed since one without an error. When it
             was marking published records that failed, only marking some, or two minutes, ends the row.
         last_store_error: The latest error of the store, also after later calls succeeded (``None``
@@ -631,8 +632,8 @@ class RelayHealth(_HealthSnapshot):
     round_gap: float
     round_timeout: float | None
     store_timeout: float | None = None
+    failing: Mapping[str, RelayFailure]
     publish_gap: float
-    last_publish_error: RelayFailure | None
     consecutive_store_failures: int
     last_store_error: RelayFailure | None
     refusing: Mapping[str, RelayFailure]
@@ -699,9 +700,9 @@ class RelayHealth(_HealthSnapshot):
             for name, error in self.refusing.items()
         )
         if self.publish_gap > limit:
-            error = f" (last: {self.last_publish_error._text()})" if self.last_publish_error is not None else ""
-            text = f"outbox relay {self.name} could publish nothing for {self.publish_gap:.0f} s{error}"
-            findings.append((text, False))
+            name, error = next(iter(self.failing.items()))
+            gap = f"{self.publish_gap:.0f} s (last: {error._text()})"
+            findings.append((f"outbox relay {self.name} could publish nothing to {name} for {gap}", False))
         return findings
 
 

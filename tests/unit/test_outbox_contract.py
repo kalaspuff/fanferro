@@ -945,15 +945,15 @@ def test_a_sqlite_relay_releases_what_waits_when_the_program_ends_while_it_marks
         await outbox.create_table()
         broker = fanferro.MemoryBroker()
         client = fanferro.testing.memory_client(broker=broker)
-        async with client:
-            refusing, open_ = client.queue("refusing.fifo"), client.queue("open.fifo")
-            for message in [await refusing.prepare({"n": n}, group_id="g") for n in range(3)]:
-                _adder(database)(message)
-            _adder(database)(await open_.prepare({"n": 3}, group_id="h"))
-            with broker.fail("sqs:SendMessage", code="AccessDenied", resource="refusing.fifo"):
-                relay = asyncio.create_task(fanferro.outbox.OutboxRelay(client, outbox).run())
-                await fanferro.testing.wait_for(marking.is_set, timeout=10, interval=0.01)
-                await asyncio.sleep(0.05)
+        await client.connect()  # and not closed, which would end the relay before
+        refusing, open_ = client.queue("refusing.fifo"), client.queue("open.fifo")
+        for message in [await refusing.prepare({"n": n}, group_id="g") for n in range(3)]:
+            _adder(database)(message)
+        _adder(database)(await open_.prepare({"n": 3}, group_id="h"))
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="refusing.fifo"):
+            relay = asyncio.create_task(fanferro.outbox.OutboxRelay(client, outbox).run())
+            await fanferro.testing.wait_for(marking.is_set, timeout=10, interval=0.01)
+            await asyncio.sleep(0.05)
         assert not relay.done()
 
     asyncio.run(main())
