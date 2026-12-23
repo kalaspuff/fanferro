@@ -195,6 +195,9 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
     ] {
         assert!(check(url, TOPIC).unwrap_err().contains("untrusted SigningCertURL"), "{url}");
     }
+    // What an emulator's messages hold: the error names the option.
+    let emulated = check("http://localhost:4566/cert.pem", TOPIC).unwrap_err();
+    assert!(emulated.contains("verify_sns_signatures=False"), "{emulated}");
     assert!(check(CERT_URL, "arn:aws:sns:us-west-2.evil:1:t").is_err(), "a region that is not a DNS label");
     // Not even on the endpoint its region names: a region that is not a DNS label is no region.
     for (region, url) in [
