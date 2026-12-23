@@ -758,7 +758,8 @@ impl Client {
 fn refused_for_an_entry(destination: &Destination, error: &Error) -> bool {
     matches!(destination, Destination::Topic { .. })
         && error.aws().is_some_and(|aws| {
-            aws.kind == crate::error::AwsErrorKind::InvalidRequest && !aws.message.contains("TopicArn")
+            aws.kind == crate::error::AwsErrorKind::InvalidRequest
+                && !aws.message.as_deref().is_some_and(|text| text.contains("TopicArn"))
         })
 }
 
