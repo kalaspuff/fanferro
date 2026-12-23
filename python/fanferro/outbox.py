@@ -111,7 +111,7 @@ class OutboxStore(Protocol):
     to end their claims; they stay pending and are not counted as attempts. It is also called for
     records that wait for a destination that refuses every message (see :class:`OutboxRelay`).
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
-    that wait to run out, so that it tries such a destination once per lease.
+    that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
     A relay calls its store one call at a time. Delivery stays at least once whatever the store
     does: a relay that dies between publishing and marking has its records published again.
