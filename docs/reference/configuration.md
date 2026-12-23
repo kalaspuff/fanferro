@@ -203,7 +203,7 @@ holds the records it claimed, longer than a round takes), `timeout` (30 s, for a
 database). `InMemoryOutbox`: `lease` (60 s).
 
 `OutboxRelay`: `batch_size` (50 records claimed per round), `poll_interval` (1 s: the pause after a
-round that published nothing; it grows to 10 s while nothing works), `round_timeout` (30 s to claim and
+round that published nothing; it grows to 10 s while the store fails), `round_timeout` (30 s to claim and
 publish, below the store's lease; `None` for no limit), `max_attempts` (10 refusals of a record for
 what it is before it is given up; `None` for no limit).
 
