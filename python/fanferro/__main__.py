@@ -148,15 +148,17 @@ def _failure_json(failure: RedriveFailure) -> dict[str, Any]:
     }
 
 
-def _print_left(result: RedriveResult | DeleteMessagesResult) -> None:
+def _print_left(result: RedriveResult | DeleteMessagesResult, *, stopped: bool) -> None:
     from fanferro.redrive import DeleteMessagesResult
 
     if result.skipped:
         print(f"skipped {result.skipped} message(s) that did not match (still in the queue)")
     if result.unreached != 0:
         count = "an unknown number of" if result.unreached is None else f"about {result.unreached}"
-        print(f"did not reach {count} message(s) behind others of their FIFO message group")
-        if isinstance(result, DeleteMessagesResult) and result.dry_run:
+        # The error that stopped it says why.
+        why = "" if stopped else " behind others of their FIFO message group"
+        print(f"did not reach {count} message(s){why}")
+        if isinstance(result, DeleteMessagesResult) and result.dry_run and not stopped:
             print("  deleting the messages in front of them may bring up more to delete")
     if result.unreleased:
         print(f"could not make {result.unreleased} message(s) visible again: they reappear within minutes")
@@ -194,7 +196,7 @@ async def _delete(queue: Queue, args: argparse.Namespace) -> int:
             print(f"  {count:>6} of type {printable(name)}" if name else f"  {count:>6} without a type")
         for failure in result.not_deleted:
             print(printable(f"not deleted: {_failure_line(failure)}"))
-        _print_left(result)
+        _print_left(result, stopped=stopped is not None)
         if result.dry_run and total:
             print("nothing was deleted: add --yes to delete them")
     if stopped is not None:
@@ -267,7 +269,7 @@ async def _dlq(args: argparse.Namespace) -> int:
                 print(printable(f"not moved: {_failure_line(failure)}"))
             for failure in result.not_deleted:
                 print(printable(f"moved but not deleted (now in both queues): {_failure_line(failure)}"))
-            _print_left(result)
+            _print_left(result, stopped=stopped is not None)
         if stopped is not None:
             print(printable(f"fanferro: redrive stopped: {stopped.__cause__ or stopped}"), file=sys.stderr)
             return 1
