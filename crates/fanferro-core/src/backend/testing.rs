@@ -1561,3 +1561,77 @@ impl SqsApi for LostVisibilityAnswers {
         self.inner.purge_queue(queue_url).await
     }
 }
+
+/// SQS whose clock is `behind` that of the client, and whose first `lost` `SendMessageBatch` calls reach
+/// `inner` (and store the messages), but whose answers are lost.
+#[derive(Debug)]
+pub(crate) struct OddSends {
+    inner: Arc<dyn SqsApi>,
+    behind: ::time::Duration,
+    lost: parking_lot::Mutex<usize>,
+}
+
+impl OddSends {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>, behind: ::time::Duration, lost: usize) -> Self {
+        Self { inner, behind, lost: parking_lot::Mutex::new(lost) }
+    }
+}
+
+#[async_trait]
+impl SqsApi for OddSends {
+    async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
+        self.inner.send_message(queue_url, request).await
+    }
+    async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
+        let answer = self.inner.send_message_batch(queue_url, entries).await;
+        let mut lost = self.lost.lock();
+        if *lost > 0 {
+            *lost -= 1;
+            return Err(AwsError::new("sqs", "SendMessageBatch", AwsErrorKind::Network, "connection reset").into());
+        }
+        answer
+    }
+    async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
+        let mut messages = self.inner.receive_messages(request).await?;
+        for system in messages.iter_mut().map(|message| &mut message.system) {
+            for time in [&mut system.sent_timestamp, &mut system.approximate_first_receive_timestamp] {
+                *time = time.map(|time| time - self.behind);
+            }
+        }
+        Ok(messages)
+    }
+    async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
+        self.inner.delete_message_batch(queue_url, receipt_handles).await
+    }
+    async fn change_visibility_batch(
+        &self,
+        queue_url: &str,
+        entries: Vec<VisibilityChange>,
+    ) -> Result<BatchResult<()>> {
+        self.inner.change_visibility_batch(queue_url, entries).await
+    }
+    async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        self.inner.get_queue_url(name, owner_account_id).await
+    }
+    async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.get_queue_attributes(queue_url).await
+    }
+    async fn create_queue(&self, name: &str, attributes: &StringMap, tags: &StringMap) -> Result<String> {
+        self.inner.create_queue(name, attributes, tags).await
+    }
+    async fn set_queue_attributes(&self, queue_url: &str, attributes: &StringMap) -> Result<()> {
+        self.inner.set_queue_attributes(queue_url, attributes).await
+    }
+    async fn list_queue_tags(&self, queue_url: &str) -> Result<StringMap> {
+        self.inner.list_queue_tags(queue_url).await
+    }
+    async fn tag_queue(&self, queue_url: &str, tags: &StringMap) -> Result<()> {
+        self.inner.tag_queue(queue_url, tags).await
+    }
+    async fn delete_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.delete_queue(queue_url).await
+    }
+    async fn purge_queue(&self, queue_url: &str) -> Result<()> {
+        self.inner.purge_queue(queue_url).await
+    }
+}
