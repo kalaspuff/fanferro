@@ -35,7 +35,8 @@ pub struct ClientConfig {
     #[serde(default)]
     pub fetch: FetchSettings,
     /// Retries for batch entries the service reports as failed (or leaves out of its response)
-    /// and for checksum mismatches; failed batch calls are retried by the SDK only.
+    /// and for checksum mismatches; failed batch calls are retried by the SDK only, except that the
+    /// entries of one SNS refuses as invalid are sent one by one.
     #[serde(default)]
     pub publish_retry: RetrySettings,
     /// Verify the MD5 digests returned by SQS for sent and received messages (opt-in: TLS
