@@ -526,6 +526,36 @@ async def test_a_group_that_publishes_slowly_is_not_postponed(
         assert not outbox.pending
 
 
+async def test_marking_that_takes_long_does_not_make_the_pause_longer(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    dead, works = memory_client.queue("outbox-dead"), memory_client.queue("outbox-works")
+    tries: list[float] = []
+    async with memory_client:
+        publish, mark = memory_client.publish_prepared_batch, outbox.mark_published
+        loop = asyncio.get_running_loop()
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if messages[0].destination_name == "outbox-dead":
+                tries.append(loop.time())
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.15)  # marked as the round ends
+            return await publish(messages)
+
+        async def slow_mark(ids: Sequence[str]) -> None:
+            await asyncio.sleep(1)
+            await mark(ids)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        monkeypatch.setattr(outbox, "mark_published", slow_mark)
+        for queue in (dead, works):
+            outbox.add(await queue.prepare({"n": 0}))
+        async with _running(OutboxRelay(memory_client, outbox, round_timeout=0.2, poll_interval=0.01)):
+            await wait_for(lambda: len(tries) == 2, timeout=10)
+    assert tries[1] - tries[0] < 0.2 + 1 + 1 + 0.4 + 0.4  # the round, marking (twice at most), the pause, some room
+
+
 async def test_a_destination_that_fails_slowly_leaves_the_others_most_of_the_time(
     memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
