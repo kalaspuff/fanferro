@@ -26,6 +26,18 @@ client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_time
 Kubernetes: set the grace period above that, and avoid sending traffic during termination
 (preStop hooks are not needed for queue consumers).
 
+`run()` handles signals only while it runs. Before that, while `async with client` provisions,
+SIGTERM ends an ordinary process at once, but a container's first process (PID 1) ignores it: the
+worker would finish starting and work until it is killed. Let it exit, before `asyncio.run`:
+
+```python
+def exit_on_sigterm(signum: int, frame: types.FrameType | None) -> None:
+    raise SystemExit(128 + signum)
+
+signal.signal(signal.SIGTERM, exit_on_sigterm)   # client.run() replaces it while it runs
+asyncio.run(main())
+```
+
 ## Health checks
 
 `fanferro.health` answers the probes of Kubernetes, ECS and load balancers, with an HTTP server or
@@ -44,7 +56,10 @@ async with fanferro.health.serve(client, port=8080), client:
 
 **Live** means that a restart would not help. A process that is still provisioning is live, so no
 startup probe is needed; so is one that drains, and one that backs off because SQS throttles it or
-the network fails: restarting every worker then makes things worse. `/livez` fails when
+the network fails: restarting every worker then makes things worse. (Provisioning gives up after
+five attempts, though: `async with client` then raises, and the process ends unless you catch it.
+`Provisioning.assume()` makes no calls that could be throttled, see
+[provisioning](provisioning.md).) `/livez` fails when
 
 * the event loop is blocked: the server cannot answer, so the probe times out;
 * a consumer's dispatcher, which hands messages to handlers, has not run for `max_dispatch_gap`
@@ -52,7 +67,9 @@ the network fails: restarting every worker then makes things worse. `/livez` fai
 * a consumer has received nothing for `max_receive_gap` (60 s by default; an empty long poll
   counts as a receive), and receives hang or fail with an error that retrying cannot fix (a
   deleted queue, revoked credentials, a missing `sqs:ReceiveMessage` permission). The time a
-  consumer waits for free in-flight slots, the rate limiter or a resume does not count;
+  consumer waits for free in-flight slots, the rate limiter or a resume does not count. Keep the
+  gap well above the consumers' `wait_time` (20 s by default): a long poll on an empty queue
+  counts only when it ends;
 * a consumer stopped by itself: its start raised an error (a missing queue), or its receives kept
   failing (`max_receive_failures`, below).
 
@@ -97,6 +114,9 @@ containers:
       timeoutSeconds: 5
 ```
 
+A consumer whose queue is gone is restarted about 90 seconds later: `max_receive_gap`, then three
+failed probes.
+
 ### ECS
 
 ECS runs a command inside the container, and replaces the task once it has failed `retries` times.
@@ -110,6 +130,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 ```
 
 ```json
+"stopTimeout": 45,
 "healthCheck": {
   "command": ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/fanferro-live || echo 0) )) -lt 30"],
   "interval": 10,
@@ -119,21 +140,24 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 }
 ```
 
-In an image without a shell (distroless), let Python check it, without importing fanferro:
+`stopTimeout` is the time to drain after SIGTERM (30 seconds unless set, less than the default
+`drain_timeout` + `cancel_timeout`). In an image without a shell (distroless), let Python check it, without importing fanferro:
 
 ```json
 "command": ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.stat('/tmp/fanferro-live').st_mtime >= 30)"]
 ```
 
-With `readonlyRootFilesystem`, `/tmp` cannot be written and the client does not start
-(`ConfigurationError`): add an empty volume (`"volumes": [{"name": "run"}]`), mount it
-(`"mountPoints": [{"sourceVolume": "run", "containerPath": "/run/worker"}]`; it must be writable by
-the container's user) and use a path in it. Or serve HTTP and ask it from the command, which needs
-no file (images such as `python:slim` have no `curl`):
+With `readonlyRootFilesystem`, `/tmp` cannot be written, and `touch_file` raises
+`ConfigurationError` before the client provisions. The simplest way out is to use no file: serve
+HTTP (`fanferro.health.serve(client, port=8080, host="127.0.0.1")`) and ask it from the command
+(images such as `python:slim` have no `curl`):
 
 ```json
-"command": ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/livez', timeout=4)"]
+"command": ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/livez', timeout=4)"]
 ```
+
+Or mount an empty volume that the container's user can write (`"volumes": [{"name": "run"}]`,
+`"mountPoints": [{"sourceVolume": "run", "containerPath": "/run/worker"}]`) and use a path in it.
 
 ### In code
 

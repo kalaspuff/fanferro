@@ -413,7 +413,8 @@ class ConsumerHealth(_HealthSnapshot):
 
         Args:
             max_receive_gap: Longest :attr:`receive_gap` of a healthy running consumer (seconds or a
-                ``timedelta``; :data:`DEFAULT_MAX_RECEIVE_GAP`). A consumer whose receives keep being
+                ``timedelta``; :data:`DEFAULT_MAX_RECEIVE_GAP`), well above its ``wait_time``: a long
+                poll on an empty queue counts only when it ends. A consumer whose receives keep being
                 answered with a retryable error (throttling, a network failure) is healthy beyond it.
             max_dispatch_gap: Longest :attr:`dispatch_gap` of a healthy running consumer (seconds or
                 a ``timedelta``; :data:`DEFAULT_MAX_DISPATCH_GAP`).

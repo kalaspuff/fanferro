@@ -150,7 +150,7 @@ An HTTP server that answers liveness and readiness probes (see
 | `port` | `8080` | Port to listen on; `0` takes any free one (`server.port` tells which) |
 | `host` | `None` | Address to listen on; `None` is every interface, IPv4 and IPv6 |
 | `details` | `False` | Put the reasons into failing answers (they name consumers, queues and AWS error codes) |
-| `max_receive_gap` | `60.0` | Longest time a live consumer may receive nothing (seconds or a `timedelta`), unless it backs off from a retryable error |
+| `max_receive_gap` | `60.0` | Longest time a live consumer may receive nothing (seconds or a `timedelta`), unless it backs off from a retryable error; keep it well above the consumers' `wait_time` |
 | `max_dispatch_gap` | `30.0` | Longest time a live consumer's dispatcher may not run (seconds or a `timedelta`) |
 
 ## `fanferro.health.touch_file(client, ...)`
