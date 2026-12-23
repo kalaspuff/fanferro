@@ -354,6 +354,8 @@ struct State {
     sequence: u64,
     /// How far reads of queue attributes lag behind their writes ([`MemoryBroker::lag_queue_attributes`]).
     attribute_lag: Duration,
+    /// How far the message counts of `GetQueueAttributes` lag ([`MemoryBroker::lag_message_counts`]).
+    count_lag: Duration,
 }
 
 impl State {
@@ -681,7 +683,8 @@ impl MemoryBroker {
     /// Makes `GetQueueAttributes` answer with the attributes a queue had `lag` ago, as SQS may for
     /// up to 60 seconds after `SetQueueAttributes` ("the change can take up to 60 seconds for most
     /// of the attributes to propagate"): for tests of code that reads, changes and writes back an
-    /// attribute such as a queue's `Policy`. Message counts stay current. A zero `lag` turns it off
+    /// attribute such as a queue's `Policy`. Message counts stay current (see
+    /// [`lag_message_counts`](Self::lag_message_counts)). A zero `lag` turns it off
     /// (as does [`reset`](Self::reset)); writes made before it was turned on are not delayed.
     pub fn lag_queue_attributes(&self, lag: Duration) {
         let mut state = self.inner.state.lock();
@@ -690,6 +693,19 @@ impl MemoryBroker {
             for queue in state.queues.values_mut() {
                 queue.attribute_history.clear();
             }
+        }
+    }
+
+    /// Makes `GetQueueAttributes` answer with the message counts (`ApproximateNumberOfMessages` and
+    /// its two siblings) a queue had `lag` ago, as SQS may for about a minute (docs/parity M17): for
+    /// tests of code that waits for a count or decides by one. A zero `lag` turns it off (as does
+    /// [`reset`](Self::reset)); changes made before it was turned on are not delayed.
+    pub fn lag_message_counts(&self, lag: Duration) {
+        let mut state = self.inner.state.lock();
+        let now = Instant::now();
+        state.count_lag = lag;
+        for queue in state.queues.values_mut() {
+            queue.messages.set_count_lag(lag, now);
         }
     }
 }
@@ -940,7 +956,11 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
     }
     validate_each_attribute(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
     let size = request.body.len() + attributes_encoded_len(&request.attributes);
-    if size > queue.max_message_size() {
+    // A notification that quotes a message of up to 1 MiB is longer than any message a sender may send:
+    // SQS takes it (docs/parity M14). Assumed: it moves it to a dead-letter queue too, and a queue with
+    // a lower maximum does not take one longer than that.
+    let from_service = matches!(operation, "SnsDelivery" | "Redrive");
+    if size > queue.max_message_size() && !(from_service && queue.max_message_size() == DEFAULT_MAX_MESSAGE_SIZE) {
         return Err(invalid(
             "sqs",
             operation,
@@ -1636,7 +1656,7 @@ impl SqsApi for MemorySqs {
             .then(|| queue.attribute_history.iter().find(|(at, _)| since.is_none_or(|since| *at > since)))
             .flatten()
             .map_or_else(|| queue.attributes.clone(), |(_, before)| before.clone());
-        let (visible, in_flight, delayed) = queue.messages.counts();
+        let (visible, in_flight, delayed) = queue.messages.reported_counts(now);
         attributes.insert("ApproximateNumberOfMessages".into(), visible.to_string());
         attributes.insert("ApproximateNumberOfMessagesNotVisible".into(), in_flight.to_string());
         attributes.insert("ApproximateNumberOfMessagesDelayed".into(), delayed.to_string());
@@ -1804,6 +1824,7 @@ impl Inner {
         }
         all.extend(attributes.clone());
         sse_follows_kms(&mut all, attributes);
+        let messages = Messages::new(state.count_lag);
         state.queues.insert(
             url.clone(),
             Queue {
@@ -1815,7 +1836,7 @@ impl Inner {
                 fifo: fifo_attribute,
                 attributes: all,
                 tags: tags.clone(),
-                messages: Messages::default(),
+                messages,
                 in_flight_limit: self.options.in_flight_limit,
                 dedup: Dedup::default(),
                 notify: Arc::new(Notify::new()),
@@ -1909,6 +1930,28 @@ fn check_fifo_ids(operation: &'static str, request: &PublishRequest) -> Result<(
                 format!(
                     "Invalid parameter: The {parameter} parameter can only include alphanumeric and punctuation characters. 1 to 128 in length"
                 ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// SNS refuses `Number` attributes that SQS refuses, with its own text (docs/parity M11, M12).
+fn check_numbers(operation: &'static str, attributes: &MessageAttributes) -> Result<()> {
+    for (name, value) in attributes {
+        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
+            && let Some(refusal) = number_refusal(text)
+        {
+            let reason = match refusal {
+                NumberRefusal::Precision => "must have less than 38 precision digits.",
+                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
+            };
+            return Err(aws_error(
+                "sns",
+                operation,
+                AwsErrorKind::InvalidRequest,
+                "ParameterValueInvalid",
+                format!("Message attribute '{name}' number value [{text}] {reason}"),
             ));
         }
     }
@@ -2092,26 +2135,9 @@ fn publish_locked(
             "Invalid parameter: Message contains invalid characters",
         ));
     }
-    for (name, value) in &request.attributes {
-        if let (BaseType::Number, AttributeData::Text(text)) = (value.base_type(), value.data())
-            && let Some(refusal) = number_refusal(text)
-        {
-            // docs/parity M11, M12
-            let reason = match refusal {
-                NumberRefusal::Precision => "must have less than 38 precision digits.",
-                NumberRefusal::Range => "scale must be 10^-128 and 10^126.",
-            };
-            return Err(aws_error(
-                "sns",
-                "Publish",
-                AwsErrorKind::InvalidRequest,
-                "ParameterValueInvalid",
-                format!("Message attribute '{name}' number value [{text}] {reason}"),
-            ));
-        }
-    }
-    // No limit on their number: SNS documents that it takes more than a hundred and discards the
-    // message for its raw subscriptions, whose queues refuse it (docs/parity M13).
+    check_numbers("Publish", &request.attributes)?;
+    // No limit on their number: SNS takes more than a hundred, and drops the message for its raw
+    // subscriptions, whose queues refuse it (docs/parity M13).
     validate_each_attribute(&request.attributes).map_err(|err| sns_invalid("Publish", err.to_string()))?;
     let limit = topic.max_message_size();
     let size = request.message.len() + attributes_encoded_len(&request.attributes);
@@ -2352,8 +2378,11 @@ impl SnsApi for MemorySns {
                 check_fifo_ids("PublishBatch", entry)?;
             }
         }
-        // The topic's limit is on the entries together (docs/parity M14; the text is that of the API
-        // reference until a probe on AWS shows SNS's own).
+        // So does an invalid number (docs/parity M12).
+        for entry in &entries {
+            check_numbers("PublishBatch", &entry.attributes)?;
+        }
+        // The topic's limit is on the entries together (docs/parity M14).
         let size: usize =
             entries.iter().map(|entry| entry.message.len() + attributes_encoded_len(&entry.attributes)).sum();
         if size > topic.max_message_size() {
@@ -2362,7 +2391,7 @@ impl SnsApi for MemorySns {
                 "PublishBatch",
                 AwsErrorKind::InvalidRequest,
                 "BatchRequestTooLong",
-                "The length of all the batch messages put together is more than the limit.",
+                "The length of all the messages put together is more than the limit.",
             ));
         }
         // Like SNS: one trace header per call, kept only when every entry has the same one.

@@ -705,6 +705,112 @@ async fn failed_topic_batch_calls_are_not_retried() {
     assert_eq!(client.metrics().publish_retries.get(), 0);
 }
 
+/// A topic of at most 1024 bytes, which the destination does not know, with a raw subscription, and the
+/// queue's URL.
+async fn small_topic(client: &Client, fifo: bool) -> (Destination, String) {
+    let backend = client.backend();
+    let suffix = if fifo { ".fifo" } else { "" };
+    let typed = |name: &str| if fifo { vec![(name.to_string(), "true".to_string())] } else { vec![] };
+    let mut attributes = StringMap::from_iter(typed("FifoTopic"));
+    attributes.insert("MaximumMessageSize".into(), "1024".into());
+    let arn = backend.sns.create_topic(&format!("t{suffix}"), &attributes, &StringMap::new()).await.unwrap();
+    let attributes = StringMap::from_iter(typed("FifoQueue"));
+    let url = backend.sqs.create_queue(&format!("sub{suffix}"), &attributes, &StringMap::new()).await.unwrap();
+    allow_topics(backend, &url).await;
+    let endpoint = format!("arn:aws:sqs:us-east-1:000000000000:sub{suffix}");
+    let raw = StringMap::from([("RawMessageDelivery".to_string(), "true".to_string())]);
+    backend.sns.subscribe(&arn, "sqs", &endpoint, &raw).await.unwrap();
+    (Destination::Topic { arn, fifo, content_based_deduplication: false, max_message_size: None }, url)
+}
+
+fn sent_ids(results: &[Result<Receipt>]) -> Vec<&str> {
+    results.iter().filter_map(|result| result.as_ref().ok()).map(|receipt| receipt.message_id.as_str()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_sns_refuses_does_not_fail_the_others_of_its_batch() {
+    // docs/parity M12, M14: SNS refuses the whole call for one invalid entry.
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let (destination, url) = small_topic(&client, false).await;
+    let messages = (0..12).map(|i| message(&format!("m{i}"), &"x".repeat(if i == 4 { 1100 } else { 10 }))).collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert_eq!(sent_ids(&results), ["m0", "m1", "m2", "m3", "m5", "m6", "m7", "m8", "m9", "m10", "m11"]);
+    let error = results[4].as_ref().unwrap_err();
+    assert_eq!(error.aws().unwrap().code.as_deref(), Some("BatchRequestTooLong"), "{error}");
+    assert_eq!(broker.queue_messages(&url).unwrap().len(), 11);
+    assert_eq!(client.metrics().publish_failures.get(), 1);
+
+    // Messages that are too large only together all go out.
+    let messages = (0..3).map(|i| message(&format!("n{i}"), &"x".repeat(600))).collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert_eq!(sent_ids(&results), ["n0", "n1", "n2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_sns_refuses_holds_back_the_rest_of_its_fifo_group_only() {
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let (destination, url) = small_topic(&client, true).await;
+    let messages = ["a", "b", "a", "b", "a", "b"].iter().enumerate().map(|(i, group)| OutgoingMessage {
+        group_id: Some((*group).to_string()),
+        ..message(&format!("{group}{i}"), &if i == 2 { "x".repeat(1100) } else { format!("{group}{i}") })
+    });
+    let results = client.publish_batch(&destination, messages.collect()).await.unwrap();
+    assert_eq!(sent_ids(&results), ["a0", "b1", "b3", "b5"]);
+    assert_eq!(results[4].as_ref().unwrap_err().to_string(), results[2].as_ref().unwrap_err().to_string());
+    let bodies: Vec<String> = broker.queue_messages(&url).unwrap().into_iter().map(|m| m.body).collect();
+    assert_eq!(bodies, ["a0", "b1", "b3", "b5"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_held_back_in_a_refused_batch_get_the_error_of_their_group() {
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let (destination, _) = small_topic(&client, true).await;
+    // The call for the batch and that for a0 go through (SNS refuses both), then SNS throttles.
+    let fault = crate::backend::memory::faults::Fault {
+        after: 2,
+        ..crate::backend::memory::faults::Fault::new("sns:Publish", "Throttling")
+    };
+    broker.fail(fault).unwrap();
+    let messages = ["a", "b", "a", "b"].iter().enumerate().map(|(i, group)| OutgoingMessage {
+        group_id: Some((*group).to_string()),
+        ..message(&format!("{group}{i}"), &"x".repeat(if i == 0 { 1100 } else { 10 }))
+    });
+    let results = client.publish_batch(&destination, messages.collect()).await.unwrap();
+    let codes: Vec<_> =
+        results.iter().map(|result| result.as_ref().unwrap_err().aws().unwrap().code.clone().unwrap()).collect();
+    assert_eq!(codes, ["BatchRequestTooLong", "Throttling", "BatchRequestTooLong", "Throttling"]);
+    assert_eq!(client.metrics().publish_retries.get(), 2, "those sent again, not those held back");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_to_a_topic_arn_sns_does_not_take_is_not_sent_one_by_one() {
+    let (_, client) = setup(ClientConfig::default()).await;
+    let arn = "arn:aws:sns:eu-west-1:000000000000:t".to_string();
+    let destination =
+        Destination::Topic { arn, fifo: false, content_based_deduplication: false, max_message_size: None };
+    let messages = (0..3).map(|i| message(&format!("m{i}"), "x")).collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert!(results.iter().all(|result| result.as_ref().unwrap_err().to_string().contains("TopicArn")));
+    assert_eq!(client.metrics().publish_retries.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_ends_the_sending_of_a_refused_batch_one_by_one() {
+    let (broker, client) = setup(ClientConfig::default()).await;
+    let (destination, _) = small_topic(&client, false).await;
+    // The call for the batch and the first message go through, then SNS throttles.
+    let fault = crate::backend::memory::faults::Fault {
+        after: 2,
+        ..crate::backend::memory::faults::Fault::new("sns:Publish", "Throttling")
+    };
+    let fault = broker.fail(fault).unwrap();
+    let messages = (0..5).map(|i| message(&format!("m{i}"), &"x".repeat(600))).collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert_eq!(sent_ids(&results), ["m0"]);
+    assert!(results[1..].iter().all(|result| result.as_ref().unwrap_err().is_retryable()));
+    assert_eq!(broker.fault_state(fault).unwrap().failures, 1, "one throttled call, not one for each message left");
+}
+
 #[tokio::test(start_paused = true)]
 async fn batches_upload_a_bounded_number_of_payloads_at_once() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");

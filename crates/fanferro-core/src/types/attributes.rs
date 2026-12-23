@@ -302,15 +302,18 @@ pub fn number_refusal(text: &str) -> Option<NumberRefusal> {
     refusal(number.digits().len(), number.scale)
 }
 
-/// The `Number` value `text` in a form SQS and SNS take: as it is where they take it so, or else an
-/// equal value without the zeros at its end, with an exponent when it takes more than 38 digits
-/// without one (10^40 as `1E+40`, `0E-200` as `0`). The refusal when there is none.
+/// The `Number` value `text` in a form SQS and SNS take: as it is where they take it so and it is
+/// written with at most 38 digits, or else an equal value without the zeros at its end, with an
+/// exponent when it takes more than 38 digits without one (10^40 as `1E+40`, `0E-200` as `0`). The
+/// refusal when there is none.
 ///
 /// Borrowed when `text` stays as it is, as does text that is no decimal number.
 pub fn sendable_number(text: &str) -> std::result::Result<Cow<'_, str>, NumberRefusal> {
     let Some(number) = Decimal::parse(text) else { return Ok(Cow::Borrowed(text)) };
     let digits = number.digits();
-    if refusal(digits.len(), number.scale).is_none() {
+    // SQS returns 1E-128 written out: kept so, a copy of a received message would outgrow it.
+    let short = number.whole.len() + number.fraction.len() <= MAX_NUMBER_DIGITS;
+    if short && refusal(digits.len(), number.scale).is_none() {
         return Ok(Cow::Borrowed(text));
     }
     if digits.is_empty() {
@@ -393,7 +396,7 @@ pub fn validate_attribute_name(name: &str) -> Result<()> {
 pub fn validate_attributes(attributes: &MessageAttributes) -> Result<()> {
     if attributes.len() > MAX_ATTRIBUTES {
         return Err(Error::validation(format!(
-            "a message can carry at most {MAX_ATTRIBUTES} attributes, fanferro's own included, got {}; send the data in the body",
+            "a message can carry at most {MAX_ATTRIBUTES} attributes, fanferro's own included, got {} (SQS refuses more, and SNS drops the message for raw subscriptions); send the data in the body",
             attributes.len(),
         )));
     }
@@ -581,6 +584,9 @@ mod tests {
         ];
         let short = ["1E+40", "1E+125", "9.9E+125", &nines, "1.5E-127", "1.5E-128", "0E+40", "0E-128"];
         for text in short.into_iter().chain(written_out.iter().map(String::as_str)) {
+            assert_eq!(number_refusal(text), None, "{text}");
+        }
+        for text in short {
             assert_eq!(sendable_number(text), Ok(Cow::Borrowed(text)), "sent as written");
         }
         for text in ["0E+126", "0E+127", "0E+200", "0E-129"] {
@@ -617,6 +623,10 @@ mod tests {
             (format!("1.5{}", "0".repeat(40)), "1.5"),
             (format!("0.0015{}", "0".repeat(40)), "0.0015"),
             (format!("20.{}", "0".repeat(40)), "20"),
+            (format!("{}7", "0".repeat(40)), "7"),
+            (format!("0.{}1", "0".repeat(38)), "1E-39"),
+            (format!("-0.{}1", "0".repeat(127)), "-1E-128"),
+            (format!("0.{}15", "0".repeat(127)), "15E-129"),
             (format!("0.00{}0000", "7".repeat(35)), &format!("0.00{}", "7".repeat(35))),
         ] {
             assert_eq!(sendable_number(&text).as_deref(), Ok(sent), "{text}");

@@ -67,7 +67,7 @@ proptest! {
     fn sendable_numbers_keep_their_value_and_are_accepted(
         sign in "[-+]?",
         whole in "0{0,3}[0-9]{0,45}",
-        fraction in "[0-9]{0,45}0{0,45}",
+        fraction in "(0{0,140})?[0-9]{0,45}0{0,45}",
         exponent in proptest::option::of(-200i64..200),
     ) {
         prop_assume!(!whole.is_empty() || !fraction.is_empty());
@@ -80,6 +80,8 @@ proptest! {
             Ok(sendable) => {
                 prop_assert_eq!(exact(&sendable), exact(&text), "{} sent as {}", text, sendable);
                 prop_assert_eq!(number_refusal(&sendable), None, "{} sent as {}", text, sendable);
+                let mantissa = sendable.split(['e', 'E']).next().unwrap();
+                prop_assert!(mantissa.bytes().filter(u8::is_ascii_digit).count() <= 38, "{}", sendable);
                 let again = sendable_number(&sendable);
                 prop_assert_eq!(again.as_deref(), Ok(&*sendable));
             }

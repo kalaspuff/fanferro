@@ -411,6 +411,13 @@ impl PyMemoryBroker {
     }
 }
 
+/// How far reads of a broker lag, from the number of seconds Python gave.
+fn lag_from(seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!("seconds must be a finite number of 0 or more, got {seconds}"))
+    })
+}
+
 /// `broker`, unless this process is not the one (`pid`) that created it.
 fn broker_of(broker: &MemoryBroker, pid: u32) -> PyResult<&MemoryBroker> {
     if std::process::id() != pid {
@@ -563,12 +570,14 @@ impl PyMemoryBroker {
     /// Makes `GetQueueAttributes` answer with the attributes a queue had `seconds` ago, as SQS may
     /// for up to a minute after `SetQueueAttributes` (0 turns it off).
     fn lag_queue_attributes(&self, seconds: f64) -> PyResult<()> {
-        let lag = Duration::try_from_secs_f64(seconds).map_err(|_| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "seconds must be a finite number of 0 or more, got {seconds}"
-            ))
-        })?;
-        self.inner()?.lag_queue_attributes(lag);
+        self.inner()?.lag_queue_attributes(lag_from(seconds)?);
+        Ok(())
+    }
+
+    /// Makes `GetQueueAttributes` answer with the message counts a queue had `seconds` ago, as SQS may
+    /// for about a minute (0 turns it off).
+    fn lag_message_counts(&self, seconds: f64) -> PyResult<()> {
+        self.inner()?.lag_message_counts(lag_from(seconds)?);
         Ok(())
     }
 

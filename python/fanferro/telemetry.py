@@ -229,7 +229,7 @@ _CONSUMER_STATS_RECORDED: tuple[str, ...] = ("processed", "failed", "handler_sec
 # description).
 _CLIENT_INSTRUMENTS: tuple[tuple[str, str, str], ...] = (
     ("payloads_offloaded", "{payload}", "Payloads offloaded to external storage."),
-    ("publish_retries", "{message}", "Batch entries retried after partial failures."),
+    ("publish_retries", "{message}", "Batch entries sent again after they, or their call, failed."),
     ("bytes_published", "By", "Encoded bytes published (body plus attributes)."),
     ("bytes_offloaded", "By", "Bytes offloaded to external storage."),
 )

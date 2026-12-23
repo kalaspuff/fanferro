@@ -37,7 +37,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `provisioning` | `Provisioning.existing()` | Default provisioning policy |
 | `aws_retry` | `AwsRetry()` | SDK retries per AWS call |
 | `timeouts` | `Timeouts()` | AWS call timeouts |
-| `publish_retry_attempts` | `4` | Attempts for batch entries the service reports as failed with a retryable error (or leaves out of its response), and for checksum mismatches; a batch call that fails as a whole is retried by the AWS SDK only (`aws_retry`) |
+| `publish_retry_attempts` | `4` | Attempts for batch entries the service reports as failed with a retryable error (or leaves out of its response), and for checksum mismatches; a batch call that fails as a whole is retried by the AWS SDK only (`aws_retry`), except that the entries of one SNS refuses as invalid are sent one by one |
 | `verify_md5` | `False` | Verify SQS MD5 digests of sent and received messages (standard queues) |
 | `verify_sns_signatures` | `True` | Verify the signatures of SNS notifications (without raw delivery) and subscription confirmations before unwrapping them (`False` for emulators that do not sign; the memory broker signs). SNS does not sign the notifications of FIFO topics: they are unwrapped with `message.topic_verified` `False` |
 | `split_batches_by_trace_header` | `False` | Batch publishes to topics: one `PublishBatch` call per X-Ray trace header among the entries, so that each keeps its `X-Amzn-Trace-Id` (SNS takes one per call); off, a call with different headers sends none |

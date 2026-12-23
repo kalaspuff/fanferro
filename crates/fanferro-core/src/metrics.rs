@@ -92,7 +92,7 @@ metric_set! {
         publish_failures: Counter,
         /// Encoded bytes published (body plus attributes).
         bytes_published: Counter,
-        /// Batch entries retried after partial failures.
+        /// Batch entries sent again after they, or their call, failed.
         publish_retries: Counter,
         /// Payloads offloaded to external storage.
         payloads_offloaded: Counter,
