@@ -14,7 +14,7 @@ This release closes several ways a crafted message could make a consumer do what
 
 **Why upgrade from 0.10.1**
 
-- **TLS:** the bundled Rust libraries have security advisories that affect every HTTPS connection to AWS (RUSTSEC-2026-0382, certificates of distrusted intermediates could be accepted, and RUSTSEC-2026-0383, outdated root certificates) (#308).
+- **TLS:** the bundled `rustls-webpki` has a security advisory that affects every HTTPS connection to AWS (RUSTSEC-2026-0382, certificates of distrusted intermediates could be accepted) (#308).
 - **Claim-check buckets:** whoever could send to a queue chose the S3 bucket and key that its consumer read, and with `delete_offloaded_payloads=True` deleted. Consumers now keep to the buckets of their own client (#309), and S3 checks who owns them (#328).
 - **SNS notifications:** a message sent straight to a queue could pass for a notification of any topic. Consumers now verify SNS's signature (#332).
 - **Decoding:** a crafted message could cost a consumer gigabytes of memory, or raise errors that fanferro did not expect while decoding (#315, #319).
@@ -23,10 +23,10 @@ This release closes several ways a crafted message could make a consumer do what
 
 ### Before you upgrade
 
-1. **Upgrade consumers before producers** if your messages are dataclasses, or plain JSON data, with `timedelta` values: they are now written as ISO 8601 durations, which the dataclass codec of 0.10.1 and earlier refuses (#369).
+1. **Upgrade consumers before producers** if your messages are dataclasses with `timedelta` values: they are now written as ISO 8601 durations, which the dataclass codec of 0.10.1 and earlier refuses. Code that reads them as plain JSON data gets a string where it got a number, whatever its version of fanferro: make it accept both before you upgrade producers (#369).
 2. **Give consumers a route to SNS** if SNS wraps the messages they get (subscriptions without raw message delivery, which is not fanferro's default): they fetch SNS's signing certificate over HTTPS from `sns.<region>.amazonaws.com`. A private subnet needs a NAT gateway or an SNS interface VPC endpoint (#332).
 3. **Set `verify_sns_signatures=False` on clients of MiniStack and LocalStack**, whose notifications have no signature that verifies. fanferro does not infer it from the endpoint (#332).
-4. **List the payload buckets of other services and accounts** on consumers, `PayloadFetch(allowed_buckets=[...], bucket_owners={...})`, and set `LargePayloads(bucket_owner=...)` on publishers to a bucket of another account. Without this, consumers dead-letter those messages, and publishing fails with `AccessDenied` (#309, #328).
+4. **List the payload buckets of other services and accounts** on consumers, `PayloadFetch(allowed_buckets=[...], bucket_owners={...})`, and set `LargePayloads(bucket_owner=...)` on publishers to a bucket of another account. Without this, consumers dead-letter those messages, and publishing fails with `AccessDenied`. Set `account_id=` on clients with payloads that cannot reach STS (#309, #328).
 5. **Replace a copied PostgreSQL outbox store**, table included, with [the guide's new one](https://github.com/kalaspuff/fanferro/blob/v0.11.0/docs/guides/patterns.md#postgresql), and run a single relay until you have. Once the pending rows are published, this brings the old table up to date:
 
    ```sql
@@ -47,7 +47,7 @@ This release closes several ways a crafted message could make a consumer do what
 
 #### Messages on the wire
 
-- **codecs:** `timedelta` values are written as ISO 8601 durations, exact to the microsecond (`P1DT3600.5S`), instead of float seconds. Consumers read both forms from 0.11.0 on, so upgrade them first. pydantic and msgspec consumers already read both (#369).
+- **codecs:** `timedelta` values are written as ISO 8601 durations, exact to the microsecond (`P1DT3600.5S`), instead of float seconds. The dataclass codec reads both forms from 0.11.0 on, so upgrade its consumers first. pydantic consumers already read both, msgspec consumers read only durations, and plain JSON data holds a string where it held a number (#369).
 - `Number` attributes of 10^126 or more, or with more than 128 decimal places, raise `ValidationError`, because AWS refuses them; send them as `str`. A number AWS would refuse only for how it is written is sent in an equal form (`10**40` as `1E+40`) (#429, #370).
 
 #### SNS notifications
@@ -60,6 +60,8 @@ This release closes several ways a crafted message could make a consumer do what
 
 - **payloads:** Consumers read and delete payloads only in the buckets that their client offloads to. Name others in `PayloadFetch(allowed_buckets=[...])`; `["*"]` allows any, as before (#309).
 - **payloads:** Every S3 call for a payload requires the bucket to belong to the client's own account. Name other accounts with `LargePayloads(bucket_owner=...)` and `PayloadFetch(bucket_owners={...})` (#328).
+- **payloads:** Clients that publish, consume or provision payloads look up their account with STS `GetCallerIdentity`, once. Where STS cannot be reached, such as in a private subnet without a route to it, set `Client(account_id=...)` (#328).
+- **payloads:** With `LargePayloads(create_bucket=True)`, provisioning fails when S3 denies both `HeadBucket` and `GetBucketLocation`, where it took the bucket to exist before: grant `s3:ListBucket` on it (#328).
 - **payloads:** Payloads over 64 MiB, which consumers refuse by default, raise `MessageTooLargeError` before the upload. For larger ones, raise `LargePayloads(max_bytes=...)` and `PayloadFetch(max_bytes=...)` together (#331).
 - **envelopes:** Compressed data of tomodachi and `MetadataProtobuf` messages may expand to 16 MiB, not 64 MiB; a message beyond that is dead-lettered (#315).
 
@@ -134,7 +136,7 @@ Consuming:
 - **consumer:** Settling a message in a thread without an event loop raises `RuntimeError`; it did nothing, and the message stayed held (#376)
 - **codecs:** Dict keys of `NewType`, `Annotated`, alias and `Literal` types decode again, and whole numbers decode into `float` (#343)
 - **idempotency:** `InMemoryIdempotencyStore` forgets expired keys before live ones when it is full (#354)
-- Error messages and events say what kept `run_until_idle()` busy (#382), which handlers outlast `cancel_timeout` (#391) and what `dead_letter()` did without a dead-letter queue (#401)
+- Error messages and events say what kept `run_until_idle()` busy (#382), how many message tasks outlast `cancel_timeout` (#391) and what `dead_letter()` did without a dead-letter queue (#401)
 
 Starting and stopping:
 
