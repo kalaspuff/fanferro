@@ -967,7 +967,8 @@ class OutboxRelay:
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
     double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took; one
-    accepted record ends that. A record or FIFO group that had no answer while others of its destination had
+    accepted record ends that. While many records wait, rounds without one to publish are up to 10 seconds
+    apart, to spare the store. A record or FIFO group that had no answer while others of its destination had
     is treated as a destination of its own, and records whose payload S3 does not take as one for the bucket.
     (Rounds of :meth:`run_once` that you run yourself try every destination each time.)
 
@@ -1079,10 +1080,11 @@ class OutboxRelay:
         if round_.timed_out:
             unanswered = round_.unanswered
             _LOGGER.warning(
-                "outbox round ended after %g s (round_timeout): %d of %d records published; no answer for %d (%s)",
+                "outbox round ended after %g s (round_timeout): %d of the %d records tried were published;"
+                " no answer for %d (%s)",
                 self.round_timeout,
                 len(round_.published),
-                len(records),
+                len(round_._tried),
                 len(unanswered),
                 ", ".join(unanswered[:10]) + (", ..." if len(unanswered) > 10 else ""),
             )
@@ -1146,6 +1148,14 @@ class OutboxRelay:
         if self._alone and (turn := _turn(record)) in self._alone:
             name += f" {turn}"
         return name
+
+    def _idle(self) -> float:
+        """How long to leave the store alone when records of destinations in trouble wait, until one is due.
+
+        A ``poll_interval`` for each batch of them: each round claims them all, and releases them.
+        """
+        due = min((trouble.until for trouble in self._troubles.values()), default=0.0) - time.monotonic()
+        return min(self.poll_interval * self._waiting / self.batch_size, _LONGEST_PAUSE, due)
 
     def _half_a_round(self) -> float:
         """Seconds without an answer after which a record, or its destination, holds up the others."""
@@ -1230,7 +1240,7 @@ class OutboxRelay:
                     failing, pause = False, self.poll_interval
                 if count == 0 or self._unmarked:
                     with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(self._stopped.wait(), timeout=pause)
+                        await asyncio.wait_for(self._stopped.wait(), timeout=max(pause, self._idle()))
                 if failing:
                     pause = self._longer(pause)
         except asyncio.CancelledError:
