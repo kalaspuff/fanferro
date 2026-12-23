@@ -667,7 +667,7 @@ wheels = [
 
 [[package]]
 name = "ministack"
-version = "1.6.2"
+version = "1.6.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "botocore" },
@@ -677,9 +677,9 @@ dependencies = [
     { name = "jsonata-python" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/77/74/fb3ccea7d47ec4e8b1e91b20b68663935860207edb9c4227753df47c256a/ministack-1.6.2.tar.gz", hash = "sha256:1187be227edd31fa3502019d6e2ad9a86957a74300094bc0a7081bb0754f22c5", size = 5505746, upload-time = "2026-12-15T14:35:58.448Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d5/fd/36611d49900c66de154f16471865bc8e871df04504762c491f3299431995/ministack-1.6.4.tar.gz", hash = "sha256:5f1f27ae9e1e655bd9624e747d849d391612e2f9af3a658a7a737f21a4160c45", size = 5557396, upload-time = "2026-12-22T12:39:20.233Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/08/ab/17af33ba1568c30a1a339c56f04a070afa1603436675a02ff967129a4149/ministack-1.6.2-py3-none-any.whl", hash = "sha256:14e488f17e9e9e9147abade3f11e44cde984daee637ee067d8572028aafa5377", size = 2860134, upload-time = "2026-12-15T14:35:56.241Z" },
+    { url = "https://files.pythonhosted.org/packages/40/88/a7a9d35f9bf6efe20ac43674e81df112dfdeec0d2935a13fdbba354ecf97/ministack-1.6.4-py3-none-any.whl", hash = "sha256:a8fae128fc4f4b0869ce9a9a033bad66c0e9fe8140853e8a82bf28fe500b62e2", size = 2878726, upload-time = "2026-12-22T12:39:18.162Z" },
 ]
 
 [[package]]
