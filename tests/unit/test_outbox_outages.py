@@ -598,3 +598,55 @@ async def test_records_caught_in_an_outage_go_out_as_it_ends(
                 outbox.add(await queue.prepare({"n": n}))
             await relay.run_once()
         assert not caught & {record.id for record in outbox.pending}
+
+
+async def test_a_silent_destination_leaves_half_of_the_time_to_the_others(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its only record never gets an answer: each round would last round_timeout and send one batch of the others.
+    outbox = InMemoryOutbox()
+    async with memory_client:
+        slow = outbox.add(await memory_client.queue("outbox-silent-slow").prepare({"n": -1}))
+        hanging = _Hanging(memory_client, "outbox-silent-slow")
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", hanging.publish_batch)
+        busy = memory_client.queue("outbox-silent-busy")
+        for n in range(600):
+            outbox.add(await busy.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=1)
+        while len(outbox.pending) > 1:
+            await relay.run_once()
+        assert [record.id for record in outbox.pending] == [slow]
+        assert hanging.hung <= 3
+        await relay.run_once()  # nobody else waits: it is tried at once
+        assert hanging.hung <= 4
+
+
+async def test_a_destination_that_accepts_most_records_gets_its_room_back(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-partly-throttled")
+    async with memory_client:
+        for n in range(500):
+            outbox.add(await queue.prepare({"n": n}))
+        publish = memory_client.publish_prepared_batch
+        calls = 0
+
+        async def throttled(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            nonlocal calls
+            calls += 1
+            if calls <= 5:
+                raise fanferro.ThrottledError("all of the first round")
+            batch = await publish(messages)
+            error = fanferro.ThrottledError("one of each batch of more")
+            if len(messages) == 1:
+                return batch
+            return fanferro.BatchPublishResult((fanferro.BatchFailure(0, messages[0], error), *batch.results[1:]))
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", throttled)
+        relay = OutboxRelay(memory_client, outbox)
+        rounds = 0
+        while outbox.pending:
+            await relay.run_once()
+            rounds += 1
+            assert rounds < 40
