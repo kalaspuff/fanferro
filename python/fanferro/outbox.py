@@ -574,7 +574,7 @@ class _Round:
         for record in self._tried:
             destination = relay._destination(record)
             took[destination] = max(took.get(destination, 0.0), self._took.get(record.id, 0.0))
-            if record.id in slow:
+            if self.timed_out and record.id in self._sending:  # however little time was left for it
                 name = "" if _turn(record) in relay._alone else relay._named(record)
                 errors[destination] = (name, TimeoutError("no answer within round_timeout"))
         errors.update(self._refused)

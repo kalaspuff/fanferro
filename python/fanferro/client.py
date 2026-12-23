@@ -1511,7 +1511,8 @@ async def _end_relays(relays: Iterable[OutboxRelay], tasks: Collection[asyncio.T
 def _place(relay: OutboxRelay) -> tuple[object, ...]:
     """What a relay that replaces another has in common with it (as far as stores can be told apart)."""
     store = relay.store
-    return relay.name, type(store), getattr(store, "path", None), getattr(store, "table", None)
+    names = [getattr(store, attribute, None) for attribute in ("path", "table")]
+    return relay.name, type(store), *(name if isinstance(name, str) else None for name in names)
 
 
 def _by_name[T](items: list[tuple[str, T]]) -> dict[str, T]:

@@ -202,6 +202,31 @@ async def test_a_destination_without_records_hides_no_later_outage(
         assert health.publish_gap == pytest.approx(70, abs=1)
 
 
+async def test_an_outage_is_seen_also_when_the_claim_is_slow(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _Store()
+    vars(store)["table"] = {"name": "outbox"}  # a store may have any attribute
+    claim = store.claim_batch
+
+    async def slow_claim(limit: int) -> Sequence[OutboxRecord]:
+        await asyncio.sleep(0.12)
+        return await claim(limit)
+
+    async def hang(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(store, "claim_batch", slow_claim)
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", hang)
+    async with memory_client:
+        store.add(await memory_client.queue("health-slow-claim").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, round_timeout=0.2, poll_interval=0.01)
+        async with _running(relay):
+            await wait_for(lambda: relay.health().publish_gap > 0.3, timeout=5)
+            assert relay.health().failing["health-slow-claim"].error_type == "builtins.TimeoutError"
+
+
 async def test_an_outage_of_the_bucket_is_named() -> None:
     client = fanferro.testing.memory_client(large_payloads=fanferro.LargePayloads(bucket="payloads", threshold=2000))
     store = InMemoryOutbox()
