@@ -141,7 +141,8 @@ class RedriveResult:
     destinations: dict[str, int] = field(default_factory=dict)
     """How many messages were moved to each queue URL."""
     not_moved: list[RedriveFailure] = field(default_factory=list)
-    """Messages left in the dead-letter queue (visible again), and why."""
+    """Messages left in the dead-letter queue (visible again), and why: they could not be moved, or
+    were moved (and are counted in :attr:`moved`) and came back because they failed again."""
     not_deleted: list[RedriveFailure] = field(default_factory=list)
     """Messages that were moved but could not be deleted from the dead-letter queue: they are in
     both queues now (and counted in :attr:`moved`)."""
