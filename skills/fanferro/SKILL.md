@@ -8,7 +8,8 @@ description: Build SNS/SQS messaging with the fanferro Python library (Rust core
 Before writing code, read the full usage guide that ships with the installed version:
 
 ```bash
-uv run fanferro guide        # or: python -m fanferro guide
+uv run fanferro guide           # or: python -m fanferro guide
+uv run fanferro guide patterns  # the guide on one topic: patterns, deployment, provisioning, testing...
 ```
 
 It is authoritative for the installed version (this skill only summarizes it), and every option is
@@ -40,7 +41,7 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
    on `async def h(messages: list[fanferro.Message[T]])`; return `fanferro.BatchResult(failed=...)` to fail
    only some messages, never buffer messages yourself with `auto_ack=False`.
 7. Business events from DB writes go through the transactional outbox (`topic.prepare()` + `fanferro.outbox.OutboxRelay`).
-   Use `fanferro.outbox.SqliteOutbox`, or the PostgreSQL store of the patterns guide, rather than a store of
+   Use `fanferro.outbox.SqliteOutbox`, or the PostgreSQL store of `fanferro guide patterns`, rather than a store of
    your own, and test any other with `fanferro.testing.check_outbox_store(...)` on its real database.
 8. ≤ 100 message attributes, for routing and filtering rather than data (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,
    +1-2 for tracing); `fanferro.*` names are reserved.
@@ -84,8 +85,7 @@ or delete them, `--type T` for some types only; in code: `await dlq.peek()`, `aw
     classes' packages (`types-protobuf`).
 12. Long-running consumers get liveness/readiness probes with
     `async with fanferro.health.serve(client, port=8080), client:` (`/livez`, `/readyz`), or
-    `fanferro.health.touch_file(client, path=...)` for ECS command health checks (see the deployment
-    guide's health checks). `client.consumer(..., max_receive_failures=N)` makes `run()` raise once
+    `fanferro.health.touch_file(client, path=...)` for ECS command health checks (`fanferro guide deployment`). `client.consumer(..., max_receive_failures=N)` makes `run()` raise once
     receives keep failing with an error that is not retryable (deleted queue, denied access).
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
     private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
