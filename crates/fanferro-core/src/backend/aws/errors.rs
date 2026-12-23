@@ -110,6 +110,7 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "SignatureDoesNotMatch"
         | "ExpiredToken"
         | "ExpiredTokenException"
+        | "RequestExpired"
         | "InvalidSecurity"
         | "MissingAuthenticationToken"
         | "IncompleteSignature"
@@ -325,6 +326,8 @@ mod tests {
         }
         assert_eq!(classify(Some("KMS.ThrottlingException"), None, None), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("AuthorizationError"), None, Some(403)), AwsErrorKind::AccessDenied);
+        // A clock that is wrong: nothing about the message, although AWS answers 400.
+        assert_eq!(classify(Some("RequestExpired"), None, Some(400)), AwsErrorKind::AccessDenied);
         assert_eq!(classify(Some("ReceiptHandleIsInvalid"), None, None), AwsErrorKind::ReceiptHandleInvalid);
         assert_eq!(
             classify(
