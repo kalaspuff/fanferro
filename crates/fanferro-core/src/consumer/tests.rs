@@ -1765,7 +1765,7 @@ async fn released_messages_escape_an_aborted_poll_the_broker_serves() {
     let broker = MemoryBroker::with_options(
         "us-east-1",
         "000000000000",
-        crate::backend::memory::MemoryOptions { orphaned_polls: true },
+        crate::backend::memory::MemoryOptions { orphaned_polls: true, ..Default::default() },
     );
     let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
     let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -2884,5 +2884,95 @@ async fn a_lease_is_settled_only_once() {
         }
     }
     assert_eq!(fx.broker.queue_messages(&dlq).unwrap().len(), 1);
+    engine.close(true).await;
+}
+
+/// A queue with `messages` messages on a broker that allows `limit` in flight, `held` of them held
+/// by another consumer for an hour. The receipt handles of those come with it.
+async fn at_the_limit(limit: usize, held: u8, messages: usize) -> (Fixture, Vec<String>) {
+    let options = crate::backend::memory::MemoryOptions { in_flight_limit: limit, ..Default::default() };
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", options);
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    client.events().set_enabled(&[EventKind::ReceiveInFlightLimit, EventKind::ReceiveFailed]);
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    for i in 0..messages {
+        fx.send(&format!("m{i}")).await;
+    }
+    let request = crate::backend::ReceiveRequest {
+        queue_url: fx.url.clone(),
+        max_messages: held,
+        wait_time: Duration::ZERO,
+        visibility_timeout: Some(Duration::from_secs(3600)),
+        attempt_id: None,
+    };
+    let received = fx.client.backend().sqs.receive_messages(request).await.unwrap();
+    assert_eq!(received.len(), usize::from(held));
+    (fx, received.into_iter().map(|message| message.receipt_handle).collect())
+}
+
+fn count(events: &[Event], kind: EventKind) -> usize {
+    events.iter().filter(|event| event.kind == kind).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_consumer_at_the_in_flight_limit_says_why_it_receives_nothing() {
+    // Long polls return nothing at the limit, as they do for an empty queue (#427).
+    let (fx, held) = at_the_limit(5, 5, 8).await;
+    let engine = fx.engine(|_| {});
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let events = fx.client.events().drain(100);
+    assert_eq!((events.len(), count(&events, EventKind::ReceiveInFlightLimit)), (1, 1), "{events:?}");
+    let field = |name: &str| events[0].fields.iter().find(|(key, _)| *key == name).map(|(_, value)| value.clone());
+    assert_eq!(field("visible"), Some(FieldValue::Int(3)));
+    assert_eq!(field("in_flight"), Some(FieldValue::Int(5)));
+    // It is said again now and then while it lasts, not with every receive.
+    tokio::time::sleep(Duration::from_secs(3 * 300)).await;
+    assert_eq!(count(&fx.client.events().drain(100), EventKind::ReceiveInFlightLimit), 3);
+    // Once there is room, the consumer goes on by itself.
+    fx.client.backend().sqs.delete_message_batch(&fx.url, held).await.unwrap();
+    for delivery in collect(&engine, 3).await {
+        delivery.lease.ack().await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    assert!(fx.client.events().drain(100).is_empty());
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_consumer_reads_the_counts_of_its_queue_rarely() {
+    use crate::backend::testing::FailingQueueAttributes;
+    for (denied, reads) in [(false, 13), (true, 1)] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        let failures = if denied { usize::MAX } else { 0 };
+        let attributes = FailingQueueAttributes::new(backend.sqs.clone(), failures);
+        let attributes = Arc::new(attributes.with_error(AwsErrorKind::AccessDenied, "AccessDenied"));
+        backend.sqs = attributes.clone();
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        client.events().set_enabled(&[EventKind::ReceiveInFlightLimit, EventKind::ReceiveFailed]);
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        let engine = fx.engine(|config| config.pollers = 3);
+        tokio::time::sleep(Duration::from_secs(3610)).await;
+        // Once in five minutes for all pollers; a consumer that may not read them stops asking.
+        assert_eq!(attributes.calls.load(Ordering::SeqCst), reads, "denied: {denied}");
+        assert!(fx.client.events().drain(100).is_empty());
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_polling_consumer_at_the_in_flight_limit_backs_off_and_recovers() {
+    let (fx, held) = at_the_limit(5, 5, 8).await;
+    let engine = fx.engine(|config| config.wait_time = 0.0);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let events = fx.client.events().drain(100);
+    assert_eq!(count(&events, EventKind::ReceiveFailed), events.len(), "{events:?}");
+    assert!(events[0].error.as_ref().unwrap().code.as_deref() == Some("OverLimit"), "{events:?}");
+    fx.client.backend().sqs.delete_message_batch(&fx.url, held).await.unwrap();
+    for delivery in collect_within(&engine, 3, Duration::from_secs(120)).await {
+        delivery.lease.ack().await.unwrap();
+    }
     engine.close(true).await;
 }

@@ -996,6 +996,11 @@ class Queue(_Destination):
             visibility_timeout: How long the messages stay hidden while the peek runs (if it is
                 interrupted, they become visible again when this runs out).
             wait_time: Long polling wait of each receive (``0`` may miss messages on SQS).
+
+        Raises:
+            ThrottledError: When the queue has messages but hands out none, because it has as many in
+                flight as SQS allows (about 120,000). A peek that reaches the limit midway returns the
+                messages it got until then.
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValidationError(f"limit must be a positive integer, got {limit!r}")
@@ -1072,8 +1077,9 @@ class Queue(_Destination):
 
         Raises:
             RedriveError: When receiving from this queue fails (its cause), a filter holds 100,000
-                messages that stay, or the client is closed meanwhile: the messages moved
-                until then stay moved, and its ``result`` says what the redrive did.
+                messages that stay, the queue hands out no more because it has as many messages in
+                flight as SQS allows (about 120,000), or the client is closed meanwhile: the messages
+                moved until then stay moved, and its ``result`` says what the redrive did.
             ValidationError: For invalid arguments, or a filter on a queue with a redrive policy.
         """
         filters = self._message_filter(types, reason)

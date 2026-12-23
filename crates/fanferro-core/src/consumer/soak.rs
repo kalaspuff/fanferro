@@ -238,7 +238,11 @@ fn add_counters(totals: &mut BTreeMap<&'static str, i64>, engine: &ConsumerEngin
 async fn soak(run: Run) -> Report {
     // Some seeds keep polls the consumer aborts going until their wait time ends, as SQS does.
     let orphaned_polls = run.seed % 2 == 1;
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls });
+    // Some have a queue that allows no more messages in flight than the consumer has handlers: with
+    // those being settled, it reaches the limit now and then.
+    let in_flight_limit = if run.seed % 4 >= 2 { run.max_in_flight } else { crate::backend::IN_FLIGHT_LIMIT };
+    let broker =
+        MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls, in_flight_limit });
     let mut backend = broker.backend();
     let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, run.seed));
     backend.sqs = chaos.clone();

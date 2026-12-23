@@ -409,15 +409,24 @@ impl PyMemoryBroker {
 #[pymethods]
 impl PyMemoryBroker {
     #[new]
-    #[pyo3(signature = (region="us-east-1".to_string(), account_id="000000000000".to_string(), *, orphaned_polls=false))]
-    fn new(region: String, account_id: String, orphaned_polls: bool) -> Self {
-        let options = MemoryOptions { orphaned_polls };
-        Self {
+    #[pyo3(signature = (region="us-east-1".to_string(), account_id="000000000000".to_string(), *, orphaned_polls=false, in_flight_limit=120_000))]
+    fn new(region: String, account_id: String, orphaned_polls: bool, in_flight_limit: i64) -> PyResult<Self> {
+        let in_flight_limit = usize::try_from(in_flight_limit).ok().filter(|limit| *limit > 0).ok_or_else(|| {
+            ValidationError::new_err(format!("in_flight_limit must be at least 1, got {in_flight_limit}"))
+        })?;
+        let options = MemoryOptions { orphaned_polls, in_flight_limit };
+        Ok(Self {
             inner: MemoryBroker::with_options(region.clone(), account_id.clone(), options),
             region,
             account_id,
             pid: std::process::id(),
-        }
+        })
+    }
+
+    /// How many messages of a queue can be in flight before receives return no more (SQS: 120,000).
+    #[getter]
+    fn in_flight_limit(&self) -> usize {
+        self.inner.options().in_flight_limit
     }
 
     /// Whether long polls whose client aborted them go on until their wait time ends, as on SQS.
@@ -567,7 +576,10 @@ impl PyMemoryBroker {
             }
             Err(_) => repr.raw("<created before fork()>"),
         };
-        Ok(if self.inner.options().orphaned_polls { repr.field("orphaned_polls", true)? } else { repr }.finish())
+        let options = self.inner.options();
+        let repr = if options.orphaned_polls { repr.field("orphaned_polls", true)? } else { repr };
+        let lowered = options.in_flight_limit != MemoryOptions::default().in_flight_limit;
+        Ok(if lowered { repr.field("in_flight_limit", options.in_flight_limit)? } else { repr }.finish())
     }
 }
 

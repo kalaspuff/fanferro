@@ -54,7 +54,7 @@ pub use lease::{Lease, LeaseStatus};
 use crate::backend::ReceivedMessage;
 use crate::client::Client;
 use crate::envelope::EnvelopeSet;
-use crate::error::{Error, Result};
+use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
@@ -65,6 +65,12 @@ use crate::types::{Payload, reserved};
 use config::Settings;
 use lease::LeaseEntry;
 use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
+
+/// How often a consumer whose receives return nothing looks at the queue's counts at most (see
+/// [`EngineInner::explain_empty_receive`]).
+const COUNTS_INTERVAL: Duration = Duration::from_secs(300);
+/// How long it waits for them: the receive loop that asks does not receive meanwhile.
+const COUNTS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A received message handed to the application.
 #[derive(Debug)]
@@ -242,6 +248,9 @@ pub(crate) struct EngineInner {
     pub(crate) deleted: Mutex<Vec<String>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
+    /// When an empty receive may look at the queue's counts again (`None`: never; see
+    /// [`EngineInner::explain_empty_receive`]).
+    next_look_at_counts: Mutex<Option<Instant>>,
 }
 
 /// How the receive loops are doing (see [`ConsumerEngine::receive_health`]).
@@ -880,6 +889,40 @@ impl EngineInner {
         health.last_error = Some(ReceiveFailure { error: error.clone(), at: OffsetDateTime::now_utc() });
     }
 
+    /// After a receive that returned nothing: tells whether the queue is empty or has as many messages
+    /// in flight as SQS allows, which looks the same to a long poll (and to any poll of a FIFO queue).
+    ///
+    /// It takes a `GetQueueAttributes` call, so one is made at most every [`COUNTS_INTERVAL`] for all
+    /// receive loops, and none any more once the consumer is told that it may not.
+    pub(crate) async fn explain_empty_receive(&self) {
+        {
+            let mut next = self.next_look_at_counts.lock();
+            let now = Instant::now();
+            if next.is_none_or(|at| now < at) {
+                return;
+            }
+            *next = Some(now + COUNTS_INTERVAL);
+        }
+        let counts = tokio::select! {
+            () = self.receive_token.cancelled() => return,
+            counts = tokio::time::timeout(COUNTS_TIMEOUT, self.client.queue_counts(self.queue())) => counts,
+        };
+        match counts {
+            Ok(Ok(Some(counts))) if counts.at_limit() => {
+                self.client.events().emit(EventKind::ReceiveInFlightLimit, || {
+                    Event::new(EventKind::ReceiveInFlightLimit, counts.describe())
+                        .field("queue", self.queue())
+                        .field("visible", counts.visible)
+                        .field("in_flight", counts.in_flight)
+                });
+            }
+            Ok(Err(error)) if error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied) => {
+                *self.next_look_at_counts.lock() = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) async fn wait_unpaused(&self) -> bool {
         let mut receiver = self.paused.subscribe();
         loop {
@@ -1009,6 +1052,7 @@ impl ConsumerEngine {
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
                 health: Mutex::new(HealthState::new()),
+                next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
             }),
         })
