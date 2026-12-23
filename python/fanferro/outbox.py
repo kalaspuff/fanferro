@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.errors import ConfigurationError
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -164,6 +165,16 @@ _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups a relay round publishes at once (each group's records one after another)."""
 
 
+_PAYLOADS = " payloads"
+"""Ends the name of what stands for a destination's records whose payload S3 refused."""
+
+
+def _destination(record: OutboxRecord) -> str:
+    """What tells a record's destination from others (its ARN or URL, or else its name)."""
+    destination = record.message.destination
+    return str(destination.get("arn") or destination.get("url") or record.message.destination_name)
+
+
 class _HeldBack(Exception):  # noqa: N818 - not an error of the record itself
     """A FIFO record not attempted because an earlier record of its group failed this round."""
 
@@ -227,6 +238,8 @@ class _Round:
         self.failed: list[tuple[OutboxRecord, BaseException]] = []
         self._refused: dict[str, tuple[str, BaseException]] = {}
         """Destinations that refused a record for a reason that holds for every message: name and error."""
+        self._waiting: set[str] = set()
+        """Ids of the records that wait for a refusing destination, or behind one that does in their FIFO group."""
         self._store_turn = asyncio.Lock()
         """Held around calls to the store: groups publish at once, but the store sees one call at a time."""
 
@@ -239,9 +252,14 @@ class _Round:
         now = time.monotonic()
         refusing = self.relay._refusing
         waiting: dict[str, list[OutboxRecord]] = {}
+        blocked: set[str] = set()  # groups with a record that waits: those behind it cannot try a destination
         for record in self.records:
+            group = record.message.fifo_group
             if (destination := self.relay._destination(record)) in refusing:
-                waiting.setdefault(destination, []).append(record)
+                if group is None or group not in blocked:
+                    waiting.setdefault(destination, []).append(record)
+                if group is not None:
+                    blocked.add(group)
         probes = {self._probe(records).id for name, records in waiting.items() if refusing[name] <= now}
         chosen: list[OutboxRecord] = []
         room = self.relay.batch_size
@@ -251,10 +269,10 @@ class _Round:
             if group is not None and group in held:
                 continue
             waits = self.relay._destination(record) in refusing
-            if record.id in probes or (not waits and room > 0):
+            if attempted := record.id in probes or (not waits and room > 0):
                 chosen.append(record)
                 room -= not waits
-            elif group is not None:
+            if group is not None and (waits or not attempted):
                 held.add(group)
         return chosen
 
@@ -295,7 +313,7 @@ class _Round:
         else:
             for record, result in zip(records, batch.results, strict=True):
                 if isinstance(result, PublishResult):
-                    self._published(record)
+                    self._published(record, result)
                 elif isinstance(result, BatchFailure):
                     failures.append((record, result.error))
         await self.mark_published()
@@ -308,7 +326,7 @@ class _Round:
             if self.relay._destination(record) in self._refused:
                 return  # released, not attempted: another group was refused for a reason that holds for this one
             try:
-                await self.relay.client.publish_prepared(record.message)
+                result = await self.relay.client.publish_prepared(record.message)
             except Exception as error:  # noqa: BLE001 - record and hold back the rest of the group
                 await self.failed_attempt(record, error)
                 if self.relay._destination(record) in self._refused:
@@ -316,12 +334,12 @@ class _Round:
                 for held_back in records[position + 1 :]:
                     await self.failed_attempt(held_back, _HeldBack("an earlier message of the group failed"))
                 return
-            self._published(record)
+            self._published(record, result)
 
-    def _published(self, record: OutboxRecord) -> None:
+    def _published(self, record: OutboxRecord, result: PublishResult) -> None:
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
-        self.relay._note_upload(record, refused=False)
+        self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)
         if self.relay._refusing.pop(self.relay._destination(record), None) is not None:
             _LOGGER.info("outbox relay publishes to %s again", record.message.destination_name)
 
@@ -381,15 +399,14 @@ class _Round:
                     error,
                 )
             refusing[destination] = time.monotonic() + self.relay._refused_pause
-        waiting = 0
-        groups: set[str] = set()  # with a record that waits: those behind it wait too
+        groups: set[str] = set()
         for record in self.records if refusing else ():
             group = record.message.fifo_group
             if self.relay._destination(record) in refusing or (group is not None and group in groups):
-                waiting += 1
+                self._waiting.add(record.id)
                 if group is not None:
                     groups.add(group)
-        self.relay._waiting = min(waiting, _MAX_LOOKED_PAST)
+        self.relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
 
     async def settle(self) -> None:
         """Marks what is published and releases the claims of the records not attempted."""
@@ -409,8 +426,9 @@ class _Round:
                     # would be many), but for one of each destination, to try it with.
                     free = {self.relay._destination(record) for record, _error in self.failed}
                     for record in unsettled_records:
-                        if (destination := self.relay._destination(record)) in self.relay._refusing:
-                            if destination in free:
+                        if record.id in self._waiting:
+                            destination = self.relay._destination(record)
+                            if destination in free or destination not in self.relay._refusing:
                                 continue
                             free.add(destination)
                         await store.mark_failed(record, _NotAttempted("the relay round ended before this record"))
@@ -429,7 +447,7 @@ class _Round:
 
 
 class InMemoryOutbox:
-    """An in-memory :class:`OutboxStore` for tests and examples.
+    """An in-memory :class:`OutboxStore` for tests and examples, for relays of any thread's event loop.
 
     Args:
         lease: How long a relay holds the records it claimed, unless it marks or releases them
@@ -444,65 +462,76 @@ class InMemoryOutbox:
         self.abandoned: list[OutboxRecord] = []
         """Records the relay gave up (in the order it did)."""
         self._ids = itertools.count(1)
+        self._lock = ForkSafeLock()  # never held across an await
 
     def add(self, message: PreparedMessage, record_id: str | None = None) -> str:
         """Stores a message (call this inside your unit of work)."""
-        identifier = record_id or f"{next(self._ids):012d}"
-        self._pending[identifier] = OutboxRecord(identifier, message)
+        with self._lock:
+            identifier = record_id or f"{next(self._ids):012d}"
+            self._pending[identifier] = OutboxRecord(identifier, message)
         return identifier
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
-        now = time.monotonic()
-        self._claimed = {key: until for key, until in self._claimed.items() if until > now}
-        busy = {self._pending[key].message.fifo_group for key in self._claimed if key in self._pending} - {None}
-        records: list[OutboxRecord] = []
-        for key, record in self._pending.items():
-            if len(records) >= limit:
-                break
-            if key not in self._claimed and record.message.fifo_group not in busy:
-                records.append(record)
-        self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
-        return records
+        with self._lock:
+            now = time.monotonic()
+            self._claimed = {key: until for key, until in self._claimed.items() if until > now}
+            busy = {self._pending[key].message.fifo_group for key in self._claimed if key in self._pending} - {None}
+            records: list[OutboxRecord] = []
+            for key, record in self._pending.items():
+                if len(records) >= limit:
+                    break
+                if key not in self._claimed and record.message.fifo_group not in busy:
+                    records.append(record)
+            self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
+            return records
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         """Removes published records."""
-        for identifier in ids:
-            self._pending.pop(identifier, None)
-            self._claimed.pop(identifier, None)
-            self.published.append(identifier)
+        with self._lock:
+            for identifier in ids:
+                self._pending.pop(identifier, None)
+                self._claimed.pop(identifier, None)
+                self.published.append(identifier)
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         """Releases the claim and counts the attempt."""
-        self._claimed.pop(record.id, None)
-        if record.id in self._pending:
-            current = self._pending[record.id]
-            self._pending[record.id] = OutboxRecord(
-                current.id, current.message, current.attempts + 1, current.created_at
-            )
+        with self._lock:
+            self._claimed.pop(record.id, None)
+            if record.id in self._pending:
+                current = self._pending[record.id]
+                self._pending[record.id] = OutboxRecord(
+                    current.id, current.message, current.attempts + 1, current.created_at
+                )
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         """Moves the record to :attr:`abandoned`."""
-        self._claimed.pop(record.id, None)
-        current = self._pending.pop(record.id, None)
-        if current is not None:
-            self.abandoned.append(OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at))
+        with self._lock:
+            self._claimed.pop(record.id, None)
+            current = self._pending.pop(record.id, None)
+            if current is not None:
+                self.abandoned.append(
+                    OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at)
+                )
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
-        for record in records:
-            self._claimed.pop(record.id, None)
+        with self._lock:
+            for record in records:
+                self._claimed.pop(record.id, None)
 
     @property
     def claimed(self) -> list[str]:
         """Ids of the records claimed by a relay and not yet marked."""
-        now = time.monotonic()
-        return [key for key in self._pending if self._claimed.get(key, now) > now]
+        with self._lock:
+            now = time.monotonic()
+            return [key for key in self._pending if self._claimed.get(key, now) > now]
 
     @property
     def pending(self) -> list[OutboxRecord]:
         """Records not yet published (nor given up)."""
-        return list(self._pending.values())
+        with self._lock:
+            return list(self._pending.values())
 
 
 def _lease(lease: Duration) -> float:
@@ -864,19 +893,22 @@ class OutboxRelay:
 
         Records whose payload S3 refused have one of their own: they wait for the bucket.
         """
-        destination = record.message.destination
-        name = str(destination.get("arn") or destination.get("url") or record.message.destination_name)
-        return f"{name} payloads" if record.id in self._uploads_refused else name
+        name = _destination(record)
+        return name + _PAYLOADS if record.id in self._uploads_refused else name
 
-    def _note_upload(self, record: OutboxRecord, *, refused: bool) -> None:
+    def _note_upload(self, record: OutboxRecord, *, refused: bool, uploaded: bool = False) -> None:
         """Remembers whether S3 refused the payload of ``record``."""
         if refused:
             self._uploads_refused[record.id] = None
             if len(self._uploads_refused) > _MAX_FAILING_RECORDS:
                 del self._uploads_refused[next(iter(self._uploads_refused))]
-        elif record.id in self._uploads_refused:
-            self._refusing.pop(self._destination(record), None)  # the others that waited for the bucket are due
+            return
+        if record.id in self._uploads_refused:
             del self._uploads_refused[record.id]
+            uploaded = True
+        # The others that waited for the bucket are due.
+        if uploaded and self._refusing.pop(_destination(record) + _PAYLOADS, None) is not None:
+            _LOGGER.info("outbox relay uploads large payloads for %s again", record.message.destination_name)
 
     async def _failed(self, record: OutboxRecord, error: BaseException) -> None:
         """Records a failed attempt, or gives the record up (see :class:`OutboxRelay`)."""

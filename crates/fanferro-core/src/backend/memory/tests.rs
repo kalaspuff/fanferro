@@ -5,6 +5,7 @@ use crate::backend::testing::allow_topics;
 use crate::types::AttributeValue;
 
 mod accounts;
+mod in_flight_limit;
 
 fn broker() -> (MemoryBroker, Backend) {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
@@ -1473,7 +1474,11 @@ async fn abort_a_long_poll(backend: &Backend, url: &str) {
 async fn aborted_long_polls_take_messages_until_their_wait_time_ends() {
     // docs/parity M10: SQS goes on serving a long poll whose client went away; a message sent
     // meanwhile is received by nobody and comes back after its visibility timeout.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     assert!(backend.orphaned_polls);
     let url =
@@ -1508,7 +1513,11 @@ async fn aborted_long_polls_end_with_the_connection_by_default() {
 async fn aborted_long_polls_take_messages_that_become_visible_while_nobody_calls() {
     // A message whose visibility timeout ended while an aborted poll waited went to the next live
     // poll when nothing called the broker before the aborted poll's wait time was over.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q", &attributes(&[("VisibilityTimeout", "30")]), &StringMap::new()).await.unwrap();
@@ -1528,7 +1537,11 @@ async fn aborted_long_polls_take_messages_that_become_visible_while_nobody_calls
 async fn a_blocked_message_does_not_keep_an_aborted_poll_from_newer_ones() {
     // Group a has a message in flight and one waiting behind it: the aborted poll looked only at the
     // oldest stored message, could not take it, and missed a message of group b sent meanwhile.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
@@ -1559,7 +1572,11 @@ async fn an_aborted_poll_takes_a_message_a_delete_unblocks_when_it_is_deleted() 
     // Deleting the message in flight of a FIFO group let an aborted poll take the next one as of
     // the moment the poll was aborted, so its visibility timeout ran from then and it was visible
     // again right after the delete, rather than a visibility timeout later.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url = backend
         .sqs
@@ -1587,7 +1604,11 @@ async fn aborted_polls_keep_the_order_of_a_fifo_group() {
     // Two aborted polls waited while b1 and a1 were in flight. Catching up, the first took b1 when
     // it became visible again, which released a1 too; the second then looked at the moment it was
     // aborted, when a1 was still in flight, saw group a free and took a2 ahead of a1.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url =
         backend.sqs.create_queue("q.fifo", &attributes(&[("FifoQueue", "true")]), &StringMap::new()).await.unwrap();
@@ -1617,7 +1638,11 @@ async fn aborted_polls_keep_the_order_of_a_fifo_group() {
 async fn an_aborted_poll_takes_what_was_visible_before_a_send_without_it() {
     // A message sent the moment a delayed one became visible went to the aborted poll with it,
     // though a poll waiting then would have answered with the delayed message alone.
-    let broker = MemoryBroker::with_options("us-east-1", "000000000000", MemoryOptions { orphaned_polls: true });
+    let broker = MemoryBroker::with_options(
+        "us-east-1",
+        "000000000000",
+        MemoryOptions { orphaned_polls: true, ..MemoryOptions::default() },
+    );
     let backend = broker.backend();
     let url = backend.sqs.create_queue("q", &StringMap::new(), &StringMap::new()).await.unwrap();
     let poll = ReceiveRequest { wait_time: Duration::from_secs(20), ..receive(&url, 10, Some(60)) };
@@ -1813,7 +1838,7 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
     // A notification prepared before a subscription without raw delivery existed is signed in the lock.
     let late = {
         let mut state = broker.inner.state.lock();
-        publish_locked(&broker.inner, &mut state, &topic, request("four"), Notification::new()).unwrap()
+        publish_locked(&broker.inner, &mut state, &topic, request("four"), Notification::new(&broker.inner)).unwrap()
     };
     let documents = |url: &str| -> Vec<serde_json::Value> {
         broker.queue_messages(url).unwrap().iter().map(|m| serde_json::from_str(&m.body).unwrap()).collect()

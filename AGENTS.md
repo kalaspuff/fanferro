@@ -178,6 +178,11 @@ protocol issue), fix, keep the test.
   included. CI runs one round; search longer with `FANFERRO_SOAK_ROUNDS=20
   FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py -n 4` (and
   `FANFERRO_TEST_EVENT_LOOP=uvloop`).
+* Races between threads: `tests/unit/test_threads.py` (several event loops in threads, each with a
+  client of its own; what clients share) and the exit and fork tests of
+  `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with
+  `FANFERRO_THREAD_ROUNDS=50 uv run pytest tests/unit/test_threads.py
+  tests/unit/test_interpreter_lifecycle.py -n 4`.
 * Mutation testing finds behaviour no test pins (not in CI: too slow). Rust: `cargo install
   cargo-mutants --locked`, then one file at a time from a worktree of its own (`git worktree add
   /tmp/mutants HEAD --detach`: `--in-place` edits its sources) with a target dir of its own:

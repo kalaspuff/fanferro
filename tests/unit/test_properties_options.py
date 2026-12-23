@@ -277,6 +277,7 @@ CLIENT_OPTIONS = [
     Option("bucket_prefix", text()),
     Option("publish_retry_attempts", NUMBERS),
     Option("event_buffer", NUMBERS),
+    Option("startup_patience", NUMBERS),
     Option("source", text()),
 ]
 

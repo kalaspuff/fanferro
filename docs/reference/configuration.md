@@ -47,6 +47,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | `event_buffer` | `10000` | Buffered core events before dropping |
 | `app_name` | `"fanferro"` | Application name in the AWS user agent |
 | `auto_provision` | `True` | Provision declared resources when entering `async with client` |
+| `startup_patience` | 5 minutes | How long `async with client` goes on trying to provision while AWS throttles it (`0`: gives up after the first five attempts, about 8 seconds) |
 
 ## `client.topic(...)`
 

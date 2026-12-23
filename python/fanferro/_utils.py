@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import typing
 import weakref
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -11,11 +12,45 @@ from typing import TYPE_CHECKING, Any
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
-__all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds"]
+__all__ = ["LoopLocal", "check_choice", "maybe_await", "optional_seconds", "seconds", "substitute", "unwrap_alias"]
 
 type Duration = float | int | timedelta
+"""What options in seconds take: a number of seconds, or a ``timedelta``."""
+
+
+def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:
+    """``hint`` with the type variables of a generic type replaced by its arguments."""
+    if not types_by_parameter:
+        return hint
+    if isinstance(hint, typing.TypeVar):
+        return types_by_parameter.get(hint, hint)
+    parameters = getattr(hint, "__parameters__", ())
+    if parameters:
+        try:
+            return hint[tuple(types_by_parameter.get(parameter, parameter) for parameter in parameters)]
+        except TypeError:
+            return hint
+    return hint
+
+
+def unwrap_alias(hint: Any) -> Any:
+    """What a ``type`` alias (PEP 695) stands for, generic ones and aliases of aliases included.
+
+    Only the outermost type: aliases inside a union or a generic type stay.
+    """
+    while True:
+        if isinstance(hint, typing.TypeAliasType):
+            value = hint.__value__
+        elif isinstance(origin := typing.get_origin(hint), typing.TypeAliasType):  # `Pair[int]`
+            arguments = dict(zip(origin.__type_params__, typing.get_args(hint), strict=False))
+            value = substitute(origin.__value__, arguments)
+        else:
+            return hint
+        if value is hint:  # `type T = T`
+            return hint
+        hint = value
 
 
 def seconds(value: Duration, name: str) -> float:

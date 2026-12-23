@@ -471,3 +471,79 @@ async def test_a_busy_relay_with_a_store_without_release_keeps_trying_a_refusing
         finally:
             relay.stop()
             await asyncio.wait_for(task, 5)
+
+
+async def test_records_behind_a_refused_upload_take_no_room_from_others() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    fifo, other = client.queue("outbox-room.fifo"), client.queue("outbox-room-other")
+    async with client:
+        behind = [
+            outbox.add(await fifo.prepare({"text": LARGE if n == 0 else "", "n": n}, group_id="g")) for n in range(8)
+        ]
+        others = [outbox.add(await other.prepare({"n": n})) for n in range(5)]
+        relay = OutboxRelay(client, outbox, batch_size=3)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(10):
+                await relay.run_once()
+            assert outbox.published == others
+        for _ in range(10):
+            await relay.run_once()
+        assert outbox.published == [*others, *behind]
+
+
+async def test_a_recovered_destination_is_not_tried_with_a_record_behind_a_refused_upload() -> None:
+    # Both permissions were lost and one came back: the oldest small record can go nowhere before the
+    # large one of its group, so another has to find out.
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-partly-recovered.fifo")
+    async with client:
+        for text in (LARGE, ""):
+            outbox.add(await queue.prepare({"text": text}, group_id="g"))
+        free = [outbox.add(await queue.prepare({"n": n}, group_id=f"h{n}")) for n in range(3)]
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            with broker.fail("sqs:SendMessage", code="AccessDenied"):
+                for _ in range(3):
+                    await relay.run_once()
+            for _ in range(4):
+                await relay.run_once()
+            assert sorted(outbox.published) == free
+
+
+async def test_records_behind_a_refused_upload_cost_a_store_without_release_no_writes() -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    store = _NoRelease()
+    queue = client.queue("outbox-behind.fifo")
+    async with client:
+        for n in range(20):
+            store.inner.add(await queue.prepare({"text": LARGE if n == 0 else "", "n": n}, group_id="g"))
+        relay = OutboxRelay(client, store, batch_size=50)
+        with broker.fail("s3:PutObject", code="AccessDenied"):
+            for _ in range(5):
+                await relay.run_once()
+    assert [record.attempts for record in store.inner.pending] == [1] + [0] * 19
+
+
+async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    broker = fanferro.MemoryBroker()
+    client = _large_payload_client(broker)
+    outbox = InMemoryOutbox()
+    queue = client.queue("outbox-upload-log")
+    caplog.set_level(logging.INFO, "fanferro.outbox")
+    async with client:
+        relay = OutboxRelay(client, outbox)
+        for _ in range(2):
+            refused = outbox.add(await queue.prepare({"text": LARGE}))
+            with broker.fail("s3:PutObject", code="AccessDenied"):
+                await relay.run_once()
+            await outbox.mark_published([refused])  # by another relay
+            outbox.add(await queue.prepare({"text": LARGE}))
+            await relay.run_once()
+    texts = [record.getMessage() for record in caplog.records if record.name == "fanferro.outbox"]
+    assert sum("cannot publish to outbox-upload-log (large payloads)" in text for text in texts) == 2
+    assert sum("uploads large payloads for outbox-upload-log again" in text for text in texts) == 2

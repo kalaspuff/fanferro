@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use super::hold::HELD_PER_SECOND;
 use super::*;
-use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::testing::{DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers};
+use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
 
@@ -877,5 +878,255 @@ async fn only_a_throttled_release_is_tried_again() {
         let (visibility, hold) = counted_hold(Some(kind)).await;
         assert_eq!(hold.release().await, unreleased, "{kind:?}");
         assert_eq!(visibility.calls.load(std::sync::atomic::Ordering::SeqCst), calls, "{kind:?}");
+    }
+}
+
+/// A client of a broker that allows `limit` messages in flight, and one that holds messages of its
+/// queues as another consumer does.
+fn limited(limit: usize) -> (MemoryBroker, Client) {
+    use crate::backend::memory::MemoryOptions;
+    let options = MemoryOptions { in_flight_limit: limit, ..MemoryOptions::default() };
+    let broker = MemoryBroker::with_options("us-east-1", "000000000000", options);
+    let client = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    (broker, client)
+}
+
+/// Receives `count` messages, as another consumer of the queue does, and keeps them for an hour.
+async fn hold_elsewhere(client: &Client, url: &str, count: usize) {
+    for _ in 0..count {
+        let request = ReceiveRequest {
+            queue_url: url.to_owned(),
+            max_messages: 1,
+            wait_time: Duration::ZERO,
+            visibility_timeout: Some(Duration::from_secs(3600)),
+            attempt_id: None,
+        };
+        assert_eq!(client.backend().sqs.receive_messages(request).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_at_the_in_flight_limit_does_not_pass_for_finished() {
+    // 60 messages, 20 of them of type x: 15 held by another consumer, and room for 30 more (#427).
+    for (suffix, wait_time) in [("", 1), ("", 0), (".fifo", 1), (".fifo", 0)] {
+        let wait_time = Duration::from_secs(wait_time);
+        let (broker, client) = limited(45);
+        let requests = (0..60).map(|i| {
+            let (body, kind) = (format!("m{i}"), if i % 3 == 0 { "x" } else { "y" });
+            if suffix.is_empty() { typed(&body, kind) } else { grouped(&body, kind, &body) }
+        });
+        let (dlq, target) = filled(&client, suffix, requests).await;
+        hold_elsewhere(&client, &dlq, 15).await;
+
+        let preview =
+            client.delete_messages(&dlq, &DeleteOptions { dry_run: true, wait_time, ..delete("x") }).await.unwrap();
+        assert_eq!((preview.matched.get("x"), preview.skipped), (Some(&10), 20), "{suffix} {preview:?}");
+        let error = preview.error.as_ref().expect("the run did not see the whole queue");
+        assert!(error.is_retryable(), "{error}");
+        assert_eq!(error.aws().map(|aws| aws.kind), Some(crate::error::AwsErrorKind::Throttling));
+        assert!(error.to_string().contains("45 messages in flight"), "{error}");
+        assert_eq!(preview.unreached, Some(15), "{suffix} {preview:?}");
+        assert_eq!(in_flight(&broker, &dlq), 15, "what the run held is visible again");
+
+        // Moving messages makes room, so a redrive gets further, until those that stay fill it.
+        let options = RedriveOptions { to: Some(target.clone()), filter: only("x"), wait_time, ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.skipped), (15, 30), "{suffix} {report:?}");
+        assert!(report.error.is_none(), "every message was seen: {report:?}");
+        assert_eq!(in_flight(&broker, &dlq), 15);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redrive_of_everything_says_when_the_limit_stopped_it() {
+    // Other consumers hold as many messages as SQS allows: nothing could be received.
+    let (_, client) = limited(20);
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    hold_elsewhere(&client, &dlq, 20).await;
+    let wait_time = Duration::from_secs(1);
+    let options = RedriveOptions { to: Some(target), wait_time, ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.unreached), (0, Some(40)), "{report:?}");
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("20 messages in flight") && error.contains("about 40"), "{error}");
+    let peek = PeekOptions { wait_time, ..PeekOptions::default() };
+    let error = client.peek(&dlq, &peek).await.unwrap_err();
+    assert!(error.to_string().contains("20 messages in flight"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_run_is_not_blamed_on_the_limit() {
+    // As many messages in flight as SQS allows, and nothing else in the queue: a short poll fails
+    // with OverLimit all the same.
+    let (_, client) = limited(20);
+    let (dlq, target) = filled(&client, "", mixed().into_iter().take(20)).await;
+    hold_elsewhere(&client, &dlq, 20).await;
+    for wait_time in [Duration::from_secs(1), Duration::ZERO] {
+        let options = RedriveOptions { to: Some(target.clone()), wait_time, ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert!(report.error.is_none() && report.unreached == Some(0), "{report:?}");
+        assert!(client.peek(&dlq, &PeekOptions { wait_time, ..PeekOptions::default() }).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_over_limit_error_is_reported_when_the_counts_do_not_explain_it() {
+    // An account with a lower limit, or counts that cannot be read.
+    for counts in [true, false] {
+        let (broker, client) = client();
+        let (dlq, target) = filled(&client, "", mixed()).await;
+        let fault = |action: &str, code: &str| crate::backend::memory::faults::Fault::new(action, code);
+        broker.fail(fault("sqs:ReceiveMessage", "OverLimit")).unwrap();
+        if !counts {
+            broker.fail(fault("sqs:GetQueueAttributes", "AccessDenied")).unwrap();
+        }
+        let report = client.redrive(&dlq, &RedriveOptions { to: Some(target), ..options() }).await.unwrap();
+        let error = client.peek(&dlq, &PeekOptions::default()).await.unwrap_err();
+        for error in [report.error.unwrap(), error] {
+            assert_eq!(error.aws().unwrap().code.as_deref(), Some("OverLimit"), "{error}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_cannot_read_the_counts_ends_as_before() {
+    let (broker, client) = client();
+    let (dlq, target) = filled(&client, "", mixed()).await;
+    broker.fail(crate::backend::memory::faults::Fault::new("sqs:GetQueueAttributes", "AccessDenied")).unwrap();
+    let report = client.redrive(&dlq, &RedriveOptions { to: Some(target), ..options() }).await.unwrap();
+    assert_eq!(report.moved, 60, "{report:?}");
+    assert!(report.error.is_none(), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peek_the_in_flight_limit_cuts_short_returns_what_it_got() {
+    // The peek's own messages reach the limit: a further short poll fails, a long one returns nothing.
+    for (messages, wait_time) in [(3, 0), (5, 0), (3, 1), (5, 1)] {
+        let (broker, client) = limited(3);
+        let (dlq, _) = filled(&client, "", (0..messages).map(|i| typed(&format!("m{i}"), "x"))).await;
+        let options = PeekOptions { limit: 10, wait_time: Duration::from_secs(wait_time), ..PeekOptions::default() };
+        assert_eq!(client.peek(&dlq, &options).await.unwrap().len(), 3);
+        assert_eq!(in_flight(&broker, &dlq), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fifo_queue_just_below_the_in_flight_limit_does_not_pass_for_empty() {
+    // Consumers hold 19 of the 20 messages it may have in flight, and one of them was deleted since
+    // the receive that returned nothing: whether the limit or the groups hid the rest is not known.
+    let (_, client) = limited(20);
+    let messages = (0..38).map(|i| grouped(&format!("m{i}"), "x", &format!("g{}", i % 19)));
+    let (dlq, target) = filled(&client, ".fifo", messages).await;
+    hold_elsewhere(&client, &dlq, 19).await;
+    let options = RedriveOptions { to: Some(target), wait_time: Duration::ZERO, ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    assert_eq!((report.moved, report.unreached), (0, Some(19)), "{report:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
+    // 95 groups of two, of which the filter leaves the first: the rest is out of reach, with room
+    // for five more in flight.
+    let (_, client) = limited(100);
+    let messages = (0..190).map(|i| {
+        let (kind, group) = (if i < 95 { "y" } else { "x" }, format!("g{}", i % 95));
+        grouped(&format!("m{i}"), kind, &group)
+    });
+    let (dlq, _) = filled(&client, ".fifo", messages).await;
+    let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+    assert!(report.error.is_none(), "{report:?}");
+    // The last receive had room for both messages of five groups.
+    assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
+}
+
+/// Runs a filtered redrive that holds one message for about 70 s, longer than the visibility timeout,
+/// and returns how many messages it says may still be hidden, and how many are.
+async fn unreleased_and_hidden(wrap: impl FnOnce(Arc<dyn SqsApi>) -> Arc<dyn SqsApi>) -> (usize, usize) {
+    let (broker, plain) = client();
+    let mut backend = broker.backend();
+    backend.sqs = wrap(backend.sqs.clone());
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    for kind in ["keep", "move", "move", "move", "move", "move", "move", "move"] {
+        let attributes = MessageAttributes::from([(reserved::MESSAGE_TYPE.into(), AttributeValue::string(kind))]);
+        let request = SendRequest { body: kind.into(), attributes, ..SendRequest::default() };
+        plain.backend().sqs.send_message(&dlq, request).await.unwrap();
+    }
+    let options = RedriveOptions {
+        to: Some(to),
+        filter: Some(MessageFilter::of_types(["move"])),
+        limit: Some(7),
+        max_per_second: Some(1.0 / 11.0),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    let hidden = broker.queue_messages(&dlq).unwrap().iter().filter(|message| message.in_flight).count();
+    (report.unreleased, hidden)
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
+    // SQS applied the extensions, but their answers were lost: the run took the messages for visible.
+    for lost in [1, 4, 6, 100] {
+        let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
+        assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
+    }
+    // Refused ones applied nothing: the message is visible, and not counted.
+    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rate_next_to_zero_waits() {
+    // It panicked, and left the messages hidden.
+    let (broker, client) = client();
+    let (dlq, _) = queue(&client, "dlq").await;
+    let (to, _) = queue(&client, "to").await;
+    for body in ["a", "b"] {
+        client.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+    }
+    let options = RedriveOptions { to: Some(to), max_per_second: Some(1e-300), ..options() };
+    let run = tokio::time::timeout(Duration::from_secs(3600), client.redrive(&dlq, &options)).await;
+    assert!(run.is_err(), "still waiting: {run:?}");
+    client.stop_background().await;
+    let left = broker.queue_messages(&dlq).unwrap();
+    assert_eq!((left.len(), left[0].in_flight), (1, false));
+}
+
+/// A client whose first deletes fail as listed.
+fn client_with_failing_deletes(broker: &MemoryBroker, failures: Vec<DeleteFailure>) -> Client {
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingDeletes::new(backend.sqs.clone(), failures));
+    Client::with_backend(backend, ClientConfig::default()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_for_a_moment_leaves_no_copy_behind() {
+    // An entry that failed with an InternalError (which the SDK does not retry) left the message in both
+    // queues, and the next redrive moved it a second time.
+    let (broker, plain) = client();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    let left = |url: &str| broker.queue_messages(url).unwrap().len();
+    let redrive = RedriveOptions { to: Some(to.clone()), ..options() };
+    for failure in [DeleteFailure::Internal, DeleteFailure::Throttled, DeleteFailure::Unavailable] {
+        for body in ["a", "b"] {
+            plain.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+        }
+        let client = client_with_failing_deletes(&broker, vec![failure; 2]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (2, 0, 0), "{failure:?}: {report:?}");
+    }
+    assert_eq!(left(&to), 6);
+
+    // Errors that stay are reported: at once when a retry cannot help, else after a few attempts.
+    for (failure, times) in [(DeleteFailure::Denied, 1), (DeleteFailure::Internal, 100)] {
+        plain.backend().sqs.send_message(&dlq, dead_lettered("c", None, None)).await.unwrap();
+        let client = client_with_failing_deletes(&broker, vec![failure; times]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (1, 1, 1), "{failure:?}: {report:?}");
+        plain.purge_queue(&dlq).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await; // SQS takes a purge a minute
     }
 }

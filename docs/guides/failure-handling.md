@@ -69,7 +69,7 @@ queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"
 
 fanferro provisions the DLQ first and sets the queue's `RedrivePolicy`. When fanferro dead-letters a
 message it **forwards** it (original body and attributes) and adds `fanferro.dead-letter` (when the
-message has fewer than 100 attributes): a JSON document with `reason`, `source`, `queue`,
+message has fewer than 100 attributes and room for it within the DLQ's maximum size): a JSON document with `reason`, `source`, `queue`,
 `sqs_message_id`, `receive_count`, `attempt`, `message_type`, `message_id`, `error_type`,
 `error_message` and `time`.
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`
@@ -146,7 +146,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   default `strategy="visibility"`, the receive count starts over anyway, since the redriven message
   is a new SQS message.)
 * It is deleted from the dead-letter queue once it was sent (one whose delete fails is then in
-  both queues, counted in `result.moved` and listed in `result.not_deleted`). FIFO messages keep
+  both queues, counted in `result.moved` and listed in `result.not_deleted`; a delete that fails for a
+  moment is tried again first). FIFO messages keep
   their message group and their order within it: each call to a FIFO queue carries one message of a
   group, so a queue whose messages share one group is moved more slowly.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
@@ -175,8 +176,11 @@ deleted = await dlq.delete_messages(types=["inventory.reserved.v1"], reason="ret
 * `types` takes message classes (their type name and aliases) and type names, compared exactly. A
   message's type is the one fanferro recorded when it dead-lettered it, else the one its envelope
   has: `fanferro.type`, a CloudEvents `type`, `aws.s3.event` and the like, inside an SNS notification
-  too, read with the client's built-in `accept_envelopes`. A custom envelope's messages match by the
-  type recorded when they were dead-lettered. A message without a type, or one no envelope can read,
+  too, read with the client's `accept_envelopes`. A custom envelope is not called, and might read
+  another type than a built-in one after it: a message that none of the built-in envelopes before it
+  reads matches only by the type recorded when fanferro dead-lettered it, and is skipped when SQS's
+  redrive policy moved it. The command line and other clients do not know your custom envelopes, nor
+  those of a consumer's own `envelopes`: check with `peek` or a dry run first. A message without a type, or one no envelope can read,
   matches no `types`; one without a type that fanferro dead-lettered can be matched by `reason`.
 * `reason` is the reason fanferro recorded (`message.dead_letter_info.reason`), compared exactly;
   messages SQS's redrive policy moved have none. With both, a message must match both.
@@ -204,7 +208,14 @@ sent time (retention goes on counting from it). This has consequences:
   would move them on because of it, so a filter on one is a `ValidationError`.
 * **SQS allows about 120,000 messages in flight** per queue, then returns no more. A run that holds
   100,000 stops with a `RedriveError` or `DeleteMessagesError` (`result` says what it did) instead of
-  passing for finished: move or delete some of the messages that stay first.
+  passing for finished: move or delete some of the messages that stay first. So does any run, with a
+  filter or without, that gets no more messages because consumers or other runs hold them:
+  `result.unreached` says about how many it did not look at, and the error is retryable (its cause is a
+  `ThrottledError`), as others come within reach once consumers have deleted or released some. When it is
+  what the run itself skips that fills the queue, move or delete some of that first. A peek that gets
+  none for that reason raises the `ThrottledError`; one that gets some returns those. On a FIFO queue
+  just below the limit nothing tells whether that was the reason or the groups in flight: the run ends
+  without an error, `unreached` counts what is still visible and `result.ok` is false.
 * **On a FIFO queue, a message that stays hides those behind it.** SQS returns no further messages of
   a group while one is hidden, and releasing it does not help, as it comes first again. A redrive to a
   FIFO queue never moves a message past an earlier one of its group that stays: those received with it
@@ -260,7 +271,38 @@ would keep.
   `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
   received messages and of messages sent to standard queues are verified.
 * The receive loop backs off on errors (1 s → 30 s) and recovers by itself (`receive.failed`).
+* A queue that hands out nothing because too many of its messages are in flight is reported
+  (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched and retried; failures emit
   `message.ack_failed` (the message will be redelivered - handlers must be idempotent).
 * Publishing uses stable message ids, so retries are deduplicated on FIFO destinations and by
   idempotent consumers on standard ones.
+
+### Too many messages in flight
+
+SQS lets a queue have about 120,000 messages in flight: received, not deleted yet and not visible
+again. At that limit it hands out no more until some are deleted or released, and a long poll returns
+nothing, exactly as if the queue were empty. On a standard queue only a short poll (`wait_time=0`)
+fails, with `OverLimit` (`receive.failed`); a FIFO queue never says so.
+
+A consumer handles at most `concurrency` + `prefetch` messages at a time, but others wait in flight too:
+`RetryPolicy` keeps a failed one in flight for its backoff, so many failures with long delays add up, and
+so do handlers that leave messages unsettled with a long visibility timeout. When a receive returns
+nothing, a consumer therefore looks at the queue's counts, at most every five minutes, and emits a
+`receive.in_flight_limit` warning (fields `queue`, `visible` and `in_flight`) when messages are visible and
+as many as SQS allows are in flight (at least 108,000 on a standard queue, where the limit is
+approximate, and 120,000 on a FIFO queue). That takes `sqs:GetQueueAttributes`, which consumers
+have anyway to resolve their queue; without it the consumer goes on and does not ask again.
+
+To get below the limit, shorten the backoff, or dead-letter what cannot succeed. On a standard queue
+retries that wait up to 15 minutes can use `strategy="requeue"`: their copies are delayed, not in
+flight. AWS also suggests more queues, or [asking for a higher
+quota](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-queues.html).
+fanferro cannot see a raised quota: it goes by 120,000, so a queue that has more than 132,000 in flight
+is taken for one with a higher limit, and is not reported when it reaches that.
+
+A FIFO queue can also hand out nothing with few messages in flight: when every visible message is
+behind one of its group that is in flight, or beyond the first 120,000 messages of the queue, which are
+all that [SQS looks through](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/avoid-backlog-with-the-same-message-group-id.html)
+for groups with a message to hand out. Neither is reported.
+CloudWatch's `ApproximateNumberOfMessagesNotVisible` is the metric to alert on before it happens.

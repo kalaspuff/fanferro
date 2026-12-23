@@ -7,13 +7,15 @@
 //! SHA256withRSA (`SignatureVersion` 2): SNS signs with SHA1withRSA (1) unless a topic sets its
 //! `SignatureVersion` attribute to 2, but no SHA1 signing is at hand (docs/parity S12).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use bytes::Bytes;
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::transport::sns_signature::SignedDocument;
@@ -27,27 +29,57 @@ struct Signer {
     certificate_pem: String,
 }
 
-fn signer() -> &'static Signer {
-    static SIGNER: OnceLock<Signer> = OnceLock::new();
-    SIGNER.get_or_init(|| {
-        let key = KeyPair::generate(KeySize::Rsa2048).expect("generating an RSA key");
-        let certificate = self_signed_certificate(&key);
-        let encoded = BASE64.encode(certificate);
-        let mut certificate_pem = String::from("-----BEGIN CERTIFICATE-----\n");
-        for line in encoded.as_bytes().chunks(64) {
-            certificate_pem.push_str(std::str::from_utf8(line).unwrap_or_default());
-            certificate_pem.push('\n');
-        }
-        certificate_pem.push_str("-----END CERTIFICATE-----\n");
-        Signer { key, certificate_pem }
-    })
+/// The signer of a broker: the brokers of a process share one, whose key the first signature makes.
+#[derive(Clone)]
+pub(super) struct Signing(Arc<OnceLock<Signer>>);
+
+impl std::fmt::Debug for Signing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Signing")
+    }
 }
 
-/// The signing certificate (PEM) if `url` is where the broker serves it.
-pub(super) fn certificate_at(url: &str) -> Option<&'static str> {
-    let rest = url.strip_prefix("https://sns.")?;
-    let (_, path) = rest.split_once('/')?;
-    (format!("/{path}") == CERTIFICATE_PATH).then(|| signer().certificate_pem.as_str())
+impl Signing {
+    /// The signer of this process. A child made by `fork()` has one of its own: a runtime thread of
+    /// the parent may have been making the key, which nobody would finish in the child.
+    pub(super) fn of_process() -> Self {
+        // Not taken to sign: only where brokers are created, on threads that call `fork()` or keep
+        // it waiting (attached to the interpreter), so no child finds it locked.
+        static SIGNING: Mutex<Option<(u32, Signing)>> = Mutex::new(None);
+        let pid = std::process::id();
+        let mut signing = SIGNING.lock();
+        match &*signing {
+            Some((of, shared)) if *of == pid => shared.clone(),
+            _ => {
+                let own = Self(Arc::default());
+                *signing = Some((pid, own.clone()));
+                own
+            }
+        }
+    }
+
+    fn signer(&self) -> &Signer {
+        self.0.get_or_init(|| {
+            let key = KeyPair::generate(KeySize::Rsa2048).expect("generating an RSA key");
+            let certificate = self_signed_certificate(&key);
+            let encoded = BASE64.encode(certificate);
+            let mut certificate_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+            for line in encoded.as_bytes().chunks(64) {
+                certificate_pem.push_str(std::str::from_utf8(line).unwrap_or_default());
+                certificate_pem.push('\n');
+            }
+            certificate_pem.push_str("-----END CERTIFICATE-----\n");
+            Signer { key, certificate_pem }
+        })
+    }
+
+    /// The signing certificate (PEM) if `url` is where the broker serves it.
+    pub(super) fn certificate_at(&self, url: &str) -> Option<Bytes> {
+        let rest = url.strip_prefix("https://sns.")?;
+        let (_, path) = rest.split_once('/')?;
+        (format!("/{path}") == CERTIFICATE_PATH)
+            .then(|| Bytes::copy_from_slice(self.signer().certificate_pem.as_bytes()))
+    }
 }
 
 /// What signing an SNS document adds to it: `SignatureVersion`, `Signature` and `SigningCertURL`.
@@ -60,8 +92,8 @@ pub(super) struct Signature {
 impl Signature {
     /// Signs `fields` (SHA256withRSA, about a millisecond: callers sign outside the broker's lock
     /// where they can, and once for every document with the same signed fields).
-    pub(super) fn of(fields: &SignedDocument) -> Self {
-        let signer = signer();
+    pub(super) fn of(fields: &SignedDocument, signing: &Signing) -> Self {
+        let signer = signing.signer();
         let mut signature = vec![0; signer.key.public_modulus_len()];
         let canonical = fields.canonical_strings().swap_remove(0);
         signer
@@ -84,7 +116,7 @@ impl Signature {
 }
 
 /// Adds `SignatureVersion`, `Signature` and `SigningCertURL` to an SNS document.
-pub(super) fn sign(document: &mut Value) {
+pub(super) fn sign(document: &mut Value, signing: &Signing) {
     let text = |name: &str| document.get(name).and_then(Value::as_str).map(str::to_string);
     let fields = SignedDocument {
         kind: text("Type").unwrap_or_default(),
@@ -98,7 +130,7 @@ pub(super) fn sign(document: &mut Value) {
         topic_arn: text("TopicArn").unwrap_or_default(),
         ..SignedDocument::default()
     };
-    Signature::of(&fields).add_to(document);
+    Signature::of(&fields, signing).add_to(document);
 }
 
 /// A DER element.
