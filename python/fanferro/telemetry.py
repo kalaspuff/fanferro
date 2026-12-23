@@ -404,12 +404,11 @@ class _SharedMetrics:
                             continue
                         value = None if stats is None else getattr(stats.engine if engine else stats, stat)
                         if counter:
-                            value = self._track(entry, name, value)
-                        if value is not None:
+                            self._track(entry, name, value)
+                        elif value is not None:
                             totals[entry.queue] = totals.get(entry.queue, 0) + value
                 if counter:
-                    for queue, value in self._retired.get(name, {}).items():
-                        totals[queue] = totals.get(queue, 0) + value
+                    totals = self._counted(name)
             observation = self._observation
             return [
                 observation(value, {"messaging.destination.name": queue, "messaging.system": "aws_sqs"})
@@ -420,7 +419,6 @@ class _SharedMetrics:
 
     def _client_callback(self, name: str, metric: str) -> Callable[[Any], list[Any]]:
         def callback(_options: Any) -> list[Any]:
-            total: int | None = None
             with self.lock:
                 self._retire_gone()
                 for runtime in list(self._runtimes):
@@ -430,12 +428,8 @@ class _SharedMetrics:
                         value: int | None = runtime._client_metrics()[metric]
                     except Exception:  # noqa: BLE001 - never break metric collection
                         value = None
-                    value = self._track(self._entry(runtime, None), name, value)
-                    if value is not None:
-                        total = (total or 0) + value
-                retired = self._retired.get(name, {}).get(None)
-                if retired is not None:
-                    total = (total or 0) + retired
+                    self._track(self._entry(runtime, None), name, value)
+                total = self._counted(name).get(None)
             return [] if total is None else [self._observation(total, {})]
 
         return callback
@@ -469,15 +463,26 @@ class _SharedMetrics:
             entry = self._sources[id(source)] = _Source(weakref.ref(source), queue)
         return entry
 
-    def _track(self, entry: _Source, name: str, value: int | None) -> int | None:
-        """Records the value of counter ``name``; ``None`` (unreadable) gives the last one."""
-        last = entry.values.get(name)
+    def _track(self, entry: _Source, name: str, value: int | None) -> None:
+        """Records the value of counter ``name``; ``None`` (unreadable) leaves the last one."""
         if value is None:
-            return last
+            return
+        last = entry.values.get(name)
         if last is not None and value < last:
             self._retire_value(name, entry.queue, last)  # counts from zero again (not expected)
         entry.values[name] = value
-        return value
+
+    def _counted(self, name: str) -> dict[str | None, int]:
+        """The totals of counter ``name`` by queue: retired ones and the last value of every source.
+
+        Also of a source that another thread frees during the collection, which is not among the live
+        ones any more and retired only by the next: leaving it out would make the counter fall.
+        """
+        totals = dict(self._retired.get(name, {}))
+        for entry in self._sources.values():
+            if name in entry.values:
+                totals[entry.queue] = totals.get(entry.queue, 0) + entry.values[name]
+        return totals
 
     def _retire_gone(self) -> None:
         gone = [key for key, entry in self._sources.items() if entry.ref() is None]
