@@ -296,8 +296,29 @@ works for them works for fanferro. The first source that provides credentials wi
 4. **Container credentials**: the ECS task role, EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_*`).
 5. **EC2 instance metadata (IMDS)**: the instance profile role.
 
-The SDK caches the credentials and refreshes temporary ones before they expire; long-running
-consumers need no special handling.
+Long-running consumers need no special handling: temporary credentials are loaded again well before they expire,
+in the background, once for all calls of the client ([ADR 0026](../adr/0026-credentials-are-renewed-ahead-by-no-call.md)).
+
+* **When:** 12 to 15 minutes before the expiry, or about halfway through credentials that last less than half an hour.
+  Until then nobody is asked, and an idle client asks nobody at all.
+* **While the source is down**, slow, or answers nonsense, calls go on with the credentials in hand, and the source is asked
+  again every minute, more often towards the end. An outage of ten minutes goes unnoticed for credentials that last half an hour or longer.
+* **Once they have expired**, calls wait for the source (at most 30 seconds) and fail with a retryable error that names
+  it: consumers back off, relays keep their records, and all of them go on within seconds of its recovery, without a restart. Credentials of
+  EC2 instance roles stay in use past their expiry while the metadata service is down, as in the AWS SDKs.
+* **Refused credentials** (`ExpiredToken`, `InvalidClientTokenId`) are loaded again, and the call is sent once more. So
+  keys that a tool renews in the credentials file are picked up; those without an expiry are not read again before that.
+* **At the start**, a source that fails or refuses the connection is asked again for half a minute or so while the client provisions, since
+  the agent of EKS Pod Identity may come up after the container. An instance metadata service that refuses the connection looks like a host without
+  credentials, and ends the start at once.
+
+Alert on `credentials.load_failed`, a warning of the logger `fanferro.credentials`. It comes once as loading starts to fail,
+with `expires_in` seconds left to act, and once more, with `valid=False`, when calls have no valid credentials. `credentials.recovered` ends it.
+Its error says which source failed and how, and is `retryable` unless it takes a person: an SSO session that ended (`aws sso login`),
+a role that may not be assumed, a profile that cannot be used. What a source printed or answered is left out, as it may hold keys.
+
+Requests to the container endpoint, the instance metadata service and this host never go through `HTTP_PROXY` or
+`HTTPS_PROXY`; those to STS and SSO do. A `credential_process` gets 30 seconds; one that hangs is not killed, so give it a timeout of its own.
 
 Watch out: environment variables come before the files, so `AWS_ACCESS_KEY_ID` in the environment
 wins over `profile=`. Pass `credentials=fanferro.Credentials(...)` to bypass the chain entirely

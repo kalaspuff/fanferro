@@ -97,7 +97,7 @@ class Server:
 
 
 class FakeServices(Server):
-    """SQS, SNS, S3 and STS as far as fanferro's clients need them here, unless the access key has expired or was revoked.
+    """SQS, SNS, S3 and STS as far as clients need them here, unless the access key has expired or was revoked.
 
     ``keys`` has the access key of each request that was accepted, ``refused`` of the others; ``calls`` counts the
     accepted ones of each operation. Every queue is the same one: it hands out each message once, and ``lapsed``
@@ -211,10 +211,10 @@ class FakeServices(Server):
 class FakeAws(Server):
     """Every service that hands out credentials.
 
-    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"denied"`` (403), ``"hang"`` (no answer until
-    ``mode`` changes), ``"gone"`` (closes the connection without a word), ``"nonsense"`` or ``"expired"``
-    (credentials whose time was up when they were handed out). ``token`` is the only one it takes, when set: ``rotate`` is called after each load to
-    make the next.
+    ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"denied"`` (403), ``"hang"`` (no answer until ``mode``
+    changes), ``"gone"`` (closes the connection without a word), ``"nonsense"`` or ``"expired"`` (credentials whose
+    time was up when they were handed out). ``token`` is the only one it takes, when set: ``rotate`` is called after
+    each load to make the next.
     """
 
     def __init__(self, lifetime: float) -> None:

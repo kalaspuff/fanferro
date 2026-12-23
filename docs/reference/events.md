@@ -61,6 +61,8 @@ available as `fanferro events`.
 | `outbox.destination_refused` | error | A destination refuses every message of an outbox relay (a missing permission, topic or key): its records wait. Reported once, until it is recovered. |
 | `outbox.destination_recovered` | info | A destination that refused every message of an outbox relay accepts them again, or no record waits for it any more (`reason`). |
 | `outbox.store_failed` | error | A call of an outbox relay's store failed; the relay backs off and tries again. Reported at most once a minute for each method of the store. |
+| `credentials.load_failed` | warning | New AWS credentials could not be loaded. Calls go on with the ones in hand while those are `valid`. Reported once as it starts, once more when calls are without valid credentials, and then not until it is recovered. |
+| `credentials.recovered` | info | AWS credentials are loaded again after `credentials.load_failed`. |
 | `hook.failed` | error | An event hook or middleware raised an exception. |
 | `config.warning` | warning | A configuration combination is likely a mistake. |
 | `events.dropped` | warning | Events were dropped because the event buffer was full, or async hooks were skipped because too many were running. |

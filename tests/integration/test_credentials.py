@@ -188,7 +188,8 @@ async def test_an_application_under_load_does_not_notice_an_outage_of_the_source
             await asyncio.sleep(0.2)
         await wait_for(lambda: handled == services.sent and services.deleted == services.sent)
         health = client.health()
-        assert health.ready() and health.healthy()
+        assert health.ready()
+        assert health.healthy()
         client.stop()
         await run
         assert (await told(client)).count("credentials.load_failed") <= 1

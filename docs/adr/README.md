@@ -31,3 +31,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0023](0023-free-threaded-cpython.md) | Free-threaded CPython has builds of its own; a client still belongs to one event loop, on every build |
 | [0024](0024-one-statement-for-the-topics-of-a-queue.md) | One statement of a queue's policy lists the topics fanferro allows; everything goes by topic, not by statement |
 | [0025](0025-outbox-relays-run-like-consumers.md) | `client.run()` runs outbox relays beside consumers; rounds end within a limit, and only a stop, or a store that keeps failing if asked, ends a relay |
+| [0026](0026-credentials-are-renewed-ahead-by-no-call.md) | Temporary credentials are renewed 15 minutes ahead in a task that no call waits for; an outage of their source is not the calls' while they are valid |

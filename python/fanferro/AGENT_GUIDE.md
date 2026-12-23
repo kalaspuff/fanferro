@@ -185,7 +185,9 @@ which reads the same environment variables and files as boto3 and the AWS CLI. F
 4. Container credentials: ECS task role, EKS Pod Identity
 5. EC2 instance metadata (instance profile)
 
-Temporary credentials are cached and refreshed automatically. Environment credentials win over
+Temporary credentials are renewed in the background well before they expire, and calls go on with the ones in hand
+while their source is down: write no refresh or restart logic. Alert on the event `credentials.load_failed` (a warning
+of the logger `fanferro.credentials`; `valid=False` once calls fail). Environment credentials win over
 `profile=`. Region: `region=`, else `AWS_REGION` / `AWS_DEFAULT_REGION`, else the profile, else
 instance metadata; a missing region fails when the client connects (`async with client:` or the
 first operation), not in `Client(...)`. Endpoint: `endpoint_url=`, else `AWS_ENDPOINT_URL` (as
