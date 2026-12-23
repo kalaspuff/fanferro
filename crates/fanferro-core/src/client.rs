@@ -11,6 +11,7 @@ use crate::backend::aws::{self, AwsConfig};
 use crate::error::{Error, Result};
 use crate::events::EventBus;
 use crate::metrics::ClientMetrics;
+use crate::provision::recent_writes::QueuePolicies;
 use crate::retry::RetrySettings;
 use crate::transport::sns_signature::{self, CertificateCache, SignedDocument};
 use crate::transport::{FetchSettings, OffloadSettings, Transport};
@@ -81,6 +82,8 @@ pub(crate) struct ClientInner {
     pub(crate) config: ClientConfig,
     /// SNS signing certificates, by URL.
     pub(crate) sns_certificates: CertificateCache,
+    /// The queue policies this client wrote recently, and the turns of their read-modify-writes.
+    pub(crate) queue_policies: QueuePolicies,
     /// Redrives and filtered deletes in progress: tasks of their own, so that cancelling the caller
     /// neither splits a send from its delete nor leaves messages hidden (see [`crate::redrive`]).
     pub(crate) background: TaskTracker,
@@ -130,6 +133,7 @@ impl Client {
                 metrics: Arc::new(ClientMetrics::default()),
                 config,
                 sns_certificates: CertificateCache::default(),
+                queue_policies: QueuePolicies::default(),
                 background,
                 background_stop: parking_lot::Mutex::default(),
             }),
