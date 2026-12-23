@@ -135,8 +135,7 @@ from the thread and settle once `await asyncio.to_thread(...)` returned.
 
 Work that is cheaper in bulk (inserting rows, indexing documents, calling an API that takes
 batches) can get several messages per handler call. A route with `batch=fanferro.Batch(...)`
-collects the messages it matches and calls its handler with a list of them (added after fanferro
-0.10.0):
+collects the messages it matches and calls its handler with a list of them:
 
 ```python
 @consumer.route(OrderPlaced, batch=fanferro.Batch(max_size=100, max_wait=0.5))
