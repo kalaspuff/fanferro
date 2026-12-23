@@ -164,6 +164,30 @@ in-memory broker too.
 Durations accept seconds or `timedelta`. JSON-valued attributes are compared semantically;
 `FifoQueue`/`FifoTopic` are immutable and reported as drift instead of updated.
 
+A dead-letter queue's `redrive_allow_policy` says which queues may name it in their
+`RedrivePolicy`: `{"redrivePermission": "allowAll"}` (the default), `"denyAll"`, or `"byQueue"` with
+up to 10 `sourceQueueArns`. SQS refuses a queue that names a dead-letter queue its policy does not
+allow, when creating it and when setting its `RedrivePolicy` (a `ProvisioningError`, from the
+in-memory broker too). Provisioning creates a dead-letter queue before its queue, so `byQueue` may
+name a source queue that does not exist yet (attributes given to a `DeadLetterQueue` replace its
+default 14-day `message_retention`):
+
+```python
+from datetime import timedelta
+
+dead_letter = fanferro.DeadLetterQueue(
+    "orders-dlq",
+    attributes=fanferro.QueueAttributes(
+        message_retention=timedelta(days=14),  # attributes replace the 14-day default
+        redrive_allow_policy={
+            "redrivePermission": "byQueue",
+            "sourceQueueArns": ["arn:aws:sqs:eu-north-1:123456789012:orders"],
+        }
+    ),
+)
+client.queue("orders", dead_letter=dead_letter)
+```
+
 KMS is optional everywhere. With a customer managed key on a queue subscribed to SNS, the key
 policy must allow `sns.amazonaws.com` to use it (`kms:GenerateDataKey*`, `kms:Decrypt`) - fanferro
 does not modify key policies. The AWS managed key `alias/aws/sqs` cannot be used for such a queue:
