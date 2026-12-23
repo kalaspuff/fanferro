@@ -1526,7 +1526,7 @@ mod topic_lists {
             assert!(client.ensure_subscription(&verify).await.unwrap().drift.is_empty());
             assert!(client.ensure_subscription(&spec(topic, &queue, None)).await.unwrap().actions.is_empty());
         }
-        let own = with_policy(&policy_of(&[theirs.clone()]));
+        let own = with_policy(&policy_of(std::slice::from_ref(&theirs)));
         let verify = QueueSpec { policy: ProvisionPolicy::default(), ..own.clone() };
         assert!(client.ensure_queue(&verify).await.unwrap().drift.is_empty());
         assert!(client.ensure_queue(&own).await.unwrap().actions.is_empty());
@@ -1658,7 +1658,7 @@ mod topic_lists {
         // A queue spec's own policy keeps them, too, and pruning takes only fanferro's topics.
         let own = json!({"Sid": "own", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::222222222222:root"},
             "Action": "sqs:GetQueueUrl", "Resource": "*"});
-        client.ensure_queue(&with_policy(&policy_of(&[own.clone()]))).await.unwrap();
+        client.ensure_queue(&with_policy(&policy_of(std::slice::from_ref(&own)))).await.unwrap();
         for topic in &topics {
             for subscription in client.backend().sns.list_subscriptions_by_topic(&topic.arn).await.unwrap() {
                 client.unsubscribe(&subscription.subscription_arn).await.unwrap();
@@ -1789,7 +1789,7 @@ mod topic_lists {
         }
         broker.lag_queue_attributes(lag);
         let policies = [
-            policy_of(&[theirs.clone()]),
+            policy_of(std::slice::from_ref(&theirs)),
             policy_of(&[
                 theirs.clone(),
                 json!({"Sid": "more", "Effect": "Allow", "Principal": {"AWS": "222222222222"},
