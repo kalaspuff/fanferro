@@ -1282,11 +1282,10 @@ class OutboxRelay:
             self._store_failures += 1
             raise failure from error
         except Exception as error:
-            if self._store_error is None:
-                claiming = self._calling == "claim_batch"
-                self._store_failed(
-                    error, "outbox store failed to claim records" if claiming else "outbox relay round failed"
-                )
+            claiming = self._calling == "claim_batch"
+            self._store_failed(
+                error, "outbox store failed to claim records" if claiming else "outbox relay round failed"
+            )
             self._store_failures += 1
             raise
         finally:

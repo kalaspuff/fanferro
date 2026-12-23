@@ -300,3 +300,19 @@ async def _round(relay: OutboxRelay, done: bool) -> bool:
     if not done:
         await relay.run_once()
     return done
+
+
+async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    async with client:
+        outbox.add(await client.queue("events-both").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        outbox.failing.add("mark_published")
+        assert await relay.run_once() == 1
+        assert "published again when their claims run out" in seen[0].message
+        outbox.failing.add("claim_batch")
+        with pytest.raises(sqlite3.OperationalError):
+            await relay.run_once()
+    assert [event.fields["method"] for event in seen] == ["mark_published", "claim_batch"]
