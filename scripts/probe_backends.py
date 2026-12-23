@@ -3120,16 +3120,19 @@ async def run_scenario(target: Target, run: str, item: Scenario, normalizer: Nor
     }
 
 
-def sweep(target: Target, prefix: str) -> list[str]:
+def sweep(target: Target, prefix: str) -> tuple[list[str], list[str]]:
     """Deletes queues, topics, buckets and EventBridge rules whose names start with ``prefix``
-    (AWS-protocol targets). What cannot be deleted is printed and does not keep the rest."""
+    (AWS-protocol targets). Returns what it deleted, and what it could not list or delete, which it
+    also prints and which does not keep the rest."""
     deleted: list[str] = []
+    failed: list[str] = []
 
     @contextlib.contextmanager
     def guarded(what: str) -> Generator[None]:
         try:
             yield
         except Exception as error:  # noqa: BLE001 - the other resources are to go too
+            failed.append(what)
             print(f"cleanup of {what} failed: {type(error).__name__}: {error}", file=sys.stderr)
 
     with guarded("queues"):
@@ -3165,7 +3168,7 @@ def sweep(target: Target, prefix: str) -> list[str]:
                 with guarded(bucket["Name"]):
                     delete_bucket(s3, bucket["Name"])
                     deleted.append(bucket["Name"])
-    return deleted
+    return deleted, failed
 
 
 def make_target(args: argparse.Namespace) -> tuple[Target, subprocess.Popen[bytes] | None]:
@@ -3228,9 +3231,11 @@ async def run_command(args: argparse.Namespace) -> int:
         await asyncio.gather(*(one(item) for item in selected))
     finally:
         if target.aws_protocol and not args.keep:
-            deleted = await asyncio.to_thread(sweep, target, f"{PREFIX}{run}")
+            deleted, left = await asyncio.to_thread(sweep, target, f"{PREFIX}{run}")
             if deleted:
                 print(f"cleanup deleted {len(deleted)} leftover resources: {', '.join(sorted(deleted))}")
+            if left:
+                print("resources may be left: delete them with the cleanup command", file=sys.stderr)
         if process is not None:
             process.terminate()
             with contextlib.suppress(subprocess.TimeoutExpired):
@@ -3424,9 +3429,9 @@ async def cleanup_command(args: argparse.Namespace) -> int:
     if args.target in {"memory", "ministack"} and not args.endpoint:
         raise SystemExit("nothing to clean up: the in-memory broker and a MiniStack started by run are gone")
     target, _ = make_target(args)
-    deleted = await asyncio.to_thread(sweep, target, PREFIX)
+    deleted, failed = await asyncio.to_thread(sweep, target, PREFIX)
     print(f"deleted {len(deleted)} resources" + (": " + ", ".join(sorted(deleted)) if deleted else ""))
-    return 0
+    return 1 if failed else 0
 
 
 def main() -> int:
