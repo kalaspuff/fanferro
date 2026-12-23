@@ -675,11 +675,17 @@ impl EngineInner {
             Ok(None)
         };
         // Whoever can send to the queue can write a notification of any topic: only one SNS
-        // signed is unwrapped (or confirmed); any other fails to decode. A signature that cannot be
+        // signed is unwrapped (or confirmed); any other fails to decode. Those of FIFO topics, which
+        // SNS does not sign, are unwrapped as not verified. A signature that cannot be
         // checked for now (the certificate cannot be fetched) is no reason to fail the message.
-        if let Ok(Some(document)) = &unwrapped {
+        if let Ok(Some(document)) = &mut unwrapped {
             match self.client.verify_sns_signature(&document.signed).await {
-                Ok(()) => self.sns_certificate_fetched(),
+                Ok(verified) => {
+                    document.info.verified = verified;
+                    if verified {
+                        self.sns_certificate_fetched();
+                    }
+                }
                 Err(error) if error.is_retryable() => {
                     let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
                     self.sns_certificate_unavailable(lease, &host, error).await;
@@ -712,11 +718,13 @@ impl EngineInner {
         };
         if sns.is_some() {
             // Attributes added at the SQS level by fanferro (retries, dead-lettering) survive
-            // re-enqueueing of SNS-wrapped messages.
+            // re-enqueueing of SNS-wrapped messages. Those in the notification are its publisher's:
+            // an attempt there would count for every copy, and the message be retried forever.
             for name in [reserved::ATTEMPT, reserved::DEAD_LETTER] {
-                if let Some(value) = message.attributes.get(name) {
-                    attributes.entry(name.to_string()).or_insert_with(|| value.clone());
-                }
+                match message.attributes.get(name) {
+                    Some(value) => attributes.insert(name.to_string(), value.clone()),
+                    None => attributes.remove(name),
+                };
             }
         }
         let decoded = self.client.transport().decode(body, attributes).await;

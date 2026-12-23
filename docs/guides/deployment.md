@@ -293,7 +293,8 @@ cross-account queues pass `owner_account_id=` to `client.queue`.
 
 fanferro calls the SQS, SNS, S3 (large payloads) and STS endpoints of the region. Consumers also
 fetch, over HTTPS, the certificate SNS signs notifications and subscription confirmations with, to
-verify their signatures (`verify_sns_signatures`, on by default): from
+verify their signatures (`verify_sns_signatures`, on by default; SNS does not sign the notifications of
+FIFO topics, see [consuming](consuming.md#sns-subscriptions)): from
 `https://sns.<region>.amazonaws.com/SimpleNotificationService-<id>.pem`, once per certificate,
 which they then cache. In a private subnet without internet access, give the subnet a NAT gateway or
 an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), as for SNS API calls.
