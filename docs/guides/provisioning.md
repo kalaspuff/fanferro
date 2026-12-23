@@ -272,10 +272,12 @@ Durations accept seconds or `timedelta`. JSON-valued attributes are compared sem
 
 A dead-letter queue's `redrive_allow_policy` says which queues may name it in their
 `RedrivePolicy`: `{"redrivePermission": "allowAll"}` (the default), `"denyAll"`, or `"byQueue"` with
-up to 10 `sourceQueueArns`. SQS refuses a queue that names a dead-letter queue its policy does not
-allow, when creating it and when setting its `RedrivePolicy` (a `ProvisioningError`, from the
-in-memory broker too). Provisioning creates a dead-letter queue before its queue, so `byQueue` may
-name a source queue that does not exist yet (attributes given to a `DeadLetterQueue` replace its
+1 to 10 `sourceQueueArns`, which must be queues of the same account and Region. SQS refuses any other
+policy, also `byQueue` without ARNs and ARNs next to `allowAll` or `denyAll`. It also refuses a queue
+that names a dead-letter queue whose policy does not allow it, when creating the queue and when
+setting its `RedrivePolicy`. Either is a `ProvisioningError`, from the in-memory broker too.
+Provisioning creates a dead-letter queue before its queue, so `byQueue` may name a source queue that
+does not exist yet (attributes given to a `DeadLetterQueue` replace its
 default 14-day `message_retention`):
 
 ```python

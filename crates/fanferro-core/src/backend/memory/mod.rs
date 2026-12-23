@@ -186,6 +186,17 @@ fn invalid_queue_attribute(operation: &'static str, name: &str) -> Error {
     )
 }
 
+/// As [`invalid_queue_attribute`], with the reason SQS gives.
+fn invalid_queue_attribute_because(operation: &'static str, name: &str, reason: &str) -> Error {
+    aws_error(
+        "sqs",
+        operation,
+        AwsErrorKind::InvalidRequest,
+        "InvalidAttributeValue",
+        format!("Invalid value for the parameter {name}. Reason: {reason}"),
+    )
+}
+
 /// Validates attributes of `CreateQueue` (`existing` is `None`) or `SetQueueAttributes` like SQS:
 /// names it does not know, FIFO attributes of a standard queue and `FifoQueue` on an existing queue
 /// are unknown attributes; values must be in range. Redrive policies are validated separately.
@@ -193,6 +204,7 @@ fn validate_queue_attributes(
     operation: &'static str,
     attributes: &StringMap,
     fifo: bool,
+    queue_arn: &str,
     existing: Option<&StringMap>,
 ) -> Result<()> {
     for (name, value) in attributes {
@@ -206,8 +218,15 @@ fn validate_queue_attributes(
                 "DeduplicationScope" if fifo => matches!(value, "queue" | "messageGroup"),
                 "FifoThroughputLimit" if fifo => matches!(value, "perQueue" | "perMessageGroupId"),
                 "SqsManagedSseEnabled" => matches!(value, "true" | "false"),
-                "RedriveAllowPolicy" => value.is_empty() || RedriveAllowPolicy::parse(value).is_some(),
-                "Policy" => value.is_empty() || Policy::of_queue(value).is_ok(),
+                "RedriveAllowPolicy" | "Policy" if value.is_empty() => true,
+                "RedriveAllowPolicy" => {
+                    RedriveAllowPolicy::parse(value, queue_arn).map_err(|refusal| refusal.error(operation, value))?;
+                    true
+                }
+                "Policy" => {
+                    Policy::of_queue(value).map_err(|refusal| queue_policy_refused(operation, &refusal))?;
+                    true
+                }
                 "RedrivePolicy" | "KmsMasterKeyId" => true,
                 _ => return Err(unknown_queue_attribute(operation, name)),
             }
@@ -223,15 +242,29 @@ fn validate_queue_attributes(
         && current("FifoThroughputLimit") == Some("perMessageGroupId")
         && current("DeduplicationScope").unwrap_or("queue") != "messageGroup"
     {
-        return Err(aws_error(
-            "sqs",
+        return Err(invalid_queue_attribute_because(
             operation,
-            AwsErrorKind::InvalidRequest,
-            "InvalidAttributeValue",
-            "Invalid value for the parameter FifoThroughputLimit. Reason: To set FifoThroughputLimit to perMessageGroupId, the DeduplicationScope must be messageGroup.",
+            "FifoThroughputLimit",
+            "To set FifoThroughputLimit to perMessageGroupId, the DeduplicationScope must be messageGroup.",
         ));
     }
     Ok(())
+}
+
+/// SQS's answer to a `Policy` it refuses (docs/parity X7). What it says about the other quotas is not
+/// known.
+fn queue_policy_refused(operation: &'static str, refusal: &access::Refusal) -> Error {
+    match refusal {
+        access::Refusal::Statements { count, quota } => invalid(
+            "sqs",
+            operation,
+            format!("{count} statements were found in the submitted policy, max allowed is {quota}"),
+        ),
+        access::Refusal::NoResource => {
+            invalid_queue_attribute_because(operation, "Policy", "Missing required field Resource.")
+        }
+        _ => invalid_queue_attribute(operation, "Policy"),
+    }
 }
 
 /// A queue encrypted with a KMS key is not encrypted with SQS managed keys (SQS reports
@@ -816,6 +849,9 @@ impl RedrivePolicy {
     /// exist (in the queue's account), be of the same type and let the queue name it (its
     /// `RedriveAllowPolicy`).
     fn validate(state: &State, operation: &'static str, raw: &str, fifo: bool, source_arn: &str) -> Result<()> {
+        // How SQS quotes the policy: as it was given, or its own rendering for a RedriveAllowPolicy
+        // (docs/parity Q4, Q11).
+        let mut quoted = raw.to_string();
         let reason = Self::parse(raw).and_then(|policy| {
             let target = state
                 .queue_url_by_arn(&policy.target_arn)
@@ -831,16 +867,24 @@ impl RedrivePolicy {
                     if !target
                         .attributes
                         .get("RedriveAllowPolicy")
-                        .and_then(|allow| RedriveAllowPolicy::parse(allow))
+                        .and_then(|allow| RedriveAllowPolicy::parse(allow, &target.arn).ok())
                         .is_none_or(|allow| allow.allows(source_arn)) =>
                 {
+                    quoted = format!(
+                        "RedrivePolicy(maxReceiveCount={}, deadLetterTargetArn={})",
+                        policy.max_receive_count, policy.target_arn
+                    );
                     Err("The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you from completing this request.".to_string())
                 }
                 Some(_) => Ok(()),
             }
         });
         reason.map_err(|reason| {
-            invalid("sqs", operation, format!("Value {raw} for parameter RedrivePolicy is invalid. Reason: {reason}"))
+            invalid(
+                "sqs",
+                operation,
+                format!("Value {quoted} for parameter RedrivePolicy is invalid. Reason: {reason}"),
+            )
         })
     }
 }
@@ -857,32 +901,92 @@ enum RedriveAllowPolicy {
     ByQueue(Vec<String>),
 }
 
+/// Why SQS refuses a `RedriveAllowPolicy`.
+#[derive(Debug, PartialEq, Eq)]
+enum RedriveAllowRefusal {
+    /// It is no such document.
+    Format,
+    /// It is one, but not a valid one.
+    Reason(&'static str),
+}
+
+impl RedriveAllowRefusal {
+    fn error(&self, operation: &'static str, raw: &str) -> Error {
+        match self {
+            Self::Format => invalid_queue_attribute_because(
+                operation,
+                "RedriveAllowPolicy",
+                "Amazon SQS can't create the redrive allow policy, as it\u{2019}s in an unsupported format.",
+            ),
+            Self::Reason(reason) => invalid(
+                "sqs",
+                operation,
+                format!(
+                    "Value {raw} for parameter RedriveAllowPolicy is invalid. Reason: Amazon SQS can't create the redrive allow policy. {reason}"
+                ),
+            ),
+        }
+    }
+}
+
 impl RedriveAllowPolicy {
     /// Most source queues a `byQueue` policy may name.
     const MAX_SOURCE_QUEUES: usize = 10;
 
-    /// Parses a policy as SQS documents it: a JSON object whose `redrivePermission` is `allowAll`
-    /// (the default), `denyAll` or `byQueue`, with `sourceQueueArns` (up to 10) only for
-    /// `byQueue`. `None` when it is not valid.
-    fn parse(raw: &str) -> Option<Self> {
-        let policy: serde_json::Value = serde_json::from_str(raw).ok()?;
-        let object = policy.as_object()?;
-        let sources = match object.get("sourceQueueArns") {
-            None => None,
-            Some(serde_json::Value::Array(arns)) => Some(
-                arns.iter()
-                    .map(|arn| arn.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-                    .filter(|arns| arns.len() <= Self::MAX_SOURCE_QUEUES)?,
-            ),
-            Some(_) => return None,
-        };
-        match (object.get("redrivePermission").map(serde_json::Value::as_str), sources) {
-            (None | Some(Some("allowAll")), None) => Some(Self::AllowAll),
-            (Some(Some("denyAll")), None) => Some(Self::DenyAll),
-            (Some(Some("byQueue")), sources) => Some(Self::ByQueue(sources.unwrap_or_default())),
-            _ => None,
+    /// Parses the policy of the queue `queue_arn` as SQS does (docs/parity Q11): a JSON object with a
+    /// `redrivePermission`, and with `sourceQueueArns`, 1 to 10 queues of the same account and Region,
+    /// for `byQueue` alone. They need not exist. The order of the checks is not known.
+    fn parse(raw: &str, queue_arn: &str) -> std::result::Result<Self, RedriveAllowRefusal> {
+        use RedriveAllowRefusal::{Format, Reason};
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Document {
+            redrive_permission: String,
+            // Not `null` either, which is no list.
+            #[serde(default, deserialize_with = "some")]
+            source_queue_arns: Option<Vec<String>>,
         }
+        fn some<'de, D: serde::Deserializer<'de>>(value: D) -> std::result::Result<Option<Vec<String>>, D::Error> {
+            serde::Deserialize::deserialize(value).map(Some)
+        }
+        // A sequence would do for serde too.
+        if !raw.trim_start().starts_with('{') {
+            return Err(Format);
+        }
+        let policy: Document = serde_json::from_str(raw).map_err(|_| Format)?;
+        let sources = match (policy.redrive_permission.as_str(), policy.source_queue_arns) {
+            ("allowAll", None) => return Ok(Self::AllowAll),
+            ("denyAll", None) => return Ok(Self::DenyAll),
+            ("allowAll" | "denyAll", Some(_)) => {
+                return Err(Reason(
+                    "To specify one or more source queue ARNs, you must set redrivePermission to byQueue.",
+                ));
+            }
+            ("byQueue", sources) => sources.unwrap_or_default(),
+            _ => return Err(Format),
+        };
+        if sources.is_empty() {
+            return Err(Reason(
+                "When you specify the byQueue permission type, you must also specify one or more sourceQueueArns values.",
+            ));
+        }
+        if sources.len() > Self::MAX_SOURCE_QUEUES {
+            return Err(Reason("The maximum number of source queue ARNs you can specify is 10."));
+        }
+        let parse = |arn: &str| arn::Arn::parse(arn).ok().filter(|arn| arn.service == "sqs");
+        let Some(arns) = sources.iter().map(|arn| parse(arn)).collect::<Option<Vec<_>>>() else {
+            return Err(Reason("One or more of the specified source queue ARNs are not valid ARNs."));
+        };
+        if let Some(own) = parse(queue_arn) {
+            if arns.iter().any(|arn| arn.region != own.region) {
+                return Err(Reason("All source queue ARNs must be in the same region as the current SQS queue."));
+            }
+            if arns.iter().any(|arn| arn.account != own.account) {
+                // SQS's text, without the verb.
+                return Err(Reason("The source queue ARNs and the current SQS queue must in the same AWS account."));
+            }
+        }
+        Ok(Self::ByQueue(sources))
     }
 
     /// Whether the queue `source_arn` may name the dead-letter queue.
@@ -1674,7 +1778,7 @@ impl SqsApi for MemorySqs {
         self.authorize(&state, queue_url, "SetQueueAttributes", None)?;
         let queue = state.queues.get(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
         let (fifo, source_arn) = (queue.fifo, queue.arn.clone());
-        validate_queue_attributes("SetQueueAttributes", attributes, fifo, Some(&queue.attributes))?;
+        validate_queue_attributes("SetQueueAttributes", attributes, fifo, &source_arn, Some(&queue.attributes))?;
         if let Some(policy) = attributes.get("RedrivePolicy")
             && !policy.is_empty()
         {
@@ -1776,9 +1880,9 @@ impl Inner {
                 },
             ));
         }
-        validate_queue_attributes("CreateQueue", attributes, fifo_attribute, None)?;
         let url = queue_url(&self.region, account, name);
         let queue_arn = arn::queue_arn(&self.region, account, name);
+        validate_queue_attributes("CreateQueue", attributes, fifo_attribute, &queue_arn, None)?;
         let mut state = self.state.lock();
         if let Some(policy) = attributes.get("RedrivePolicy") {
             RedrivePolicy::validate(&state, "CreateQueue", policy, fifo_attribute, &queue_arn)?;
@@ -1909,10 +2013,19 @@ fn policy_of(attributes: &StringMap) -> Option<Policy> {
 
 /// Parses a topic's `Policy`, refusing a malformed one.
 fn topic_policy(operation: &'static str, policy: &str, topic_arn: &str) -> Result<Policy> {
-    Policy::of_topic(policy, topic_arn).map_err(|reason| {
+    Policy::of_topic(policy, topic_arn).map_err(|refusal| {
         let prefix = if operation == "CreateTopic" { "Attributes Reason: " } else { "" };
-        let error = if reason == access::UNIQUE_IDS { "" } else { "Policy Error: " };
-        sns_invalid(operation, format!("Invalid parameter: {prefix}{error}{reason}"))
+        // docs/parity X7; the texts for the other rules are the broker's.
+        let text = match refusal {
+            access::Refusal::Malformed(_) | access::Refusal::NoResource => "Policy Error: null".to_string(),
+            access::Refusal::OtherService => format!("{prefix}Policy statement action out of service scope!"),
+            access::Refusal::Rule(reason) if reason == access::UNIQUE_IDS => format!("{prefix}{reason}"),
+            access::Refusal::Rule(reason) => format!("{prefix}Policy Error: {reason}"),
+            access::Refusal::Statements { count, quota } => {
+                format!("{prefix}Policy Error: {count} statements, of which {quota} are allowed")
+            }
+        };
+        sns_invalid(operation, format!("Invalid parameter: {text}"))
     })
 }
 
@@ -1996,6 +2109,13 @@ fn validate_topic_attribute(operation: &'static str, fifo: bool, name: &str, val
         return Err(sns_invalid(
             operation,
             format!("{prefix}SignatureVersion: Invalid value '[{value}]'. Must be 1 or 2."),
+        ));
+    }
+    if name == "MaximumMessageSize" && !value.parse::<usize>().is_ok_and(|size| (1024..=1_048_576).contains(&size)) {
+        // docs/parity S1
+        return Err(sns_invalid(
+            operation,
+            format!("{prefix}MaximumMessageSize: {value} is not an integer between 1024 and 1048576 bytes"),
         ));
     }
     Ok(())
@@ -2299,7 +2419,11 @@ fn validate_subscription_redrive(
                 refused("a FIFO topic needs a FIFO queue as dead-letter queue, a standard topic a standard queue")
             }
         }
-        Ok(_) => refused("the dead-letter queue must be in the account and Region of the subscription"),
+        // docs/parity X3; the text for another Region is not known.
+        Ok(target) if target.account != account => {
+            refused("deadLetterTargetArn must belong to the same account as the subscription")
+        }
+        Ok(_) => refused("deadLetterTargetArn must be in the same Region as the subscription"),
         Err(_) => refused("deadLetterTargetArn must be the ARN of an SQS queue"),
     }
 }

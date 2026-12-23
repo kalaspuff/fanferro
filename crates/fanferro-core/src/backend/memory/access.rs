@@ -105,8 +105,37 @@ pub(super) enum Decision {
     Denied,
 }
 
-/// SNS's answer to a topic policy with two statements of one `Sid`, or two without one.
+/// The answer to a topic policy with two statements of one `Sid`, or two without one. No recorded run
+/// shows SNS's.
 pub(super) const UNIQUE_IDS: &str = "Every policy statement must have a unique ID";
+
+/// Why a policy is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// It is not a policy document. AWS does not say what is wrong with it, nor does the broker's
+    /// answer: the reason is for tests and debugging.
+    Malformed(String),
+    /// A statement has no `Resource`, the only missing part that a run has shown SQS to name.
+    NoResource,
+    /// It has this many statements, more than the quota.
+    Statements { count: usize, quota: usize },
+    /// A statement of a topic's policy is about an action of another service.
+    OtherService,
+    /// It breaks another rule: which, in the broker's words.
+    Rule(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Malformed(reason)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::Malformed(reason.into())
+    }
+}
 
 /// What SQS or SNS allows in the policy of a queue or topic, besides what IAM does.
 #[derive(Clone, Copy, Debug)]
@@ -166,7 +195,7 @@ struct Principals {
 
 impl Policy {
     /// Parses the policy of a queue. The error says what is wrong with it.
-    pub(super) fn of_queue(document: &str) -> Result<Self, String> {
+    pub(super) fn of_queue(document: &str) -> Result<Self, Refusal> {
         let policy = Self::parse(document)?;
         policy.check(document, QUEUE_QUOTAS)?;
         Ok(policy)
@@ -174,29 +203,42 @@ impl Policy {
 
     /// Parses the policy of the topic `topic_arn`, each statement of which must be about that topic.
     /// The error says what is wrong with it.
-    pub(super) fn of_topic(document: &str, topic_arn: &str) -> Result<Self, String> {
+    pub(super) fn of_topic(document: &str, topic_arn: &str) -> Result<Self, Refusal> {
         let policy = Self::parse(document)?;
+        // docs/parity X7: probed with an action of SQS. `*` and all of SNS's pass, which no run has tried.
+        let of_sns = |action: &String| action == "*" || action.starts_with("sns:");
+        if !policy.statements.iter().all(|statement| statement.actions.listed.iter().all(of_sns)) {
+            return Err(Refusal::OtherService);
+        }
         policy.check(document, TOPIC_QUOTAS)?;
         // Only one statement can do without an id.
         let ids: HashSet<&str> = policy.statements.iter().map(|statement| statement.id.as_str()).collect();
         if ids.len() < policy.statements.len() {
-            return Err(UNIQUE_IDS.into());
+            return Err(Refusal::Rule(UNIQUE_IDS.into()));
         }
         for Statement { resources, .. } in &policy.statements {
             match resources.listed.as_slice() {
                 [resource] if !resources.except && wildcard_match(resource, topic_arn) => {}
-                _ => return Err(format!("the Resource of a statement must be the topic, {topic_arn}")),
+                _ => {
+                    return Err(Refusal::Rule(format!("the Resource of a statement must be the topic, {topic_arn}")));
+                }
             }
         }
         Ok(policy)
     }
 
-    fn check(&self, document: &str, quotas: Quotas) -> Result<(), String> {
+    fn check(&self, document: &str, quotas: Quotas) -> Result<(), Refusal> {
         let within = |what: &str, count: usize, quota: usize| {
-            if count > quota { Err(format!("{count} {what}, of which {quota} are allowed")) } else { Ok(()) }
+            if count > quota {
+                Err(Refusal::Rule(format!("{count} {what}, of which {quota} are allowed")))
+            } else {
+                Ok(())
+            }
         };
         within("bytes", document.len(), quotas.bytes)?;
-        within("statements", self.statements.len(), quotas.statements)?;
+        if self.statements.len() > quotas.statements {
+            return Err(Refusal::Statements { count: self.statements.len(), quota: quotas.statements });
+        }
         for statement in &self.statements {
             within("principals of a statement", statement.principals.listed.count, quotas.principals)?;
             within("actions of a statement", statement.actions.listed.len(), quotas.actions.unwrap_or(usize::MAX))?;
@@ -207,7 +249,7 @@ impl Policy {
     }
 
     /// Parses a policy document, whatever the size.
-    fn parse(document: &str) -> Result<Self, String> {
+    fn parse(document: &str) -> Result<Self, Refusal> {
         let document: Value = serde_json::from_str(document).map_err(|_| "the policy is not valid JSON".to_string())?;
         let document = document.as_object().ok_or("the policy is not a JSON object")?;
         // Without a version, a policy is of the first.
@@ -241,18 +283,21 @@ impl Policy {
 }
 
 impl Statement {
-    fn parse(statement: &Value) -> Result<Self, String> {
+    fn parse(statement: &Value) -> Result<Self, Refusal> {
         let statement = statement.as_object().ok_or("a statement is not a JSON object")?;
-        let allow = match statement.get("Effect").and_then(Value::as_str) {
-            Some("Allow") => true,
-            Some("Deny") => false,
-            _ => return Err("the Effect of a statement must be Allow or Deny".into()),
-        };
         let either = |name: &str, not: &str| match (statement.get(name), statement.get(not)) {
             (Some(value), None) => Ok(Some((value.clone(), false))),
             (None, Some(value)) => Ok(Some((value.clone(), true))),
             (None, None) => Ok(None),
             (Some(_), Some(_)) => Err(format!("a statement has both {name} and {not}")),
+        };
+        // SQS names this one also when more is missing.
+        let (resources, except) = either("Resource", "NotResource")?.ok_or(Refusal::NoResource)?;
+        let resources = Except { listed: strings(&resources).ok_or("a Resource is not a string")?, except };
+        let allow = match statement.get("Effect").and_then(Value::as_str) {
+            Some("Allow") => true,
+            Some("Deny") => false,
+            _ => return Err("the Effect of a statement must be Allow or Deny".into()),
         };
         let (principals, except) =
             either("Principal", "NotPrincipal")?.ok_or("a statement of a resource's policy needs a Principal")?;
@@ -264,8 +309,6 @@ impl Statement {
         let actions = strings(&actions).ok_or("an Action is not a string")?;
         let actions: Except<Vec<String>> =
             Except { listed: actions.iter().map(|action| action.to_ascii_lowercase()).collect(), except };
-        let (resources, except) = either("Resource", "NotResource")?.ok_or("a statement has no Resource")?;
-        let resources = Except { listed: strings(&resources).ok_or("a Resource is not a string")?, except };
         if actions.listed.is_empty() || resources.listed.is_empty() {
             return Err("the Action or Resource of a statement is an empty list".into());
         }
@@ -810,8 +853,11 @@ mod tests {
             )
         };
         assert!(Policy::of_queue(&statements(20)).is_ok() && Policy::of_topic(&statements(100), TOPIC).is_ok());
-        assert_eq!(Policy::of_queue(&statements(21)).unwrap_err(), "21 statements, of which 20 are allowed");
-        assert_eq!(Policy::of_topic(&statements(101), TOPIC).unwrap_err(), "101 statements, of which 100 are allowed");
+        assert_eq!(Policy::of_queue(&statements(21)).unwrap_err(), Refusal::Statements { count: 21, quota: 20 });
+        assert_eq!(
+            Policy::of_topic(&statements(101), TOPIC).unwrap_err(),
+            Refusal::Statements { count: 101, quota: 100 }
+        );
         assert!(Policy::of_queue(&document(vec![statement(7, 50)])).is_ok());
         assert!(Policy::of_queue(&document(vec![statement(8, 1)])).is_err());
         assert!(Policy::of_queue(&document(vec![statement(1, 51)])).is_err());
@@ -843,7 +889,7 @@ mod tests {
             Policy::of_topic(&json!({"Statement": [statement("1"), statement(second)]}).to_string(), TOPIC)
         };
         assert!(two("2").is_ok());
-        assert_eq!(two("1").unwrap_err(), UNIQUE_IDS);
+        assert_eq!(two("1").unwrap_err(), Refusal::Rule(UNIQUE_IDS.into()));
         for resource in [json!(format!("{TOPIC}-2")), json!([TOPIC, "*"]), json!([])] {
             assert!(Policy::of_topic(&document(resource.clone()), TOPIC).is_err(), "{resource}");
         }
