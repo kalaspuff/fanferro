@@ -241,6 +241,19 @@ pub fn headers_to_py<'py>(py: Python<'py>, headers: &Headers) -> PyResult<Bound<
     Ok(dict)
 }
 
+/// A `dict[str, str]` argument. Take this rather than a `BTreeMap`, which reads the caller's dict
+/// with PyO3's iterator: that panics if another thread changes the dict meanwhile, so a copy is read.
+#[derive(Debug, Default)]
+pub struct StringMap(pub std::collections::BTreeMap<String, String>);
+
+impl<'py> FromPyObject<'_, 'py> for StringMap {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        value.cast::<PyDict>()?.copy()?.extract().map(Self)
+    }
+}
+
 /// Converts a string map into a `dict[str, str]`.
 pub fn string_map_to_py<'py>(
     py: Python<'py>,
