@@ -754,10 +754,12 @@ impl Client {
 
 /// Whether a batch call may have been refused because of one of its entries: SNS refuses the whole
 /// `PublishBatch` for an entry it finds invalid, where SQS fails that entry (docs/parity M12, M14).
-/// Nothing of a refused call was stored.
+/// Nothing of a refused call was stored. A topic ARN it does not take (docs/parity S3) fails every entry.
 fn refused_for_an_entry(destination: &Destination, error: &Error) -> bool {
     matches!(destination, Destination::Topic { .. })
-        && error.aws().is_some_and(|aws| aws.kind == crate::error::AwsErrorKind::InvalidRequest)
+        && error.aws().is_some_and(|aws| {
+            aws.kind == crate::error::AwsErrorKind::InvalidRequest && !aws.message.contains("TopicArn")
+        })
 }
 
 /// What became of one entry of a batch call.

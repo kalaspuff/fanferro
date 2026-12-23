@@ -762,6 +762,18 @@ async fn a_message_that_sns_refuses_holds_back_the_rest_of_its_fifo_group_only()
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_batch_to_a_topic_arn_sns_does_not_take_is_not_sent_one_by_one() {
+    let (_, client) = setup(ClientConfig::default()).await;
+    let arn = "arn:aws:sns:eu-west-1:000000000000:t".to_string();
+    let destination =
+        Destination::Topic { arn, fifo: false, content_based_deduplication: false, max_message_size: None };
+    let messages = (0..3).map(|i| message(&format!("m{i}"), "x")).collect();
+    let results = client.publish_batch(&destination, messages).await.unwrap();
+    assert!(results.iter().all(|result| result.as_ref().unwrap_err().to_string().contains("TopicArn")));
+    assert_eq!(client.metrics().publish_retries.get(), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_outage_ends_the_sending_of_a_refused_batch_one_by_one() {
     let (broker, client) = setup(ClientConfig::default()).await;
     let (destination, _) = small_topic(&client, false).await;

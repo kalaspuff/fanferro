@@ -1784,6 +1784,24 @@ async fn batch_totals_are_limited_per_call_on_queues_and_by_the_topic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_of_a_mebibyte_arrives_as_a_notification() {
+    // docs/parity M14: the notification is longer than the 1 MiB SQS takes from senders.
+    let (broker, backend) = broker();
+    let mebibyte = attributes(&[("MaximumMessageSize", "1048576")]);
+    let topic = backend.sns.create_topic("t", &mebibyte, &StringMap::new()).await.unwrap();
+    let url = backend.sqs.create_queue("wrapped", &mebibyte, &StringMap::new()).await.unwrap();
+    allow_topics(&backend, &url).await;
+    let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+    backend.sns.subscribe(&topic, "sqs", &arn, &StringMap::new()).await.unwrap();
+    let publish = |size: usize| PublishRequest { message: "x".repeat(size), ..PublishRequest::default() };
+    backend.sns.publish(&topic, publish(1_048_576)).await.unwrap();
+    assert!(backend.sns.publish(&topic, publish(1_048_577)).await.is_err());
+    let messages = broker.queue_messages(&url).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].body.len() > 1_048_576);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_invalid_number_fails_its_entry_on_queues_and_the_whole_call_on_topics() {
     // docs/parity M12
     let (_, backend) = broker();

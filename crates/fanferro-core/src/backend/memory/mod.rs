@@ -940,7 +940,10 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
     }
     validate_each_attribute(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
     let size = request.body.len() + attributes_encoded_len(&request.attributes);
-    if size > queue.max_message_size() {
+    // A notification that quotes a message of up to 1 MiB is longer than any message a sender may send:
+    // SQS takes it, also where it moves it on (docs/parity M14; queues with a lower maximum: not probed).
+    let from_service = matches!(operation, "SnsDelivery" | "Redrive");
+    if size > queue.max_message_size() && !(from_service && queue.max_message_size() == DEFAULT_MAX_MESSAGE_SIZE) {
         return Err(invalid(
             "sqs",
             operation,
