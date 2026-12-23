@@ -8,6 +8,7 @@ Skipped without a server and asyncpg (a CI job has both)::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import uuid
@@ -54,6 +55,7 @@ def _store_class(source: str) -> Any:
         "OutboxRecord": OutboxRecord,
         "PreparedMessage": PreparedMessage,
         "Sequence": Sequence,
+        "logger": logging.getLogger("application"),
     }
     exec(source, names)  # the guide's code
     return names["MyPostgresOutbox"]

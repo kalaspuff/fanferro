@@ -394,8 +394,11 @@ async def test_a_store_that_keeps_the_claim_of_an_unreadable_record_keeps_the_co
             "skip",
             "claim_batch(3) did not return d-1, standard-9 in 6 calls, while standard-6, standard-7, standard-8, d-2",
         ),
-        ("forget the group", "relay 1 claimed d-3, but not d-2 before it in the group, whose message cannot be read"),
-        ("give up", "relay 1 claimed d-3, but not d-2 before it in the group, whose message cannot be read"),
+        (
+            "forget the group",
+            "relay 1 claimed d-1, d-3, but not d-2 before it in the group, whose message cannot be read",
+        ),
+        ("give up", "relay 1 claimed d-1, d-3, but not d-2 before it in the group, whose message cannot be read"),
         ("never again", "standard-6, standard-7, standard-8, d-2, d-3 cannot be claimed"),
     ],
 )
