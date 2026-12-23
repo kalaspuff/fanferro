@@ -347,7 +347,9 @@ impl Client {
             policy_doc::check_quota(&policy, read, queue_arn, Some(topic_arn))?;
             let last = self.inner.queue_policies.listed(queue_arn);
             let merge_action = policy_doc::merge_action(read, last.as_deref(), queue_arn);
-            let room_action = policy_doc::room_action(read, last.as_deref(), &listed, &policy, queue_arn);
+            let left_out = policy_doc::left_out(&listed, &policy, queue_arn);
+            let earlier = self.inner.queue_policies.left_out(queue_arn);
+            let room_action = policy_doc::room_action(read, &earlier, &left_out, queue_arn);
             let update = StringMap::from([("Policy".to_string(), policy.clone())]);
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
@@ -363,6 +365,7 @@ impl Client {
                 });
             }
             self.inner.queue_policies.granted(queue_arn, topic_arn);
+            self.inner.queue_policies.leaving_out(queue_arn, left_out);
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
             report.actions.extend(merge_action.into_iter().chain(room_action));

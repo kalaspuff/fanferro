@@ -254,6 +254,7 @@ impl Client {
                 let mut updates: StringMap =
                     drift.iter().filter(|d| d.mutable).map(|d| (d.attribute.clone(), d.expected.clone())).collect();
                 let mut policy_actions = Vec::new();
+                let mut left_out = Vec::new();
                 if let (Some(policy), Some(spec_policy), Some(queue_arn)) =
                     (updates.get_mut("Policy"), spec_policy, &queue_arn_read)
                 {
@@ -273,9 +274,10 @@ impl Client {
                         return Ok(report.failed(err));
                     }
                     let last = self.inner.queue_policies.listed(queue_arn);
-                    let last = last.as_deref();
-                    policy_actions.extend(policy_doc::merge_action(read, last, queue_arn));
-                    policy_actions.extend(policy_doc::room_action(read, last, &listed, policy, queue_arn));
+                    policy_actions.extend(policy_doc::merge_action(read, last.as_deref(), queue_arn));
+                    left_out = policy_doc::left_out(&listed, policy, queue_arn);
+                    let earlier = self.inner.queue_policies.left_out(queue_arn);
+                    policy_actions.extend(policy_doc::room_action(read, &earlier, &left_out, queue_arn));
                 }
                 if !updates.is_empty() {
                     if let Err(err) = self.backend().sqs.set_queue_attributes(&url, &updates).await {
@@ -285,6 +287,7 @@ impl Client {
                     if let (Some(policy), Some(queue_arn)) = (updates.get("Policy"), &queue_arn_read) {
                         let before = merged.get("Policy").map(String::as_str);
                         self.inner.queue_policies.wrote_policy(queue_arn, before, policy);
+                        self.inner.queue_policies.leaving_out(queue_arn, left_out);
                     }
                     report.actions.push(format!(
                         "updated attributes: {}",

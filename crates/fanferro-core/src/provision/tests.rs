@@ -1908,6 +1908,51 @@ mod topic_lists {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_removal_tried_again_after_a_stale_read_removes_the_topic() {
+        let (broker, client) = broker_and_client();
+        let other = another_client(&broker);
+        let topics = numbered(&client, 2).await;
+        let queue = listener(&client).await;
+        broker.lag_queue_attributes(LAG);
+        let fail = || broker.fail(Fault { times: Some(1), ..Fault::new("sqs:SetQueueAttributes", "Throttling") });
+        client.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+        let targets = SubscriptionTargets { topic_arn: topics[0].arn.clone(), queue_arns: vec![queue.arn.clone()] };
+        let subscription = client.backend().sns.list_subscriptions_by_topic(&topics[0].arn).await.unwrap().remove(0);
+        let delete = async || client.delete_subscription(&subscription.subscription_arn, Some(&targets)).await;
+        // No read shows the topic yet, which is still allowed after the first attempt.
+        fail().unwrap();
+        delete().await.unwrap_err();
+        assert_eq!(delete().await.unwrap(), [queue.arn.as_str()]);
+        assert!(settled(&client, &queue).await.is_empty());
+
+        // Pruning, too, and a write for another topic in between keeps it, as others may count on it.
+        client.ensure_subscription(&spec(&topics[0], &queue, None)).await.unwrap();
+        let again = client.backend().sns.list_subscriptions_by_topic(&topics[0].arn).await.unwrap().remove(0);
+        client.unsubscribe(&again.subscription_arn).await.unwrap();
+        fail().unwrap();
+        client.prune_topic_permissions(&queue.url, &queue.arn).await.unwrap_err();
+        other.backend().sns.subscribe(&topics[0].arn, "sqs", &queue.arn, &StringMap::new()).await.unwrap();
+        client.ensure_subscription(&spec(&topics[1], &queue, None)).await.unwrap();
+        assert_eq!(settled(&client, &queue).await.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_report_counts_topics_of_other_processes_that_made_room() {
+        let (broker, client) = broker_and_client();
+        let other = another_client(&broker);
+        let queue = listener(&client).await;
+        client.ensure_queue(&with_policy(&policy_of(&[reader("one")]))).await.unwrap();
+        fill(&other, &queue).await;
+        let own = with_policy(&policy_of(&[reader("one"), pattern(&queue, "events-*")]));
+        let before = policy_doc::listed_topics(&policy_text(&client, &queue).await, &queue.arn).len();
+        let report = client.ensure_queue(&own).await.unwrap();
+        let after = policy_doc::listed_topics(&policy_text(&client, &queue).await, &queue.arn).len();
+        assert!(after < before);
+        let said = format!("took {} topic", before - after);
+        assert!(report.actions.iter().any(|action| action.starts_with(&said)), "{said}: {:?}", report.actions);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_spec_with_copies_of_an_edited_statement_settles() {
         let (_, client) = broker_and_client();
         let topics = numbered(&client, 20).await;

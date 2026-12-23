@@ -62,6 +62,8 @@ pub(crate) struct Written {
     listed: Option<Listed>,
     /// The topics this client removed.
     removed: Vec<Removed>,
+    /// The topics this client took out of the list to make room, and when: other statements allow them.
+    left_out: Vec<(Instant, String)>,
 }
 
 /// The topics of a policy this client wrote.
@@ -100,10 +102,15 @@ impl Written {
         self.listed = self.listed.take().filter(|listed| fresh(&listed.at));
         self.granted.retain(|(at, _)| fresh(at));
         self.removed.retain(|removed| fresh(&removed.at));
+        self.left_out.retain(|(at, _)| fresh(at));
     }
 
     fn is_empty(&self) -> bool {
-        self.policy.is_none() && self.granted.is_empty() && self.listed.is_none() && self.removed.is_empty()
+        self.policy.is_none()
+            && self.granted.is_empty()
+            && self.listed.is_none()
+            && self.removed.is_empty()
+            && self.left_out.is_empty()
     }
 }
 
@@ -235,11 +242,13 @@ impl QueuePolicies {
         let mut written = self.written.lock();
         let queue = written.entry(queue_arn.to_string()).or_default();
         let before = queue.clone();
-        let now = Instant::now();
-        queue.granted.retain(|(_, topic)| topic != topic_arn);
         queue.removed.retain(|removed| removed.topic != topic_arn);
-        queue.removed.push(Removed { at: now, topic: topic_arn.to_string(), confirmed: false });
-        queue.listed = Some(Listed::of(policy, queue_arn));
+        queue.removed.push(Removed { at: Instant::now(), topic: topic_arn.to_string(), confirmed: false });
+        // Until SQS answers, the topic counts as allowed: another process may count on it, and
+        // removing it again must find it even when a stale read does not show it.
+        let mut listed = Listed::of(policy, queue_arn);
+        listed.topics.push(topic_arn.to_string());
+        queue.listed = Some(listed);
         before
     }
 
@@ -248,6 +257,10 @@ impl QueuePolicies {
         if let Some(queue) = self.written.lock().get_mut(queue_arn) {
             for removed in queue.removed.iter_mut().filter(|removed| removed.topic == topic_arn) {
                 removed.confirmed = true;
+            }
+            queue.granted.retain(|(_, topic)| topic != topic_arn);
+            if let Some(listed) = &mut queue.listed {
+                listed.topics.retain(|topic| topic != topic_arn);
             }
         }
     }
@@ -258,6 +271,28 @@ impl QueuePolicies {
         let written = self.written.lock();
         let listed = written.get(queue_arn)?.listed.as_ref()?;
         (Instant::now().saturating_duration_since(listed.at) < PROPAGATION).then(|| listed.topics.clone())
+    }
+
+    /// Records that a write took `topics` out of the list to make room.
+    pub(crate) fn leaving_out(&self, queue_arn: &str, topics: Vec<String>) {
+        if topics.is_empty() {
+            return;
+        }
+        let mut written = self.written.lock();
+        let queue = written.entry(queue_arn.to_string()).or_default();
+        let now = Instant::now();
+        queue.left_out.retain(|(_, topic)| !topics.contains(topic));
+        queue.left_out.extend(topics.into_iter().map(|topic| (now, topic)));
+    }
+
+    /// The topics this client recently took out of the list to make room: a read that still shows them
+    /// there is most likely from before that.
+    pub(crate) fn left_out(&self, queue_arn: &str) -> Vec<String> {
+        let written = self.written.lock();
+        let now = Instant::now();
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < PROPAGATION;
+        let topics = written.get(queue_arn).map(|queue| queue.left_out.as_slice()).unwrap_or_default();
+        topics.iter().filter(|(at, _)| fresh(at)).map(|(_, topic)| topic.clone()).collect()
     }
 
     /// Whether this client recently wrote another queue spec's policy than `policy`: a read that shows

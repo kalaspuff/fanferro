@@ -78,6 +78,6 @@ subscription, and `prune_topic_permissions()` removes it; a lost one loses messa
 * A client that knew the policy full still finds it so for up to two minutes after another process made room,
   when it removes a topic as well: an error that says so, rather than a guess at what the other removed.
 * No run on AWS has shown yet that SQS takes a list of more than a few topics. AWS's SNS guide describes one
-  statement for each topic, although IAM's rules allow a list, and dapr writes one for the same reason. The quota of 10 conditions
-  could count values, though nothing says so. SQS would then refuse the write with an error; no permission
-  would be lost. The scenario `sns.topic_lists` of `scripts/probe_backends.py` asks.
+  statement for each topic, although IAM's rules allow a list, and dapr writes one for the same reason. The
+  quota of 10 conditions could count values, though nothing says so. SQS would then refuse the write with an
+  error; no permission would be lost. The scenario `sns.topic_lists` of `scripts/probe_backends.py` asks.

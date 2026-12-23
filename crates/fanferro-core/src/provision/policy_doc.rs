@@ -487,21 +487,19 @@ pub fn for_writing(policy: &str, queue_arn: &str) -> String {
     document.into_text()
 }
 
-/// What a report says when [`for_writing`] took topics out of the list that `read` had, to make room:
-/// `policy` is what was to be written, `written` what is, and `last` the topics of this client's last
-/// write, if that may be newer than `read`. `None` when it took none.
-pub fn room_action(
-    read: Option<&str>,
-    last: Option<&[String]>,
-    policy: &str,
-    written: &str,
-    queue_arn: &str,
-) -> Option<String> {
-    let (wanted, kept) = (listed_topics(policy, queue_arn), listed_topics(written, queue_arn));
+/// The topics that `policy` lists and `written`, what [`for_writing`] made of it, does not.
+pub fn left_out(policy: &str, written: &str, queue_arn: &str) -> Vec<String> {
+    let kept = listed_topics(written, queue_arn);
+    listed_topics(policy, queue_arn).into_iter().filter(|topic| !kept.contains(topic)).collect()
+}
+
+/// What a report says when a write took the topics `left_out` of the list to make room: how many of
+/// them `read` had, less those this client took out `earlier`, which only a stale read still shows.
+/// `None` when it took none.
+pub fn room_action(read: Option<&str>, earlier: &[String], left_out: &[String], queue_arn: &str) -> Option<String> {
     let left_out = listed_topics(read?, queue_arn)
         .iter()
-        .filter(|topic| wanted.contains(topic) && !kept.contains(topic))
-        .filter(|topic| last.is_none_or(|last| last.contains(topic)))
+        .filter(|topic| left_out.contains(topic) && !earlier.contains(topic))
         .count();
     let topics = if left_out == 1 { "topic" } else { "topics" };
     (left_out > 0).then(|| {
