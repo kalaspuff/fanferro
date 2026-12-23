@@ -62,6 +62,7 @@ from fanferro._core import (
     new_message_id,
 )
 from fanferro._core import __version__ as __version__
+from fanferro._utils import Duration
 from fanferro.actions import Discard, HandlerAction, Reject, Requeue, Retry
 from fanferro.batching import Batch, BatchResult
 from fanferro.client import Client
@@ -193,6 +194,7 @@ __all__ = [
     "DeleteMessagesResult",
     "Discard",
     "Drift",
+    "Duration",
     "EncodeError",
     "EngineStats",
     "Envelope",
