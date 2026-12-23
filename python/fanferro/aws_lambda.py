@@ -292,10 +292,7 @@ class SqsEventHandler:
         """Dispatches the events of the invocation and waits for running hooks (Lambda freezes after it)."""
         client = self._client
         client._release_pump()
-        task = client._pump_task
-        if client._pump_users == 0 and task is not None and not task.done():
-            await asyncio.wait({task}, timeout=5.0)
-        client._drain_core_events()
+        await client._flush_core_events()
         await client.events.flush()
 
     def __repr__(self) -> str:
