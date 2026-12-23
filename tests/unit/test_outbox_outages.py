@@ -345,10 +345,69 @@ async def test_a_record_that_takes_too_long_holds_up_no_other(
         records = [outbox.add(await queue.prepare({"n": n})) for n in range(25)]
         batches = _slow_batches(memory_client, monkeypatch, {3})
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.3)
-        for _ in range(12):  # it takes turns with the others of its batch until it is alone
-            await relay.run_once()
+        published = [await relay.run_once() for _ in range(3)]
+        assert published[0] == 15
         assert [record.id for record in outbox.pending] == [records[3]]
+        await relay.run_once()  # nothing else waits
         assert batches[-1] == [3]
+
+
+async def test_a_record_that_takes_too_long_slows_no_backlog_down(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every round with it takes the whole round_timeout: it is left out for a while when others wait.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-backlog")
+    async with memory_client:
+        records = [outbox.add(await queue.prepare({"n": n})) for n in range(300)]
+        batches = _slow_batches(memory_client, monkeypatch, {5})
+        relay = OutboxRelay(memory_client, outbox, round_timeout=1)
+        rounds = 0
+        while len(outbox.pending) > 1:
+            await relay.run_once()
+            rounds += 1
+        assert [record.id for record in outbox.pending] == [records[5]]
+        assert rounds <= 8
+        assert sum(5 in batch for batch in batches) <= 2
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+async def test_a_record_that_fails_holds_up_no_other_after_an_outage(
+    retryable: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With one record at a time after a round in which nothing worked, the oldest one kept the only turn.
+    outbox = InMemoryOutbox()
+    queue = memory_client.queue("outbox-failing-head")
+    error = fanferro.ThrottledError("SlowDown") if retryable else fanferro.ValidationError("refused")
+    error.retryable = retryable  # as raised by the core
+    outage = fanferro.ThrottledError("Rate exceeded")
+    outage.retryable = True
+    down = True
+    async with memory_client:
+        first = outbox.add(await queue.prepare({"n": 0}))
+        publish = memory_client.publish_prepared_batch
+
+        async def answer(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if down:
+                raise outage
+            batch = await publish([m for m in messages if json.loads(m.wire.body)["n"]])
+            sent = iter(batch.results)
+            return fanferro.BatchPublishResult(
+                tuple(
+                    next(sent) if json.loads(m.wire.body)["n"] else fanferro.BatchFailure(i, m, error)
+                    for i, m in enumerate(messages)
+                )
+            )
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", answer)
+        relay = OutboxRelay(memory_client, outbox, max_attempts=None)
+        await relay.run_once()
+        for n in range(1, 30):
+            outbox.add(await queue.prepare({"n": n}))
+        down = False
+        for _ in range(12):
+            await relay.run_once()
+        assert [record.id for record in outbox.pending] == [first]
 
 
 async def test_the_failures_of_a_round_that_was_cut_off_count(
