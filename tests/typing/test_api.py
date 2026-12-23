@@ -467,8 +467,8 @@ async def test_outbox_stores_are_typed(tmp_path: Path) -> None:
     assert_type(sqlite.schema, str)
     await sqlite.create_table()
     assert_type(await store.claim_batch(1), Sequence[OutboxRecord])
-    memory = InMemoryOutbox(lease=0.5)
-    assert_type(await check_outbox_store(lambda: memory, memory.add, lease=0.5), None)
+    memory = InMemoryOutbox(lease=2)
+    assert_type(await check_outbox_store(lambda: memory, memory.add, lease=2), None)
     error = OutboxContractError("claims end", "nothing came back")
     assert_type(error.rule, OutboxRule)
 

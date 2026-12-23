@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import pickle
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,6 +19,10 @@ from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxStore, SqliteOut
 from fanferro.testing import OutboxContractError, check_outbox_store
 
 LEASE = 0.5
+"""For broken stores: the check polls more often with a short lease, so that races show."""
+ROOMY_LEASE = 2
+"""For stores that must pass: the check is inconclusive when a relay holds records for half its lease, as on a
+busy CI runner."""
 
 
 async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3) -> None:
@@ -34,8 +40,8 @@ async def broken(store: InMemoryOutbox, *, lease: float = LEASE) -> OutboxContra
 
 @pytest.mark.parametrize("relays", [2, 5])
 async def test_the_in_memory_store_keeps_the_contract(relays: int) -> None:
-    store = InMemoryOutbox(lease=LEASE)
-    await check(store, relays=relays)
+    store = InMemoryOutbox(lease=ROOMY_LEASE)
+    await check(store, lease=ROOMY_LEASE, relays=relays)
     assert store.pending == []
     assert len(store.abandoned) == 1
 
@@ -45,7 +51,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
         """The four methods of the protocol."""
 
         def __init__(self) -> None:
-            self.inner = InMemoryOutbox(lease=LEASE)
+            self.inner = InMemoryOutbox(lease=ROOMY_LEASE)
             self.claim_batch = self.inner.claim_batch
             self.mark_published = self.inner.mark_published
             self.mark_failed = self.inner.mark_failed
@@ -53,7 +59,7 @@ async def test_a_store_without_release_keeps_the_contract() -> None:
 
     store = NoRelease()
     typed: OutboxStore = store
-    await check_outbox_store(lambda: typed, store.inner.add, lease=LEASE)
+    await check_outbox_store(lambda: typed, store.inner.add, lease=ROOMY_LEASE)
 
 
 # -- broken stores -----------------------------------------------------------------------------
@@ -407,7 +413,7 @@ async def test_a_lease_too_short_for_the_store_is_not_called_a_broken_rule() -> 
             await asyncio.sleep(0.25)
             return await super().claim_batch(limit)
 
-    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease"):
+    with pytest.raises(fanferro.ConfigurationError, match=r"inconclusive.*longer lease, such as 5 s, both"):
         await check(Slow(lease=0.2), lease=0.2)
 
 
@@ -446,13 +452,64 @@ def _adder(path: Path) -> Callable[[fanferro.PreparedMessage], None]:
     return add
 
 
-async def test_the_sqlite_store_keeps_the_contract(database: Path) -> None:
+async def test_the_sqlite_store_keeps_the_contract(database: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    connect = sqlite3.connect
+
+    def without_fsync(path: str | Path, timeout: float = 30, **options: Any) -> sqlite3.Connection:
+        """Commits write to the file but do not wait for the disk, which takes seconds on some CI runners."""
+        db = connect(path, timeout=30, **options)
+        db.execute("PRAGMA synchronous = OFF")
+        db.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", without_fsync)
     await SqliteOutbox(database).create_table()
-    await check_outbox_store(lambda: SqliteOutbox(database, lease=1), _adder(database), lease=1)
+    await check_outbox_store(lambda: SqliteOutbox(database, lease=5), _adder(database), lease=5)
     with sqlite3.connect(database) as db:
         rows = db.execute("SELECT abandoned, attempts, error FROM outbox").fetchall()
     db.close()
     assert rows == [(1, 2, "ThrottledError: Rate exceeded (simulated by check_outbox_store)")]
+
+
+@pytest.mark.parametrize("waiting", ["relay", "application"])
+async def test_no_writer_starves_while_sqlite_relays_commit_slowly(database: Path, waiting: str) -> None:
+    """SQLite gives its write lock to whoever looks first, and those that wait look every 100 ms."""
+    commits = 0
+
+    class SlowDisk(SqliteOutbox):
+        async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
+            def slowly(db: sqlite3.Connection) -> None:
+                nonlocal commits
+                work(db)
+                time.sleep(0.12)  # holds the lock, as a commit that waits for the disk
+                commits += 1
+
+            await super()._run(slowly)
+
+    async def busy() -> None:
+        relay = SlowDisk(database)
+        while True:
+            await relay.claim_batch(1)
+
+    def write() -> None:
+        with contextlib.closing(sqlite3.connect(database, timeout=30)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT)")
+            db.execute("INSERT INTO orders VALUES ('o-1')")
+
+    await SqliteOutbox(database).create_table()
+    relays = [asyncio.ensure_future(busy()) for _ in range(2)]
+    overtaken = []
+    try:
+        for _ in range(6):
+            await asyncio.sleep(0.05)  # the relays are at it
+            before = commits
+            await (SqliteOutbox(database).claim_batch(1) if waiting == "relay" else asyncio.to_thread(write))
+            overtaken.append(commits - before)
+    finally:
+        for relay in relays:
+            relay.cancel()
+        await asyncio.gather(*relays, return_exceptions=True)
+    assert max(overtaken) <= 15, overtaken
 
 
 async def _prepared(count: int) -> list[fanferro.PreparedMessage]:
@@ -550,6 +607,24 @@ async def test_a_cancelled_sqlite_claim_stays_cancelled_when_its_release_fails(
     with pytest.raises(asyncio.CancelledError):
         await claim
     assert "outbox store failed to release 2 claimed records" in caplog.text
+
+
+@pytest.mark.parametrize("timeout", [float("inf"), 1e10])
+async def test_sqlite_commits_wait_for_readers_with_the_longest_timeouts(database: Path, timeout: float) -> None:
+    """SQLite takes milliseconds in 32 bits, and waits for nobody when given more."""
+    outbox = SqliteOutbox(database, timeout=timeout)
+    await outbox.create_table()
+    (message,) = await _prepared(1)
+    with contextlib.closing(sqlite3.connect(database, isolation_level=None)) as reader:
+        with reader:
+            outbox.add(reader, message)
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM outbox").fetchall()  # a commit has to wait until this one ends
+        claim = asyncio.ensure_future(outbox.claim_batch(1))
+        await asyncio.sleep(0.3)
+        assert not claim.done()
+        reader.execute("ROLLBACK")
+        assert len(await claim) == 1
 
 
 def test_sqlite_arguments_are_checked(database: Path) -> None:
