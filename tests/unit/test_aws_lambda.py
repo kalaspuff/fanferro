@@ -388,6 +388,37 @@ async def test_a_queue_declared_with_a_url_does_not_take_the_records_of_its_decl
     await client.close()
 
 
+@pytest.mark.parametrize("given", [True, False], ids=["queue", "no queue"])
+async def test_a_fifo_queue_declared_with_a_url_and_a_name_without_the_suffix_keeps_its_order(given: bool) -> None:
+    broker = fanferro.MemoryBroker()
+    async with memory_client(broker=broker) as owner:
+        url = (await owner.queue("prod-orders.fifo").resolve()).url
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", url=url)
+    assert queue.fifo
+    seen: list[str] = []
+
+    async def fail_first(message: fanferro.Message[Any]) -> None:
+        seen.append(str(message.sqs_message_id))
+        if message.sqs_message_id == "one":
+            raise ConnectionError("downstream unavailable")
+
+    handler = fanferro.aws_lambda.sqs_handler(client, fail_first, queue=queue if given else None)
+    arn = "arn:aws:sqs:us-east-1:000000000000:prod-orders.fifo"
+    records = [
+        record("{}", message_id=message_id, system={"MessageGroupId": "g", "SequenceNumber": str(number)}, arn=arn)
+        for number, message_id in enumerate(("one", "two"), 1)
+    ]
+    response = await handler.handle({"Records": records})
+    assert [item["itemIdentifier"] for item in response["batchItemFailures"]] == ["one", "two"]
+    assert seen == ["one"]
+    info = await queue.resolve()
+    assert info.fifo
+    assert queue.last_report is not None
+    assert not queue.last_report.drift
+    await client.close()
+
+
 async def test_queues_of_two_accounts_with_one_name_are_told_apart_by_their_urls() -> None:
     client = memory_client(provisioning=fanferro.Provisioning.assume())
     base = "https://sqs.us-east-1.amazonaws.com"
