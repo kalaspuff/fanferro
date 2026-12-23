@@ -59,9 +59,8 @@ room. AWS raised the limit from 10 in 2026. Names, types and values count toward
 
 ### Number attributes
 
-SQS and SNS take numbers of at most 38 significant digits and 128 decimal places: zero, or an
-absolute value from 10^-128 to below 10^126. Others raise `ValidationError` before any network
-call; send them as `str`.
+SQS and SNS take numbers of at most 38 significant digits: zero, or an absolute value from 10^-128 to
+below 10^126. Others raise `ValidationError` before any network call; send them as `str`.
 
 AWS checks how a number is written, not only its value: it counts trailing zeros as digits and
 refuses `0E-200`. fanferro sends such numbers in an equal form that AWS takes, so `10**40` goes out
