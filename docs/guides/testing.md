@@ -194,6 +194,12 @@ with broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq
   after those retries.
 * A fault fails whole calls, not single entries of a batch.
 
+SQS can also answer `GetQueueAttributes` with attributes from before a recent `SetQueueAttributes`
+(for up to a minute): `broker.lag_queue_attributes(seconds)` makes the broker answer with the
+attributes a queue had that long ago, message counts excepted, for tests of code that reads,
+changes and writes back an attribute such as a queue's `Policy`; `broker.lag_queue_attributes(0)`
+(or `broker.reset()`) turns it off, and reads then show every write at once.
+
 Errors come from the broker as they would from AWS. Don't construct `AwsError`, `RedriveError` or
 other fanferro exceptions in tests to stand in for them: their constructors are not part of the API
 (an `AwsError` made in Python has no code, status or retry classification), and a fault gives the

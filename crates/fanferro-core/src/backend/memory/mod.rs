@@ -207,6 +207,9 @@ struct Queue {
     /// Long polls their clients aborted, which take messages until their wait time ends
     /// ([`MemoryOptions::orphaned_polls`]), oldest first.
     orphans: Vec<Orphan>,
+    /// While reads of attributes lag ([`MemoryBroker::lag_queue_attributes`]): when each recent
+    /// `SetQueueAttributes` applied, with the attributes from before it, oldest first.
+    attribute_history: Vec<(Instant, StringMap)>,
 }
 
 /// A `ReceiveMessage` long poll whose client went away while it waited.
@@ -291,6 +294,8 @@ struct State {
     /// When queues were deleted, by name (SQS refuses to create them again for 60 seconds).
     deleted_queues: HashMap<String, Instant>,
     sequence: u64,
+    /// How far reads of queue attributes lag behind their writes ([`MemoryBroker::lag_queue_attributes`]).
+    attribute_lag: Duration,
 }
 
 impl State {
@@ -545,6 +550,21 @@ impl MemoryBroker {
     /// Clears every fault.
     pub fn clear_faults(&self) {
         self.inner.faults.clear_all();
+    }
+
+    /// Makes `GetQueueAttributes` answer with the attributes a queue had `lag` ago, as SQS may for
+    /// up to 60 seconds after `SetQueueAttributes` ("the change can take up to 60 seconds for most
+    /// of the attributes to propagate"): for tests of code that reads, changes and writes back an
+    /// attribute such as a queue's `Policy`. Message counts stay current. A zero `lag` turns it off
+    /// (as does [`reset`](Self::reset)); writes made before it was turned on are not delayed.
+    pub fn lag_queue_attributes(&self, lag: Duration) {
+        let mut state = self.inner.state.lock();
+        state.attribute_lag = lag;
+        if lag.is_zero() {
+            for queue in state.queues.values_mut() {
+                queue.attribute_history.clear();
+            }
+        }
     }
 }
 
@@ -1354,9 +1374,15 @@ impl SqsApi for MemorySqs {
         let mut state = self.0.state.lock();
         let now = Instant::now();
         serve_orphans(&mut state, queue_url, now);
+        let lag = state.attribute_lag;
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("GetQueueAttributes"))?;
         queue.messages.promote(now);
-        let mut attributes = queue.attributes.clone();
+        // With a lag, the attributes from before the oldest write made less than `lag` ago.
+        let since = now.checked_sub(lag);
+        let mut attributes = (!lag.is_zero())
+            .then(|| queue.attribute_history.iter().find(|(at, _)| since.is_none_or(|since| *at > since)))
+            .flatten()
+            .map_or_else(|| queue.attributes.clone(), |(_, before)| before.clone());
         let (visible, in_flight, delayed) = queue.messages.counts();
         attributes.insert("ApproximateNumberOfMessages".into(), visible.to_string());
         attributes.insert("ApproximateNumberOfMessagesNotVisible".into(), in_flight.to_string());
@@ -1447,6 +1473,7 @@ impl SqsApi for MemorySqs {
                 notify: Arc::new(Notify::new()),
                 purged_at: None,
                 orphans: Vec::new(),
+                attribute_history: Vec::new(),
             },
         );
         Ok(url)
@@ -1463,7 +1490,13 @@ impl SqsApi for MemorySqs {
         {
             RedrivePolicy::validate(&state, "SetQueueAttributes", policy, fifo)?;
         }
+        let lag = state.attribute_lag;
         let queue = state.queues.get_mut(queue_url).ok_or_else(|| queue_not_found("SetQueueAttributes"))?;
+        if !lag.is_zero() {
+            let now = Instant::now();
+            queue.attribute_history.retain(|(at, _)| now.checked_sub(lag).is_none_or(|since| *at > since));
+            queue.attribute_history.push((now, queue.attributes.clone()));
+        }
         for (key, value) in attributes {
             if value.is_empty() {
                 queue.attributes.remove(key);
