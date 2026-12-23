@@ -51,7 +51,8 @@ own redrive, and led to M11-M15 and R2. It also confirmed on AWS:
 * All 20 subscriptions of `sns.filter_policies` were created (R1).
 
 Everything else on AWS answered as in the third run, apart from two changes in fanferro: empty bodies are
-refused before the network, and an unknown account fails a payload bucket at `sts:GetCallerIdentity`.
+refused before the network, and with credentials AWS does not know, provisioning a payload bucket now fails
+at `sts:GetCallerIdentity` rather than at S3 (C1).
 What the memory broker still answers differently is listed under Q10 (topics of the made-up account
 fail in their own way too), S5 (the parser's position), M10 and R2. Its files have no `sqs.message_move_task` or `sqs.number_range`, which ran on MiniStack and AWS only.
 
