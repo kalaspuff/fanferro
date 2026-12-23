@@ -65,8 +65,9 @@ object keys that are not URL-encoded, as fanferro assumes (no probe covers Event
 The fifth run (2026-12-23) asked AWS the open questions below. It showed that SNS does not sign the
 notifications of FIFO topics (S12), and that `Queue.redrive()` and `Queue.delete_messages()` by type and reason
 leave what they skip visible at once, and in order on FIFO queues, with a wrong count of what was out of reach
-(M17). It answered most questions about the policies of queues and topics (Q11, S1, X1, X3, X4, X7). Its answers
-about limits, SQS's own redrive and a `RedriveAllowPolicy` that is tightened are not worked into the tables yet.
+(M17). It answered most questions about the policies of queues and topics (Q11, S1, X1, X3, X4, X7) and the
+limits of attributes and batches (M12-M14). Its answers about the range of `Number` values, SQS's own redrive
+and a `RedriveAllowPolicy` that is tightened are not worked into the tables yet.
 
 Each directory holds `probe-<target>.json` (scenarios through fanferro) and
 `probe-cli-<target>.txt` (raw AWS CLI calls). Names, account ids, ids, receipt handles and times are
