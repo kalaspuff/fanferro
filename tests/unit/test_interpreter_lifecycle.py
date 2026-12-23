@@ -701,7 +701,8 @@ def test_exceptions_of_signal_handlers_are_told_from_those_of_the_event_loop() -
     assert result.stdout.splitlines() == [
         "beside a picky loop: []",
         "on the picky loop: [[]]",
-        "alarm raised, sockets left: 0",
+        # On Windows the loop watches no socket (call_soon_threadsafe wakes it): nothing to interrupt.
+        *([] if sys.platform == "win32" else ["alarm raised, sockets left: 0"]),
         "afterwards: []",
         "exit 3",
     ], result.stdout + result.stderr
