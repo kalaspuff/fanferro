@@ -218,6 +218,8 @@ pub struct PublishOutput {
 pub struct SubscriptionInfo {
     /// Subscription ARN (or `PendingConfirmation`).
     pub subscription_arn: String,
+    /// The account that subscribed the endpoint (empty when SNS does not say).
+    pub owner: String,
     /// Protocol, e.g. `sqs`.
     pub protocol: String,
     /// Endpoint, e.g. a queue ARN.
@@ -347,6 +349,11 @@ pub trait IdentityApi: Send + Sync + Debug {
     async fn account_id(&self) -> Result<String>;
 }
 
+/// How many messages of a queue SQS allows in flight (received, not yet deleted or visible again):
+/// approximately for a standard queue, and for a FIFO queue
+/// ([quotas](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-quotas.html)).
+pub const IN_FLIGHT_LIMIT: usize = 120_000;
+
 /// Which implementation backs a [`Backend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
@@ -370,6 +377,10 @@ pub struct Backend {
     /// to). The consumer engine then keeps the messages it releases while stopping invisible
     /// until such polls are over.
     pub orphaned_polls: bool,
+    /// How many messages of a queue can be in flight before receives return no more:
+    /// [`IN_FLIGHT_LIMIT`], or less on an in-memory broker that a test gave a lower limit. Only used
+    /// to tell why a queue returns nothing: SQS counts, and raises it for accounts that ask.
+    pub in_flight_limit: usize,
     /// SQS.
     pub sqs: Arc<dyn SqsApi>,
     /// SNS.

@@ -811,7 +811,7 @@ mod stale_reads {
         Client::with_backend(broker.backend(), ClientConfig::default()).unwrap()
     }
 
-    fn spec(topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> SubscriptionSpec {
+    pub(super) fn spec(topic: &TopicInfo, queue: &QueueInfo, dead_letter: Option<&QueueInfo>) -> SubscriptionSpec {
         let mut attributes = StringMap::new();
         if let Some(dead_letter) = dead_letter {
             attributes.insert("RedrivePolicy".into(), format!(r#"{{"deadLetterTargetArn":"{}"}}"#, dead_letter.arn));
@@ -828,7 +828,7 @@ mod stale_reads {
         }
     }
 
-    fn grants(report: &Report<SubscriptionInfo>) -> usize {
+    pub(super) fn grants(report: &Report<SubscriptionInfo>) -> usize {
         report.actions.iter().filter(|action| action.starts_with("allowed")).count()
     }
 
@@ -1087,4 +1087,234 @@ async fn statements_of_other_tools_stay_after_the_queue_spec_wrote_its_policy() 
     let policy = client.queue_attributes(&queue.url).await.unwrap()["Policy"].clone();
     assert!(policy.contains(r#""Sid":"tool""#) && policy.contains(r#""Sid":"auditor""#), "{policy}");
     assert!(allows(&client, &queue, &events).await);
+}
+
+const PARTNER_TOPIC: &str = "arn:aws:sns:us-east-1:222222222222:orders";
+const OWN_QUEUE: &str = "arn:aws:sqs:us-east-1:111111111111:work";
+
+/// The clients of a queue's account and of another account's topic, whose policy lets the queue's
+/// account do `allowed`.
+fn two_accounts(allowed: &[&str]) -> (MemoryBroker, Client, Client) {
+    let broker = MemoryBroker::new("us-east-1", "111111111111");
+    broker.create_queue("work", None, &StringMap::new()).unwrap();
+    let statement = serde_json::json!({"Version": "2012-10-17", "Statement": {
+        "Effect": "Allow", "Principal": {"AWS": "111111111111"}, "Action": allowed, "Resource": PARTNER_TOPIC,
+    }});
+    let policy = attrs(&[("Policy", &statement.to_string())]);
+    let topic = if allowed.is_empty() { &StringMap::new() } else { &policy };
+    broker.create_topic("orders", Some("222222222222"), topic).unwrap();
+    let client = |account: &str| Client::with_backend(broker.backend_for(account), ClientConfig::default()).unwrap();
+    let (own, partner) = (client("111111111111"), client("222222222222"));
+    (broker, own, partner)
+}
+
+fn across_accounts(manage_queue_policy: bool, policy: ProvisionPolicy) -> SubscriptionSpec {
+    SubscriptionSpec {
+        topic_arn: PARTNER_TOPIC.into(),
+        queue_arn: OWN_QUEUE.into(),
+        queue_url: "memory://us-east-1/111111111111/work".into(),
+        attributes: attrs(&[("RawMessageDelivery", "true")]),
+        manage_queue_policy,
+        dead_letter_queue_url: None,
+        dead_letter_queue_arn: None,
+        policy,
+    }
+}
+
+async fn delivered(broker: &MemoryBroker, topic: &Client) -> usize {
+    let request = crate::backend::PublishRequest { message: "m".into(), ..Default::default() };
+    topic.backend().sns.publish(PARTNER_TOPIC, request).await.unwrap();
+    broker
+        .queue_messages("memory://us-east-1/111111111111/work")
+        .unwrap()
+        .iter()
+        .filter(|message| message.body == "m")
+        .count()
+}
+
+#[tokio::test]
+async fn a_queues_owner_subscribes_to_a_topic_that_allows_subscribing_alone() {
+    // The policy AWS documents for the topic: listing its subscriptions is refused.
+    let (broker, own, partner) = two_accounts(&["sns:Subscribe"]);
+    let report = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    assert!(report.error.is_none() && report.drift.is_empty(), "{report:?}");
+    let subscription = report.resource.unwrap().arn;
+    assert!(subscription.starts_with(PARTNER_TOPIC), "{subscription}");
+    assert_eq!(delivered(&broker, &partner).await, 1);
+    // Every start finds the same one.
+    let again = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    assert_eq!((again.status, again.resource.unwrap().arn), (ProvisionStatus::Found, subscription));
+    assert!(again.actions.is_empty());
+
+    // Verifying alone needs the permission to list, and says so.
+    let verify = across_accounts(true, ProvisionPolicy::default());
+    let error = own.ensure_subscription(&verify).await.unwrap().error.unwrap().to_string();
+    assert!(error.contains("sns:ListSubscriptionsByTopic") && error.contains("Provisioning.assume()"), "{error}");
+    let topic = TopicSpec { arn: Some(PARTNER_TOPIC.into()), policy: ensure(), ..TopicSpec::default() };
+    let error = own.ensure_topic(&topic).await.unwrap().error.unwrap().to_string();
+    assert!(error.contains("sns:GetTopicAttributes") && error.contains("Provisioning.assume()"), "{error}");
+}
+
+#[tokio::test]
+async fn a_topic_that_does_not_let_the_account_subscribe_says_what_to_allow() {
+    let (_, own, _) = two_accounts(&["sns:ListSubscriptionsByTopic"]);
+    let report = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    assert_eq!(report.status, ProvisionStatus::Failed);
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("allow sns:Subscribe") && error.contains("AuthorizationError"), "{error}");
+}
+
+#[tokio::test]
+async fn a_topics_owner_subscribes_a_queue_its_owner_confirms() {
+    let (broker, own, partner) = two_accounts(&[]);
+    // Only the queue's account can change its policy.
+    let report = partner.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("manage_queue_policy=False") && error.contains(OWN_QUEUE), "{error}");
+
+    let verify = across_accounts(false, ProvisionPolicy::default());
+    assert_eq!(partner.ensure_subscription(&verify).await.unwrap().status, ProvisionStatus::Missing);
+    let report = partner.ensure_subscription(&across_accounts(false, ensure())).await.unwrap();
+    assert_eq!(report.status, ProvisionStatus::Created);
+    let pending = Drift {
+        attribute: "PendingConfirmation".into(),
+        expected: "false".into(),
+        actual: Some("true".into()),
+        mutable: false,
+    };
+    assert_eq!(report.drift, std::slice::from_ref(&pending));
+    let subscription = report.resource.unwrap().arn;
+    // Looked up, it is there but not confirmed, and SNS does not list its ARN.
+    let report = partner.ensure_subscription(&verify).await.unwrap();
+    assert_eq!((report.status, &report.drift), (ProvisionStatus::Found, &vec![pending.clone()]));
+    assert_eq!(report.resource.unwrap().arn, "");
+
+    // The queue's policy did not let the first request through: provisioning asks again.
+    let url = "memory://us-east-1/111111111111/work";
+    assert!(broker.queue_messages(url).unwrap().is_empty());
+    let allowed = policy_doc::with_topic_permission(None, OWN_QUEUE, PARTNER_TOPIC).unwrap().unwrap();
+    own.backend().sqs.set_queue_attributes(url, &attrs(&[("Policy", &allowed)])).await.unwrap();
+    let report = partner.ensure_subscription(&across_accounts(false, ensure())).await.unwrap();
+    assert_eq!((report.status, &report.drift), (ProvisionStatus::Found, &vec![pending]));
+    assert_eq!(report.actions, ["requested the confirmation of the subscription again"]);
+    assert_eq!(report.resource.unwrap().arn, subscription);
+    let requests = broker.queue_messages(url).unwrap();
+    let request: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(delivered(&broker, &partner).await, 0);
+    own.backend().sns.confirm_subscription(PARTNER_TOPIC, request["Token"].as_str().unwrap()).await.unwrap();
+    assert_eq!(delivered(&broker, &partner).await, 1);
+    let report = partner.ensure_subscription(&across_accounts(false, ensure())).await.unwrap();
+    assert!(report.drift.is_empty() && report.actions.is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn subscriptions_another_account_made_cannot_be_verified() {
+    let (_, own, partner) = two_accounts(&["sns:Subscribe"]);
+    own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    let report = partner.ensure_subscription(&across_accounts(false, ProvisionPolicy::default())).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("which account 111111111111 made"), "{error}");
+}
+
+#[tokio::test]
+async fn topics_deliver_whatever_the_queue_policy_was_before_provisioning() {
+    // Provisioning reads the policy to tell whether the topic is allowed, SQS to decide.
+    let allow = |principal: serde_json::Value, condition: serde_json::Value| {
+        serde_json::json!({"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Principal": principal, "Action": "sqs:SendMessage", "Resource": OWN_QUEUE,
+            "Condition": condition,
+        }]})
+        .to_string()
+    };
+    let sns = serde_json::json!({"Service": "sns.amazonaws.com"});
+    for policy in [
+        allow(sns.clone(), serde_json::json!({"ArnEquals": {"aws:SourceArn": PARTNER_TOPIC}})),
+        allow(sns.clone(), serde_json::json!({"ArnEquals": {"aws:SourceArn": "arn:aws:sns:*:222222222222:*"}})),
+        allow(sns.clone(), serde_json::json!({"ArnLike": {"aws:SourceArn": "arn:aws:sns:*"}})),
+        allow(sns.clone(), serde_json::json!({"StringLike": {"aws:SourceArn": "arn:aws:sns:*"}})),
+        allow(sns.clone(), serde_json::json!({"StringEquals": {"aws:SourceAccount": "222222222222"}})),
+        allow(sns.clone(), serde_json::json!({"StringEquals": {"aws:SourceAccount": "111111111111"}})),
+        allow(sns.clone(), serde_json::json!({"StringEquals": {"aws:SourceOwner": "222222222222"}})),
+        allow(sns.clone(), serde_json::json!({"StringEquals": {"aws:PrincipalOrgID": "o-1"}})),
+        allow(sns, serde_json::json!({"ArnNotLike": {"aws:SourceArn": "arn:aws:sns:*:111111111111:*"}})),
+        allow(serde_json::json!({"AWS": "222222222222"}), serde_json::json!({})),
+        allow(serde_json::json!("*"), serde_json::json!({})),
+    ] {
+        let (broker, own, partner) = two_accounts(&["sns:Subscribe"]);
+        let url = "memory://us-east-1/111111111111/work";
+        own.backend().sqs.set_queue_attributes(url, &attrs(&[("Policy", &policy)])).await.unwrap();
+        let report = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+        assert!(report.error.is_none(), "{policy}: {report:?}");
+        assert_eq!(delivered(&broker, &partner).await, 1, "{policy}");
+    }
+}
+
+#[tokio::test]
+async fn a_subscription_the_topics_owner_removed_is_missing_and_says_why_it_cannot_be_made() {
+    let (broker, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+    let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap().arn;
+    partner.backend().sns.unsubscribe(&subscription).await.unwrap();
+    // SNS lists it as "Deleted", which is not a subscription that waits for its confirmation.
+    let report = own.ensure_subscription(&across_accounts(true, ProvisionPolicy::default())).await.unwrap();
+    assert_eq!((report.status, report.drift.len()), (ProvisionStatus::Missing, 0));
+    let report = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("removed by another account") && error.contains("72 hours"), "{error}");
+    // Another account's subscription next to it is the one there is.
+    partner.backend().sns.subscribe(PARTNER_TOPIC, "sqs", OWN_QUEUE, &StringMap::new()).await.unwrap();
+    let request = broker.queue_messages("memory://us-east-1/111111111111/work").unwrap().pop().unwrap();
+    let token = serde_json::from_str::<serde_json::Value>(&request.body).unwrap()["Token"].clone();
+    own.backend().sns.confirm_subscription(PARTNER_TOPIC, token.as_str().unwrap()).await.unwrap();
+    let verify = across_accounts(false, ProvisionPolicy::default());
+    assert_eq!(partner.ensure_subscription(&verify).await.unwrap().status, ProvisionStatus::Found);
+}
+
+#[tokio::test]
+async fn a_subscription_the_topics_owner_removed_does_not_keep_the_queues_permission() {
+    let url = "memory://us-east-1/111111111111/work";
+    for prune in [true, false] {
+        let (_, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+        let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap();
+        partner.backend().sns.unsubscribe(&subscription.arn).await.unwrap();
+        // SNS lists it as "Deleted" for 72 hours, in which it delivers nothing.
+        if prune {
+            assert_eq!(own.prune_topic_permissions(url, OWN_QUEUE).await.unwrap(), [PARTNER_TOPIC]);
+        } else {
+            let known =
+                SubscriptionTargets { topic_arn: PARTNER_TOPIC.into(), queue_arns: vec![OWN_QUEUE.to_string()] };
+            assert_eq!(own.delete_subscription(&subscription.arn, Some(&known)).await.unwrap(), [OWN_QUEUE]);
+        }
+        let policy = own.queue_attributes(url).await.unwrap().remove("Policy").unwrap_or_default();
+        assert!(!policy.contains(PARTNER_TOPIC), "{policy}");
+    }
+    // One that waits for its confirmation will deliver, so its permission stays.
+    let (_, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+    let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap();
+    own.backend().sns.unsubscribe(&subscription.arn).await.unwrap();
+    partner.backend().sns.subscribe(PARTNER_TOPIC, "sqs", OWN_QUEUE, &StringMap::new()).await.unwrap();
+    assert!(own.prune_topic_permissions(url, OWN_QUEUE).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_queue_policy_over_the_quota_says_how_to_allow_more_topics() {
+    use stale_reads::{grants, spec};
+    let client = client();
+    let mut topics = Vec::new();
+    for index in 0..21 {
+        let name = format!("events-{index}");
+        let topic = TopicSpec { name: Some(name), policy: ensure(), ..TopicSpec::default() };
+        topics.push(client.ensure_topic(&topic).await.unwrap().resource.unwrap());
+    }
+    let (_, queue) = topic_and_queue(&client, "unused", "listener").await;
+    for topic in &topics[..20] {
+        assert!(client.ensure_subscription(&spec(topic, &queue, None)).await.unwrap().error.is_none());
+    }
+    let report = client.ensure_subscription(&spec(&topics[20], &queue, None)).await.unwrap();
+    let error = report.error.unwrap().to_string();
+    assert!(error.contains("21 statements") && error.contains("aws:SourceArn pattern"), "{error}");
+    // What it suggests works: one statement for all of them.
+    let allow = r#"{"Version":"2012-10-17","Statement":{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage","Resource":"*","Condition":{"ArnLike":{"aws:SourceArn":"arn:aws:sns:*:*:events-*"}}}}"#;
+    client.backend().sqs.set_queue_attributes(&queue.url, &attrs(&[("Policy", allow)])).await.unwrap();
+    let report = client.ensure_subscription(&spec(&topics[20], &queue, None)).await.unwrap();
+    assert!(report.error.is_none() && grants(&report) == 0, "{report:?}");
 }

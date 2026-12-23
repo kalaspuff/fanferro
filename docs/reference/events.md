@@ -35,6 +35,7 @@ available as `fanferro events`.
 | `receive.succeeded` | debug | A receive call returned messages. |
 | `receive.empty` | debug | A receive call returned no messages. |
 | `receive.failed` | warning | A receive call failed; the consumer backs off and retries. |
+| `receive.in_flight_limit` | warning | The queue has messages but hands out none: about as many as SQS allows are in flight. Looked for at most every five minutes, when a receive returns nothing; a short poll of a standard queue fails instead (receive.failed, OverLimit). |
 | `message.received` | debug | A message was received and leased. |
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
 | `message.unroutable` | warning | No route matched a message. |

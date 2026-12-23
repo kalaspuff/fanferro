@@ -21,7 +21,8 @@ The dataclass codec writes datetimes, dates and times in ISO 8601, UUIDs and Dec
 (Decimals keep their precision), and timedeltas as ISO 8601 durations of days and seconds, exact to
 the microsecond (`P1DT3600.5S`, `-PT0.000001S`), the form pydantic and msgspec read. It reads ISO
 8601 durations as pydantic and msgspec write them, and numbers of seconds, which fanferro wrote
-until it moved to durations after fanferro 0.10.1 ([ADR 0018](../adr/0018-timedeltas-are-iso-8601-durations.md)).
+before 0.11.0 ([ADR 0018](../adr/0018-timedeltas-are-iso-8601-durations.md)). The dataclass codec of
+those versions refuses durations, so upgrade consumers before producers.
 
 Decoding is driven by the handler's annotation: `Message[Order]` decodes into `Order` with the
 first codec that supports that type and the message's content type. Protobuf classes accept both

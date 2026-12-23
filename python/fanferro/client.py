@@ -186,7 +186,8 @@ class Client:
         endpoint_url: Custom endpoint, e.g. ``"http://localhost:4566"`` for MiniStack.
         profile: Named AWS profile.
         credentials: Static credentials (default: the AWS provider chain).
-        account_id: AWS account id (avoids an STS call when deriving topic ARNs).
+        account_id: AWS account id (avoids an STS call when deriving topic ARNs). With ``broker``, the account the
+            client acts as (default: the broker's).
         queue_prefix: Prepended as is to every queue name, dead-letter queues included, e.g.
             ``"staging-"`` when several environments share an AWS account (letters, digits, ``-``
             and ``_``). Queues are always declared and referred to without it, while
@@ -366,7 +367,7 @@ class Client:
         async with self._connect_lock.get():
             if self._core_client is None:
                 if self.broker is not None:
-                    core = CoreClient.memory(self.broker, self._client_config())
+                    core = CoreClient.memory(self.broker, self._client_config(), self.account_id)
                 else:
                     core = await CoreClient.connect(self._aws_config(), self._client_config())
                 for destination in [*self._topics.values(), *self._queues.values()]:
@@ -968,6 +969,12 @@ class Client:
             return f"{report.kind} {report.name} does not exist (enable Provisioning(create=True) to create it)"
         if reason == "drift":
             details = ", ".join(d.attribute for d in report.drift)
+            if any(d.attribute == "PendingConfirmation" for d in report.drift):
+                return (
+                    f"{report.kind} {report.name} waits for its confirmation, and nothing is delivered until then "
+                    f"({details}): the queue belongs to another account, whose policy must let the topic send and "
+                    "whose consumer confirms it (auto_confirm_subscriptions=True)"
+                )
             return (
                 f"{report.kind} {report.name} differs from its spec ({details}); "
                 "enable Provisioning(update=True) to fix it"

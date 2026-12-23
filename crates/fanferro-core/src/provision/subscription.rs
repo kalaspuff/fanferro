@@ -2,17 +2,24 @@
 
 use super::drift::{Drift, compare};
 use super::policy_doc;
-use super::{ProvisionStatus, Report, SubscriptionSpec};
+use super::{ProvisionStatus, Report, SubscriptionSpec, explain_denied, is_denied, with_note};
 use crate::backend::StringMap;
 use crate::client::Client;
-use crate::error::{Error, ResourceKind, Result};
+use crate::error::{AwsErrorKind, Error, ResourceKind, Result};
 use crate::events::{Event, EventKind};
 use crate::types::arn::Arn;
+
+/// The attribute of a subscription that waits for the confirmation of its queue's owner.
+const PENDING_CONFIRMATION: &str = "PendingConfirmation";
+
+/// What SNS lists in place of the ARN of a subscription that was removed.
+const DELETED: &str = "Deleted";
 
 /// A resolved subscription.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubscriptionInfo {
-    /// Subscription ARN (empty when assumed: it cannot be derived from the topic and queue).
+    /// Subscription ARN (empty when assumed: it cannot be derived from the topic and queue; also
+    /// when it waits for its confirmation and was only looked up: SNS does not list its ARN).
     pub arn: String,
     /// Topic ARN.
     pub topic_arn: String,
@@ -47,17 +54,39 @@ impl Client {
             });
             return Ok(report);
         }
-        let existing = match self.backend().sns.list_subscriptions_by_topic(&spec.topic_arn).await {
-            Ok(subscriptions) => subscriptions.into_iter().find(|s| {
-                s.protocol == "sqs" && s.endpoint == spec.queue_arn && s.subscription_arn.starts_with("arn:")
-            }),
-            Err(err) => return Ok(report.failed(err)),
+        let (existing, listed) = match self.backend().sns.list_subscriptions_by_topic(&spec.topic_arn).await {
+            Ok(subscriptions) => {
+                let mut ours =
+                    subscriptions.into_iter().filter(|s| s.protocol == "sqs" && s.endpoint == spec.queue_arn);
+                // One that was removed may be listed next to the one that replaced it.
+                let first = ours.next();
+                let removed = first.as_ref().is_some_and(|s| s.subscription_arn == DELETED);
+                (if removed { ours.find(|s| s.subscription_arn != DELETED).or(first) } else { first }, true)
+            }
+            // The policy AWS documents for a topic of another account allows subscribing alone:
+            // Subscribe answers with the subscription when there is one.
+            Err(err) if is_denied(&err) && spec.policy.create => (None, false),
+            Err(err) => {
+                return Ok(report.failed(explain_denied(err, || {
+                    format!(
+                        "cannot look up the subscriptions of {}: allow sns:ListSubscriptionsByTopic (the owner of \
+                         another account's topic does so in the topic's policy), or declare the subscription with \
+                         Provisioning.assume()",
+                        spec.topic_arn
+                    )
+                })));
+            }
         };
+        // Subscribed by someone else than the queue's owner, who has not confirmed it (SNS lists
+        // this in place of the ARN). One that was removed is no subscription.
+        let pending = existing.as_ref().is_some_and(|s| s.subscription_arn == PENDING_CONFIRMATION);
+        let deleted = existing.as_ref().is_some_and(|s| s.subscription_arn == DELETED);
+        let existing = existing.filter(|s| pending || s.subscription_arn.starts_with("arn:"));
 
         // The subscribed queue's attributes, once its policy allows the topic.
         let mut subscriber = None;
         let (subscription_arn, mut attributes) = match existing {
-            Some(subscription) => {
+            Some(subscription) if !pending => {
                 report.status = ProvisionStatus::Found;
                 self.emit_resource(EventKind::ResourceFound, ResourceKind::Subscription, &name, |e| {
                     e.field("arn", &subscription.subscription_arn)
@@ -65,14 +94,22 @@ impl Client {
                 let attributes = if spec.policy.verify || spec.policy.update {
                     match self.backend().sns.get_subscription_attributes(&subscription.subscription_arn).await {
                         Ok(attributes) => attributes,
-                        Err(err) => return Ok(report.failed(err)),
+                        Err(err) => {
+                            return Ok(report.failed(explain_denied(err, || {
+                                format!(
+                                    "cannot read the attributes of the subscription {}, which account {} made: only \
+                                     that account can, so declare it with Provisioning.assume() here",
+                                    subscription.subscription_arn, subscription.owner
+                                )
+                            })));
+                        }
                     }
                 } else {
                     spec.attributes.clone()
                 };
                 (subscription.subscription_arn, attributes)
             }
-            None if spec.policy.create => {
+            _ if spec.policy.create => {
                 // Grant access before subscribing so no early message is rejected.
                 if spec.manage_queue_policy {
                     match self
@@ -85,9 +122,19 @@ impl Client {
                 }
                 match self.backend().sns.subscribe(&spec.topic_arn, "sqs", &spec.queue_arn, &spec.attributes).await {
                     Ok(subscription_arn) => {
-                        report.status = ProvisionStatus::Created;
-                        report.actions.push("created subscription".into());
-                        self.emit_resource(EventKind::ResourceCreated, ResourceKind::Subscription, &name, |e| {
+                        let kind = if listed && !pending {
+                            report.status = ProvisionStatus::Created;
+                            report.actions.push("created subscription".into());
+                            EventKind::ResourceCreated
+                        } else {
+                            // Whether it existed is not known when it could not be listed.
+                            report.status = ProvisionStatus::Found;
+                            EventKind::ResourceFound
+                        };
+                        if pending {
+                            report.actions.push("requested the confirmation of the subscription again".into());
+                        }
+                        self.emit_resource(kind, ResourceKind::Subscription, &name, |e| {
                             e.field("arn", &subscription_arn)
                         });
                         let attributes = self
@@ -98,8 +145,31 @@ impl Client {
                             .unwrap_or_else(|_| spec.attributes.clone());
                         (subscription_arn, attributes)
                     }
-                    Err(err) => return Ok(report.failed(err)),
+                    Err(err) if deleted && err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest) => {
+                        return Ok(report.failed(with_note(
+                            err,
+                            &format!(
+                                "the subscription of {} to {} was removed by another account, and SNS does not let its \
+                                 owner subscribe the queue again for 72 hours: confirm it with the token of the \
+                                 UnsubscribeConfirmation message, if the queue got one, or wait",
+                                spec.queue_arn, spec.topic_arn
+                            ),
+                        )));
+                    }
+                    Err(err) => {
+                        return Ok(report.failed(explain_denied(err, || {
+                            format!(
+                                "cannot subscribe {} to {}: allow sns:Subscribe (the owner of another account's topic \
+                                 does so in the topic's policy)",
+                                spec.queue_arn, spec.topic_arn
+                            )
+                        })));
+                    }
                 }
+            }
+            Some(_) => {
+                report.status = ProvisionStatus::Found;
+                (String::new(), StringMap::from([(PENDING_CONFIRMATION.to_string(), "true".to_string())]))
             }
             None => {
                 report.status = ProvisionStatus::Missing;
@@ -107,7 +177,21 @@ impl Client {
             }
         };
 
-        if report.status != ProvisionStatus::Created && (spec.policy.verify || spec.policy.update) {
+        // Nothing is delivered until the queue's owner confirms the subscription.
+        if (spec.policy.verify || spec.policy.update)
+            && attributes.get(PENDING_CONFIRMATION).map(String::as_str) == Some("true")
+        {
+            report.drift.push(Drift {
+                attribute: PENDING_CONFIRMATION.into(),
+                expected: "false".into(),
+                actual: Some("true".into()),
+                mutable: false,
+            });
+        }
+        if report.status != ProvisionStatus::Created
+            && !subscription_arn.is_empty()
+            && (spec.policy.verify || spec.policy.update)
+        {
             let mut drift = compare(&spec.attributes, &attributes);
             // SNS validates the filter policy against the current scope: a nested policy needs the
             // message body scope first, and the scope goes back to attributes after the policy.
@@ -218,6 +302,24 @@ impl Client {
         topic_arn: &str,
         report: &mut Report<SubscriptionInfo>,
     ) -> Result<StringMap> {
+        self.allow_topic(queue_url, queue_arn, topic_arn, report).await.map_err(|err| {
+            explain_denied(err, || {
+                format!(
+                    "cannot let {topic_arn} send to {queue_arn}: allow sqs:GetQueueAttributes and \
+                     sqs:SetQueueAttributes, or have the queue's owner (only its account can change its policy) \
+                     allow the topic, and declare the subscription with manage_queue_policy=False"
+                )
+            })
+        })
+    }
+
+    async fn allow_topic(
+        &self,
+        queue_url: &str,
+        queue_arn: &str,
+        topic_arn: &str,
+        report: &mut Report<SubscriptionInfo>,
+    ) -> Result<StringMap> {
         let _turn = self.inner.queue_policies.turn(queue_arn).await;
         let mut attributes = self.queue_attributes(queue_url).await?;
         // Whether to write is decided from the policy as read: when it lacks the statement, the read
@@ -242,7 +344,20 @@ impl Client {
             // Recorded first: a write that applies but whose answer is lost still counts (at
             // worst an extra permission when it did not apply).
             self.inner.queue_policies.granted(queue_arn, policy_doc::topic_statement(queue_arn, topic_arn));
-            self.backend().sqs.set_queue_attributes(queue_url, &update).await?;
+            if let Err(err) = self.backend().sqs.set_queue_attributes(queue_url, &update).await {
+                let refused = err.aws().is_some_and(|aws| aws.kind == AwsErrorKind::InvalidRequest);
+                return Err(match policy_doc::over_quota(&policy).filter(|_| refused) {
+                    Some(size) => with_note(
+                        err,
+                        &format!(
+                            "the policy of {queue_arn} would have {size}, and SQS allows 20 statements and 8,192 bytes: \
+                             fanferro adds a statement for each topic, so allow the topics together in one statement of \
+                             the queue's own policy (an aws:SourceArn pattern, or the topics' aws:SourceAccount)"
+                        ),
+                    ),
+                    None => err,
+                });
+            }
             attributes.insert("Policy".into(), policy);
             report.actions.push(format!("allowed {topic_arn} to send to {queue_arn}"));
             self.emit_resource(EventKind::ResourcePolicyUpdated, ResourceKind::Queue, queue_arn, |e| {
@@ -394,12 +509,20 @@ impl Client {
         };
         let others: Vec<_> = subscriptions
             .into_iter()
-            .filter(|s| s.protocol == "sqs" && Some(s.subscription_arn.as_str()) != excluding)
+            // SNS lists a removed one for days (72 hours, says AWS re:Post).
+            .filter(|s| s.protocol == "sqs" && s.subscription_arn != DELETED)
+            .filter(|s| Some(s.subscription_arn.as_str()) != excluding)
             .collect();
         if others.iter().any(|s| s.endpoint == queue_arn) {
             return Ok(true);
         }
-        for subscription in others.iter().filter(|s| s.subscription_arn.starts_with("arn:")) {
+        // A subscription's dead-letter queue is of the subscription's own account, whose attributes
+        // no other account can read.
+        let account = queue_arn.split(':').nth(4).unwrap_or_default();
+        let may_dead_letter = |owner: &str| owner.is_empty() || owner == account;
+        for subscription in
+            others.iter().filter(|s| s.subscription_arn.starts_with("arn:") && may_dead_letter(&s.owner))
+        {
             match self.backend().sns.get_subscription_attributes(&subscription.subscription_arn).await {
                 Ok(attributes) if redrive_target(&attributes).as_deref() == Some(queue_arn) => return Ok(true),
                 Ok(_) => {}
@@ -409,16 +532,6 @@ impl Client {
         }
         Ok(false)
     }
-}
-
-/// Adds `note` in front of the message of an AWS error (others are returned as they are).
-fn with_note(error: Error, note: &str) -> Error {
-    let Error::Aws(mut aws) = error else { return error };
-    aws.message = Some(match aws.message.take() {
-        Some(message) => format!("{note} ({message})"),
-        None => note.to_string(),
-    });
-    Error::Aws(aws)
 }
 
 /// The topic and queues of a subscription whose queue-policy statements to revoke.
