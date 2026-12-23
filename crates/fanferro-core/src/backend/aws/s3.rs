@@ -12,10 +12,9 @@ use aws_smithy_runtime_api::client::interceptors::Intercept;
 use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::config_bag::ConfigBag;
-use aws_smithy_types::error::display::DisplayErrorContext;
 use bytes::Bytes;
 
-use super::errors::map_sdk_error;
+use super::errors::{describe, map_sdk_error};
 use super::{PayloadBuffer, upload_timeouts};
 use crate::backend::{ObjectEncryption, ObjectStoreApi, PutOptions};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
@@ -172,7 +171,7 @@ impl ObjectStoreApi for AwsObjectStore {
                 "s3",
                 "GetObject",
                 AwsErrorKind::Network,
-                format!("failed to read the payload object: {}", DisplayErrorContext(&err)),
+                format!("failed to read the payload object: {}", describe(&err)),
             ))
         })? {
             buffer.push(&chunk)?;
