@@ -15,9 +15,11 @@ Delivery is at-least-once: a crash between publishing and marking can publish a 
 message id is stable, so FIFO destinations deduplicate it and idempotent consumers
 (:mod:`fanferro.idempotency`) skip it. A row that cannot be published (its destination was
 deleted, the destination refuses it) is given up after ``OutboxRelay.max_attempts`` attempts, so
-that it does not hold back the rows behind it. Implement :class:`OutboxStore` for your database; a
-PostgreSQL implementation (``FOR UPDATE SKIP LOCKED``, with claims exclusive per FIFO message
-group, so that several relays keep each group in order) is shown in ``docs/guides/patterns.md``.
+that it does not hold back the rows behind it.
+
+The table lives in your database, so the relay reads it through an :class:`OutboxStore`:
+:class:`SqliteOutbox` is one for SQLite, ``docs/guides/patterns.md`` has one for PostgreSQL, and
+:func:`fanferro.testing.check_outbox_store` checks one you write against the rules it must keep.
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ import asyncio
 import contextlib
 import itertools
 import logging
+import os
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -35,11 +39,12 @@ from fanferro.errors import ConfigurationError
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine, Sequence
+    import sqlite3
+    from collections.abc import Callable, Coroutine, Sequence
 
     from fanferro.client import Client
 
-__all__ = ["InMemoryOutbox", "OutboxRecord", "OutboxRelay", "OutboxStore"]
+__all__ = ["InMemoryOutbox", "OutboxRecord", "OutboxRelay", "OutboxStore", "SqliteOutbox"]
 
 _LOGGER = logging.getLogger("fanferro.outbox")
 
@@ -58,46 +63,73 @@ class OutboxRecord:
 
 
 class OutboxStore(Protocol):
-    """Persistence of outbox entries (implement it on your database).
+    """Persistence of outbox entries: implement it on your database.
+
+    :func:`fanferro.testing.check_outbox_store` checks a store against this contract, in a test on
+    the real database. The rules, by the names it reports:
+
+    * **messages come back unchanged**: store ``message.to_json()``, return
+      ``PreparedMessage.from_json(...)`` of it.
+    * **oldest first**: :meth:`claim_batch` returns the oldest pending records in the order they were
+      added, at most ``limit``. Order by a sequence, not by a timestamp: records of one transaction
+      may share theirs.
+    * **exclusive claims**: a claimed record is claimed by no one else until it is marked or released,
+      or its claim ends. The claim must outlast the call that takes it, since the relay publishes
+      afterwards: ``SELECT ... FOR UPDATE SKIP LOCKED`` alone holds nothing once its transaction
+      ends. Write a lease into the row (``claimed_until``).
+    * **one relay per FIFO group**: while a record of a FIFO group is claimed, no one else claims a
+      record of that group, else a second relay sends its later records before the earlier ones. Store
+      :attr:`PreparedMessage.fifo_group <fanferro.PreparedMessage.fifo_group>` in a column.
+      Two claims at the same moment must not both find the group free: take them one at a time.
+    * **a busy group holds up no other**: the query skips such groups before its ``LIMIT``.
+    * **claims end**: a relay that dies releases nothing, so claims run out by themselves. Make the
+      lease longer than a round takes (a minute): one that runs out while its relay still publishes
+      lets another relay publish the same records.
+    * **published for good**, and **marking twice is harmless**: a relay marks again what it is not
+      sure was marked, possibly together with new ids.
+    * **failed attempts are released and counted**: :meth:`mark_failed` ends the claim at once, and
+      the record keeps its place in the order.
+    * **given up for good**: after :meth:`mark_abandoned` a record is never claimed again, and the
+      next one of its group can be.
+    * **releases are not attempts**: see ``release`` below.
+    * **calls succeed** while several relays make them at the same time.
 
     A store may also define ``async def release(self, records: Sequence[OutboxRecord]) -> None``
     (not part of the protocol, so that stores without it still type-check): the relay calls it
     when a round ends early (its task is cancelled, or an error stops it) for the records it had
     claimed but not attempted, and for records whose ``mark_published`` or ``mark_failed`` raised,
-    to release their claims; they stay pending and are not counted as attempts. Without it, the
+    to end their claims; they stay pending and are not counted as attempts. Without it, the
     relay calls :meth:`mark_failed` for them instead.
+
+    A relay calls its store one call at a time. Delivery stays at least once whatever the store
+    does: a relay that dies between publishing and marking has its records published again.
     """
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
-        """Returns up to ``limit`` unpublished records in insertion order.
+        """Claims and returns the oldest ``limit`` pending records that nobody holds.
 
-        The records must be claimed so that concurrent relays do not publish them too (e.g.
-        ``SELECT ... FOR UPDATE SKIP LOCKED`` or a lease column). When several relays share the
-        store, the claims must also be exclusive per FIFO message group
-        (:attr:`PreparedMessage.fifo_group <fanferro.PreparedMessage.fifo_group>`): skip every
-        record of a group that has a record claimed by another relay, else a second relay sends the
-        later records of the group while the first still sends the earlier ones, out of order.
-        :class:`InMemoryOutbox` does this; ``docs/guides/patterns.md`` shows it for PostgreSQL.
+        Leaves out every record of a FIFO group of which another relay holds a record (see the rules
+        above).
         """
         ...
 
     async def mark_published(self, ids: Sequence[str]) -> None:
-        """Marks records as published (or deletes them), and releases their claims.
+        """Marks records as published (or deletes them), which ends their claims.
 
-        The relay marks records as soon as they are published, also when the round fails or is
-        cancelled afterwards.
+        Called as soon as records are published, also when the round fails or is cancelled
+        afterwards. Ids may have been marked before.
         """
         ...
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
-        """Records a failed attempt (the record stays pending; release any claim)."""
+        """Counts a failed attempt and ends the claim; the record stays pending, in its place."""
         ...
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         """Gives a record up: it failed ``OutboxRelay.max_attempts`` times, last for good.
 
-        Keep the record for inspection and count the attempt, but never claim it again (release
-        any claim). Without this method the relay retries such records forever, and they hold back
+        Keep the record for inspection and count the attempt, but never claim it again (and end its
+        claim). Without this method the relay retries such records forever, and they hold back
         the records behind them.
         """
         ...
@@ -293,11 +325,17 @@ class _Round:
 
 
 class InMemoryOutbox:
-    """An in-memory :class:`OutboxStore` for tests and examples."""
+    """An in-memory :class:`OutboxStore` for tests and examples.
 
-    def __init__(self) -> None:
+    Args:
+        lease: How long a relay holds the records it claimed, unless it marks or releases them
+            before (seconds or a ``timedelta``).
+    """
+
+    def __init__(self, *, lease: Duration = 60.0) -> None:
+        self.lease: float = _lease(lease)
         self._pending: dict[str, OutboxRecord] = {}
-        self._claimed: set[str] = set()
+        self._claimed: dict[str, float] = {}  # until when (monotonic)
         self.published: list[str] = []
         self.abandoned: list[OutboxRecord] = []
         """Records the relay gave up (in the order it did)."""
@@ -311,27 +349,28 @@ class InMemoryOutbox:
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
-        busy = {r.message.fifo_group for key, r in self._pending.items() if key in self._claimed}
-        busy.discard(None)
+        now = time.monotonic()
+        self._claimed = {key: until for key, until in self._claimed.items() if until > now}
+        busy = {self._pending[key].message.fifo_group for key in self._claimed if key in self._pending} - {None}
         records: list[OutboxRecord] = []
         for key, record in self._pending.items():
             if len(records) >= limit:
                 break
             if key not in self._claimed and record.message.fifo_group not in busy:
                 records.append(record)
-        self._claimed.update(r.id for r in records)
+        self._claimed.update(dict.fromkeys((r.id for r in records), now + self.lease))
         return records
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         """Removes published records."""
         for identifier in ids:
             self._pending.pop(identifier, None)
-            self._claimed.discard(identifier)
+            self._claimed.pop(identifier, None)
             self.published.append(identifier)
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         """Releases the claim and counts the attempt."""
-        self._claimed.discard(record.id)
+        self._claimed.pop(record.id, None)
         if record.id in self._pending:
             current = self._pending[record.id]
             self._pending[record.id] = OutboxRecord(
@@ -340,7 +379,7 @@ class InMemoryOutbox:
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
         """Moves the record to :attr:`abandoned`."""
-        self._claimed.discard(record.id)
+        self._claimed.pop(record.id, None)
         current = self._pending.pop(record.id, None)
         if current is not None:
             self.abandoned.append(OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at))
@@ -348,17 +387,178 @@ class InMemoryOutbox:
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
         for record in records:
-            self._claimed.discard(record.id)
+            self._claimed.pop(record.id, None)
 
     @property
     def claimed(self) -> list[str]:
         """Ids of the records claimed by a relay and not yet marked."""
-        return [key for key in self._pending if key in self._claimed]
+        now = time.monotonic()
+        return [key for key in self._pending if self._claimed.get(key, now) > now]
 
     @property
     def pending(self) -> list[OutboxRecord]:
         """Records not yet published (nor given up)."""
         return list(self._pending.values())
+
+
+def _lease(lease: Duration) -> float:
+    if (duration := seconds(lease, "lease")) == 0:
+        raise ConfigurationError("lease must be more than 0 seconds (and longer than a relay's round takes)")
+    return duration
+
+
+# ruff: disable[S608] - the table's name is checked, everything else is a parameter
+
+
+class SqliteOutbox:
+    """An :class:`OutboxStore` in a table of your SQLite database, for any number of relays.
+
+    :meth:`add` stores a message with your own connection, in the transaction of the change it
+    tells about. The relays' side works on connections of its own, in threads, so it neither
+    blocks the event loop nor touches a transaction of yours::
+
+        outbox = fanferro.outbox.SqliteOutbox("shop.db")
+        await outbox.create_table()
+
+        prepared = await orders_topic.prepare(OrderPlaced(...))
+        with db:  # one transaction (sqlite3)
+            db.execute("INSERT INTO orders ...")
+            outbox.add(db, prepared)
+
+        relay = fanferro.outbox.OutboxRelay(client, outbox)
+
+    Published rows are deleted. Rows given up stay, with ``abandoned`` 1 and their last ``error``:
+    set ``abandoned`` to 0 to publish them after all.
+
+    Args:
+        path: The database file (not ``":memory:"``, which each connection has of its own).
+        table: The table's name.
+        lease: How long a relay holds the records it claimed, unless it marks or releases them
+            before (seconds or a ``timedelta``). Longer than a round takes: when it runs out, another
+            relay publishes them. Also how long the records of a relay that died wait.
+        timeout: How long to wait for another writer of the database.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        table: str = "outbox",
+        lease: Duration = 60.0,
+        timeout: Duration = 30.0,
+    ) -> None:
+        self.path: str = os.fspath(path)
+        if self.path in ("", ":memory:"):
+            raise ConfigurationError(
+                "SqliteOutbox needs a database file: every connection to ':memory:' has a database of its own"
+                " (in tests, use a file in tmp_path, or InMemoryOutbox)"
+            )
+        if not table.isidentifier():
+            raise ConfigurationError(f"table must be a plain name (letters, digits and _), got {table!r}")
+        self.table = table
+        self.lease: float = _lease(lease)
+        self.timeout: float = seconds(timeout, "timeout")
+
+    @property
+    def schema(self) -> str:
+        """The SQL that creates the table and its index, for your migrations."""
+        return f"""
+            CREATE TABLE IF NOT EXISTS {self.table} (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT NOT NULL UNIQUE,
+                message TEXT NOT NULL,
+                fifo_group TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                claimed_until REAL NOT NULL DEFAULT 0,
+                abandoned INTEGER NOT NULL DEFAULT 0,
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS {self.table}_groups ON {self.table} (fifo_group, claimed_until);
+        """
+
+    async def create_table(self) -> None:
+        """Creates the table unless it exists."""
+        await self._run(lambda db: db.executescript(self.schema))
+
+    def add(self, db: sqlite3.Connection | sqlite3.Cursor, message: PreparedMessage) -> None:
+        """Stores a message with your connection (or cursor); it is relayed once you commit."""
+        db.execute(
+            f"INSERT INTO {self.table} (id, message, fifo_group) VALUES (?, ?, ?)",
+            (message.message_id, message.to_json(), message.fifo_group),
+        )
+
+    async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+        """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
+
+        claimed: list[OutboxRecord] = []
+
+        def claim(db: sqlite3.Connection) -> None:
+            now = time.time()
+            rows = db.execute(
+                f"SELECT seq, id, message, attempts FROM {self.table} WHERE abandoned = 0 AND claimed_until <= ?1"
+                " AND (fifo_group IS NULL OR fifo_group NOT IN (SELECT fifo_group"
+                f" FROM {self.table} WHERE fifo_group IS NOT NULL AND claimed_until > ?1)) ORDER BY seq LIMIT ?2",
+                (now, limit),
+            ).fetchall()
+            db.executemany(
+                f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(now + self.lease, row[0]) for row in rows]
+            )
+            claimed.extend(OutboxRecord(row[1], PreparedMessage.from_json(row[2]), row[3]) for row in rows)
+
+        try:
+            await self._run(claim)
+        except asyncio.CancelledError:
+            await self.release(claimed)  # else nobody publishes them before the lease runs out
+            raise
+        return claimed
+
+    async def mark_published(self, ids: Sequence[str]) -> None:
+        """Deletes published records."""
+        await self._write(f"DELETE FROM {self.table} WHERE id = ?", [(identifier,) for identifier in ids])
+
+    async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+        """Releases the claim and counts the attempt."""
+        await self._failed(record, error, abandoned=0)
+
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+        """Keeps the record, with ``abandoned`` 1, but never claims it again."""
+        await self._failed(record, error, abandoned=1)
+
+    async def release(self, records: Sequence[OutboxRecord]) -> None:
+        """Releases the claims (the records stay pending, their attempts unchanged)."""
+        await self._write(f"UPDATE {self.table} SET claimed_until = 0 WHERE id = ?", [(r.id,) for r in records])
+
+    async def _failed(self, record: OutboxRecord, error: BaseException, *, abandoned: int) -> None:
+        await self._write(
+            f"UPDATE {self.table} SET claimed_until = 0, attempts = attempts + 1, abandoned = ?, error = ?"
+            " WHERE id = ?",
+            [(abandoned, f"{type(error).__name__}: {error}", record.id)],
+        )
+
+    async def _write(self, statement: str, rows: list[tuple[str | int, ...]]) -> None:
+        await self._run(lambda db: db.executemany(statement, rows))
+
+    async def _run(self, work: Callable[[sqlite3.Connection], object]) -> None:
+        """Runs ``work`` in a write transaction of its own, in a thread, and waits for its end.
+
+        Also when it is cancelled: a call that applied later might end the claim of another relay.
+        """
+
+        def transaction() -> None:
+            import sqlite3  # not every Python has it
+
+            with contextlib.closing(sqlite3.connect(self.path, timeout=self.timeout, isolation_level=None)) as db:
+                # IMMEDIATE: one claim at a time, so that two never both find a FIFO group free.
+                db.execute("BEGIN IMMEDIATE")
+                with db:
+                    work(db)
+
+        running = asyncio.ensure_future(asyncio.to_thread(transaction))
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError:
+            await asyncio.wait([running])
+            raise
 
 
 class OutboxRelay:
@@ -369,8 +569,8 @@ class OutboxRelay:
     failure stops the rest of that group for the round, so the group's order is preserved; up to
     eight groups are sent at once, alongside the batches. The relay calls the store one call at a
     time. Several relays keep that order only if the store claims the
-    records of a FIFO group exclusively (see :meth:`OutboxStore.claim_batch`); otherwise run a
-    single relay for FIFO destinations.
+    records of a FIFO group exclusively (see :class:`OutboxStore`); otherwise run a single relay for
+    FIFO destinations.
 
     A round marks the records it published as soon as it knows, and releases the claims of those it
     did not attempt, also when it fails or is cancelled (e.g. the task running :meth:`run` at

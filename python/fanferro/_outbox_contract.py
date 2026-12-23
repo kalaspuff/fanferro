@@ -208,6 +208,8 @@ class _Relay:
         """The entries it claimed, by the ids the store gave them."""
         self.dead = False
         """It crashed: nothing it does reaches the store any more."""
+        self.calls = 0
+        """Calls of the store that have not returned."""
         release: Callable[[Sequence[OutboxRecord]], Awaitable[None]] | None = getattr(store, "release", None)
         self._store_release = release
         if release is not None:
@@ -216,6 +218,7 @@ class _Relay:
     async def _call[T](self, method: str, call: Awaitable[T], rule: OutboxRule = "calls succeed") -> T:
         """Awaits a call of the store: errors (and calls that hang) are failures of the check."""
         limit = 2 * self.check.lease + 10
+        self.calls += 1
         try:
             async with asyncio.timeout(limit) as timeout:
                 return await call
@@ -226,6 +229,8 @@ class _Relay:
                 self.check.broken = OutboxContractError(rule, f"{method} {what}")
                 self.check.broken.__cause__ = error
             raise self.check.broken from error
+        finally:
+            self.calls -= 1
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         started = time.monotonic()
@@ -254,7 +259,9 @@ class _Relay:
         call = self._call("mark_abandoned()", self.store.mark_abandoned(record, error))
         await self._finish([self.ids[record.id]], "given up", call)
 
-    async def _finish(self, entries: list[_Entry], done: Literal["published", "given up"], call: Awaitable[None]) -> None:
+    async def _finish(
+        self, entries: list[_Entry], done: Literal["published", "given up"], call: Awaitable[None]
+    ) -> None:
         for entry in entries:
             entry.marking = entry.done is None
             self.check.let_go(entry, self)
@@ -295,8 +302,7 @@ class _Crash(Exception):  # noqa: N818 - not an error: ends a relay's round
 class _Publisher:
     """Stands in for the client of a relay: slow, now and then throttled, and the end of some relays."""
 
-    def __init__(self, relay: _Relay, rng: random.Random, plan: list[str]) -> None:
-        self.relay = relay
+    def __init__(self, rng: random.Random, plan: list[str]) -> None:
         self.rng = rng
         self.plan = plan
         self.sent = 0
@@ -305,9 +311,7 @@ class _Publisher:
     async def publish_prepared(self, message: PreparedMessage) -> PublishResult:
         await asyncio.sleep(self.rng.random() * 0.004)
         if self.sent >= 3 and self.plan and not self.ended.done():
-            how = self.plan.pop()
-            self.relay.dead = how == "dies"
-            self.ended.set_result(how)
+            self.ended.set_result(self.plan.pop())
         if self.ended.done():
             await asyncio.get_running_loop().create_future()  # the driver cancels the round
         if self.rng.random() < 0.1:
@@ -401,19 +405,21 @@ async def _expect(relay: _Relay, limit: int, expected: list[_Entry], rule: Outbo
     if claimed != expected and set(claimed) == set(expected):
         relay.check.fail("oldest first", f"claim_batch({limit}) returned {_names(claimed)}, not {_names(expected)}")
     if claimed != expected:
-        relay.check.fail(rule, f"claim_batch({limit}) of {relay.name} returned {_names(claimed)}, not {_names(expected)}")
+        relay.check.fail(
+            rule, f"claim_batch({limit}) of {relay.name} returned {_names(claimed)}, not {_names(expected)}"
+        )
     for record, entry in zip(records, claimed, strict=True):
         if record.attempts != entry.attempts:
             counting: OutboxRule = (
-                entry.last_rule if entry.last_rule == "releases are not attempts" else "failed attempts are released and counted"
+                entry.last_rule
+                if entry.last_rule == "releases are not attempts"
+                else "failed attempts are released and counted"
             )
             relay.check.fail(counting, f"{entry.name} has {record.attempts} attempts, not {entry.attempts}")
     return records
 
 
-async def _one_by_one(
-    check: _Check, relay: Callable[[str], _Relay], added: Callable[..., Awaitable[_Entry]]
-) -> None:
+async def _one_by_one(check: _Check, relay: Callable[[str], _Relay], added: Callable[..., Awaitable[_Entry]]) -> None:
     """The rules one after another, with two relays that take turns."""
     first, second = relay("relay 1"), relay("relay 2")
     error = ThrottledError("Rate exceeded (simulated by check_outbox_store)")
@@ -505,12 +511,16 @@ async def _all_at_once(
         nonlocal progress
         while check.broken is None and (writing or check.unfinished):
             watched = relay(f"relay {next(numbers)}")
-            publisher = _Publisher(watched, rng, plan)
+            publisher = _Publisher(rng, plan)
             running = OutboxRelay(cast("Client", publisher), watched, batch_size=5, max_attempts=None)
             while check.broken is None and (writing or check.unfinished) and not publisher.ended.done():
                 round_ = asyncio.ensure_future(running.run_once())
                 try:
                     await asyncio.wait([round_, publisher.ended], return_when=asyncio.FIRST_COMPLETED)
+                    if publisher.ended.done() and publisher.ended.result() == "dies":
+                        while watched.calls:  # else nobody could tell whether the last one still applied
+                            await asyncio.sleep(0.001)
+                        watched.dead = True
                 finally:
                     if not round_.done():
                         round_.cancel()
