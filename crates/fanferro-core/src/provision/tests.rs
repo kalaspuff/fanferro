@@ -1270,6 +1270,32 @@ async fn a_subscription_the_topics_owner_removed_is_missing_and_says_why_it_cann
 }
 
 #[tokio::test]
+async fn a_subscription_the_topics_owner_removed_does_not_keep_the_queues_permission() {
+    let url = "memory://us-east-1/111111111111/work";
+    for prune in [true, false] {
+        let (_, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+        let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap();
+        partner.backend().sns.unsubscribe(&subscription.arn).await.unwrap();
+        // SNS lists it as "Deleted" for 72 hours, in which it delivers nothing.
+        if prune {
+            assert_eq!(own.prune_topic_permissions(url, OWN_QUEUE).await.unwrap(), [PARTNER_TOPIC]);
+        } else {
+            let known =
+                SubscriptionTargets { topic_arn: PARTNER_TOPIC.into(), queue_arns: vec![OWN_QUEUE.to_string()] };
+            assert_eq!(own.delete_subscription(&subscription.arn, Some(&known)).await.unwrap(), [OWN_QUEUE]);
+        }
+        let policy = own.queue_attributes(url).await.unwrap().remove("Policy").unwrap_or_default();
+        assert!(!policy.contains(PARTNER_TOPIC), "{policy}");
+    }
+    // One that waits for its confirmation will deliver, so its permission stays.
+    let (_, own, partner) = two_accounts(&["sns:Subscribe", "sns:ListSubscriptionsByTopic"]);
+    let subscription = own.ensure_subscription(&across_accounts(true, ensure())).await.unwrap().resource.unwrap();
+    own.backend().sns.unsubscribe(&subscription.arn).await.unwrap();
+    partner.backend().sns.subscribe(PARTNER_TOPIC, "sqs", OWN_QUEUE, &StringMap::new()).await.unwrap();
+    assert!(own.prune_topic_permissions(url, OWN_QUEUE).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_queue_policy_over_the_quota_says_how_to_allow_more_topics() {
     use stale_reads::{grants, spec};
     let client = client();

@@ -509,7 +509,9 @@ impl Client {
         };
         let others: Vec<_> = subscriptions
             .into_iter()
-            .filter(|s| s.protocol == "sqs" && Some(s.subscription_arn.as_str()) != excluding)
+            // SNS lists a removed one for days (72 hours, says AWS re:Post).
+            .filter(|s| s.protocol == "sqs" && s.subscription_arn != DELETED)
+            .filter(|s| Some(s.subscription_arn.as_str()) != excluding)
             .collect();
         if others.iter().any(|s| s.endpoint == queue_arn) {
             return Ok(true);
