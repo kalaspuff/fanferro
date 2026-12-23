@@ -5,6 +5,7 @@ use super::hold::HELD_PER_SECOND;
 use super::*;
 use crate::backend::StringMap;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::testing::{DeleteFailure, FailingDeletes};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
 
@@ -1037,4 +1038,41 @@ async fn groups_behind_held_messages_are_not_taken_for_the_in_flight_limit() {
     assert!(report.error.is_none(), "{report:?}");
     // The last receive had room for both messages of five groups.
     assert_eq!((report.skipped, report.deleted, report.unreached), (95, 5, Some(90)), "{report:?}");
+}
+
+/// A client whose first deletes fail as listed.
+fn client_with_failing_deletes(broker: &MemoryBroker, failures: Vec<DeleteFailure>) -> Client {
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingDeletes::new(backend.sqs.clone(), failures));
+    Client::with_backend(backend, ClientConfig::default()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_for_a_moment_leaves_no_copy_behind() {
+    // An entry that failed with an InternalError (which the SDK does not retry) left the message in both
+    // queues, and the next redrive moved it a second time.
+    let (broker, plain) = client();
+    let (dlq, _) = queue(&plain, "dlq").await;
+    let (to, _) = queue(&plain, "to").await;
+    let left = |url: &str| broker.queue_messages(url).unwrap().len();
+    let redrive = RedriveOptions { to: Some(to.clone()), ..options() };
+    for failure in [DeleteFailure::Internal, DeleteFailure::Throttled, DeleteFailure::Unavailable] {
+        for body in ["a", "b"] {
+            plain.backend().sqs.send_message(&dlq, dead_lettered(body, None, None)).await.unwrap();
+        }
+        let client = client_with_failing_deletes(&broker, vec![failure; 2]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (2, 0, 0), "{failure:?}: {report:?}");
+    }
+    assert_eq!(left(&to), 6);
+
+    // Errors that stay are reported: at once when a retry cannot help, else after a few attempts.
+    for (failure, times) in [(DeleteFailure::Denied, 1), (DeleteFailure::Internal, 100)] {
+        plain.backend().sqs.send_message(&dlq, dead_lettered("c", None, None)).await.unwrap();
+        let client = client_with_failing_deletes(&broker, vec![failure; times]);
+        let report = client.redrive(&dlq, &redrive).await.unwrap();
+        assert_eq!((report.moved, report.not_deleted.len(), left(&dlq)), (1, 1, 1), "{failure:?}: {report:?}");
+        plain.purge_queue(&dlq).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await; // SQS takes a purge a minute
+    }
 }

@@ -146,7 +146,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   default `strategy="visibility"`, the receive count starts over anyway, since the redriven message
   is a new SQS message.)
 * It is deleted from the dead-letter queue once it was sent (one whose delete fails is then in
-  both queues, counted in `result.moved` and listed in `result.not_deleted`). FIFO messages keep
+  both queues, counted in `result.moved` and listed in `result.not_deleted`; a delete that fails for a
+  moment is tried again first). FIFO messages keep
   their message group and their order within it: each call to a FIFO queue carries one message of a
   group, so a queue whose messages share one group is moved more slowly.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
