@@ -39,36 +39,51 @@ class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
         self.lease = lease   # seconds: longer than a round takes, and how long the rows of a dead relay wait
 
     async def claim_batch(self, limit: int) -> list[OutboxRecord]:
-        async with self.pool.acquire() as connection, connection.transaction():
-            # One claim at a time: two at once would both find a FIFO group free.
-            await connection.execute("SELECT pg_advisory_xact_lock(hashtext('outbox'))")
-            rows = await connection.fetch(
-                """
-                UPDATE outbox SET claimed_until = statement_timestamp() + $2 * interval '1 second'
-                WHERE seq IN (
-                    SELECT seq FROM outbox AS pending
+        while True:
+            async with self.pool.acquire() as connection, connection.transaction():
+                # One claim at a time: two at once would both find a FIFO group free.
+                await connection.execute("SELECT pg_advisory_xact_lock(hashtext('outbox'))")
+                rows = await connection.fetch(
+                    """
+                    SELECT seq, id, message, attempts, fifo_group FROM outbox AS pending
                     WHERE published_at IS NULL AND abandoned_at IS NULL
                       AND (claimed_until IS NULL OR claimed_until <= statement_timestamp())
                       AND (fifo_group IS NULL OR NOT EXISTS (
                           SELECT FROM outbox AS held
                           WHERE held.fifo_group = pending.fifo_group AND held.claimed_until > statement_timestamp()))
-                    ORDER BY seq LIMIT $1)
-                RETURNING seq, id, message, attempts, fifo_group
-                """, limit, self.lease)
+                    ORDER BY seq LIMIT $1
+                    """, limit)
+                records, claimed = self.read(rows)
+                await connection.execute(
+                    "UPDATE outbox SET claimed_until = statement_timestamp() + $2 * interval '1 second'"
+                    " WHERE seq = ANY($1)", claimed, self.lease)
+            if records or not rows:
+                return records   # else no row could be read: look behind them at once
+
+    def read(self, rows: Sequence[asyncpg.Record]) -> tuple[list[OutboxRecord], list[int]]:
+        """The records of the rows that can be read, and the ``seq`` of each row to claim."""
         records: list[OutboxRecord] = []
-        waiting: set[str] = set()   # FIFO groups behind a row that cannot be read
-        for row in sorted(rows, key=lambda row: row["seq"]):   # RETURNING keeps no order
-            if row["fifo_group"] in waiting:
-                continue
+        claimed: list[int] = []
+        groups: dict[str, bool] = {}   # whether the rows of a FIFO group can be read so far
+        for row in rows:
+            group = row["fifo_group"]
+            if not groups.get(group, True):
+                continue   # behind a row that cannot be read
             try:
                 message = PreparedMessage.from_json(row["message"])
-            except Exception:   # the others go out; its claim, and those behind it, run out and it is tried again
+            except ValueError:
+                readable = False
+                if group in groups:   # behind rows that can: its claim would hold them back if one fails
+                    groups[group] = False
+                    continue
                 logger.exception("outbox row %s cannot be read", row["id"])
-                if row["fifo_group"] is not None:
-                    waiting.add(row["fifo_group"])
             else:
+                readable = True
                 records.append(OutboxRecord(row["id"], message, row["attempts"]))
-        return records
+            claimed.append(row["seq"])
+            if group is not None:
+                groups[group] = readable
+        return records, claimed
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         await self.pool.execute(
@@ -94,11 +109,11 @@ the first still sends the earlier ones. The lease in `claimed_until` outlasts th
 out by itself when a relay dies; the advisory lock takes claims one at a time, each a few
 milliseconds. Delete published rows from time to time (`published_at < now() - interval '7 days'`).
 
-A row whose message `PreparedMessage.from_json` cannot read must not stop the others. During a
-deployment, it may be one that a newer version of fanferro stored and the relay of that version can
-read, so it stays pending. Its claim is kept until the lease ends, so that a batch full of such rows
-does not hide those behind it, and the rows behind it in its FIFO group wait. `SqliteOutbox` does the
-same. Alert on that log: a row that is damaged is never published.
+A row whose message `PreparedMessage.from_json` cannot read (it raises `ValueError`) must not stop the
+others. During a deployment, it may be one that a newer version of fanferro stored and the relay of
+that version can read, so it stays pending. Its claim is kept until the lease ends, so that such rows do
+not hide those behind them, and the rows behind it in its FIFO group wait. `SqliteOutbox` does the same.
+Alert on that log: a row that is damaged is never published.
 
 `seq` is handed out by the `INSERT`, not by the commit. When two transactions add events of one FIFO
 group at the same time, the relay may see and send the later number first. Let them run one at a
@@ -190,7 +205,8 @@ attempt, and leaves the claims of rows that wait for a destination that refuses 
 (below) to run out with their lease. An error of the store while recording one row's failure is
 logged and does not end the round. When marking published rows fails, the relay pauses for
 `poll_interval` and marks them once more; if that fails too, they are published again when their
-lease ends, not before. A row may be marked published more than once.
+lease ends, not before. A relay that is stopped or cancelled marks them once more at once. A row may
+be marked published more than once.
 
 Delivery is at least once (a crash between publish and mark republishes). The message id is
 stable: FIFO destinations deduplicate it; standard destinations need idempotent consumers

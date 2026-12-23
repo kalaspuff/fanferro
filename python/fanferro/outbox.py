@@ -94,9 +94,12 @@ class OutboxStore(Protocol):
       Two claims at the same moment must not both find the group free: take them one at a time.
     * **a busy group holds up no other**: the query skips such groups before its ``LIMIT``.
     * **an unreadable record stops no other**: ``PreparedMessage.from_json`` raises for a message that
-      a newer version of fanferro stored, as during a deployment, or that is damaged.
+      a newer version of fanferro stored, as during a deployment, or that is damaged (``ValueError``).
       :meth:`claim_batch` logs it and returns the others, but none behind it in its FIFO group. Keep
       its claim: it is tried again when that runs out, and takes no room in the ``LIMIT`` until then.
+      But claim it only when no record before it in its group is claimed too, else its claim holds
+      those back when one fails. When all it found is unreadable, claim again at once: the relay
+      pauses after an empty claim.
     * **claims end**: a relay that dies releases nothing, so claims run out by themselves. Make the
       lease longer than a round takes (a minute): one that runs out while its relay still publishes
       lets another relay publish the same records.
@@ -627,9 +630,22 @@ class SqliteOutbox:
 
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         """Claims up to ``limit`` pending records, skipping FIFO groups with a claimed record."""
+        # A claim that finds only rows it cannot read looks behind them at once: the relay takes an empty
+        # one for an empty outbox and pauses, and enough of them would hide the others for good.
+        until = time.monotonic() + min(self.lease / 2, 5.0)
+        while True:
+            claimed, found = await self._claim(limit)
+            if claimed or not found or time.monotonic() >= until:
+                return claimed
+
+    async def _claim(self, limit: int) -> tuple[list[OutboxRecord], bool]:
+        """Claims up to ``limit`` rows; returns the records of those it can read, and whether there were any rows."""
+        found = False
         claimed: list[OutboxRecord] = []
+        unreadable: list[tuple[str, str | None, Exception]] = []
 
         def claim(db: sqlite3.Connection) -> None:
+            nonlocal found
             now = time.time()
             rows = db.execute(
                 f"SELECT seq, id, message, attempts, fifo_group FROM {self.table}"
@@ -638,26 +654,28 @@ class SqliteOutbox:
                 " ORDER BY seq LIMIT ?",
                 (now, now, limit),
             ).fetchall()
-            db.executemany(
-                f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(now + self.lease, row[0]) for row in rows]
-            )
-            held: set[str] = set()
-            for _seq, identifier, message, attempts, group in rows:
-                if group in held:
-                    continue
+            found = bool(rows)
+            holds: list[int] = []
+            groups: dict[str, bool] = {}  # whether the rows of a group can be read so far
+            for seq, identifier, message, attempts, group in rows:
+                if not groups.get(group, True):
+                    continue  # behind a row that cannot be read
                 try:
                     claimed.append(OutboxRecord(identifier, PreparedMessage.from_json(message), attempts))
-                except Exception:  # whatever is wrong with it, the others go out
-                    # Its claim and those behind it in its group run out: then a relay tries it again.
-                    _LOGGER.exception(
-                        "outbox record %s cannot be read (did a newer version of fanferro store it?): it is tried"
-                        " again in %g s%s",
-                        identifier,
-                        self.lease,
-                        "" if group is None else ", and its FIFO group waits",
-                    )
-                    if group is not None:
-                        held.add(group)
+                    readable = True
+                except ValueError as error:  # the others go out
+                    readable = False
+                    # Behind others of its group it is not claimed: its claim would outlast theirs, and hold
+                    # them back when one of them fails. Its turn comes once they are published.
+                    if group not in groups:
+                        unreadable.append((identifier, group, error))
+                if readable or group not in groups:
+                    holds.append(seq)
+                if group is not None:
+                    groups[group] = readable
+            db.executemany(
+                f"UPDATE {self.table} SET claimed_until = ? WHERE seq = ?", [(now + self.lease, seq) for seq in holds]
+            )
 
         try:
             await self._run(claim)
@@ -668,7 +686,17 @@ class SqliteOutbox:
                 except Exception:  # it must not replace the cancellation, which ends the relay
                     _LOGGER.exception("outbox store failed to release %d claimed records", len(claimed))
             raise
-        return claimed
+        for identifier, group, error in unreadable:
+            # Its claim runs out: then a relay tries it again.
+            _LOGGER.error(
+                "outbox record %s cannot be read (did a newer version of fanferro store it?): it is tried"
+                " again in %g s%s",
+                identifier,
+                self.lease,
+                "" if group is None else ", and its FIFO group waits",
+                exc_info=error,
+            )
+        return claimed, found
 
     async def mark_published(self, ids: Sequence[str]) -> None:
         """Deletes published records."""
@@ -780,8 +808,8 @@ class OutboxRelay:
     A round marks the records it published as soon as it knows, and releases the claims of those it
     did not attempt, also when it fails or is cancelled (e.g. the task running :meth:`run` at
     shutdown). A store must therefore accept a record being marked published again. When marking
-    fails, the relay pauses for ``poll_interval`` and tries once more; if that fails too, the records are
-    published again when their claims run out, not before.
+    fails, the relay pauses for ``poll_interval`` and tries once more (without the pause when it is stopped or
+    cancelled); if that fails too, the records are published again when their claims run out, not before.
 
     A record that its destination refuses ``max_attempts`` times for what it is (an invalid
     attribute, too large) is given up (:meth:`OutboxStore.mark_abandoned`): it no longer holds back
@@ -871,6 +899,17 @@ class OutboxRelay:
         ids, self._unmarked = self._unmarked, []
         if not ids:
             return
+        # Shielded like settle(): a relay cancelled meanwhile waits for it, unless it is cancelled again.
+        marking = asyncio.ensure_future(self._mark(ids))
+        self._settling.add(marking)
+        marking.add_done_callback(self._settling.discard)
+        try:
+            await asyncio.shield(marking)
+        except asyncio.CancelledError:
+            await asyncio.shield(marking)
+            raise
+
+    async def _mark(self, ids: list[str]) -> None:
         try:
             await self.store.mark_published(ids)
         except Exception:
@@ -948,15 +987,18 @@ class OutboxRelay:
         """Publishes continuously until :meth:`stop` is called."""
         self._stopped.clear()
         self._refused_pause = self.poll_interval
-        while not self._stopped.is_set():
-            try:
-                count = await self.run_once()
-            except Exception:
-                _LOGGER.exception("outbox relay round failed")
-                count = 0
-            if count == 0 or self._unmarked:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
+        try:
+            while not self._stopped.is_set():
+                try:
+                    count = await self.run_once()
+                except Exception:
+                    _LOGGER.exception("outbox relay round failed")
+                    count = 0
+                if count == 0 or self._unmarked:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._stopped.wait(), timeout=self.poll_interval)
+        finally:
+            await self._mark_again()  # no next round does: else they are published again after the lease
 
     def stop(self) -> None:
         """Stops :meth:`run` after the current round."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import json
 import pickle
 import sqlite3
 import time
@@ -347,7 +348,8 @@ class _Reading(InMemoryOutbox):
     """Reads each message when it is claimed, as a store on a database does.
 
     ``unreadable`` is what it does with one it cannot read: ``raise``, ``skip`` it without a claim of its own,
-    ``forget the group`` behind it, ``give up``, ``never again``, or ``keep`` its claim, which is right.
+    ``forget the group`` behind it, ``give up``, ``never again``, ``claim it with others`` before it in its
+    group, or ``keep`` its claim, which is right.
     """
 
     def __init__(self, unreadable: str, lease: float = LEASE) -> None:
@@ -357,9 +359,11 @@ class _Reading(InMemoryOutbox):
     async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
         records: list[OutboxRecord] = []
         held: set[str] = set()
+        readable: set[str | None] = set()
         for record in await super().claim_batch(limit):
             group = record.message.fifo_group
             if group in held:
+                await self.release([record])
                 continue
             try:
                 message = fanferro.PreparedMessage.from_json(record.message.to_json())
@@ -369,14 +373,17 @@ class _Reading(InMemoryOutbox):
                 if self.unreadable == "give up":
                     await self.mark_abandoned(record, ValueError("unreadable"))
                     continue
-                if self.unreadable == "skip":
+                if self.unreadable == "skip" or (
+                    group is not None and group in readable and self.unreadable != "claim it with others"
+                ):
                     await self.release([record])
-                if self.unreadable == "never again":
+                elif self.unreadable == "never again":
                     self._claimed[record.id] = time.monotonic() + 3600
                 if group is not None and self.unreadable != "forget the group":
                     held.add(group)
             else:
                 records.append(dataclasses.replace(record, message=message))
+                readable.add(group)
         return records
 
 
@@ -399,6 +406,7 @@ async def test_a_store_that_keeps_the_claim_of_an_unreadable_record_keeps_the_co
             "relay 1 claimed d-1, d-3, but not d-2 before it in the group, whose message cannot be read",
         ),
         ("give up", "relay 1 claimed d-1, d-3, but not d-2 before it in the group, whose message cannot be read"),
+        ("claim it with others", "claim_batch(1) of relay 2 returned nothing, not d-1"),
         ("never again", "standard-6, standard-7, standard-8, d-2, d-3 cannot be claimed"),
     ],
 )
@@ -657,9 +665,9 @@ async def test_an_unreadable_sqlite_row_stops_no_other(
         unreadable = {ids[0]: '{"version": 2}', ids[1]: "null", ids[2]: "{", ids[6]: '{"version": 1}'}
         with contextlib.closing(sqlite3.connect(database)) as db, db:
             db.executemany("UPDATE outbox SET message = ? WHERE id = ?", [(m, i) for i, m in unreadable.items()])
-        # Batches of three: the first holds nothing else.
+        # Batches of three: the first holds nothing else, and the claim looks behind them.
         relay = fanferro.outbox.OutboxRelay(memory_client, outbox, batch_size=3)
-        assert [await relay.run_once() for _ in range(5)] == [0, 3, 1, 2, 0]
+        assert [await relay.run_once() for _ in range(5)] == [3, 1, 2, 0, 0]
         logged = [r.getMessage() for r in caplog.records if r.name == "fanferro.outbox"]
         assert [next(i for i in ids if i in text) for text in logged] == list(unreadable), "each once a lease"
         assert ["its FIFO group waits" in text for text in logged] == [False, False, False, True]
@@ -675,6 +683,73 @@ async def test_an_unreadable_sqlite_row_stops_no_other(
         received = [(m.group_id, m.json()["n"]) for m in await fanferro.testing.drain(fifo)]
         assert sorted(received) == [(group, n) for group in "ab" for n in range(3)]
         assert [n for group, n in received if group == "a"] == [0, 1, 2]
+
+
+def _damage(database: Path, ids: Sequence[str]) -> None:
+    with contextlib.closing(sqlite3.connect(database)) as db, db:
+        db.executemany("UPDATE outbox SET message = '{}' WHERE id = ?", [(identifier,) for identifier in ids])
+
+
+async def test_a_sqlite_claim_looks_behind_the_rows_it_cannot_read(
+    database: Path, memory_client: fanferro.Client
+) -> None:
+    # The relay pauses after an empty claim: with enough such rows, the others were not reached before
+    # the claims of the first ones ended.
+    queue = memory_client.queue("behind")
+    outbox = SqliteOutbox(database)
+    await outbox.create_table()
+    add = _adder(database)
+    async with memory_client:
+        prepared = [await queue.prepare({"n": n}) for n in range(30)]
+        for message in prepared:
+            add(message)
+        _damage(database, [message.message_id for message in prepared[:-1]])
+        assert [record.id for record in await outbox.claim_batch(2)] == [prepared[-1].message_id]
+        assert await outbox.claim_batch(2) == []
+
+
+async def test_an_unreadable_sqlite_row_holds_up_none_before_it(
+    database: Path, memory_client: fanferro.Client, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Its claim, taken along with theirs, outlasted theirs and held the group for the lease.
+    queue = memory_client.queue("before.fifo")
+    outbox = SqliteOutbox(database)
+    await outbox.create_table()
+    add = _adder(database)
+    async with memory_client:
+        prepared = [await queue.prepare({"n": n}, group_id="g") for n in range(4)]
+        for message in prepared:
+            add(message)
+        ids = [message.message_id for message in prepared]
+        _damage(database, [ids[2]])
+        for _ in range(2):
+            records = await outbox.claim_batch(10)
+            assert [record.id for record in records] == ids[:2]
+            await outbox.release(records[1:])
+            await outbox.mark_failed(records[0], ValueError("throttled"))
+        assert not [r for r in caplog.records if r.name == "fanferro.outbox"], "its turn has not come"
+        await outbox.mark_published(ids[:2])
+        assert await outbox.claim_batch(10) == []
+        assert [ids[2] in r.getMessage() for r in caplog.records if r.name == "fanferro.outbox"] == [True]
+
+
+async def test_a_damaged_sqlite_row_gives_no_other_up(database: Path, memory_client: fanferro.Client) -> None:
+    # The core refuses a batch with a field of the wrong type as a whole: each record was counted as invalid.
+    queue = memory_client.queue("damaged")
+    outbox = SqliteOutbox(database)
+    await outbox.create_table()
+    add = _adder(database)
+    async with memory_client:
+        prepared = [await queue.prepare({"n": n}) for n in range(3)]
+        for message in prepared:
+            add(message)
+        damaged = json.dumps({**prepared[1].to_dict(), "delay": "abc"})
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE outbox SET message = ? WHERE id = ?", (damaged, prepared[1].message_id))
+        assert await fanferro.outbox.OutboxRelay(memory_client, outbox).run_once() == 2
+        with contextlib.closing(sqlite3.connect(database)) as db:
+            left = db.execute("SELECT id, attempts, abandoned FROM outbox").fetchall()
+        assert left == [(prepared[1].message_id, 0, 0)]
 
 
 async def test_a_cancelled_sqlite_claim_holds_nothing(database: Path) -> None:

@@ -218,6 +218,44 @@ async def test_the_relay_pauses_when_published_records_cannot_be_marked(memory_c
         assert len(await drain(queue)) == 3, "published again once per lease"
 
 
+@pytest.mark.parametrize("end", ["stop", "cancel", "cancel while marking again"])
+async def test_a_relay_that_ends_marks_again(end: str, memory_client: fanferro.Client) -> None:
+    # Else what it published goes out again once the lease ends.
+    class Store(_CountingStore):
+        marks = 0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.again = asyncio.Event()
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            self.again.set()
+            await _turns()
+            await super().mark_published(ids)
+
+    store = Store()
+    queue = memory_client.queue("outbox-ends")
+    async with memory_client:
+        record = store.add(await queue.prepare({"n": 1}))
+        while_marking = end == "cancel while marking again"
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01 if while_marking else 60)
+        task = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay._unmarked == [record], timeout=5, interval=0.001)
+        if end == "stop":
+            relay.stop()
+            await asyncio.wait_for(task, 5)
+        else:
+            if while_marking:
+                await asyncio.wait_for(store.again.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 5)
+        assert (store.published, store.marks) == ([record], 2)
+
+
 async def test_the_relay_pauses_before_it_marks_again(memory_client: fanferro.Client) -> None:
     class Store(_CountingStore):
         async def mark_published(self, ids: Sequence[str]) -> None:

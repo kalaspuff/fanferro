@@ -63,7 +63,8 @@ _RULES: dict[OutboxRule, str] = {
     "an unreadable record stops no other": (
         "claim_batch() leaves out a record that PreparedMessage.from_json() cannot read (a newer version of fanferro"
         " stored it) and those behind it in its FIFO group, and returns the others: keep its claim until the lease"
-        " ends, so that it takes no room in the LIMIT, and then try it again"
+        " ends, so that it takes no room in the LIMIT, and then try it again, but do not claim it with records"
+        " before it in its group, which its claim would hold back when one of them fails"
     ),
     "claims end": (
         "the claims of a relay that died end by themselves (a lease), so that another relay takes its records over"
@@ -577,7 +578,10 @@ async def _one_by_one(
             "an unreadable record stops no other",
             f"claim_batch(3) did not return {_names(missing)} in 6 calls, while {_names(unreadable)} cannot be read",
         )
-    await published(first, held)
+    failed = next(record for record in held if check.entries[record.message.message_id] is d1)
+    await published(first, [record for record in held if record is not failed])
+    await first.mark_failed(failed, error)
+    await published(second, await _expect(second, 1, [d1], "an unreadable record stops no other"))
     if d2.done is not None and d3.done is None:  # a store that keeps the messages themselves reads nothing
         await published(first, await _expect(first, 10, [d3], "oldest first"))
 
