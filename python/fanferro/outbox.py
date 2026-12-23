@@ -529,11 +529,15 @@ class _Round:
         ids = self.published[self._marked :]
         if not ids:
             return
+        self.relay._calling = "mark_published"
         try:
             await self.relay.store.mark_published(ids)
         except Exception as error:  # noqa: BLE001 - reported, and marked again
-            text = f"outbox store failed to mark {len(ids)} published records: trying again before the next round"
-            self.relay._store_failed(error, "mark_published", text, record_ids=ids[:10])
+            text = (
+                f"outbox store failed to mark {len(ids)} published records: trying again once before the next round,"
+                " else they are published again when their claims run out"
+            )
+            self.relay._store_failed(error, text, record_ids=ids[:10])
             self._marked += len(ids)
             # Not released, or the next round would publish them again, and so on without a pause.
             self.relay._unmarked.extend(ids)
@@ -584,16 +588,15 @@ class _Round:
             if destination in working:
                 continue
             trouble = relay._troubles.setdefault(destination, _Trouble(name, now))
+            trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
             if destination in self._refused and not trouble.refusing:
-                trouble.name = name
+                trouble.name, trouble.refusing = name, True
                 relay._emit(
                     EventKind.OUTBOX_DESTINATION_REFUSED,
                     f"outbox relay cannot publish to {name}: its records wait until that is fixed",
                     exception=error,
                     destination=name,
                 )
-            trouble.refusing = trouble.refusing or destination in self._refused
-            trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
             trouble.seen = now
             trouble.wait = relay._longer(trouble.wait)
             trouble.took = took.get(destination, 0.0)
@@ -629,6 +632,7 @@ class _Round:
         if unsettled_records:
             _LOGGER.debug("outbox round ended early: releasing the claims of %d records", len(unsettled_records))
             release = getattr(store, "release", None)
+            self.relay._calling = "release" if release is not None else "mark_failed"
             try:
                 if release is not None:
                     await release(unsettled_records)
@@ -646,7 +650,7 @@ class _Round:
                         self.relay._progressed()
             except Exception as error:  # noqa: BLE001 - reported: the claims run out
                 text = f"outbox store failed to release {len(unsettled_records)} claimed records"
-                self.relay._store_failed(error, "release" if release is not None else "mark_failed", text)
+                self.relay._store_failed(error, text)
             finally:
                 self.relay._progressed()
         self._unsettled.clear()  # not on cancellation: OutboxRelay._finish() then settles again
@@ -1032,8 +1036,8 @@ class OutboxRelay:
     Nothing else counts, and such records are retried until they are published: errors that may pass
     (throttling, timeouts, network errors), rounds spent behind an earlier record of a FIFO group,
     and errors that would refuse any message (a missing permission, expired credentials, a KMS key, a
-    topic or queue that does not exist). A destination with an error of that last sort is logged once
-    as an error by the ``fanferro.outbox`` logger. :meth:`health` tells which destinations refuse, and
+    topic or queue that does not exist). A destination with an error of that last sort is reported once,
+    as an ``outbox.destination_refused`` event and in the log. :meth:`health` tells which destinations refuse, and
     when the oldest record that waits was prepared.
 
     :meth:`Client.run() <fanferro.Client.run>` runs a relay beside the consumers, or alone, and ends its last
@@ -1111,6 +1115,8 @@ class OutboxRelay:
         self._store_error: BaseException | None = None
         """An error of the store in the current round."""
         self._store_failures = 0
+        self._calling = "claim_batch"
+        """The method of the store that was called last."""
         self._store_reported: dict[str, float] = {}
         """When a failure of each method of the store was last reported (monotonic)."""
         self._marks_fail: float | None = None
@@ -1191,9 +1197,9 @@ class OutboxRelay:
         if self._waiting_since is not None:
             self._waiting_since = time.monotonic()
 
-    def _store_failed(self, error: BaseException, method: str, text: str, **fields: Any) -> None:
+    def _store_failed(self, error: BaseException, text: str, **fields: Any) -> None:
         """Notes an error of the store in the current round, and reports it at most once a minute per method."""
-        now = time.monotonic()
+        now, method = time.monotonic(), self._calling
         if method == "mark_published":
             self._marks_fail = now
         self._store_error = error
@@ -1219,11 +1225,12 @@ class OutboxRelay:
             events.emit(kind, text, exception=exception, relay=self.name, **fields)
 
     def _recovered(self, destination: str, reason: str) -> None:
-        text = (
-            "outbox relay publishes to {} again" if reason == "published" else "no outbox record waits for {} any more"
-        )
-        kind = EventKind.OUTBOX_DESTINATION_RECOVERED
-        self._emit(kind, text.format(destination), destination=destination, reason=reason)
+        text = {
+            "published": f"outbox relay publishes to {destination} again",
+            "uploaded": f"S3 takes the payloads of an outbox relay for {destination} again",
+            "nothing waits": f"no outbox record waits for {destination} any more",
+        }[reason]
+        self._emit(EventKind.OUTBOX_DESTINATION_RECOVERED, text, destination=destination, reason=reason)
 
     def _forget_troubles(self, claimed: Sequence[OutboxRecord] = ()) -> None:
         """Forgets the destinations in trouble that rounds have had no record for in a while."""
@@ -1247,7 +1254,7 @@ class OutboxRelay:
 
         Published records are marked as soon as they are known, and the claims of records not
         attempted are released (``OutboxStore.release``), also when the round is cancelled or
-        stopped by an error. An error of the store while recording one record's failure is logged
+        stopped by an error. An error of the store while recording one record's failure is reported
         and does not end the round. Records that the store failed to mark stay claimed, and the next
         round marks them first. A round that takes longer than ``round_timeout`` ends as if it were
         cancelled, and returns.
@@ -1271,12 +1278,14 @@ class OutboxRelay:
                 raise
             # Nobody cancelled the relay: it goes on, as after other errors.
             failure = RuntimeError("the outbox store raised CancelledError, although the relay was not cancelled")
-            self._store_failed(failure, "claim_batch", "outbox relay round failed")
+            self._store_failed(failure, "outbox relay round failed")
             self._store_failures += 1
             raise failure from error
         except Exception as error:
-            if self._store_error is None:
-                self._store_failed(error, "claim_batch", "outbox store failed to claim records")
+            claiming = self._calling == "claim_batch"
+            self._store_failed(
+                error, "outbox store failed to claim records" if claiming else "outbox relay round failed"
+            )
             self._store_failures += 1
             raise
         finally:
@@ -1296,6 +1305,7 @@ class OutboxRelay:
         self._progressed()
         deadline = None if self.round_timeout is None else asyncio.get_running_loop().time() + self.round_timeout
         clock = asyncio.timeout_at(deadline)
+        self._calling = "claim_batch"
         try:
             async with clock:
                 records = list(await self.store.claim_batch(self.batch_size + self._waiting))
@@ -1374,6 +1384,7 @@ class OutboxRelay:
             await self._finish(lambda: self._mark(ids), cancelled=cancelled)
 
     async def _mark(self, ids: list[str]) -> None:
+        self._calling = "mark_published"
         try:
             await self.store.mark_published(ids)
         except Exception as error:  # noqa: BLE001 - reported: the claims run out
@@ -1381,7 +1392,7 @@ class OutboxRelay:
                 f"outbox store failed again to mark {len(ids)} published records: they are published again when their"
                 " claims run out"
             )
-            self._store_failed(error, "mark_published", text, record_ids=ids[:10])
+            self._store_failed(error, text, record_ids=ids[:10])
         else:
             self._marks_fail = None
             self._forget_failures(ids)
@@ -1431,7 +1442,7 @@ class OutboxRelay:
         # It answers, but did not answer for these: they would hold up their batch.
         self._alone.update(dict.fromkeys(turn for turn, unanswered in trouble.tried.items() if unanswered))
         if trouble.refusing:
-            self._recovered(trouble.name, "published")
+            self._recovered(trouble.name, "uploaded" if destination.endswith(_PAYLOADS) else "published")
 
     def _note_upload(self, record: OutboxRecord, *, refused: bool, uploaded: bool = False) -> None:
         """Remembers whether S3 did not take the payload of ``record``."""
@@ -1460,22 +1471,15 @@ class OutboxRelay:
         if self.max_attempts is not None and count >= self.max_attempts:
             abandon = getattr(self.store, "mark_abandoned", None)
             if abandon is not None:
-                if not await self._tells(record, "mark_abandoned", abandon(record, error)):
-                    return False
+                try:
+                    if not await self._tells(record, error, "mark_abandoned", abandon):
+                        return False
+                except asyncio.CancelledError:
+                    # The store may have done it, and then no round sees the record again: rather told twice than never.
+                    self._abandoned(record, error, count)
+                    raise
                 failures.pop(record.id, None)
-                telemetry = getattr(self.client, "_telemetry", None)
-                if telemetry is not None:
-                    telemetry.record_abandoned(self.name, record.message.destination_name)
-                self._emit(
-                    EventKind.OUTBOX_RECORD_ABANDONED,
-                    f"outbox record {record.id} given up after {count} attempts that failed for good",
-                    exception=error,
-                    record_id=record.id,
-                    destination=record.message.destination_name,
-                    message_id=record.message.message_id,
-                    message_type=record.message.message_type,
-                    attempt=count,
-                )
+                self._abandoned(record, error, count)
                 return True
             if not self._warned_store:
                 self._warned_store = True
@@ -1486,17 +1490,40 @@ class OutboxRelay:
                     error,
                     type(self.store).__name__,
                 )
-        return await self._tells(record, "mark_failed", self.store.mark_failed(record, error))
+        return await self._tells(record, error, "mark_failed", self.store.mark_failed)
 
-    async def _tells(self, record: OutboxRecord, method: str, call: Awaitable[None]) -> bool:
-        """Awaits a call that tells the store of a failed attempt: whether it worked (else its error is reported)."""
+    async def _tells(
+        self,
+        record: OutboxRecord,
+        error: BaseException,
+        name: str,
+        method: Callable[[OutboxRecord, BaseException], Awaitable[None]],
+    ) -> bool:
+        """Tells the store of a failed attempt: whether that worked (else the store's error is reported)."""
+        self._calling = name
         try:
-            await call
-        except Exception as error:  # noqa: BLE001 - reported, and the round goes on
+            await method(record, error)
+        except Exception as store_error:  # noqa: BLE001 - reported, and the round goes on
             text = f"outbox store failed to record the failed attempt of record {record.id}"
-            self._store_failed(error, method, text, record_id=record.id)
+            self._store_failed(store_error, text, record_id=record.id)
             return False
         return True
+
+    def _abandoned(self, record: OutboxRecord, error: BaseException, attempts: int) -> None:
+        message = record.message
+        telemetry = getattr(self.client, "_telemetry", None)
+        if telemetry is not None:
+            telemetry.record_abandoned(self.name, message.destination_name)
+        self._emit(
+            EventKind.OUTBOX_RECORD_ABANDONED,
+            f"outbox record {record.id} given up after {attempts} attempts that failed for good",
+            exception=error,
+            record_id=record.id,
+            destination=message.destination_name,
+            message_id=message.message_id,
+            message_type=message.message_type,
+            attempt=attempts,
+        )
 
     async def run(self) -> None:
         """Publishes continuously until :meth:`stop` is called.

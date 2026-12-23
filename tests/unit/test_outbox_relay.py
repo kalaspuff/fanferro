@@ -751,4 +751,6 @@ async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCapture
             await relay.run_once()
     texts = [record.getMessage() for record in caplog.records if record.name == "fanferro.outbox"]
     assert sum("cannot publish to outbox-upload-log (large payloads)" in text for text in texts) == 2
-    assert sum("publishes to outbox-upload-log (large payloads) again" in text for text in texts) == 2
+    assert (
+        sum("payloads of an outbox relay for outbox-upload-log (large payloads) again" in text for text in texts) == 2
+    )

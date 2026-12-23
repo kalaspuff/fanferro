@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from typing import Any
 
 import pytest
@@ -214,3 +214,105 @@ async def test_opentelemetry_gets_what_waits_and_what_was_given_up() -> None:
         await wait_for(lambda: _outbox_metrics(reader)["store_failures"]["orders"] >= 1)
         relay.stop()
         await run
+
+
+async def test_a_store_that_raises_when_called_does_not_end_the_round() -> None:
+    class Outbox(InMemoryOutbox):
+        def mark_failed(self, record: OutboxRecord, error: BaseException) -> Coroutine[Any, Any, None]:
+            raise ConnectionError("the pool is closed")  # no coroutine that raises when awaited
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    invalid, good = client.queue("events-invalid"), client.queue("events-good")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await invalid.prepare({"n": 1}))
+        for n in range(10):
+            outbox.add(await good.prepare({"n": n}))
+        relay = OutboxRelay(client, outbox)
+        with client.broker.fail(
+            "sqs:SendMessage", code="InvalidMessageContents", status=400, resource="events-invalid"
+        ):
+            assert await relay.run_once() == 10
+        assert outbox.claimed == []
+    assert [event.fields["method"] for event in seen] == ["mark_failed"]
+
+
+async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported() -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            await super().mark_abandoned(record, error)
+            await asyncio.sleep(60)  # it is done, and the relay does not hear of it
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    queue = client.queue("events-cut-off")
+    assert client.broker is not None
+    async with client:
+        record = outbox.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, max_attempts=1, round_timeout=0.2)
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            await relay.run_once()
+        assert await relay.run_once() == 0
+    assert [event.fields["record_id"] for event in seen if event.kind.value == "outbox.record_abandoned"] == [record]
+
+
+async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
+    class Outbox(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            raise asyncio.CancelledError
+
+    client = memory_client()
+    seen = _events(client)
+    outbox = Outbox()
+    async with client:
+        outbox.add(await client.queue("events-cancelled").prepare({"n": 1}))
+        with pytest.raises(RuntimeError, match="CancelledError"):
+            await OutboxRelay(client, outbox).run_once()
+    assert [event.fields["method"] for event in seen] == ["mark_published"]
+
+
+async def test_a_bucket_that_recovers_is_not_a_destination_that_does() -> None:
+    client = memory_client(large_payloads=fanferro.LargePayloads(bucket="events-payloads", threshold=1000))
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    queue = client.queue("events-large")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"text": "x" * 5000}))
+        relay = OutboxRelay(client, outbox, poll_interval=0.01)
+        with client.broker.fail("s3:PutObject", code="AccessDenied", status=403):
+            await relay.run_once()
+            assert list(relay.health().refusing) == ["events-large (large payloads)"]
+        with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            await wait_for(lambda: _round(relay, len(seen) >= 3))
+        assert len(outbox.pending) == 1
+    assert [event.fields.get("reason", event.kind.value) for event in seen] == [
+        "outbox.destination_refused",
+        "uploaded",
+        "outbox.destination_refused",
+    ]
+
+
+async def _round(relay: OutboxRelay, done: bool) -> bool:
+    if not done:
+        await relay.run_once()
+    return done
+
+
+async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None:
+    client = memory_client()
+    seen = _events(client)
+    outbox = _Failing()
+    async with client:
+        outbox.add(await client.queue("events-both").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        outbox.failing.add("mark_published")
+        assert await relay.run_once() == 1
+        assert "published again when their claims run out" in seen[0].message
+        outbox.failing.add("claim_batch")
+        with pytest.raises(sqlite3.OperationalError):
+            await relay.run_once()
+    assert [event.fields["method"] for event in seen] == ["mark_published", "claim_batch"]
