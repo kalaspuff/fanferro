@@ -444,8 +444,9 @@ store's lease. A destination that accepts nothing is tried less and less often (
 10 seconds apart, or twice the time a try takes), and the others go on. A record that is
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
 kept. Everything else waits until it can be published, a missing permission or topic included.
-These two, and a store that fails, are events (`client.on("outbox.*")`) and logged. `relay.health()` tells: `not_ready()` why it does not publish,
-`oldest_pending_at` since when a record waits; `client.health()` and the probes include it.
+A record given up, a destination that refuses every message and a store that fails are events
+(`client.on("outbox.*")`) and logged. `relay.health()` tells: `not_ready()` why it does not
+publish, `oldest_pending_at` since when a record waits; `client.health()` and the probes include it.
 
 ## Idempotency
 
