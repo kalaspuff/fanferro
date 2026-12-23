@@ -54,7 +54,7 @@ import fanferro
 from fanferro import AttributeValue, Backoff, OutgoingMessage, Provisioning, QueueAttributes, TopicAttributes
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
 PREFIX = "ffprobe-"
 TARGETS = ("memory", "ministack", "localstack", "aws")
@@ -1451,7 +1451,20 @@ async def moved_messages(
     return moved
 
 
-@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=420)
+async def receive_until_dead_lettered(probe: Probe, queue: fanferro.Queue, dlq: fanferro.Queue, expect: int) -> None:
+    """Receives the messages of ``queue`` (with ``max_receive_count=1``) without deleting them until
+    SQS moved ``expect`` to ``dlq``, which it does when it would hand one out again."""
+    sqs = probe.target.boto3_client("sqs")
+
+    def receive() -> None:
+        sqs.receive_message(QueueUrl=queue.url, MaxNumberOfMessages=10, WaitTimeSeconds=1, VisibilityTimeout=1)
+
+    deadline = time.monotonic() + probe.target.delivery_timeout
+    while (await dlq.approximate_count()).visible < expect and time.monotonic() < deadline:
+        await asyncio.to_thread(receive)
+
+
+@scenario("sqs.message_move_task", targets=("ministack", "localstack", "aws"), timeout=600)
 async def sqs_message_move_task(probe: Probe) -> None:
     """SQS's own redrive (``StartMessageMoveTask``) of messages fanferro forwarded to a dead-letter
     queue, which SQS's redrive policy did not move there: to their source, and to a named queue."""
@@ -1480,16 +1493,7 @@ async def sqs_message_move_task_native(probe: Probe) -> None:
     assert dlq is not None
     for name in ("one", "two"):
         await queue.send({"label": name}, attributes={"tenant": "acme"})
-    sqs = probe.target.boto3_client("sqs")
-
-    def receive() -> int:
-        arguments = {"MaxNumberOfMessages": 10, "WaitTimeSeconds": 1, "VisibilityTimeout": 1}
-        return len(sqs.receive_message(QueueUrl=queue.url, **arguments).get("Messages", []))
-
-    # The first receive uses up maxReceiveCount; SQS moves a message when it would be received again.
-    deadline = time.monotonic() + probe.target.delivery_timeout
-    while (await dlq.approximate_count()).visible < 2 and time.monotonic() < deadline:
-        await asyncio.to_thread(receive)
+    await receive_until_dead_lettered(probe, queue, dlq, 2)
     await move_task(probe, dlq, "to_source", None, expect=2)
     await moved_messages(probe, client, queue, "to_source")
 
@@ -1899,6 +1903,541 @@ async def sns_deleted_topic(probe: Probe) -> None:
     await probe.outcome("publish_batch", topic.publish_batch([{"label": "x"}]))
     await probe.outcome("get_attributes", topic.get_attributes())
     await probe.outcome("delete_again", topic.delete())
+
+
+# -- limits and redrives: questions for the next run on AWS (docs/parity) ------------------------
+
+
+async def raw_call(probe: Probe, key: str, function: Callable[..., Any], **arguments: Any) -> Any:
+    """Records ``"ok"`` or the code and text of a boto3 call; returns its response (``None`` on errors).
+
+    For requests that fanferro refuses to send, or that no part of its API makes.
+    """
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    try:
+        response = await asyncio.to_thread(function, **arguments)
+    except (BotoCoreError, ClientError) as error:
+        details = getattr(error, "response", {})
+        probe.fact(
+            key,
+            {
+                "type": type(error).__name__,
+                "code": details.get("Error", {}).get("Code"),
+                "status": details.get("ResponseMetadata", {}).get("HTTPStatusCode"),
+                "message": details.get("Error", {}).get("Message") or str(error),
+            },
+        )
+        return None
+    probe.fact(key, "ok")
+    return response
+
+
+async def raw_batch(probe: Probe, key: str, function: Callable[..., Any], **arguments: Any) -> None:
+    """:func:`raw_call` for ``SendMessageBatch`` and ``PublishBatch``: also records each entry's outcome."""
+    response = await raw_call(probe, key, function, **arguments)
+    if response is not None:
+        probe.fact(
+            f"{key}.entries",
+            {entry["Id"]: "ok" for entry in response.get("Successful", [])}
+            | {
+                entry["Id"]: {"code": entry.get("Code"), "message": entry.get("Message")}
+                for entry in response.get("Failed", [])
+            },
+        )
+
+
+# How SQS and SNS measure a number's precision and range (docs/parity, "The rule for Number values").
+NUMBER_LIMIT_CASES = (
+    "1" + "0" * 37,  # 38 digits
+    "1" + "0" * 38,
+    "1" + "0" * 39,
+    "9" * 38 + "0",
+    "1" + "0" * 125,
+    "1." + "0" * 37,
+    "1." + "0" * 38,
+    "1E+40",
+    "1E+125",
+    "9.9E+125",
+    "9." + "9" * 37 + "E+125",
+    "0." + "0" * 36 + "1",  # 38 written digits
+    "0." + "0" * 38 + "1",
+    "0." + "0" * 127 + "1",
+    "0" * 40 + "1",
+    "1.5E-127",
+    "1.5E-128",
+    "0." + "0" * 40,
+    "0E+40",
+    "0E+126",
+    "0E+127",
+    "0E+200",
+    "0E-128",
+    "0E-129",
+)
+RAW_TARGETS = ("ministack", "localstack", "aws")
+
+
+def number_text(number: str) -> str:
+    """A number as a fact, with long runs of a digit written as ``0{38}``: the normaliser masks some."""
+    return re.sub(r"(\d)\1{5,}", lambda run: f"{run[1]}{{{len(run[0])}}}", number)
+
+
+@scenario("limits.numbers", targets=RAW_TARGETS)
+async def limits_numbers(probe: Probe) -> None:
+    """Numbers whose zeros or exponents decide whether they fit SQS's and SNS's precision and range,
+    and a batch with one number out of range."""
+    client = probe.client()
+    queue = client.queue(probe.name("limnum"))
+    topic = client.topic(probe.name("limnum-topic"))
+    client.subscription(topic, queue)
+    await client.provision()
+    sqs, sns = probe.target.boto3_client("sqs"), probe.target.boto3_client("sns")
+
+    def attributes(number: str) -> dict[str, Any]:
+        return {"n": {"DataType": "Number", "StringValue": number}}
+
+    async with Collector(probe, client, [queue]) as collector:
+        await warm_up(probe, topic, collector, queue)
+        canaries = len(collector[queue])
+        accepted = 0
+        for number in NUMBER_LIMIT_CASES:
+            text = number_text(number)
+            send = {"QueueUrl": queue.url, "MessageBody": f"sqs {text}", "MessageAttributes": attributes(number)}
+            publish = {"TopicArn": topic.arn, "Message": f"sns {text}", "MessageAttributes": attributes(number)}
+            accepted += await raw_call(probe, f"send.{text}", sqs.send_message, **send) is not None
+            accepted += await raw_call(probe, f"publish.{text}", sns.publish, **publish) is not None
+        entries = {"good": "1", "bad": "1E+127"}
+        await raw_batch(
+            probe,
+            "send_batch",
+            sqs.send_message_batch,
+            QueueUrl=queue.url,
+            Entries=[
+                {"Id": name, "MessageBody": f"sqs batch {name}", "MessageAttributes": attributes(number)}
+                for name, number in entries.items()
+            ],
+        )
+        await raw_batch(
+            probe,
+            "publish_batch",
+            sns.publish_batch,
+            TopicArn=topic.arn,
+            PublishBatchRequestEntries=[
+                {"Id": name, "Message": f"sns batch {name}", "MessageAttributes": attributes(number)}
+                for name, number in entries.items()
+            ],
+        )
+        await collector.wait(lambda: len(collector[queue]) >= canaries + accepted)
+    received = {m.data.decode(): m.raw_attributes["n"].value for m in collector[queue] if "n" in m.raw_attributes}
+    probe.fact("received", {body: number_text(str(number)) for body, number in sorted(received.items())})
+
+
+@scenario("limits.attributes", targets=RAW_TARGETS)
+async def limits_attributes(probe: Probe) -> None:
+    """100 and 101 message attributes: to SQS, and through SNS to a raw and a wrapped subscription."""
+    client = probe.client()
+    topic = client.topic(probe.name("limattr-topic"))
+    raw = client.queue(probe.name("limattr-raw"))
+    wrapped = client.queue(probe.name("limattr-wrapped"))
+    client.subscription(topic, raw)
+    client.subscription(topic, wrapped, raw_message_delivery=False)
+    await client.provision()
+    sqs, sns = probe.target.boto3_client("sqs"), probe.target.boto3_client("sns")
+
+    def attributes(count: int) -> dict[str, Any]:
+        return {f"a{index:03d}": {"DataType": "String", "StringValue": "x"} for index in range(count)}
+
+    async with Collector(probe, client, [raw, wrapped]) as collector:
+        await warm_up(probe, topic, collector, raw)
+        for count in (100, 101):
+            await raw_call(
+                probe,
+                f"send.{count}",
+                sqs.send_message,
+                QueueUrl=raw.url,
+                MessageBody=json.dumps({"label": f"send-{count}"}),
+                MessageAttributes=attributes(count),
+            )
+            await raw_call(
+                probe,
+                f"publish.{count}",
+                sns.publish,
+                TopicArn=topic.arn,
+                Message=json.dumps({"label": f"publish-{count}"}),
+                MessageAttributes=attributes(count),
+            )
+        entries = (("good", 100), ("bad", 101))
+        await raw_batch(
+            probe,
+            "send_batch",
+            sqs.send_message_batch,
+            QueueUrl=raw.url,
+            Entries=[
+                {"Id": name, "MessageBody": json.dumps({"label": f"send-batch-{count}"})}
+                | {"MessageAttributes": attributes(count)}
+                for name, count in entries
+            ],
+        )
+        await raw_batch(
+            probe,
+            "publish_batch",
+            sns.publish_batch,
+            TopicArn=topic.arn,
+            PublishBatchRequestEntries=[
+                {"Id": name, "Message": json.dumps({"label": f"publish-batch-{count}"})}
+                | {"MessageAttributes": attributes(count)}
+                for name, count in entries
+            ],
+        )
+        await collector.wait(lambda: {"publish-101", "publish-batch-101"} <= set(collector.labels(wrapped)))
+        # A discarded message leaves no trace: listen a while longer for those that did not arrive.
+        await collector.wait(lambda: "publish-101" in collector.labels(raw), timeout=15)
+    for key, queue in (("raw", raw), ("wrapped", wrapped)):
+        messages = [m for m in collector[queue] if not label_of(m).startswith("canary")]
+        probe.fact(f"{key}.received", {label_of(m): len(m.raw_attributes) for m in sorted(messages, key=label_of)})
+
+
+@scenario("limits.batches", targets=RAW_TARGETS, timeout=420)
+async def limits_batches(probe: Probe) -> None:
+    """Batches at and one byte over their total: 1 MiB to a queue, the topic's ``MaximumMessageSize``
+    to topics with the default, the smallest and the largest one."""
+    mib = 1_048_576
+    client = probe.client()
+    queue = client.queue(probe.name("limbatch"), attributes=QueueAttributes(max_message_size=mib))
+    wrapped = client.queue(probe.name("limbatch-wrapped"), attributes=QueueAttributes(max_message_size=mib))
+    topics = {
+        "default": client.topic(probe.name("limbatch-default")),
+        "small": client.topic(probe.name("limbatch-small"), attributes=TopicAttributes(max_message_size=1024)),
+        "large": client.topic(probe.name("limbatch-large"), attributes=TopicAttributes(max_message_size=mib)),
+    }
+    for topic in topics.values():
+        client.subscription(topic, queue)
+    client.subscription(topics["large"], wrapped, raw_message_delivery=False)
+    await client.provision()
+    for name, topic in topics.items():
+        info = await topic.resolve()
+        probe.fact(f"topic.{name}.maximum", info.attributes.get("MaximumMessageSize"))
+    for key, size in (("under_1kib", 1023), ("over_1mib", mib + 1)):
+        invalid = probe.client().topic(
+            probe.name(f"limbatch-{size}"), attributes=TopicAttributes(max_message_size=size)
+        )
+        await probe.outcome(f"topic.{key}", invalid.resolve())
+    sqs, sns = probe.target.boto3_client("sqs"), probe.target.boto3_client("sns")
+
+    def body(size: int, label: str) -> str:
+        return json.dumps(sized_body(size, 0, label), separators=(",", ":"))
+
+    async def batch(key: str, sizes: Sequence[int], topic: fanferro.Topic | None = None) -> None:
+        bodies = [(f"e{index}", body(size, f"{key}-{index}")) for index, size in enumerate(sizes)]
+        if topic is None:
+            entries = [{"Id": name, "MessageBody": text} for name, text in bodies]
+            await raw_batch(probe, key, sqs.send_message_batch, QueueUrl=queue.url, Entries=entries)
+        else:
+            entries = [{"Id": name, "Message": text} for name, text in bodies]
+            await raw_batch(probe, key, sns.publish_batch, TopicArn=topic.arn, PublishBatchRequestEntries=entries)
+
+    async with Collector(probe, client, [queue, wrapped], prefetch=10) as collector:
+        for topic in topics.values():
+            await warm_up(probe, topic, collector, queue)
+            collector[queue].clear()  # the next topic's canaries are its own
+        await batch("queue.at_total", [mib // 4] * 4)
+        await batch("queue.over_total", [mib // 4] * 3 + [mib // 4 + 1])
+        await batch("queue.two_over_total", [mib // 2, mib // 2 + 1])
+        await batch("default.at_total", [131_072, 131_072], topics["default"])
+        await batch("default.over_total", [131_072, 131_073], topics["default"])
+        await batch("default.entry_too_large", [262_145], topics["default"])
+        await batch("small.at_total", [512, 512], topics["small"])
+        await batch("small.over_total", [600, 600], topics["small"])
+        await batch("small.entry_too_large", [100, 1025], topics["small"])
+        for key, size in (("small.message_too_large", 1025), ("large.message_too_large", mib + 1)):
+            topic = topics[key.partition(".")[0]]
+            await raw_call(probe, key, sns.publish, TopicArn=topic.arn, Message=body(size, key))
+        await batch("large.at_total", [mib // 4] * 4, topics["large"])
+        await batch("large.over_total", [mib // 4] * 3 + [mib // 4 + 1], topics["large"])
+        # As a notification, which quotes the message, the largest one is over what SQS takes.
+        for key, size in (("large.message_300kib", 307_200), ("large.message_1mib", mib)):
+            await raw_call(probe, key, sns.publish, TopicArn=topics["large"].arn, Message=body(size, key))
+        await collector.wait(lambda: "large.message_1mib" in collector.labels(queue))
+        await collector.wait(lambda: "large.message_1mib" in collector.labels(wrapped), timeout=15)
+    for name, received in (("queue", queue), ("wrapped", wrapped)):
+        probe.fact(f"{name}.received", sorted(set(collector.labels(received)) - _canaries(collector, received)))
+
+
+@scenario("sns.signatures", timeout=480)
+async def sns_signatures(probe: Probe) -> None:
+    """Wrapped notifications of standard and FIFO topics with both signature versions, received by a
+    client that verifies their signatures (on AWS and memory: emulators do not sign)."""
+    client = probe.client()
+    failures: dict[str, list[str]] = {}
+    pairs: dict[str, tuple[fanferro.Topic, fanferro.Queue, fanferro.Queue]] = {}
+    for kind, suffix in (("standard", ""), ("fifo", ".fifo")):
+        for version in (1, 2):
+            key = f"{kind}_v{version}"
+            topic = client.topic(
+                probe.name(f"sig-{key}{suffix}"), attributes=TopicAttributes(signature_version=version)
+            )
+            # The consumer reads one queue, and the probe the notification itself from the other.
+            queues = [client.queue(probe.name(f"sig-{key}-{use}{suffix}")) for use in ("consumed", "document")]
+            for queue in queues:
+                client.subscription(topic, queue, raw_message_delivery=False)
+            pairs[key] = (topic, queues[0], queues[1])
+    names = {consumed.name: key for key, (_, consumed, _) in pairs.items()}
+
+    def failed(event: fanferro.Event) -> None:
+        queue = str(event.fields.get("queue"))
+        failures.setdefault(names.get(queue, queue), []).append(event.error.message if event.error else "")
+
+    client.on("message.decode_failed", failed)
+    await client.provision()
+    async with Collector(probe, client, [consumed for _, consumed, _ in pairs.values()]) as collector:
+        for key, (topic, consumed, _) in pairs.items():
+            group = "a" if key.startswith("fifo") else None
+            deadline = time.monotonic() + (90 if probe.target.real else 20)
+            while not collector[consumed] and key not in failures and time.monotonic() < deadline:
+                await topic.publish({"label": "signed"}, attributes={"n": 1}, sns_subject="Probe", group_id=group)
+                await wait_until(lambda q=consumed, k=key: bool(collector[q]) or k in failures, 5)
+            probe.fact(f"{key}.received", bool(collector[consumed]))
+            probe.fact(f"{key}.failures", sorted(set(failures.get(key, []))))
+    if probe.target.kind == "memory":
+        return
+    sqs = probe.target.boto3_client("sqs")
+    for key, (_, _, document) in pairs.items():
+        response = await asyncio.to_thread(sqs.receive_message, QueueUrl=document.url, WaitTimeSeconds=5)
+        for message in response.get("Messages", []):
+            notification = json.loads(message["Body"])
+            probe.fact(f"{key}.fields", sorted(notification))
+            probe.fact(f"{key}.signature_version", notification.get("SignatureVersion"))
+            probe.fact(f"info.{key}.certificate", notification.get("SigningCertURL"))
+
+
+REDRIVE_ALLOW_POLICIES: dict[str, dict[str, Any]] = {
+    "allow_all": {"redrivePermission": "allowAll"},
+    "deny_all": {"redrivePermission": "denyAll"},
+    "by_queue_listed": {"redrivePermission": "byQueue", "sourceQueueArns": ["<created>", "<set>"]},
+    "by_queue_other": {"redrivePermission": "byQueue", "sourceQueueArns": ["<other>"]},
+    "by_queue_empty": {"redrivePermission": "byQueue", "sourceQueueArns": []},
+    "by_queue_without_arns": {"redrivePermission": "byQueue"},
+}
+
+
+@scenario("redrive.allow_policy")
+async def redrive_allow_policy(probe: Probe) -> None:
+    """Which queues may name a dead-letter queue, by its ``RedriveAllowPolicy``: when the source is
+    created, and when an existing queue gets the redrive policy."""
+    account = await probe.client().account()
+
+    def arn(name: str) -> str:
+        return f"arn:aws:sqs:{probe.target.region}:{account}:{name}"
+
+    created: dict[str, dict[str, str]] = {}
+    for key, policy in REDRIVE_ALLOW_POLICIES.items():
+        short = key.replace("_", "")
+        names = {use: probe.name(f"allow-{short}-{use}") for use in ("dlq", "created", "set", "other")}
+        allow = dict(policy)
+        if "sourceQueueArns" in allow:  # queues that do not exist yet
+            allow["sourceQueueArns"] = [arn(names[use.strip("<>")]) for use in allow["sourceQueueArns"]]
+        dlq = probe.client().queue(names["dlq"], attributes={"RedriveAllowPolicy": json.dumps(allow)})
+        if await probe.outcome(f"{key}.dead_letter_queue", dlq.resolve()) is not None:
+            await probe.client().queue(names["set"]).resolve()
+            created[key] = names
+    if probe.target.real:
+        await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
+    for key, names in created.items():
+        redrive = {"RedrivePolicy": json.dumps({"deadLetterTargetArn": arn(names["dlq"]), "maxReceiveCount": 3})}
+        for use in ("created", "set"):
+            source = probe.client().queue(names[use], attributes=redrive)
+            await probe.outcome(f"{key}.source_{use}", source.resolve())
+
+
+@scenario("redrive.allow_policy_malformed")
+async def redrive_allow_policy_malformed(probe: Probe) -> None:
+    """``RedriveAllowPolicy`` values that AWS's reference rules out, or says nothing about: at
+    ``CreateQueue`` and at ``SetQueueAttributes``."""
+    account = await probe.client().account()
+    region = probe.target.region
+    other_region = "us-west-2" if region != "us-west-2" else "us-east-1"
+    source = f"arn:aws:sqs:{region}:{account}:{probe.name('source')}"
+
+    def by_queue(*arns: Any) -> str:
+        return json.dumps({"redrivePermission": "byQueue", "sourceQueueArns": list(arns)})
+
+    policies = {
+        "no_json": "allowAll",
+        "json_string": '"allowAll"',
+        "empty_object": "{}",
+        "unknown_permission": json.dumps({"redrivePermission": "allowSome"}),
+        "unknown_key": json.dumps({"redrivePermission": "allowAll", "note": "x"}),
+        "arns_with_allow_all": json.dumps({"redrivePermission": "allowAll", "sourceQueueArns": [source]}),
+        "arns_with_deny_all": json.dumps({"redrivePermission": "denyAll", "sourceQueueArns": [source]}),
+        "arns_not_a_list": json.dumps({"redrivePermission": "byQueue", "sourceQueueArns": source}),
+        "ten_arns": by_queue(*(f"{source}-{index}" for index in range(10))),
+        "eleven_arns": by_queue(*(f"{source}-{index}" for index in range(11))),
+        "not_an_arn": by_queue(probe.name("source")),
+        "other_account": by_queue(f"arn:aws:sqs:{region}:{FOREIGN_ACCOUNT}:{probe.name('source')}"),
+        "other_region": by_queue(f"arn:aws:sqs:{other_region}:{account}:{probe.name('source')}"),
+    }
+    for key, policy in policies.items():
+        attributes = {"RedriveAllowPolicy": policy}
+        created = probe.client().queue(probe.name(f"malformed-{key.replace('_', '')}"), attributes=attributes)
+        await probe.outcome(f"{key}.create", created.resolve())
+        # The queue has another policy first: provisioning sends no `{}` to a queue without one.
+        name = probe.name(f"malformedset-{key.replace('_', '')}")
+        await probe.client().queue(name, attributes={"RedriveAllowPolicy": '{"redrivePermission":"denyAll"}'}).resolve()
+        changed = probe.client().queue(name, attributes=attributes)
+        if await probe.outcome(f"{key}.set", changed.resolve()) is not None:
+            probe.fact(f"{key}.set_report", describe_report(changed.last_report))
+
+
+@scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=420)
+async def redrive_allow_policy_tightened(probe: Probe) -> None:
+    """A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive
+    policy, creating the source again, SQS's moves in both directions."""
+    client = probe.client()
+    queue = client.queue(
+        probe.name("tight"), dead_letter=fanferro.DeadLetterQueue(probe.name("tight-dlq"), max_receive_count=1)
+    )
+    await client.provision()
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    sqs = probe.target.boto3_client("sqs")
+    deny = {"RedriveAllowPolicy": json.dumps({"redrivePermission": "denyAll"})}
+    await queue.send({"label": "before"})
+    await receive_until_dead_lettered(probe, queue, dlq, 1)
+    await raw_call(probe, "tighten", sqs.set_queue_attributes, QueueUrl=dlq.url, Attributes=deny)
+    if probe.target.real:
+        await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
+    attributes = await asyncio.to_thread(sqs.get_queue_attributes, QueueUrl=queue.url, AttributeNames=["RedrivePolicy"])
+    policy = attributes.get("Attributes", {}).get("RedrivePolicy")
+    probe.fact("source_keeps_policy", policy is not None)
+    sources = await raw_call(probe, "list_sources", sqs.list_dead_letter_source_queues, QueueUrl=dlq.url)
+    probe.fact("listed_sources", len((sources or {}).get("queueUrls", [])))
+    await queue.send({"label": "after"})
+    await receive_until_dead_lettered(probe, queue, dlq, 2)
+    # "before" is there for the move task even when SQS stops moving messages; "after" then comes
+    # from the queue itself, and later than its first attempt.
+    dead = (await dlq.approximate_count()).visible
+    probe.fact("dead_letter_queue_count", dead)
+    await move_task(probe, dlq, "move_task", None, expect=dead)
+    await moved_messages(probe, client, queue, "move_task", expect=2)
+    if policy is not None:  # as SQS returns it: other text is a different value for CreateQueue
+        same = {"RedrivePolicy": policy}
+        await raw_call(probe, "create_source_again", sqs.create_queue, QueueName=queue.name, Attributes=same)
+    for key, count in (("same", 1), ("other", 2)):
+        changed = json.dumps({"deadLetterTargetArn": dlq.arn, "maxReceiveCount": count})
+        await raw_call(
+            probe,
+            f"set_{key}_policy_again",
+            sqs.set_queue_attributes,
+            QueueUrl=queue.url,
+            Attributes={"RedrivePolicy": changed},
+        )
+
+
+@scenario("redrive.allow_policy_subscription", timeout=480)
+async def redrive_allow_policy_subscription(probe: Probe) -> None:
+    """A subscription's dead-letter queue under ``denyAll``, next to one without a policy: whether SNS
+    accepts it, and whether it gets a message whose queue is gone."""
+    client = probe.client()
+    topic = client.topic(probe.name("allowsub-topic"))
+    policies = {
+        "without_policy": None,
+        "deny_all": QueueAttributes(redrive_allow_policy={"redrivePermission": "denyAll"}),
+    }
+    pairs: dict[str, tuple[fanferro.Queue, fanferro.Queue]] = {}
+    for key, attributes in policies.items():
+        queue = client.queue(probe.name(f"allowsub-{key}"))
+        dlq = client.queue(probe.name(f"allowsub-{key}-dlq"), attributes=attributes)
+        subscription = client.subscription(topic, queue, dead_letter_queue=dlq)
+        if await probe.outcome(f"{key}.subscribe", subscription.resolve()) is not None:
+            pairs[key] = (queue, dlq)
+    async with Collector(probe, client, [queue for queue, _ in pairs.values()]) as collector:
+        for queue, _ in pairs.values():
+            await warm_up(probe, topic, collector, queue)
+    for queue, _ in pairs.values():
+        await queue.delete()
+    if probe.target.real:
+        await asyncio.sleep(65)  # a deleted queue may go on taking messages for up to a minute
+    await topic.publish({"label": "undeliverable"})
+    async with Collector(probe, client, [dlq for _, dlq in pairs.values()]) as collector:
+        await collector.wait(lambda: all("undeliverable" in collector.labels(dlq) for _, dlq in pairs.values()))
+    for key, (_, dlq) in pairs.items():
+        probe.fact(f"{key}.dead_lettered", "undeliverable" in collector.labels(dlq))
+
+
+def describe_filtered(result: fanferro.RedriveResult | fanferro.DeleteMessagesResult) -> dict[str, Any]:
+    """What a redrive or a delete did, without the addresses."""
+    facts: dict[str, Any] = {
+        "skipped": result.skipped,
+        "unreached": result.unreached,
+        "unreleased": result.unreleased,
+        "not_deleted": [describe_error(failure.error) for failure in result.not_deleted],
+    }
+    if isinstance(result, fanferro.RedriveResult):
+        facts["moved"] = result.moved
+        facts["not_moved"] = [describe_error(failure.error) for failure in result.not_moved]
+    else:
+        facts |= {"deleted": result.deleted, "matched": result.matched}
+    return facts
+
+
+@scenario("redrive.filtered", timeout=420)
+async def redrive_filtered(probe: Probe) -> None:
+    """``queue.redrive()`` and ``queue.delete_messages()`` by type and reason, on a standard and a FIFO
+    dead-letter queue: what moved, what was skipped, and that skipped messages are visible at once."""
+    client = probe.client()
+    for kind, suffix in (("standard", ""), ("fifo", ".fifo")):
+        queue = client.queue(
+            probe.name(f"filter-{kind}{suffix}"),
+            dead_letter=fanferro.DeadLetterQueue(probe.name(f"filter-{kind}-dlq{suffix}"), max_receive_count=10),
+        )
+        dlq = queue.dead_letter_queue
+        assert dlq is not None
+        dead: list[fanferro.Event] = []
+
+        async def reject(message: fanferro.Message[Any]) -> None:
+            raise fanferro.Reject("late" if label_of(message).endswith("2") else "invalid order")
+
+        def note(event: fanferro.Event, dead: list[fanferro.Event] = dead) -> None:
+            dead.append(event)
+
+        # Each group of the FIFO queue has the types in the same order: a, b, c, a, b, c.
+        await client.provision()
+        client.on("message.dead_lettered", note)
+        for index in range(12):
+            type_ = "abc"[index % 3]
+            group = "gh"[index // 6] if kind == "fifo" else None
+            await queue.send({"label": f"{type_}{index}"}, type=f"probe.{type_}", group_id=group)
+        polite = fanferro.ShutdownPolicy(abort_receives=False)
+        consumer = client.consumer(queue, reject, name=f"reject-{kind}", wait_time=1, shutdown=polite)
+        await consumer.start()
+        try:
+            await wait_until(lambda dead=dead: len(dead) >= 12, probe.target.delivery_timeout)
+        finally:
+            await consumer.stop()
+        probe.fact(f"{kind}.dead_lettered", len(dead))
+        steps: tuple[tuple[str, Callable[[], Awaitable[Any]]], ...] = (
+            ("redrive_a", lambda dlq=dlq: dlq.redrive(types=["probe.a"])),
+            ("preview_b", lambda dlq=dlq: dlq.delete_messages(types=["probe.b"], dry_run=True)),
+            ("delete_b", lambda dlq=dlq: dlq.delete_messages(types=["probe.b"])),
+            ("redrive_late", lambda dlq=dlq: dlq.redrive(reason="late")),
+        )
+        moved = deleted = 0
+        for step, run in steps:
+            started = time.monotonic()
+            result = await probe.outcome(f"{kind}.{step}", run())
+            if result is not None:
+                probe.fact(f"{kind}.{step}.result", describe_filtered(result))
+                moved += getattr(result, "moved", 0)
+                deleted += getattr(result, "deleted", 0)
+            probe.fact(f"info.{kind}.{step}.seconds", delay_bucket(time.monotonic() - started))
+        left = await collect(probe, client, dlq, 12 - moved - deleted)
+        back = await collect(probe, client, queue, moved)
+        for name, messages in (("left", left), ("back", back)):
+            labels = [label_of(m) for m in messages]
+            probe.fact(f"{kind}.{name}", sorted(labels))
+            if kind == "fifo":
+                groups = {g: [label_of(m) for m in messages if m.group_id == g] for g in "gh"}
+                probe.fact(f"{kind}.{name}_by_group", groups)
 
 
 # -- large payloads --------------------------------------------------------------------------------

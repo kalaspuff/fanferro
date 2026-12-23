@@ -50,6 +50,8 @@ uv run python scripts/probe_backends.py compare probe-aws.json probe-memory.json
   `--profile`) writes `probe-aws.json`, and `cleanup --target aws --region <region>` deletes what an
   interrupted run left (every `ffprobe-*` queue, topic and bucket). Result files contain no
   credentials or account ids, so they can be shared and committed to an issue.
+* `--only <regex>` (repeatable) runs some scenarios and `--jobs 4` runs them side by side. "Questions for
+  the next run" in `docs/parity/README.md` lists those no run on AWS has answered, with the command.
 * LocalStack needs Docker and, since 2026.03, an auth token:
   `docker run --rm -p 4566:4566 -e LOCALSTACK_AUTH_TOKEN localstack/localstack`.
 * `compare` takes real AWS as the reference (first file). A difference is a finding: fix the memory
