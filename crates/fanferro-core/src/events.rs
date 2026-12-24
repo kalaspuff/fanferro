@@ -128,7 +128,7 @@ event_kinds! {
     LeaseLapsed => ("lease.lapsed", Warning, "The visibility ran out before the message was settled; the message may be processed twice."),
     LeaseExpired => ("lease.expired", Warning, "The maximum lease duration was reached; heartbeats stopped."),
     SubscriptionConfirmed => ("sns.subscription_confirmed", Info, "An SNS subscription confirmation was confirmed automatically."),
-    SnsCertificateUnavailable => ("sns.certificate_unavailable", Warning, "The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message goes back to the queue for a while. Reported at most once a minute."),
+    SnsCertificateUnavailable => ("sns.certificate_unavailable", Warning, "The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message goes back to the queue for a while. Reported at most once a minute for the endpoint of the queue's region, and for those of others."),
     OutboxRecordAbandoned => ("outbox.record_abandoned", Error, "An outbox relay gave up a record that was refused for what it is; the store keeps it, but it is not published."),
     OutboxDestinationRefused => ("outbox.destination_refused", Error, "A destination refuses every message of an outbox relay (a missing permission, topic or key): its records wait. Reported once, until it is recovered."),
     OutboxDestinationRecovered => ("outbox.destination_recovered", Info, "A destination that refused every message of an outbox relay accepts them again, or no record waits for it any more (`reason`)."),

@@ -2,6 +2,9 @@
 
 A state machine drives each store with random operations on a fake clock and compares it with a
 model that has the behaviour the store documents.
+
+All examples share one event loop: a loop of its own for each operation took thousands of connections within
+seconds on Windows, where a loop has a pair of TCP sockets, and their ports stay taken for a while (WinError 10055).
 """
 
 from __future__ import annotations
@@ -10,8 +13,9 @@ import asyncio
 import contextlib
 import random
 from collections import Counter, OrderedDict
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
+import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
@@ -23,13 +27,20 @@ from fanferro.testing import memory_client
 from tests.helpers import examples
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from fanferro import Client
 
 _KEYS = st.sampled_from([f"key-{n}" for n in range(6)])
 _LOCK_TTL = 10.0
 _TTL = 100.0
+
+
+@pytest.fixture(scope="module", autouse=True)
+def runner() -> Iterator[asyncio.Runner]:
+    with asyncio.Runner() as runner:
+        IdempotencyStoreMachine.runner = runner
+        yield runner
 
 
 class IdempotencyStoreMachine(RuleBasedStateMachine):
@@ -40,6 +51,8 @@ class IdempotencyStoreMachine(RuleBasedStateMachine):
     completed key first, then the oldest claim, and only when the live keys exceed the bound, so a
     key that has expired never takes the place of a live one.
     """
+
+    runner: ClassVar[asyncio.Runner]
 
     def __init__(self) -> None:
         super().__init__()
@@ -65,7 +78,7 @@ class IdempotencyStoreMachine(RuleBasedStateMachine):
 
     @rule(key=_KEYS)
     def claim(self, key: str) -> None:
-        result = asyncio.run(self.store.claim(key, lock_ttl=_LOCK_TTL))
+        result = self.runner.run(self.store.claim(key, lock_ttl=_LOCK_TTL))
         self._expire()
         entry = self.model.get(key)
         if entry is not None:
@@ -80,7 +93,7 @@ class IdempotencyStoreMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def complete(self, data: st.DataObject) -> None:
         key = data.draw(st.sampled_from(sorted(self.model)))
-        asyncio.run(self.store.complete(key, ttl=_TTL))
+        self.runner.run(self.store.complete(key, ttl=_TTL))
         self._expire()
         self.model.pop(key, None)
         self.model[key] = (True, self.now + _TTL)
@@ -88,7 +101,7 @@ class IdempotencyStoreMachine(RuleBasedStateMachine):
 
     @rule(key=_KEYS)
     def release(self, key: str) -> None:
-        asyncio.run(self.store.release(key))
+        self.runner.run(self.store.release(key))
         self._expire()
         self.model.pop(key, None)
 
@@ -179,7 +192,7 @@ class _ChaosOutbox(InMemoryOutbox):
     batch_size=st.integers(min_value=1, max_value=8),
 )
 def test_outbox_relays_publish_every_record_and_keep_fifo_order_under_faults(
-    seed: int, standard: int, groups: list[int], relays: int, batch_size: int
+    runner: asyncio.Runner, seed: int, standard: int, groups: list[int], relays: int, batch_size: int
 ) -> None:
     """Whatever fails, every record is published or given up, and a FIFO group goes out in order.
 
@@ -191,7 +204,7 @@ def test_outbox_relays_publish_every_record_and_keep_fifo_order_under_faults(
     """
     # A seeded generator rather than hypothesis's: its draws end a test case by raising inside the
     # relay's tasks.
-    asyncio.run(_relay_under_faults(random.Random(seed), standard, groups, relays, batch_size))
+    runner.run(_relay_under_faults(random.Random(seed), standard, groups, relays, batch_size))
 
 
 async def _relay_under_faults(

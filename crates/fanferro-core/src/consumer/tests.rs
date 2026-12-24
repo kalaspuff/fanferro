@@ -3232,6 +3232,55 @@ async fn messages_whose_sns_certificate_cannot_be_fetched_are_to_be_tried_again(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_that_names_another_region_says_nothing_about_the_endpoint_of_the_queues_own() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.http = Arc::new(UnreachableAtFirst { inner: backend.http.clone(), failures: AtomicU64::new(3) });
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.client.events().set_enabled(&[EventKind::SnsCertificateUnavailable]);
+    // Whoever may send to the queue writes the region, and the partition too.
+    let topics = ["arn:aws:sns:xx-nowhere-1:000000000000:orders", "arn:aws-iso:sns:us-east-1:000000000000:orders"];
+    for topic in topics {
+        fx.send(&signed(&format!(
+            r#"{{"Type":"Notification","MessageId":"1","TopicArn":"{topic}","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}}"#
+        )))
+        .await;
+    }
+    let engine = fx.engine(|_| {});
+    let crafted = collect_within(&engine, 2, Duration::from_secs(5)).await;
+    assert!(crafted.iter().all(|delivery| delivery.unfetched()));
+    let health = engine.receive_health();
+    assert_eq!((health.sns_certificates.failures, health.foreign_certificates.failures), (0, 2));
+    assert!(health.sns_certificates.last_error.is_none() && health.foreign_certificates.last_error.is_some());
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].message.contains("somebody else wrote the message"), "{}", events[0].message);
+
+    // They hide no fault of the queue's own region, which is reported at once.
+    fx.send(&signed(
+        r#"{"Type":"Notification","MessageId":"2","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}"#,
+    ))
+    .await;
+    let own = collect_within(&engine, 1, Duration::from_secs(5)).await;
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].fields.get("host"), Some(&FieldValue::Str("sns.us-east-1.amazonaws.com".into())));
+    assert!(!events[0].message.contains("somebody else"), "{}", events[0].message);
+    // Nor does a signature of another region that verifies end it.
+    crafted[0].lease.nack(Duration::ZERO).await.unwrap();
+    let verified = collect_within(&engine, 1, Duration::from_secs(5)).await;
+    assert!(verified[0].sns.is_some(), "{:?}", verified[0].decoded);
+    let health = engine.receive_health();
+    assert_eq!((health.sns_certificates.failures, health.foreign_certificates.failures), (1, 0));
+    for delivery in [&crafted[1], &own[0], &verified[0]] {
+        delivery.lease.ack().await.unwrap();
+    }
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn fetches_that_fail_now_and_then_are_reported_once_a_minute() {
     let mut health = FetchHealth::default();
     let error = Error::Http("GET returned HTTP 503".into());

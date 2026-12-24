@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import json
 from typing import Any
 
@@ -42,18 +44,18 @@ def _payloads(bucket: str) -> fanferro.LargePayloads:
     return fanferro.LargePayloads(bucket, threshold=1000, create_bucket=True)
 
 
-def _notification(number: int) -> bytes:
+def _notification(number: int, region: str = "us-east-1") -> bytes:
     """A notification whose certificate the memory broker cannot fetch, as if the endpoint did not answer."""
     return json.dumps(
         {
             "Type": "Notification",
             "MessageId": str(number),
-            "TopicArn": "arn:aws:sns:us-east-1:000000000000:orders",
+            "TopicArn": f"arn:aws:sns:{region}:000000000000:orders",
             "Message": "{}",
             "Timestamp": "2026-12-15T00:00:00.000Z",
             "SignatureVersion": "2",
             "Signature": "AAAA",
-            "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-out.pem",
+            "SigningCertURL": f"https://sns.{region}.amazonaws.com/SimpleNotificationService-out.pem",
         }
     ).encode()
 
@@ -131,6 +133,28 @@ async def test_the_dead_letter_queue_gets_it_after_that_with_the_reason(
         failures = health.sns_certificate_failures if what == "certificate" else health.payload_failures
         assert failures == 5
         assert consumer.stats().decode_failures == 1
+
+
+@pytest.mark.parametrize(("region", "ready"), [("xx-nowhere-1", True), ("us-east-1", False)])
+async def test_only_the_endpoint_of_the_queues_region_counts_for_readiness(
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float], region: str, ready: bool
+) -> None:
+    async with memory_client(broker=broker) as client:
+        queue = client.queue(name("crafted"))
+        await queue.resolve()
+        await queue.send(
+            _notification(1, region), envelope=Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+        )
+        async with client.consumer(queue, _never) as consumer:
+            await wait_for(lambda: bool(delays))
+            await asyncio.sleep(0.3)
+            # Without the gap of the long poll that is still open.
+            health = dataclasses.replace(consumer.health(), receive_gap=0.0)
+            assert health.sns_certificate_failures + health.foreign_certificate_failures > 0
+            error = health.last_foreign_certificate_error if ready else health.last_sns_certificate_error
+            assert error is not None
+            assert error.retryable
+            assert health.ready(max_receive_gap=0.2) is ready, health.not_ready(max_receive_gap=0.2)
 
 
 async def _never(message: fanferro.Message[Any]) -> None:

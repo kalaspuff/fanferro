@@ -224,6 +224,13 @@ async def test_a_header_beyond_64_bits_is_a_validation_error() -> None:
             await queue.send({}, headers={"big": 2**63}, envelope=CloudEvents())
 
 
+@pytest.fixture(scope="module")
+def runner() -> Iterator[asyncio.Runner]:
+    """One event loop for all examples: on Windows each takes TCP ports, which stay taken for a while."""
+    with asyncio.Runner() as runner:
+        yield runner
+
+
 @pytest.mark.parametrize("destination", ["queue", "fifo", "topic"])
 @settings(max_examples=examples(100), deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
@@ -238,6 +245,7 @@ async def test_a_header_beyond_64_bits_is_a_validation_error() -> None:
     delay=st.none() | st.floats(min_value=0, max_value=900),
 )
 def test_a_prepared_message_reads_back_from_json(
+    runner: asyncio.Runner,
     destination: str,
     body: Any,
     envelope: str,
@@ -275,7 +283,7 @@ def test_a_prepared_message_reads_back_from_json(
         except fanferro.errors.FanferroError:
             return None
 
-    prepared = asyncio.run(prepare())
+    prepared = runner.run(prepare())
     if prepared is None:
         return
     stored = prepared.to_json()
