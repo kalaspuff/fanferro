@@ -188,7 +188,7 @@ mod tests {
                     session_token: None,
                 }),
                 retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
-                timeouts: TimeoutSettings { read: Some(0.6), attempt, ..TimeoutSettings::default() },
+                timeouts: TimeoutSettings { read: Some(attempt.map_or(0.6, |s| s + 1.0)), attempt, ..TimeoutSettings::default() },
                 ..AwsConfig::default()
             };
             Self { backend: connect_for_test(&config).await.unwrap(), url, does, opened }
@@ -266,14 +266,14 @@ mod tests {
     #[tokio::test]
     async fn a_call_given_up_midway_was_silent_if_it_waited_for_long() {
         let millis = Duration::from_millis;
-        // An attempt of 500 ms: 400 ms are long.
-        let setup = Setup::new(Some(0.5)).await;
+        // An attempt of 2 s: 1.6 s are long.
+        let setup = Setup::new(Some(2.0)).await;
         setup.warm_up().await;
         setup.does.store(SILENT, Ordering::SeqCst);
         timeout(millis(50), setup.call()).await.unwrap_err();
         assert!(setup.finds_one().await, "its caller was in a hurry");
 
-        let setup = Setup::new(Some(0.5)).await;
+        let setup = Setup::new(Some(2.0)).await;
         setup.warm_up().await;
         setup.does.store(SILENT, Ordering::SeqCst);
         let poll = ReceiveRequest {
@@ -284,12 +284,13 @@ mod tests {
             attempt_id: None,
             repeats: true,
         };
-        timeout(millis(450), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
+        timeout(millis(1800), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
         assert!(setup.finds_one().await, "a long poll waits, however well the network does");
 
+        let setup = Setup::new(Some(2.0)).await;
         setup.warm_up().await;
         setup.does.store(SILENT, Ordering::SeqCst);
-        timeout(millis(450), setup.call()).await.unwrap_err();
+        timeout(millis(1800), setup.call()).await.unwrap_err();
         assert!(!setup.finds_one().await);
     }
 

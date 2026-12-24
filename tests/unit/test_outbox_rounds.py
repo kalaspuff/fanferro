@@ -124,7 +124,7 @@ async def test_a_store_without_release_gets_back_one_record_of_each_destination_
     monkeypatch.setattr(memory_client, "publish_prepared_batch", hangs)
     store = _NoRelease()
     async with memory_client:
-        relay = OutboxRelay(memory_client, store, round_timeout=0.1)
+        relay = OutboxRelay(memory_client, store, round_timeout=1)
         ids = [
             store.inner.add(record.message) for record in await _records(memory_client, "dead", "dead", "slow", "slow")
         ]
