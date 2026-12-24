@@ -137,6 +137,26 @@ async def _never(message: fanferro.Message[Any]) -> None:
     raise AssertionError(f"handled {message.id}")
 
 
+async def test_attempts_without_end_do_not_come_faster_than_the_first(
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float]
+) -> None:
+    bucket = name("payloads")
+    async with memory_client(broker=broker, large_payloads=_payloads(bucket)) as client:
+        queue = client.queue(name("large"))
+        await queue.send({"text": "x" * 2000})
+        broker.fail("s3:GetObject", code=DENIED, resource=bucket, times=3)
+        handled: list[fanferro.Message[Any]] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append(message)
+
+        policy = fanferro.DeadLetterPolicy(on_exhausted="retry")
+        retry = fanferro.RetryPolicy(max_attempts=2)
+        async with client.consumer(queue, handle, dead_letter=policy, retry=retry):
+            await wait_for(lambda: bool(handled), timeout=30)
+    assert delays == [10, 80, 640]
+
+
 async def test_the_group_of_a_message_that_goes_back_keeps_its_order(
     broker: fanferro.MemoryBroker, name: Any, delays: list[float]
 ) -> None:

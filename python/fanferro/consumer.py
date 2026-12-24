@@ -25,7 +25,9 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import errno
 import functools
+import socket
 import time
 from collections import deque
 from types import EllipsisType
@@ -74,7 +76,7 @@ from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFa
 from fanferro.telemetry import monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
     from types import TracebackType
 
     from fanferro.batching import Batch
@@ -93,7 +95,8 @@ type ConsumerState = Literal["created", "starting", "running", "stopping", "stop
 _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
 _UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
-"""How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
+"""How long a message goes back to the queue whose payload or certificate could not be fetched, or whose codec or
+idempotency store could not reach what it asks: 10 s, 80 s, 11 minutes
 and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
 _UNASKED_DELAY = 300.0
 """The least that one goes back for whose source was not even asked, since it is silent. That is no attempt."""
@@ -121,6 +124,32 @@ class Duplicate(Discard):
 
     def __init__(self, reason: str = "duplicate message") -> None:
         super().__init__(reason)
+
+
+_UNREACHABLE = frozenset({errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN})
+
+
+def _causes(error: BaseException, *, context: bool) -> Iterator[BaseException]:
+    """An error and those it was raised from (at most ten), or, with ``context``, was raised while handling."""
+    cause: BaseException | None = error
+    for _ in range(10):
+        if cause is None:
+            return
+        yield cause
+        cause = cause.__cause__ or (cause.__context__ if context and not cause.__suppress_context__ else None)
+
+
+def _may_pass(error: BaseException) -> bool:
+    """Whether a codec failed because something it asks (a schema registry) could not be reached.
+
+    Codecs may say so with ``retryable = True`` on the error; HTTP clients raise theirs from a network error.
+    """
+    return any(
+        isinstance(cause, ConnectionError | TimeoutError | socket.gaierror)
+        or (isinstance(cause, OSError) and cause.errno in _UNREACHABLE)
+        or getattr(cause, "retryable", False) is True
+        for cause in _causes(error, context=True)
+    )
 
 
 class _Postpone(HandlerAction):
@@ -1837,6 +1866,7 @@ class Consumer:
                 # The traceback refers to this frame: no cycle that holds the delivery until the
                 # garbage collector runs.
                 error = None
+                message._unprepared = None
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
@@ -1905,6 +1935,10 @@ class Consumer:
         try:
             message._set_body(self._decode_body(message, route))
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
+            if _may_pass(error):
+                slot.release()
+                await self._unprepared(message, error)
+                return
             self._stats.decode_failures += 1
             self._emit(
                 EventKind.MESSAGE_DECODE_FAILED,
@@ -2161,7 +2195,7 @@ class Consumer:
             )
             return
         if isinstance(error, _Postpone):
-            await self._postpone(message, error.delay)
+            await self._postpone(message, error.delay, claimed=True)
             return
         if isinstance(error, _Release):
             if not message.settled:
@@ -2174,6 +2208,12 @@ class Consumer:
             return
         if isinstance(error, Discard):
             await self._settle_safely(message, "discard", None, reason=str(error))
+            return
+        # The store's error, or what a middleware or a timeout raised from it. One raised while handling it is the
+        # handler's, which a middleware may run without the store.
+        store_error = message._unprepared
+        if store_error is not None and any(cause is store_error for cause in _causes(error, context=False)):
+            await self._unprepared(message, error)
             return
         self._stats.failed += 1
         action: str
@@ -2231,8 +2271,11 @@ class Consumer:
         except Exception:  # noqa: BLE001 - a subclass whose decide() raises anyway: retry
             return "retry"
 
-    async def _postpone(self, message: Message[Any], delay: float) -> None:
-        """Hands ``message`` back for ``delay`` seconds without spending a processing attempt."""
+    async def _postpone(self, message: Message[Any], delay: float, *, claimed: bool = False) -> None:
+        """Hands ``message`` back for ``delay`` seconds without spending a processing attempt.
+
+        ``claimed``: another worker holds the claim on it, or crashed with it.
+        """
         if message.settled or message.delivery is None:
             return
         delivery = message.delivery
@@ -2248,6 +2291,9 @@ class Consumer:
                 )
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
+                if claimed:
+                    # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
+                    delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
                 )
@@ -2333,6 +2379,33 @@ class Consumer:
                 exception=settle_error,
             )
 
+    async def _unprepared(self, message: Message[Any], error: BaseException) -> None:
+        """Tries a message later whose handler could not run, since something it needs is out."""
+        self._stats.failed += 1
+        exhausted = self.retry_policy.exhausted(message.attempt)
+        action = self._unread_action if exhausted else "retry"
+        delay = _UNFETCHED_BACKOFF.delay(message.attempt) if action == "retry" else None
+        self._emit(
+            EventKind.MESSAGE_FAILED,
+            f"handler could not run ({action}{', retries exhausted' if exhausted else ''})",
+            message=message,
+            exception=error,
+            action=action,
+            exhausted=exhausted,
+            error=str(error),
+            error_type=type(error).__qualname__,
+        )
+        if action == "retry" and self.retry_policy.strategy == "requeue" and not self._fifo:
+            await self._settle_safely(message, "requeue", error, delay=delay)  # no receive for maxReceiveCount
+        else:
+            await self._apply_action(message, action, "retries exhausted", error, delay)
+
+    @property
+    def _unread_action(self) -> FailureAction:
+        """What becomes of a message without attempts that no handler has seen: it is not dropped."""
+        action = self.dead_letter_policy.on_exhausted
+        return "dead_letter" if action == "discard" else action
+
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
         message = self._undecoded_message(delivery)
         if delivery.unasked:
@@ -2355,10 +2428,9 @@ class Consumer:
             retryable=retryable,
         )
         if delivery.unfetched:
-            # Not dropped: nobody has read it.
-            action = self.dead_letter_policy.on_exhausted
-            action = "dead_letter" if action == "discard" else action
-            await self._apply_action(message, action, "maximum attempts exceeded", error)
+            action = self._unread_action
+            delay = _UNFETCHED_BACKOFF.delay(message.attempt) if action == "retry" else None
+            await self._apply_action(message, action, "maximum attempts exceeded", error, delay)
         elif retryable and not self.retry_policy.exhausted(message.attempt):
             await self._apply_action(message, "retry", "transient decode failure", error)
         else:
