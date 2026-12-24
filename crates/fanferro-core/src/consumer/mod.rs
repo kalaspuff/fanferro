@@ -36,11 +36,13 @@ pub(crate) mod settle;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::FutureExt;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -693,9 +695,37 @@ impl EngineInner {
         }
     }
 
+    /// Decodes a message (`None`: it was settled, or released to come back later).
+    ///
+    /// A panic costs this message only, which then counts as one that cannot be decoded: the others that were received
+    /// with it are decoded by the same task.
     async fn decode(self: &Arc<Self>, lease: Lease) -> Option<Delivery> {
         let received_at = OffsetDateTime::now_utc();
         let message = lease.message.clone();
+        let mut held = Some(lease);
+        if let Ok(decoded) = AssertUnwindSafe(self.decode_held(message, received_at, &mut held)).catch_unwind().await {
+            return decoded;
+        }
+        self.metrics.decode_failures.inc();
+        // What it panicked with is not quoted: it may hold a part of the message.
+        let error = "decoding the message panicked, which is a fault of fanferro's or of an envelope (standard error \
+                     says where)";
+        Some(Delivery {
+            lease: held?,
+            sns: None,
+            decoded: Err(Error::Envelope(error.into())),
+            unwrapped: Unwrapped::NotAttempted,
+            received_at,
+        })
+    }
+
+    /// [`Self::decode`], which keeps hold of the lease until its message is decoded or settled.
+    async fn decode_held(
+        self: &Arc<Self>,
+        message: Arc<ReceivedMessage>,
+        received_at: OffsetDateTime,
+        held: &mut Option<Lease>,
+    ) -> Option<Delivery> {
         if self.settings.verify_md5 {
             let body_ok =
                 message.md5_of_body.as_ref().is_none_or(|md5| md5.eq_ignore_ascii_case(&md5_of_body(&message.body)));
@@ -707,7 +737,7 @@ impl EngineInner {
             if !body_ok || !attributes_ok {
                 self.metrics.decode_failures.inc();
                 return Some(Delivery {
-                    lease,
+                    lease: held.take()?,
                     sns: None,
                     decoded: Err(Error::Checksum("MD5 of the received message does not match".into())),
                     unwrapped: Unwrapped::NotAttempted,
@@ -736,7 +766,7 @@ impl EngineInner {
                     let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
                     self.certificate_unavailable(&message, &host, &error);
                     return Some(Delivery {
-                        lease,
+                        lease: held.take()?,
                         sns: None,
                         decoded: Err(error),
                         unwrapped: Unwrapped::NotAttempted,
@@ -749,7 +779,7 @@ impl EngineInner {
         let (body, mut attributes, sns) = match unwrapped {
             Ok(Some(unwrapped)) => {
                 if unwrapped.info.kind != SnsMessageKind::Notification {
-                    self.handle_sns_control(lease, unwrapped.info).await;
+                    self.handle_sns_control(held.take()?, unwrapped.info).await;
                     return None;
                 }
                 (Bytes::from(unwrapped.message), unwrapped.attributes, Some(unwrapped.info))
@@ -760,7 +790,7 @@ impl EngineInner {
             Err(error) => {
                 self.metrics.decode_failures.inc();
                 return Some(Delivery {
-                    lease,
+                    lease: held.take()?,
                     sns: None,
                     decoded: Err(error),
                     unwrapped: Unwrapped::NotAttempted,
@@ -807,7 +837,7 @@ impl EngineInner {
             },
             _ => Unwrapped::NotAttempted,
         };
-        Some(Delivery { lease, sns, decoded, unwrapped, received_at })
+        Some(Delivery { lease: held.take()?, sns, decoded, unwrapped, received_at })
     }
 
     /// Records that the certificate of an SNS signature cannot be fetched for now, and reports it once a minute. A

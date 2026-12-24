@@ -51,6 +51,7 @@ from fanferro.errors import (
     BatchItemFailedError,
     ConfigurationError,
     ConsumerStateError,
+    EnvelopeError,
     HandlerCancelledError,
     HandlerTimeoutError,
     ResourceNotFoundError,
@@ -1771,14 +1772,30 @@ class Consumer:
 
     async def _process(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
         started = monotonic()
+        failure: BaseException
         try:
             message = self._build_message(delivery)
-        except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
-            slot.release()
-            if self.delete_offloaded_payloads and _is_missing_payload(error):
+        except (KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError):
+            raise
+        except BaseException as error:  # noqa: BLE001 - also a PanicException of the core; the error is reported
+            failure = error
+            if type(error).__name__ == "PanicException":
+                # A panic in the core, or in another extension written with PyO3: like the core's own
+                # report of one, without its text, which may hold a part of the message.
+                failure = EnvelopeError(
+                    "decoding the message panicked, which is a fault of fanferro's or of an envelope (standard error "
+                    "says where)"
+                )
+        else:
+            return await self._process_message(message, slot, started)
+        # Out of the except block: an error of an event hook would carry the panic along as its context.
+        slot.release()
+        try:
+            if self.delete_offloaded_payloads and _is_missing_payload(failure):
                 return self._counted(await self._payload_gone(delivery))
-            return self._counted(await self._undecodable(delivery, error))
-        return await self._process_message(message, slot, started)
+            return self._counted(await self._undecodable(delivery, failure))
+        finally:
+            del failure  # its traceback refers to this frame: no cycle that holds the delivery
 
     def _counted(self, outcome: Outcome | None) -> Outcome | None:
         """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""
