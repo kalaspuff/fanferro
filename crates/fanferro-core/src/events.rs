@@ -90,7 +90,7 @@ event_kinds! {
     ResourcePolicyUpdated => ("resource.policy_updated", Info, "A queue policy was updated to allow an SNS topic to send messages."),
     ResourceDeleted => ("resource.deleted", Info, "A resource was deleted (teardown)."),
     PublishSucceeded => ("publish.succeeded", Debug, "A message was published to a topic or sent to a queue."),
-    PublishFailed => ("publish.failed", Error, "Publishing a message failed after retries."),
+    PublishFailed => ("publish.failed", Error, "Publishing a message failed after retries. An outbox relay reports the same failure of a destination at most once a minute."),
     PublishRetried => ("publish.retried", Warning, "Failed batch entries are being retried."),
     PayloadOffloaded => ("payload.offloaded", Debug, "A large payload was stored externally and replaced by a pointer."),
     PayloadUnavailable => ("payload.unavailable", Warning, "The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute."),

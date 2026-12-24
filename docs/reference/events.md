@@ -19,7 +19,7 @@ available as `fanferro events`.
 | `resource.policy_updated` | info | A queue policy was updated to allow an SNS topic to send messages. |
 | `resource.deleted` | info | A resource was deleted (teardown). |
 | `publish.succeeded` | debug | A message was published to a topic or sent to a queue. |
-| `publish.failed` | error | Publishing a message failed after retries. |
+| `publish.failed` | error | Publishing a message failed after retries. An outbox relay reports the same failure of a destination at most once a minute. |
 | `publish.retried` | warning | Failed batch entries are being retried. |
 | `payload.offloaded` | debug | A large payload was stored externally and replaced by a pointer. |
 | `payload.unavailable` | warning | The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute. |

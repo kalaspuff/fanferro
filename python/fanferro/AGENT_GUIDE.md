@@ -170,7 +170,7 @@ every class and function of fanferro documents its options in its docstring. For
 `concurrency`: receives follow (extra receive loops run while receives come back full), so `pollers`
 rarely needs changing. `client.run()` stops on SIGTERM/SIGINT: receiving stops, running handlers get
 `ShutdownPolicy.drain_timeout` (30 s) to finish, then they are cancelled and their messages released;
-give the container's stop timeout more than that. Options and policy fields in seconds (and `delay=` in
+give the container 60 s to stop (120 s with an outbox relay). Options and policy fields in seconds (and `delay=` in
 publishes, `Retry`, `Requeue` and settlements) also take a `timedelta`.
 
 ## Credentials and region
