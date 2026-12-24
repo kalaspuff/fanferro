@@ -196,7 +196,7 @@ def _made_up(operation: str, kind: Kind) -> _Message | None:
             content_type, body = _aws_error(operation, code, "come back later")
         case "unknown-code-400" | "unknown-code-500":
             status = int(kind[13:])
-            content_type, body = _aws_error(operation, "SomethingNew", "nobody knows this code")
+            content_type, body = _aws_error(operation, "SomethingNew", f"nobody knows this {status}")
         case "skewed" | "skewed-ahead":
             status = 403
             code = {"sqs": "InvalidSignatureException", "s3": "RequestTimeTooSkewed"}.get(operation.split(":")[0])
@@ -226,6 +226,8 @@ class FaultProxy:
         #: How far AWS's clock is ahead of this host's, in seconds. Its answers carry the time, and it refuses requests
         #: that were signed more than 5 minutes off (S3: 15), as AWS does. ``None``: no clock.
         self.clock: float | None = None
+        #: The access keys of ``credential_sources.FakeAws`` tell when they expire: whether those that did are refused.
+        self.expires = False
         self._outage: str | None = None
         #: The connections that an outage silenced for good.
         self._silent: set[int] = set()
@@ -387,7 +389,9 @@ class _Connection:
             call = Call(operation, time.monotonic(), self.number, fault, fields=fields)
             self.proxy.calls.append(call)
             answer = None
-            if refusal := self._refused_for_its_time(operation, request):
+            if refusal := self._refused_for_its_time(operation, request) or self._refused_for_its_key(
+                operation, request
+            ):
                 answer, fault = refusal, None
             elif fault is None or fault.applied:
                 answer = await self._forward(request)
@@ -409,6 +413,15 @@ class _Connection:
             return None
         return _made_up(operation, "skewed" if now > at else "skewed-ahead")
 
+    def _refused_for_its_key(self, operation: str, request: _Message) -> _Message | None:
+        key = re.search(r"Credential=AKID\d+X(\d+)/", request.header("authorization") or "")
+        if not self.proxy.expires or key is None or time.time() * 1000 <= int(key[1]):
+            return None
+        content_type, body = _aws_error(
+            operation, "ExpiredToken", "The security token included in the request is expired"
+        )
+        return _Message("HTTP/1.1 403 Forbidden", [("Content-Type", content_type)], body)
+
     async def _forward(self, request: _Message) -> _Message:
         fresh = self.upstream is None
         if self.upstream is None:
@@ -422,6 +435,7 @@ class _Connection:
         except OSError:
             answer = None
         if answer is None:
+            writer.close()
             self.upstream = None
             if fresh:
                 raise _GoneError  # the emulator is gone

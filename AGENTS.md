@@ -184,6 +184,13 @@ protocol issue), fix, keep the test.
   refuses, resets, freezes or cuts connections, answers in AWS's place, breaks batch answers, delays them or
   has a clock of its own, per operation, before the call reached MiniStack or after it was applied. A change
   to `backend/aws`, retries or timeouts gets its faults there; `calls` tells what arrived and when.
+  `tests/e2e/test_network_soak.py` mixes them: publishers, a consumer for each of a standard, a FIFO and a topic's
+  queue, an outbox relay, a redrive, offloaded payloads and credentials that expire, under spells of broken calls,
+  one operation broken at every call, outages, clocks that are wrong and sources of credentials that fail. Nothing may
+  be lost, out of order or left behind, and all is well within a minute after it. CI runs one seed for 12 seconds;
+  search longer with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_SECONDS=60 uv run pytest
+  tests/e2e/test_network_soak.py -n 3` (`FANFERRO_SOAK_SEED` is the first seed; a seed draws the same weather, but
+  what it hits depends on the timing).
 * Races between threads: `tests/unit/test_threads.py` (several event loops in threads, each with a
   client of its own; what clients share) and the exit and fork tests of
   `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with
