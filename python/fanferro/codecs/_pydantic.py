@@ -150,13 +150,14 @@ class PydanticCodec(SettingsEquality):
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
         import pydantic
 
+        name = getattr(target, "__name__", target)
+        _check_keys(data, name)
         options = _names_and_aliases()
         try:
             if isinstance(target, type) and issubclass(target, pydantic.BaseModel):
                 return target.model_validate_json(data, strict=self.strict, **options)
             return _adapter(target).validate_json(data, strict=self.strict, **options)
         except pydantic.ValidationError as error:
-            name = getattr(target, "__name__", target)
             raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
 
     def type_name(self, target: Any) -> str | None:
@@ -178,11 +179,41 @@ def _errors(error: Any) -> str:
     (``input_value=``) is left out, and so is what some messages quote of it. Keys in the
     locations are kept, escaped, like those in the paths of other codecs' errors.
     """
+    count = error.error_count()
+    if count > _MOST_ERRORS_READ:  # pydantic has no way to get only the first of them
+        return f"{count} errors, too many to list"
     details = error.errors(include_url=False, include_input=False)
-    return "; ".join(
+    listed = "; ".join(
         f"{printable('.'.join(str(part) for part in detail['loc'])) or '$'}: {_message(detail)} [type={detail['type']}]"
-        for detail in details
+        for detail in details[:_MOST_ERRORS_LISTED]
     )
+    return listed if count <= _MOST_ERRORS_LISTED else f"{listed}; and {count - _MOST_ERRORS_LISTED} more errors"
+
+
+_MOST_ERRORS_READ = 1000
+_MOST_ERRORS_LISTED = 20
+
+
+def _check_keys(data: bytes, name: object) -> None:
+    """Refuses a document whose errors could fill the memory: each error of pydantic copies the keys on its way.
+
+    A key of 100 kB before a list of 50,000 wrong items made 5 GB of them, which ends the process.
+    """
+    most_items = data.count(b",") + 1
+    budget = max(_MOST_KEY_BYTES, 64 * len(data))
+    if most_items * len(data) <= budget:
+        return
+    # Without escaped quotes, every other quote ends a string; one with a colon after it was a key.
+    parts = data.replace(b"\\\\", b"__").replace(b'\\"', b"__").split(b'"')
+    if most_items * max(map(len, parts)) <= budget:
+        return
+    strings = zip(parts[1::2], parts[2::2], strict=False)
+    longest = max((len(string) for string, after in strings if after.lstrip()[:1] == b":"), default=0)
+    if most_items * longest > budget:
+        raise DecodeError(f"cannot validate {name}: a key of {longest} bytes, in a document of {most_items} items")
+
+
+_MOST_KEY_BYTES = 64 * 1024 * 1024
 
 
 def _message(detail: Any) -> str:

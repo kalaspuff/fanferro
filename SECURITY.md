@@ -47,7 +47,12 @@ During 0.x only the latest minor release receives fixes.
 * **Untrusted input**: message bodies are parsed by the configured codecs; prefer validating codecs
   (pydantic, msgspec) for messages from other trust domains. Whatever a body holds (nesting too deep
   to parse, numbers out of range, invalid bytes), the built-in codecs, `message.json()` and body
-  matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
+  matchers fail with `DecodeError`. Pydantic validates every item of a collection and keeps an error
+  of about 400 bytes for each missing or wrong field, before fanferro sees any: 1 MiB of `{}` for a
+  `list[Item]` of twenty required fields takes 3 GB and three seconds. Annotate the collections of
+  messages from other trust domains with `pydantic.FailFast()` (`Annotated[list[Item], FailFast()]`),
+  which stops at the first wrong item, or use msgspec structs or dataclasses, whose codecs stop
+  there anyway. Values senders choose are bounded where fanferro keeps them:
   a negative `fanferro.attempt` counts as 0, cached decoders are capped per content type, and
   idempotency keys of ids longer than 200 characters are their SHA-256.
 * **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle

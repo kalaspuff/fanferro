@@ -5,12 +5,16 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime
+import json
+import time
 from typing import Any
 
+import pydantic
 import pytest
 
 import fanferro
 from fanferro.codecs import CodecRegistry
+from fanferro.codecs._base import iso_duration
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import DeadLetterInfo
 from fanferro.testing import build_message
@@ -95,3 +99,92 @@ async def test_idempotency_keys_are_bounded() -> None:
     assert len(key) <= 256
     await idempotent(store)(build_message({}, id="short"), handler)
     assert ":short" in "".join(store._completed)
+
+
+class Line(pydantic.BaseModel):
+    quantity: int
+
+
+class Basket(pydantic.BaseModel):
+    lines: list[Line] = []
+    counts: dict[str, list[int]] = {}
+
+
+@dataclasses.dataclass
+class Span:
+    span: datetime.timedelta
+
+
+def _decode_error(data: bytes, target: Any) -> str:
+    with pytest.raises(fanferro.DecodeError) as caught:
+        CodecRegistry().decode(data, target, "application/json")
+    return str(caught.value)
+
+
+def test_errors_of_many_wrong_items_stay_short() -> None:
+    # A message of 1 MiB made an error of 27 MB, which was logged with every receive.
+    few = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 3) + b"]}", Basket)
+    assert few.count("Field required") == 3
+    assert "more errors" not in few
+    some = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 100) + b"]}", Basket)
+    assert some.count("Field required") == 20
+    assert some.endswith("and 80 more errors")
+    many = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 5000) + b"]}", Basket)
+    assert "5000 errors" in many
+    assert len(many) < 200
+
+
+def test_long_keys_before_many_wrong_items_are_refused_before_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pydantic copies the keys on the way to every error: 200 kB took 1.5 GB, 1 MB ended the process.
+    def validate(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("validated a document whose errors may fill the memory")
+
+    monkeypatch.setattr(Basket, "model_validate_json", validate)
+    wrong = b'": [' + b",".join([b'"x"'] * 5000) + b"]}}"
+    for key in (b"k" * 50_000, b'\\"' * 25_000, b"\\\\" * 25_000):
+        assert "a key of 50000 bytes" in _decode_error(b'{"counts": {"' + key + wrong, Basket)
+
+
+def test_large_documents_without_long_keys_are_validated() -> None:
+    # Neither a long value nor many short keys is what makes errors large.
+    long_value = {"lines": [{"quantity": 1, "note": 'say "hi" ' * 20_000}] + [{"quantity": 1}] * 20_000}
+    assert len(CodecRegistry().decode(json.dumps(long_value).encode(), Basket, "application/json").lines) == 20_001
+    many_keys = {"counts": {f"key-{index}": [index] for index in range(50_000)}}
+    assert len(CodecRegistry().decode(json.dumps(many_keys).encode(), Basket, "application/json").counts) == 50_000
+
+
+@pytest.mark.parametrize("target", [dict[str, dict[str, Item]], Basket])
+def test_errors_do_not_repeat_long_keys(target: Any) -> None:
+    text = _decode_error(b'{"counts": {"' + b"k" * 100_000 + b'": 1}}', target)
+    assert len(text) <= 4000
+
+
+def test_durations_with_many_digits_are_refused_at_once() -> None:
+    # Their conversion takes time that grows with the square of the digits: 3 s for 320 kB. The limit only
+    # tells the two apart: it takes about a millisecond now.
+    before = time.perf_counter()
+    for text in ("P" + "9" * 400_000 + "D", "-PT" + "9" * 400_000 + "S", "P" + "9" * 1_000_000 + "Y"):
+        _decode_error(json.dumps({"span": text}).encode(), Span)
+    assert time.perf_counter() - before < 1
+    for longest in (datetime.timedelta.max, datetime.timedelta.min):
+        body = json.dumps({"span": iso_duration(longest)}).encode()
+        assert CodecRegistry().decode(body, Span, "application/json").span == longest
+    zeros = json.dumps({"span": "PT" + "0" * 1000 + "1,5S"}).encode()
+    assert CodecRegistry().decode(zeros, Span, "application/json").span == datetime.timedelta(seconds=1.5)
+
+
+def test_a_body_that_is_no_json_is_parsed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The matchers of every route parsed it again: 50 routes took 0.9 s for 1 MB.
+    parsed = []
+
+    def loads(data: Any) -> Any:
+        parsed.append(data)
+        raise ValueError("no JSON")
+
+    monkeypatch.setattr("fanferro.messages.loads_json", loads)
+    message = build_message(b"[1,", content_type="application/json")
+    for _ in range(3):
+        assert fanferro.matchers.body("a").exists()(message) is False
+        with pytest.raises(fanferro.DecodeError, match="no JSON"):
+            message.json()
+    assert len(parsed) == 1

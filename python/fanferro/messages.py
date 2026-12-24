@@ -232,6 +232,15 @@ class Settler(Protocol):
 _UNSET: Any = object()
 
 
+class _NotJson:
+    """Why a body is no JSON."""
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+
 class Settlement:
     """The confirmation of a settlement that :class:`Message` started (``message.ack()``...).
 
@@ -438,7 +447,9 @@ class Message[T]:
             try:
                 self._json = loads_json(self.data)
             except ValueError as error:
-                raise DecodeError(f"message body is not valid JSON: {error}") from error
+                self._json = _NotJson(str(error))
+        if isinstance(self._json, _NotJson):  # kept, since the matchers of every route may ask
+            raise DecodeError(f"message body is not valid JSON: {self._json.reason}")
         return self._json
 
     @property
