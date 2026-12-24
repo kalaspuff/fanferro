@@ -124,13 +124,22 @@ async def test_a_closed_dead_letter_queue_gets_what_the_consumer_forwards(
             fail,
             wait_time=0,
             visibility_timeout=1,
-            retry=fanferro.RetryPolicy(max_attempts=1),
+            retry=fanferro.RetryPolicy(max_attempts=1, backoff=fanferro.Backoff.constant(1)),
             dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
         )
-        await consumer.run_until_idle(idle_for=0.3 if forwarded else 1.5)
+        async with consumer:
+            # Left to SQS, it is received again and again, past max_receive_count.
+            source, closed = queue, queue.dead_letter_queue
+
+            async def settled() -> bool:
+                if forwarded:
+                    return bool(await fanferro.testing.peek(closed))
+                return any(message.receive_count >= 3 for message in await fanferro.testing.peek(source))
+
+            await fanferro.testing.wait_for(settled)
         assert attempts == [1]
         assert len(await fanferro.testing.peek(queue.dead_letter_queue)) == int(forwarded)
-        assert (await queue.approximate_count()).total == int(not forwarded)
+        assert len(await fanferro.testing.peek(queue)) == int(not forwarded)
 
 
 async def test_a_consumer_warns_of_a_dead_letter_queue_that_is_closed_to_its_queue(name: Any) -> None:
