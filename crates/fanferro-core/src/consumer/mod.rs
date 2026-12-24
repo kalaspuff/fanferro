@@ -1147,8 +1147,10 @@ impl ConsumerEngine {
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| Error::config("ConsumerEngine::new must be called within a Tokio runtime"))?;
-        // Every delivery holds an in-flight permit, so the channel never holds more batches.
-        let (deliveries_tx, deliveries_rx) = mpsc::channel(settings.max_in_flight);
+        // Every delivery holds an in-flight permit, one of an extra loop's maybe, so the channel never holds more
+        // batches: a stop, which waits for those that decode, does not wait for room in it.
+        let extra = settings.extra_poller_slots * (settings.max_pollers - settings.pollers);
+        let (deliveries_tx, deliveries_rx) = mpsc::channel(settings.max_in_flight + extra);
         let rate_limiter = settings.rate_limit.map(|(per_second, burst)| RateLimiter::new(per_second, burst));
         Ok(Self {
             inner: Arc::new(EngineInner {
