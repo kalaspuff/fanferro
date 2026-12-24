@@ -270,7 +270,7 @@ mod tests {
     #[tokio::test]
     async fn a_call_given_up_midway_was_silent_if_it_waited_for_long() {
         let millis = Duration::from_millis;
-        // An attempt of 2 s: 1.6 s are long.
+        // With an attempt of 2 s, a wait of 1 s is long.
         let setup = Setup::new(Some(2.0)).await;
         setup.warm_up().await;
         setup.does.store(SILENT, Ordering::SeqCst);
@@ -288,13 +288,13 @@ mod tests {
             attempt_id: None,
             repeats: true,
         };
-        timeout(millis(1800), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
+        timeout(millis(1500), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
         assert!(setup.finds_one().await, "a long poll waits, however well the network does");
 
         let setup = Setup::new(Some(2.0)).await;
         setup.warm_up().await;
         setup.does.store(SILENT, Ordering::SeqCst);
-        timeout(millis(1800), setup.call()).await.unwrap_err();
+        timeout(millis(1500), setup.call()).await.unwrap_err();
         assert!(!setup.finds_one().await);
     }
 
