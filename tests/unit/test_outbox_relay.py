@@ -9,6 +9,7 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -328,7 +329,7 @@ async def test_a_store_that_cannot_give_a_record_up_is_warned_about_once(
     assert memory_client.broker is not None
     async with memory_client:
         record = store.inner.add(await queue.prepare({"n": 1}))
-        relay = OutboxRelay(memory_client, store, max_attempts=2)
+        relay = OutboxRelay(memory_client, cast(Any, store), max_attempts=2)
         caplog.set_level("WARNING", logger="fanferro")
         with memory_client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
             for warnings in (0, 1, 1, 1):
