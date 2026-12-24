@@ -122,14 +122,28 @@ fn is_page(response: &Response) -> bool {
 }
 
 /// Whether an error is no word of AWS's about the call: a status of success with something that the SDK cannot
-/// read, `408`, with which load balancers end a request that came too slowly, or a redirection to a page.
-pub(super) fn is_foreign(code: Option<&str>, response: &Response) -> bool {
-    code.is_none()
+/// read, `408`, with which load balancers end a request that came too slowly, a redirection to a page, or a refusal
+/// without an error code or a request id. A proxy's `404` says nothing about a queue, nor its `403` about permissions.
+///
+/// `head`: the call was a `HEAD`, whose answers have no body to say more in (and other stores than AWS's give no
+/// request id).
+pub(super) fn is_foreign(code: Option<&str>, response: &Response, head: bool) -> bool {
+    given_code(code, response, head).is_none()
         && match response.status().as_u16() {
             200..300 | 408 => true,
+            // Whoever says so means this request, and will again: it is too large. `429` passes as it is.
+            413 | 414 | 429 | 431 => false,
+            400..500 => !head && !has_request_id(response),
             300..400 => !has_request_id(response),
             _ => false,
         }
+}
+
+/// The error code that an answer has. The SDK makes one up for a `404` of S3's without a body.
+pub(super) fn given_code<'a>(code: Option<&'a str>, response: &Response, head: bool) -> Option<&'a str> {
+    let silent =
+        is_blank(response) && !has_request_id(response) && !response.headers().contains_key("x-amzn-errortype");
+    code.filter(|_| head || !silent)
 }
 
 impl Intercept for Answers {
@@ -171,7 +185,8 @@ impl ClassifyRetry for Answers {
             let message = metadata.and_then(ProvideErrorMetadata::message).unwrap_or_default();
             // The SDK tries again when this host's clock is wrong, but not once it is right again: it signs by what
             // it learned before, and takes the refusal for one of the keys.
-            is_foreign(code, response) || is_time_refusal(code, &message.to_ascii_lowercase())
+            let head = context.request().is_some_and(|request| request.method() == "HEAD");
+            is_foreign(code, response, head) || is_time_refusal(code, &message.to_ascii_lowercase())
         } else {
             // It lacks something, or the SDK could not read it.
             !error.is_timeout_error() && !error.is_connector_error() && (200..300).contains(&status)
@@ -390,5 +405,53 @@ pub(super) mod tests {
         let error = connect(endpoint).await.sqs.get_queue_url("q", None).await.unwrap_err();
         assert!(error.is_retryable(), "{error}");
         assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    /// A proxy that says so for a minute must not end a consumer, or have a message dead-lettered.
+    #[tokio::test]
+    async fn a_refusal_that_is_not_of_aws_says_nothing_about_the_call() {
+        for status in ["400 Bad Request", "401 Unauthorized", "403 Forbidden", "404 Not Found", "407 Proxy"] {
+            for body in ["<html><body>No such host</body></html>", "{\"error\": \"no route\"}", ""] {
+                let (endpoint, requests) = answering(status, body).await;
+                let backend = connect(endpoint).await;
+                for (operation, call) in calls(&backend) {
+                    requests.store(0, Ordering::SeqCst);
+                    let error = call.await.expect_err(operation);
+                    let kind = error.aws().map(|aws| aws.kind);
+                    assert_eq!(kind, Some(AwsErrorKind::Transient), "{operation}, {status} {body:?}: {error}");
+                    assert!(error.to_string().contains("without an error of AWS's"), "{operation}: {error}");
+                    // A visibility change is never sent again by the SDK.
+                    let attempts = if operation == "ChangeMessageVisibilityBatch" { 1 } else { 3 };
+                    assert_eq!(requests.load(Ordering::SeqCst), attempts, "{operation}, {status} {body:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_aws_is_believed_at_once() {
+        const DENIED: &str =
+            "<ErrorResponse><Error><Code>AccessDenied</Code><Message>no</Message></Error></ErrorResponse>";
+        for (status, body, kind) in [
+            // Only a request id says that it is AWS's.
+            ("404 Not Found\r\nx-amzn-requestid: 1", "", AwsErrorKind::NotFound),
+            ("403 Forbidden\r\nx-amz-request-id: 1", "<Oops/>", AwsErrorKind::AccessDenied),
+            // Only a code does: other services that speak SNS and S3 may give no request id.
+            ("403 Forbidden", DENIED, AwsErrorKind::AccessDenied),
+            // Too large for whoever says so, and it stays that.
+            ("413 Content Too Large", "<html>", AwsErrorKind::InvalidRequest),
+        ] {
+            let (endpoint, requests) = answering(status, body).await;
+            let error =
+                connect(endpoint).await.sns.get_topic_attributes("arn:aws:sns:us-east-1:1:t").await.unwrap_err();
+            assert_eq!(error.aws().map(|aws| aws.kind), Some(kind), "{status}: {error}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bucket_of_a_store_that_gives_no_request_ids_is_not_there() {
+        let (endpoint, _) = answering("404 Not Found", "").await;
+        assert!(!connect(endpoint).await.objects.bucket_exists("b", None).await.unwrap());
     }
 }

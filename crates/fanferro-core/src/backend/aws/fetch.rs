@@ -118,11 +118,20 @@ impl ReqwestFetch {
             ))));
         }
         if !status.is_success() {
+            let refused = status.is_client_error() && !matches!(status.as_u16(), 408 | 429);
+            if refused && !is_of_store(&mut response).await {
+                let kind = response.headers().get("content-type").and_then(|kind| kind.to_str().ok());
+                let kind = kind.map(|kind| format!(" ({kind})")).unwrap_or_default();
+                let error = Error::Http(format!(
+                    "GET returned HTTP {status}{kind} without an error of AWS's, perhaps from a proxy on the way to it"
+                ));
+                return Err(Failure { error, passes: true, progressed: false });
+            }
             return Err(if status.as_u16() == 404 || status.as_u16() == 403 {
                 Failure::from(inaccessible_url_error(url, status, OffsetDateTime::now_utc()))
             } else {
-                let passes = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
-                Failure { error: Error::Http(format!("GET returned HTTP {status}")), passes, progressed: false }
+                let error = Error::Http(format!("GET returned HTTP {status}"));
+                Failure { error, passes: !refused, progressed: false }
             });
         }
         let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes)?;
@@ -158,6 +167,23 @@ impl HttpFetch for ReqwestFetch {
             tokio::time::sleep(pause).await;
         }
     }
+}
+
+/// Whether AWS, or a store that speaks S3, gave this refusal: it says for which request, or has an error document.
+/// Another one, such as a proxy's page, says nothing about what the URL names.
+async fn is_of_store(response: &mut reqwest::Response) -> bool {
+    if ["x-amz-request-id", "x-amzn-requestid"].iter().any(|name| response.headers().contains_key(*name)) {
+        return true;
+    }
+    // The document is a few hundred bytes long.
+    let mut start = Vec::new();
+    while start.len() < 1024
+        && let Ok(Some(chunk)) = response.chunk().await
+    {
+        start.extend_from_slice(&chunk);
+    }
+    let start = String::from_utf8_lossy(&start);
+    start.contains("<Error") && start.contains("<Code>")
 }
 
 /// Why a presigned URL was refused: it expired (by its `X-Amz-Date` and `X-Amz-Expires`), or it
@@ -336,13 +362,32 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_will_not_change_is_not_asked_for_again() {
         for answer in [
-            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 403 Forbidden\r\nx-amz-request-id: 1\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 37\r\n\r\n<Error><Code>NoSuchKey</Code></Error>",
+            "HTTP/1.1 400 Bad Request\r\nx-amz-request-id: 1\r\ncontent-length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n",
         ] {
             let (url, requests) = server(Vec::leak(vec![Does::Answers(answer)])).await;
             assert!(quick().get(&url, 1024).await.is_err(), "{answer}");
             assert_eq!(requests.load(Ordering::SeqCst), 1, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_is_not_of_the_store_passes() {
+        for answer in [
+            "HTTP/1.1 403 Forbidden\r\ncontent-type: text/html\r\ncontent-length: 6\r\n\r\n<html>",
+            "HTTP/1.1 404 Not Found\r\ncontent-type: text/html\r\ncontent-length: 0\r\n\r\n",
+            // Its page never comes.
+            "HTTP/1.1 407 Proxy Authentication Required\r\ncontent-type: text/html\r\ncontent-length: 9\r\n\r\n",
+        ] {
+            let (url, requests) = server(Vec::leak(vec![Does::Answers(answer)])).await;
+            assert_eq!(&quick().get(&url, 1024).await.unwrap()[..], b"data", "{answer}");
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "{answer}");
+            let (url, _) = server(Vec::leak(vec![Does::Answers(answer); 20])).await;
+            let error = quick().get(&url, 1024).await.unwrap_err();
+            assert!(error.is_retryable(), "{error}");
+            assert!(error.to_string().contains("(text/html) without an error of AWS's"), "{error}");
         }
     }
 
