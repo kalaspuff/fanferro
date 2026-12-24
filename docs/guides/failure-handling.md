@@ -286,6 +286,8 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   (a dead connection) fails and is retried, instead of waiting for as long as the connection
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
   64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below).
+  In an outage a quota for each client and service keeps the retries to about four per second, so that they add
+  little to the load of a service that fails; within seconds of its end calls are retried again.
 * An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
   `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
   retried, and the error (`kind="transient"`) says what came instead.

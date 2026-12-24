@@ -15,13 +15,14 @@ mod sns;
 mod sqs;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
+use aws_smithy_runtime::client::retries::{ClientRateLimiter, RetryPartition, TokenBucket};
 use aws_types::app_name::AppName;
 use aws_types::region::Region;
 use bytes::{Bytes, BytesMut};
@@ -265,14 +266,19 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     // A macro, since the services' configurations are types of their own.
     macro_rules! service_config {
         ($service:ident) => {
+            service_config!($service, rate_limiter())
+        };
+        ($service:ident, $rate:expr) => {
             $service::config::Builder::from(&sdk_config)
+                .retry_partition(retry_partition(stringify!($service), &$rate))
                 .interceptor(refusals.clone())
                 .retry_classifier(refusals.clone())
                 .interceptor(Answers)
                 .retry_classifier(Answers)
         };
     }
-    let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs).build());
+    let sqs_rate = rate_limiter();
+    let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs, sqs_rate).build());
     let sns_client = aws_sdk_sns::Client::from_conf(service_config!(aws_sdk_sns).build());
     let force_path_style = config.s3_force_path_style.unwrap_or(config.endpoint_url.is_some());
     let s3_config = service_config!(aws_sdk_s3).force_path_style(force_path_style).build();
@@ -289,7 +295,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
         endpoint_url: config.endpoint_url.clone(),
         orphaned_polls: true,
         in_flight_limit: IN_FLIGHT_LIMIT,
-        sqs: Arc::new(AwsSqs::new(sqs_client)),
+        sqs: Arc::new(AwsSqs::new(sqs_client, retry_partition("sqs-receives", &sqs_rate))),
         sns: Arc::new(AwsSns::new(sns_client)),
         objects: Arc::new(AwsObjectStore::new(s3_client)),
         http: Arc::new(ReqwestFetch::default()),
@@ -301,6 +307,31 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
 #[cfg(test)]
 async fn connect_for_test(config: &AwsConfig) -> Result<Backend> {
     connect(config, &Arc::new(EventBus::new(16))).await
+}
+
+/// The retry quota of a service's calls, for one client. A retry takes 14 tokens (5 after throttling) and gives them back
+/// when it succeeds.
+///
+/// It is there to spare a service that fails: once it is used up, calls fail without a retry. The SDK's own holds
+/// 500 tokens for all clients of the process, and only calls that succeed fill it: of 60 calls whose connections
+/// broke at once 25 failed for good, and after an outage had emptied it, a call that met a broken connection failed
+/// too, for the next hundreds of calls. This one lets about 350 calls retry at once, and time fills it: in an outage
+/// it allows some four retries per second, and it is full again within two minutes.
+fn retry_partition(name: &'static str, rate: &ClientRateLimiter) -> RetryPartition {
+    let quota = TokenBucket::builder()
+        .capacity(5_000)
+        .refill_rate(50.0)
+        .retry_cost(14)
+        .timeout_retry_cost(14)
+        .throttling_retry_cost(5)
+        .build();
+    RetryPartition::custom(name).token_bucket(quota).client_rate_limiter(rate.clone()).build()
+}
+
+/// What the adaptive mode slows a service's calls down with, as the SDK makes it.
+fn rate_limiter() -> ClientRateLimiter {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    ClientRateLimiter::new(now.as_secs_f64())
 }
 
 fn retry_config(settings: &RetrySettings) -> Result<RetryConfig> {
@@ -450,9 +481,13 @@ fn redact_url_error(err: &reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
     use time::macros::datetime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+    use crate::backend::ReceiveRequest;
     use crate::error::AwsErrorKind;
 
     #[test]
@@ -559,6 +594,76 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::Timeout), "{error:?}");
         server.abort();
+    }
+
+    /// A backend whose SQS closes the connection instead of answering for as many requests as the counter says.
+    async fn breaking() -> (Backend, Arc<AtomicIsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let breaks = Arc::new(AtomicIsize::new(0));
+        let left = breaks.clone();
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let left = left.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 8192];
+                    // Each request comes in one piece.
+                    while connection.read(&mut request).await.is_ok_and(|read| read > 0) {
+                        if left.fetch_sub(1, Ordering::SeqCst) > 0 {
+                            return;
+                        }
+                        let body = r#"{"QueueUrl":"http://q/1/q"}"#;
+                        let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        connection.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        (answers::tests::connect(endpoint).await, breaks)
+    }
+
+    /// How many of so many calls at once fail.
+    async fn failures(backend: &Backend, calls: usize) -> usize {
+        let calls = (0..calls).map(|_| backend.sqs.get_queue_url("q", None));
+        futures::future::join_all(calls).await.iter().filter(|result| result.is_err()).count()
+    }
+
+    #[tokio::test]
+    async fn many_calls_whose_connections_break_at_once_are_all_retried() {
+        let (backend, breaks) = breaking().await;
+        breaks.store(200, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 200).await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_outage_uses_up_the_retries_only_for_seconds() {
+        let (backend, breaks) = breaking().await;
+        breaks.store(isize::MAX, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 500).await, 500);
+        let tried = isize::MAX - breaks.load(Ordering::SeqCst);
+        assert!((850..900).contains(&tried), "the quota bounds the retries: {tried} calls");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        breaks.store(1, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 1).await, 0, "retried again soon after");
+    }
+
+    #[tokio::test]
+    async fn receives_that_fail_leave_the_other_calls_their_retries() {
+        let (backend, breaks) = breaking().await;
+        breaks.store(isize::MAX, Ordering::SeqCst);
+        let receives = (0..500).map(|_| {
+            backend.sqs.receive_messages(ReceiveRequest {
+                queue_url: "http://q/1/q".into(),
+                max_messages: 10,
+                wait_time: Duration::ZERO,
+                visibility_timeout: None,
+                attempt_id: None,
+                repeats: true,
+            })
+        });
+        assert!(futures::future::join_all(receives).await.iter().all(Result::is_err));
+        breaks.store(100, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 100).await, 0);
     }
 
     #[tokio::test]

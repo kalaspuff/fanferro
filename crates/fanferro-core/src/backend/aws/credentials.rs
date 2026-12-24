@@ -672,7 +672,7 @@ impl Storable for Waited {
     type Storer = StoreReplace<Self>;
 }
 
-/// The retry quota that the calls of the process share, while a retry of this one is free.
+/// The retry quota that the client's calls share, while a retry of this one is free.
 #[derive(Clone, Debug)]
 struct Quota(TokenBucket);
 
@@ -693,7 +693,7 @@ pub struct Refused {
 /// for now. Static credentials (`None`) stay what they are.
 ///
 /// Neither retry takes from the SDK's retry quota. It is there to spare a service that fails, and
-/// enough for about 35 retries: calls that waited for credentials sent AWS nothing, and those in flight when
+/// holds a limited number of retries: calls that waited for credentials sent AWS nothing, and those in flight when
 /// it starts to refuse some need one retry each, all at once. An empty quota would fail them just as the
 /// source is back, and leave none for SQS's own failures.
 #[derive(Clone, Debug)]

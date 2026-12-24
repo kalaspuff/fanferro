@@ -230,11 +230,8 @@ pub(super) mod tests {
     }
 
     pub(in crate::backend::aws) async fn connect(endpoint: String) -> Backend {
-        // The clients of a process share the SDK's retry quota for a service and region: tests that run side by
-        // side would use up each other's.
-        static REGIONS: AtomicUsize = AtomicUsize::new(1);
         let config = AwsConfig {
-            region: Some(format!("us-answers-{}", REGIONS.fetch_add(1, Ordering::SeqCst))),
+            region: Some("us-east-1".into()),
             endpoint_url: Some(endpoint),
             credentials: Some(StaticCredentials {
                 access_key_id: "test".into(),
