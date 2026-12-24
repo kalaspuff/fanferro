@@ -924,3 +924,18 @@ async def test_a_run_that_ends_does_not_keep_the_next_one_from_starting_its_cons
         await wait_for(lambda: second.state == "running")
         memory_client.stop()
         await after
+
+
+async def test_a_run_called_while_the_client_closes_does_not_wait_for_ever(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        consumer = memory_client.consumer("a", _ignore, wait_time=1)
+        await consumer.start()
+        close = asyncio.create_task(memory_client.close())
+        await asyncio.sleep(0)  # the stop has begun
+        run = asyncio.create_task(memory_client.run(consumer, install_signal_handlers=False))
+        await asyncio.wait([run], timeout=5)
+        if not run.done():
+            run.cancel()
+        with pytest.raises(fanferro.ConsumerStateError, match="stopping"):
+            await run
+        await close

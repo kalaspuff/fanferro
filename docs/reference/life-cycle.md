@@ -57,6 +57,7 @@ the consumers (`client.run()` without arguments runs both), or in a task of its 
 | `client.stop()` | nothing | it starts nothing | no more consumers start; those started stop | stops the consumers, then the relays | the second call cancels handlers and cuts rounds off |
 | `client.close()` | closes the client | it starts nothing | as `stop()`, and waits | stops everything, and waits | waits |
 
+* A `client.run()` whose consumers were all stopped one by one goes on until `client.stop()` or a signal.
 * `client.stop()` ends the calls of `client.run()`. Consumers and relays that the application runs itself
   (`consumer.run()`, `consumer.start()`, `relay.run()`) end with their own `stop()` or with `client.close()`.
 * `client.close()` may be called by a handler or by an event hook. It ends the client also inside nested

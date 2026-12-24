@@ -594,7 +594,7 @@ class Client:
                 self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return
         try:
-            stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
+            stops = await asyncio.gather(*(consumer._stop_for_run() for consumer in consumers), return_exceptions=True)
         finally:
             for relay in relays:  # also when this close() is cancelled
                 relay._stop_after_consumers() if consumers else relay.stop()
