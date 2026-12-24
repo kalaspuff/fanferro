@@ -37,7 +37,7 @@ from fanferro._core import (
     LeaseError,
     ShutdownError,
 )
-from fanferro._utils import Duration, check_choice, optional_seconds, seconds
+from fanferro._utils import Duration, as_encodable, check_choice, optional_seconds, seconds
 from fanferro.actions import Discard, HandlerAction, Reject, Requeue, Retry
 from fanferro.batching import BatchResult
 from fanferro.codecs import is_json_content_type, media_type
@@ -355,7 +355,11 @@ class _Settler:
             info = error_details(error)
             details["error_type"] = info["error_type"]
             details["error_message"] = info["error_message"]
-        await self._call(message, lambda delivery: delivery.dead_letter(reason, details))
+        details = {name: as_encodable(value) for name, value in details.items()}
+        # A handler that waits for it keeps its slot, which others could use while the dead-letter queue is out.
+        slot: _Slot | None = message._slot
+        patient = slot is None or not slot.held
+        await self._call(message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient))
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())
