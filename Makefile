@@ -1,7 +1,7 @@
 # Development tasks. All Python commands run through uv, which rebuilds the native
 # extension when Rust sources change.
 
-.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check audit reference wheels wheels-fast clean
+.PHONY: help sync check lint fmt typecheck test test-fast test-rust e2e-rust docs-check audit reference licenses wheels wheels-fast clean
 
 help:  ## List targets
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -45,8 +45,9 @@ test-rust:  ## Rust unit tests
 e2e-rust:  ## Rust end-to-end tests (needs FANFERRO_TEST_ENDPOINT_URL)
 	cargo test -p fanferro-core --test aws_emulator
 
-docs-check:  ## Code/docs consistency checks
+docs-check:  ## Code/docs consistency checks, and THIRD-PARTY-LICENSES against Cargo.lock
 	uv run python scripts/check_consistency.py
+	uv run python scripts/third_party_licenses.py --check
 
 audit:  ## Known vulnerabilities in the locked Rust and Python dependencies (needs cargo-audit: cargo install cargo-audit --locked)
 	cargo audit --deny unsound --deny yanked
@@ -56,6 +57,9 @@ audit:  ## Known vulnerabilities in the locked Rust and Python dependencies (nee
 
 reference:  ## Regenerate generated reference docs
 	uv run python scripts/generate_reference.py
+
+licenses:  ## Regenerate THIRD-PARTY-LICENSES (after a change of Cargo.lock)
+	uv run --no-project scripts/third_party_licenses.py
 
 # Free-threaded CPython needs a wheel for each of its versions; the abi3 wheel serves the others.
 FREE_THREADED ?= 3.14t 3.15t
