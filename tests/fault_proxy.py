@@ -275,6 +275,10 @@ class FaultProxy:
         finally:
             self.end_outage()
 
+    def silenced(self) -> int:
+        """How many connections the client still has that a ``"blackhole"`` silenced."""
+        return len(self._silent & set(self.open))
+
     def of(self, operation: str) -> list[Call]:
         return [call for call in list(self.calls) if call.operation == operation]
 

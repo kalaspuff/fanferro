@@ -288,6 +288,8 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below).
   In an outage a quota for each client and service keeps the retries to about four per second, so that they add
   little to the load of a service that fails; within seconds of its end calls are retried again.
+* After a call that got no answer the client opens new connections: those that lay idle are likely as dead (a NAT
+  gateway that failed over, a service that moved to other addresses), and each would cost a call its timeout.
 * An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
   `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
   retried, and the error (`kind="transient"`) says what came instead.
