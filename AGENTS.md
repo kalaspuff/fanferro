@@ -196,6 +196,10 @@ protocol issue), fix, keep the test.
   search longer with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_SECONDS=60 uv run pytest
   tests/e2e/test_network_soak.py -n 3` (`FANFERRO_SOAK_SEED` is the first seed; a seed draws the same weather, but
   what it hits depends on the timing).
+* The life cycle (`tests/unit/test_properties_lifecycle.py`): a state machine calls start, run, stop, close, cancel and the
+  like in any order while handlers fail, hang, ignore their cancellation or stop what runs them, and checks that all ends in
+  time, nothing is handled after a stop and no task, error or message is left behind. A change to starting or stopping gets
+  an example test in `tests/integration/test_stops.py`; search longer with `FANFERRO_HYPOTHESIS_SCALE=12`.
 * Races between threads: `tests/unit/test_threads.py` (several event loops in threads, each with a
   client of its own; what clients share) and the exit and fork tests of
   `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with
