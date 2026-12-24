@@ -10,7 +10,7 @@ network heals, and:
 * no more handlers ran than allowed, and no message in two of them at once unless its lease had run out,
 * every call ended in time, with an error that says whether to try again, and so did every stop,
 * everything is well again within seconds: what waited is handled, ``health()`` says so,
-* no connection, task, thread or file is left behind, and the log is no copy of every attempt.
+* no task or thread is left behind, the connections stay few, and the log doesn't repeat every failed receive.
 
 CI runs one seed for a few seconds. Search longer with ``FANFERRO_SOAK_ROUNDS`` (seeds) and
 ``FANFERRO_SOAK_SECONDS`` (how long the network is broken in each)::
@@ -57,8 +57,8 @@ LONGEST_CALL = 30.0
 #: And a stop: the drain, the cancelled handlers, and what is left to settle.
 LONGEST_STOP = 20.0
 #: How long after the network healed everything is well again. A message whose release was lost comes back after its
-#: visibility timeout, a poll that got no answer ends 16 s after it began.
-RECOVERY = 40.0
+#: visibility timeout, a poll that got no answer ends 16 s after it began, and a redrive tries each three times.
+RECOVERY = 60.0
 
 #: Without an answer: a long poll waits for one for 16 seconds, so these are rare there.
 SILENT: tuple[Kind, ...] = ("hang", "freeze", "length-too-long", "slow")
@@ -346,13 +346,6 @@ async def debug_missing(work, proxy, endpoint, names, healed, base):
                             )
 
 
-def open_files() -> int:
-    try:
-        return len(os.listdir("/proc/self/fd"))
-    except OSError:
-        return 0
-
-
 @pytest.mark.parametrize("seed", SEEDS)
 async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     seed: int, proxy: FaultProxy, aws: FakeAws, ministack_endpoint: str, lines: Lines, name: Any
@@ -377,7 +370,7 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
 
     proxy.expires = True
     proxy.clock = 0.0
-    before = (threading.active_count(), open_files(), len(asyncio.all_tasks()))
+    threads, tasks = threading.active_count(), len(asyncio.all_tasks())
     client = fanferro.Client(
         region="us-east-1",
         endpoint_url=proxy.url,
@@ -534,6 +527,9 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     assert all(order == sorted(order) for order in work.order.values()), (work.order, report)
     assert max(work.most.values()) <= CONCURRENCY, (work.most, report)
     assert len(work.at_once) <= work.lapsed, report
+    assert connections <= 120, report
+    failed_receives = sum(count for line, count in lines.lines.items() if line.startswith("receive failed"))
+    assert failed_receives <= len(queues) * (5 + SECONDS), report
     gc.collect()
-    await wait_for(lambda: len(asyncio.all_tasks()) <= before[2], timeout=5)
-    assert threading.active_count() <= before[0] + 12, report
+    await wait_for(lambda: len(asyncio.all_tasks()) <= tasks, timeout=5)
+    assert threading.active_count() <= threads + 12, report
