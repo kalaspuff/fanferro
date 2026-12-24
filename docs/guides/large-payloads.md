@@ -37,7 +37,8 @@ send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores wi
 
 ## Bucket + key or presigned URL
 
-* `reference="s3"`: consumers need `s3:GetObject` (and KMS decrypt for SSE-KMS).
+* `reference="s3"`: consumers need `s3:GetObject` (and KMS decrypt for SSE-KMS), and `s3:ListBucket` on the bucket:
+  without it S3 answers `AccessDenied` for an object that is gone, too, and nothing tells which of the two it is.
 * `reference="url"`: consumers download with plain HTTPS - useful for other teams/accounts that
   should not get S3 permissions. Presigned URLs expire after `presign_ttl` (24 hours by default,
   at most 7 days, the limit of AWS signatures). A message that waits longer (a consumer outage, a
@@ -82,8 +83,8 @@ their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers
   reach. Messages whose pointer names another bucket fail to decode (`message.decode_failed`) and
   are dead-lettered. A pointer can carry a URL as well as a bucket and key that were never read,
   so deletes are checked on their own: the consumer refuses to delete in another bucket and emits
-  `consumer.error`. Grant consumers `s3:GetObject` (and `s3:DeleteObject`) on the payload buckets
-  only, too.
+  `consumer.error`. Grant consumers `s3:GetObject`, `s3:ListBucket` (and `s3:DeleteObject`) on the payload
+  buckets only, too.
 * `bucket_owners`: the accounts that own buckets of other accounts in `allowed_buckets`, by bucket
   name (see [Bucket owners](#bucket-owners)).
 * `verify_checksum`: the size and SHA-256 recorded in the pointer are checked (on by default). With
