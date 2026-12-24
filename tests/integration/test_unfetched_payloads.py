@@ -71,8 +71,7 @@ async def test_a_message_goes_back_for_an_hour_until_its_payload_can_be_fetched(
     bucket, suffix = name("payloads"), ".fifo" if fifo else ""
     async with memory_client(broker=broker, large_payloads=_payloads(bucket)) as client:
         queue = client.queue(name("large") + suffix, dead_letter=fanferro.DeadLetterQueue(name("dlq") + suffix))
-        group = {"group_id": "g"} if fifo else {}
-        await queue.send({"text": "x" * 2000}, **group)
+        await queue.send({"text": "x" * 2000}, group_id="g" if fifo else None)
         handled: list[fanferro.Message[Any]] = []
         failed: list[fanferro.Event] = []
         unavailable: list[fanferro.Event] = []
