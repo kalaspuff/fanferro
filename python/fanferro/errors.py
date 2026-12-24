@@ -139,7 +139,19 @@ class EncodeError(CodecError):
 
 
 class DecodeError(CodecError):
-    """Message bytes could not be decoded into the requested type."""
+    """Message bytes could not be decoded into the requested type.
+
+    Its text names the keys of the message on the way to what is wrong, which are as long as the
+    message's sender likes: past 4,000 characters the middle is left out.
+    """
+
+    def __init__(self, *args: object) -> None:
+        if args and isinstance(text := args[0], str) and len(text) > _LONGEST_DECODE_ERROR:
+            args = (f"{text[: _LONGEST_DECODE_ERROR - 1000]} ... {text[-995:]}", *args[1:])
+        super().__init__(*args)
+
+
+_LONGEST_DECODE_ERROR = 4000
 
 
 class RoutingError(FanferroError):

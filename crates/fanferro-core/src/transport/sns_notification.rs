@@ -17,11 +17,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use serde::Deserialize;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::sns_signature::SignedDocument;
 use crate::error::{Error, Result};
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, reserved};
+use crate::util::received_time;
 
 /// Whether to unwrap SNS notification bodies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -195,7 +195,7 @@ pub fn unwrap(body: &str, mode: SnsUnwrap) -> Result<Option<Unwrapped>> {
             topic_arn: raw.topic_arn,
             verified: false,
             subject: raw.subject,
-            timestamp: raw.timestamp.and_then(|t| OffsetDateTime::parse(&t, &Rfc3339).ok()),
+            timestamp: raw.timestamp.and_then(|t| received_time(&t)),
             sequence_number: raw.sequence_number,
             token: raw.token,
         },

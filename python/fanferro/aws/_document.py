@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import email.utils
 import functools
@@ -186,10 +187,13 @@ def _time(value: Any, path: tuple[str, ...]) -> datetime:
         except ValueError:
             try:
                 parsed = email.utils.parsedate_to_datetime(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 parsed = None
         if parsed is not None:
-            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            parsed = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+            with contextlib.suppress(OverflowError):  # past the years 1 to 9999 in UTC, which documents are written in
+                parsed.astimezone(UTC)
+                return parsed
     raise DecodeError(f"{_render(path)}: expected a time, got {_kind(value)}")
 
 
