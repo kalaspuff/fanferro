@@ -48,8 +48,8 @@ During 0.x only the latest minor release receives fixes.
   (pydantic, msgspec) for messages from other trust domains. Whatever a body holds (nesting too deep
   to parse, numbers out of range, invalid bytes), the built-in codecs, `message.json()` and body
   matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
-  a negative `fanferro.attempt` counts as 0, cached decoders are capped per content type, and
-  idempotency keys of ids longer than 200 characters are their SHA-256.
+  a `fanferro.attempt` counts as 0 to 1,000,000,000 attempts, cached decoders are capped per content
+  type, and idempotency keys of ids longer than 200 characters are their SHA-256.
 * **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle
   subscription confirmations only when SNS signed them (`Client(verify_sns_signatures=True)`, the
   default): the signing certificate is fetched only over HTTPS from the SNS endpoint of the topic's
