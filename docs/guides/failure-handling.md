@@ -6,8 +6,8 @@ When a handler raises:
 
 1. **Handler actions** decide explicitly: `fanferro.Retry(delay=...)`, `fanferro.Requeue(delay=...)`,
    `fanferro.Reject(reason)` (dead-letter now), `fanferro.Discard(reason)` (delete, no retries).
-   `Retry` and `Requeue` count as attempts: once the attempt number reached `max_attempts`,
-   `DeadLetterPolicy.on_exhausted` applies to them as in step 4. A delay is a non-negative number
+   `Retry` and `Requeue`, like `message.retry()` and `message.requeue()`, count as attempts: once the
+   attempt number reached `max_attempts`, `DeadLetterPolicy.on_exhausted` applies to them as in step 4. A delay is a non-negative number
    of seconds: `Retry(delay=-1)` and `message.retry(delay=-1)` raise `ConfigurationError` (also a
    `ValueError`) and leave the message unsettled.
 2. `RetryPolicy.classify(error)` (if set) may return `"retry"`, `"dead_letter"` or `"discard"`.
@@ -24,10 +24,10 @@ The attempt number is SQS's receive count (plus the attempts of requeued copies)
 knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
 untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
 failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
-`on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, or no dead-letter queue) is not run again by
-the process that saw it fail. Only past attempt 20 (or twice `max_attempts`, if that is more) is it taken for one that crashes its workers, and given up without
-another try. A `RedrivePolicy` with a lower `maxReceiveCount`, such as the 5 of a
-standard queue's `DeadLetterQueue`, moves it earlier. Messages whose handler could not run, since
+`on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
+again by the process that saw it fail. Only past attempt 20 (or twice `max_attempts`, if that is more) is it taken for one that crashes its workers, and given up without
+another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
+queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (5, and 20 on FIFO queues). Messages whose handler could not run, since
 [S3](#when-s3-or-sns-cannot-be-reached) or the [idempotency store](#when-a-store-or-a-registry-is-out) is out, are dead-lettered
 at `max_attempts` as before, with that error. A handler must therefore stand another run also with `max_attempts=1`, as
 delivery is at least once.

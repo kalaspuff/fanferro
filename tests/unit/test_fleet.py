@@ -2,10 +2,11 @@
 
 Each seed draws a fleet and what happens to it: how the consumers retry and give up, whether a store guards the
 handlers, whether they take batches, messages that fail, processes that crash (in the middle of a handler, or once its
-effects are done), stall past their leases or are replaced by a deployment, and an outage of what the handlers need.
-Whatever happens, no message may be lost or given up that no handler has failed on, a group is handled in order and
-one message at a time, a message has its effect once unless a process went away with it, and all of it ends in bounded
-time.
+effects are done), stall past their leases or are replaced by a deployment, a message that crashes every process that
+handles it, and an outage of what the handlers need. Whatever happens, no message may be lost, or given up by a
+consumer although no handler has failed on it (SQS moves those received ``maxReceiveCount`` times all the same); no
+process runs a message again that it saw fail its last attempt; a group is handled in order and one message at a time;
+a message has its effect once unless a process went away with it; and all of it ends in bounded time.
 
 ``FANFERRO_SOAK_ROUNDS=2000`` searches longer (about 30 a second), ``FANFERRO_SOAK_SEED`` is the first seed.
 """
@@ -64,6 +65,8 @@ class Plan:
     failures: tuple[int, ...] = (1, 2, 4, 99)
     """How often those fail."""
     crashes: int = 0
+    poison: int = 0
+    """How many messages crash every process that handles them (for ever with ``on_exhausted="retry"``)."""
     suspensions: int = 0
     deployments: int = 0
     outage: float = 0.0
@@ -89,6 +92,7 @@ class Plan:
             deployments=rng.choice((0, 0, 2, 5)),
             outage=rng.choice((0, 0, 60, 300)),
             store=rng.random() < 0.5,
+            poison=int(seed % 5 == 1),
         )
         if seed % 3 == 0:
             return plan
@@ -112,6 +116,8 @@ class Ledger:
         self.plan = plan
         self.began: collections.Counter[int] = collections.Counter()
         self.failed: collections.Counter[int] = collections.Counter()
+        self.last_failed: collections.Counter[tuple[int, str]] = collections.Counter()
+        """How often a message failed in a process at its last attempt or after it."""
         self.effects: collections.Counter[int] = collections.Counter()
         self.cut_off: collections.Counter[int] = collections.Counter()
         """How often a crash, a suspension or a stop came while a process held the message."""
@@ -147,6 +153,13 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
     outage = clock.now + rng.uniform(0, plan.lasts / 2) if plan.outage else float("inf")
     dies_with = set(rng.sample(range(plan.messages), min(plan.crashes // 2, plan.messages)))
     """Messages whose first handler's process dies once their effects are done."""
+    poison = set(rng.sample(range(plan.messages), plan.poison)) if plan.on_exhausted != "retry" else set()
+
+    def failed(process: Process, messages: list[fanferro.Message[Any]]) -> None:
+        for message in messages:
+            n = message.json()["n"]
+            ledger.failed[n] += 1
+            ledger.last_failed[n, process.name] += message.attempt >= (plan.max_attempts or float("inf"))
 
     def make_consumer(process: Process, client: fanferro.Client, queue: fanferro.Queue) -> fanferro.Consumer:
         async def handle(messages: list[fanferro.Message[Any]]) -> None:
@@ -164,12 +177,16 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
             try:
                 await process.gate(rng.choice((0.02, 0.2, 1, 5, 40)) * rng.random())
                 ended = True
+                if poison.intersection(numbers) and process in fleet.processes:
+                    kill(process)
+                    spawn(replace(rng.uniform(1, 60)))
+                    await process.gate()
                 if outage <= clock.now < outage + plan.outage:
-                    ledger.failed.update(numbers)
+                    failed(process, messages)
                     raise ConnectionError("the database is down")
                 failing = [n for n in numbers if ledger.failed[n] < needs[n]]
                 if failing:
-                    ledger.failed.update(numbers)
+                    failed(process, messages)
                     raise ValueError("a message that fails")
                 for n in numbers:
                     ledger.effects[n] += 1
@@ -208,11 +225,17 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
 
     fleet = Fleet(sqs, make_consumer, rng)
     tasks: set[asyncio.Task[Any]] = set()
+    errors: list[BaseException] = []
 
     def spawn(coroutine: Any) -> None:
         task = asyncio.get_running_loop().create_task(coroutine)
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        task.add_done_callback(ended)
+
+    def ended(task: asyncio.Task[Any]) -> None:
+        tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            errors.append(error)
 
     async def replace(after: float) -> None:
         await asyncio.sleep(after)
@@ -243,6 +266,7 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
         for process in list(fleet.processes):
             if process in fleet.processes:
                 await fleet.start()
+            if process in fleet.processes:  # it did not crash meanwhile
                 ledger.cut_off.update(process.holds())
                 await fleet.stop(process)
 
@@ -268,6 +292,8 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
         await asyncio.sleep(1)
     took = clock.now - began
     await fleet.end()
+    if errors:
+        raise errors[0]
     return Report(plan, ledger, sqs, took, groups)
 
 
@@ -279,6 +305,9 @@ def _problems(report: Report) -> list[str]:
     def problem(number: int, text: str) -> None:
         problems.append("\n    ".join([f"message {number} ({report.groups[number]}) {text}:", *sqs.history[number]]))
 
+    for (n, process), times in ledger.last_failed.items():
+        if times > 1 and plan.on_exhausted != "retry" and plan.strategy == "visibility":  # a copy is another message
+            problem(n, f"was run {times} times by {process} after its last attempt")
     for n in range(plan.messages):
         dead = [why for number, why in sqs.dead if number == n]
         if not ledger.effects[n] and not dead and plan.on_exhausted != "discard" and not sqs.messages:
