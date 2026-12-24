@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Literal
 
 import pytest
@@ -151,9 +152,10 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
 
 @pytest.mark.parametrize("error", [ValueError, fanferro.Reject])
 async def test_error_texts_that_no_message_can_carry_reach_the_dead_letter_queue_escaped(
-    error: type[Exception],
+    error: type[Exception], caplog: pytest.LogCaptureFixture
 ) -> None:
     # The name of a file that is not UTF-8 has lone surrogates, and SQS refuses U+FFFF.
+    caplog.set_level(logging.CRITICAL, logger="fanferro")  # pytest-xdist cannot send a log with them either
     client = memory_client()
     queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
     failed: list[fanferro.Event] = []
