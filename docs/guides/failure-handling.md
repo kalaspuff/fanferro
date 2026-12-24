@@ -128,7 +128,8 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
   `ready()`: which bucket or other region is asked is up to who sends the message.
 * A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
   need it go back for five minutes or more meanwhile (`message.requeued`), which is no attempt, so that messages without a payload in S3
-  find a place. On a FIFO queue SQS counts the receive.
+  find a place. This takes `sqs:SendMessage` on the queue: without it, on a FIFO queue, and in a Lambda function with
+  `report_batch_item_failures=False`, SQS counts the receive.
 * Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute: a fetch that gets no answer takes
   some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.

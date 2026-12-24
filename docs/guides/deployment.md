@@ -516,7 +516,8 @@ The function returns `{"batchItemFailures": [...]}`, so the event source mapping
 item failures (`FunctionResponseTypes: ["ReportBatchItemFailures"]`; without it Lambda ignores the
 response and deletes every record of an invocation that returned, retried ones too). For a mapping
 without it, pass `report_batch_item_failures=False`: an invocation with failed records then raises
-`BatchItemFailuresError`, and the whole batch comes back.
+`BatchItemFailuresError`, and the whole batch comes back. Don't use `Requeue` or
+`RetryPolicy(strategy="requeue")` there: the original comes back beside its copy when another record of its batch fails.
 
 | Outcome of a record | Response | Effect |
 | --- | --- | --- |
@@ -542,7 +543,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * Besides what the event source mapping needs (`sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:GetQueueAttributes`), the function's role needs `sqs:GetQueueUrl` (queue resolution, unless
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
-  backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue`),
+  backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue` and for messages that go back
+  [untried](failure-handling.md#when-s3-or-sns-cannot-be-reached)),
   `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
   `kms:GenerateDataKey` for those it sends to).
 * Test functions with `fanferro.testing.invoke_sqs_handler(handler, queue)`, which receives a
