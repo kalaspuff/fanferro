@@ -194,7 +194,7 @@ pub struct RedriveReport {
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
     /// The messages that stay in the dead-letter queue, those that came back after this run had moved
-    /// them included.
+    /// them included, and those another run may have moved meanwhile, as they could not be kept hidden.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -826,6 +826,10 @@ impl<'a> Redrive<'a> {
                 wanted = wanted.min(rate.ceil() as usize).max(1);
             }
             if received.is_empty() {
+                // At a low rate, not long before their turn: they would have to be kept hidden until then.
+                let early = self.options.visibility_timeout / 2;
+                self.wait_until(self.next_send.checked_sub(early).unwrap_or(self.next_send)).await;
+                self.scan.check_cancelled()?;
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
@@ -1147,6 +1151,22 @@ impl<'a> Redrive<'a> {
         failed: &mut HashSet<Option<String>>,
     ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
+        let (messages, lapsed): (Vec<_>, Vec<_>) =
+            messages.into_iter().partition(|message| self.scan.hold.is_ours(message));
+        for message in lapsed {
+            if fifo {
+                self.block_group(Some(url.to_owned()), &message);
+                failed.insert(message.system.message_group_id.clone());
+            }
+            let error = Error::validation(
+                "the message may have become visible again before its turn came, as extending its visibility failed, so \
+                 another run may have moved it: redrive it again",
+            );
+            self.not_moved(message, Some(url.to_owned()), error);
+        }
+        if messages.is_empty() {
+            return None;
+        }
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
         let at = self.moved.clock.now();
         let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {
@@ -1184,12 +1204,20 @@ impl<'a> Redrive<'a> {
     /// messages is not made up for with a burst.
     async fn throttle(&mut self, count: usize) {
         if let Some(rate) = self.options.max_per_second {
-            tokio::select! {
-                () = tokio::time::sleep_until(self.next_send) => {}
-                () = self.scan.cancelled.cancelled() => return,
+            self.wait_until(self.next_send).await;
+            if self.scan.cancelled.is_cancelled() {
+                return;
             }
             // Capped: a rate next to zero would not fit a `Duration`.
             self.next_send = Instant::now() + Duration::from_secs_f64((count as f64 / rate).min(MAX_PAUSE_SECONDS));
+        }
+    }
+
+    /// Waits until `time`, or until the run is cancelled.
+    async fn wait_until(&self, time: Instant) {
+        tokio::select! {
+            () = tokio::time::sleep_until(time) => {}
+            () = self.scan.cancelled.cancelled() => {}
         }
     }
 }

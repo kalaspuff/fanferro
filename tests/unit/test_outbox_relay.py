@@ -9,7 +9,8 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -311,6 +312,230 @@ async def test_a_second_cancellation_ends_a_relay_whose_last_marking_hangs(memor
         assert task.cancelled()
         for marking in relay._settling:
             marking.cancel()
+
+
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("method", ["claim_batch", "mark_published", "marks again"])
+async def test_a_store_that_closes_the_client_does_not_wait_for_itself(
+    method: str, eager: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if eager:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    # The close waited for the relay, and the relay for the call of the store.
+    store = InMemoryOutbox()
+    name = "claim_batch" if method == "claim_batch" else "mark_published"
+    original = getattr(store, name)
+    closed: list[str] = []
+    stuck: list[bool] = []
+    failures = [ConnectionError("the database restarts")] if method == "marks again" else []
+
+    async def closing(*args: object) -> object:
+        if failures:
+            raise failures.pop()
+        if not stuck:
+            await memory_client.close()
+        closed.append(relay.state)
+        return await original(*args)
+
+    monkeypatch.setattr(store, name, closing)
+    queue = memory_client.queue("outbox-closes")
+    relay = OutboxRelay(memory_client, store, poll_interval=0.01)
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        running = asyncio.create_task(relay.run())
+        await asyncio.wait([running], timeout=5)
+        if not running.done():  # nothing else ends what waits for itself
+            stuck.append(True)
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
+            pytest.fail("the store and the relay wait for each other")
+        assert closed
+        assert closed[0] != "stopped", "it goes on once the call returned"
+        assert (relay.state, store.claimed) == ("stopped", [])
+        assert memory_client._closing is not None
+        await asyncio.wait_for(memory_client._closing, 5)
+
+
+async def test_a_task_that_a_store_started_waits_for_the_relay_as_it_closes_the_client(
+    memory_client: fanferro.Client,
+) -> None:
+    # An application that shuts down as its database goes: it closes that once the relay marked what it published.
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if not closing:
+                closing.append(asyncio.create_task(close()))
+            return await super().claim_batch(limit)
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            await _turns()
+            await super().mark_published(ids)
+
+    async def close() -> list[str]:
+        await memory_client.close()
+        return [relay.state, *store.published]
+
+    closing: list[asyncio.Task[list[str]]] = []
+    store = Store()
+    async with memory_client:
+        record = store.add(await memory_client.queue("outbox-shutdown").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store)
+        await asyncio.wait_for(relay.run(), 5)
+        assert await asyncio.wait_for(closing[0], 5) == ["stopped", record]
+
+
+async def test_a_hook_that_closes_the_client_waits_for_the_relay(memory_client: fanferro.Client) -> None:
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            raise ConnectionError("the database is down")
+
+    states: list[str] = []
+
+    @memory_client.on("outbox.store_failed")
+    async def close(_: fanferro.Event) -> None:
+        await memory_client.close()
+        states.append(relay.state)
+
+    async with memory_client:
+        relay = OutboxRelay(memory_client, Store(), poll_interval=0.01)
+        await asyncio.wait_for(relay.run(), 5)
+        await wait_for(lambda: bool(states), timeout=5)
+    assert states == ["stopped"]
+
+
+def test_a_client_closed_in_another_event_loop_does_not_wait_for_a_relay() -> None:
+    # Its loop is gone, or its own: waiting for a future of another loop raises, or never ends.
+    client = make_client()
+    claiming = asyncio.Event()
+
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            claiming.set()
+            await asyncio.Event().wait()
+            return []
+
+    async def begin() -> None:
+        tasks.append(asyncio.create_task(OutboxRelay(client, Store()).run()))
+        await claiming.wait()
+
+    async def close() -> None:
+        await asyncio.wait_for(client.close(), 5)
+
+    tasks: list[asyncio.Task[None]] = []
+    first = asyncio.new_event_loop()
+    try:
+        first.run_until_complete(begin())
+        asyncio.run(close())
+    finally:
+        tasks[0].cancel()
+        first.run_until_complete(asyncio.wait(tasks))
+        first.close()
+
+
+async def test_a_store_that_cannot_give_a_record_up_is_warned_about_once(
+    memory_client: fanferro.Client, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.inner = InMemoryOutbox()
+            self.claim_batch = self.inner.claim_batch
+            self.mark_published = self.inner.mark_published
+            self.mark_failed = self.inner.mark_failed
+
+    store = Store()
+    queue = memory_client.queue("outbox-forever")
+    assert memory_client.broker is not None
+    async with memory_client:
+        record = store.inner.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, cast(Any, store), max_attempts=2)
+        caplog.set_level("WARNING", logger="fanferro")
+        with memory_client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            for warnings in (0, 1, 1, 1):
+                assert await relay.run_once() == 0
+                texts = [r.getMessage() for r in caplog.records if "has no mark_abandoned()" in r.getMessage()]
+                assert len(texts) == warnings
+        assert record in texts[0]
+        assert await relay.run_once() == 1, "it was tried all along"
+
+
+async def test_a_record_given_up_is_not_released(memory_client: fanferro.Client) -> None:
+    released: list[str] = []
+
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            released.extend(record.id for record in records)
+            await super().release(records)
+
+    store = Store()
+    queue = memory_client.queue("outbox-given-up")
+    assert memory_client.broker is not None
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, max_attempts=1)
+        with memory_client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            await relay.run_once()
+        assert (len(store.abandoned), released) == (1, [])
+
+
+async def test_a_second_cancellation_ends_a_round_whose_claims_cannot_be_released(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            releasing.set()
+            await answered.wait()
+
+    releasing, answered, sending = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hang(*_: object) -> None:
+        sending.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(memory_client, "publish_prepared", hang)
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", hang)
+    store = Store()
+    async with memory_client:
+        store.add(await memory_client.queue("outbox-cut-off").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store)
+        task = asyncio.create_task(relay.run())
+        await asyncio.wait_for(sending.wait(), 5)
+        task.cancel()
+        await asyncio.wait_for(releasing.wait(), 5)
+        await _turns()
+        assert not task.done()
+        task.cancel()
+        await _turns()
+        ended = task.cancelled()
+        answered.set()
+        await asyncio.wait([task, *relay._settling])
+        assert ended, "a second cancellation does not wait"
+
+
+async def test_a_relay_cancelled_as_it_marks_again_waits_for_the_store(memory_client: fanferro.Client) -> None:
+    class Store(InMemoryOutbox):
+        marks = 0
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            marking.set()
+            await go_on.wait()
+            await super().mark_published(ids)
+
+    marking, go_on = asyncio.Event(), asyncio.Event()
+    store = Store()
+    async with memory_client:
+        record = store.add(await memory_client.queue("outbox-again").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01)
+        task = asyncio.create_task(relay.run())
+        await asyncio.wait_for(marking.wait(), 5)
+        task.cancel()
+        await _turns()
+        assert not task.done(), "the store still marks"
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert (store.published, store.marks) == ([record], 2)
 
 
 @pytest.mark.parametrize("cancels", [1, 2])
@@ -871,3 +1096,11 @@ async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCapture
     assert (
         sum("payloads of an outbox relay for outbox-upload-log (large payloads) again" in text for text in texts) == 2
     )
+
+
+async def test_a_relay_runs_with_a_mock_for_its_client() -> None:
+    relay = OutboxRelay(Mock(), InMemoryOutbox(), poll_interval=0.01)
+    run = asyncio.create_task(relay.run())
+    await wait_for(lambda: relay.state == "running")
+    relay.stop()
+    await asyncio.wait_for(run, 5)

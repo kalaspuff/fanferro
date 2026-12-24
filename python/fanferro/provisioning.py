@@ -440,7 +440,7 @@ class TopicAttributes:
 _MAX_RECEIVE_COUNT = 5
 """Default ``maxReceiveCount`` of a standard queue's redrive policy (``RetryPolicy.max_attempts``' default)."""
 
-_FIFO_MAX_RECEIVE_COUNT = 20
+FIFO_MAX_RECEIVE_COUNT = 20
 """Default ``maxReceiveCount`` of a FIFO queue's redrive policy (room for receives of handed-back messages)."""
 
 DEFAULT_DEAD_LETTER_ATTRIBUTES = QueueAttributes(message_retention=timedelta(days=14))
@@ -495,7 +495,7 @@ class DeadLetterQueue:
         """The value for a FIFO or standard queue: a queue declared with a URL need not have the suffix in its name."""
         if self.max_receive_count is not None:
             return self.max_receive_count
-        return _FIFO_MAX_RECEIVE_COUNT if fifo else _MAX_RECEIVE_COUNT
+        return FIFO_MAX_RECEIVE_COUNT if fifo else _MAX_RECEIVE_COUNT
 
 
 def attributes_to_aws(attributes: QueueAttributes | TopicAttributes | Mapping[str, str] | None) -> dict[str, str]:

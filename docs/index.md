@@ -17,7 +17,7 @@
   how the checkers differ
 
 Reference: [configuration](reference/configuration.md) · [events](reference/events.md) ·
-[metrics](reference/metrics.md) · [attributes](reference/attributes.md) · [errors](reference/errors.md)
+[metrics](reference/metrics.md) · [attributes](reference/attributes.md) · [errors](reference/errors.md) · [life cycle](reference/life-cycle.md)
 
 Internals: [architecture](architecture.md) · [performance](performance.md) · [parity with AWS](parity/README.md) ·
 [decision records](adr/README.md) · [contributing guide for agents](../AGENTS.md)

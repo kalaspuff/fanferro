@@ -153,7 +153,7 @@ proptest! {
                     // presigned URL that is too long.
                     match checked {
                         Err(checked) => prop_assert_eq!(checked.to_string(), error.to_string()),
-                        Ok(()) => {
+                        Ok(_) => {
                             let too_long = matches!(error, Error::MessageTooLarge { offloaded: true, .. });
                             prop_assert!(presigned && too_long, "only the publish refuses it: {error}");
                         }

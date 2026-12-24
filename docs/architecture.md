@@ -80,8 +80,8 @@ Rust    settle loop batches DeleteMessage / ChangeMessageVisibility (ten at once
 Consuming in AWS Lambda (`fanferro.aws_lambda.sqs_handler`): the event source mapping receives
 the messages, so the engine runs in *external* mode (`ConsumerConfig::external`): no pollers and
 no heartbeats; `accept_records` converts the event's records (`consumer/records.rs`) into received
-messages, leases and decodes them exactly as above, and the Python consumer dispatches them as
-usual. Settlements that delete a message (ack, dead-letter and requeue after their copy) are
+messages, leases them and decodes each on its own, exactly as above but only until the invocation's time runs out, and
+the Python consumer handles each as soon as it is decoded (`Consumer._run_records`: a FIFO group in order). Settlements that delete a message (ack, dead-letter and requeue after their copy) are
 recorded instead of sent (`take_deleted`); visibility changes are sent. The records not deleted
 become the response's `batchItemFailures`, and Lambda deletes the others.
 
@@ -151,7 +151,10 @@ These are relied upon across layers; tests cover each of them.
    A redrive or filtered delete whose caller is cancelled finishes its batch and releases the messages it
    holds in a task of its own, which `client.close()` waits for
    ([ADR 0019](adr/0019-filtered-redrives-hold-what-they-skip.md)).
-   `client.stop()` and `close()` reach every `client.run()`, from its call on.
+   `client.stop()` and `close()` reach every `client.run()`, from its call on, and so do a consumer's and a relay's own stops
+   their `run()`. A stop ends however it is interrupted: the tasks that clean up have begun when they are made
+   (`_begun_task`), and the engine's `close()` is waited for through cancellations
+   ([what each call does in each state](reference/life-cycle.md)).
    Outbox relays stop after the consumers (of every run), whose handlers add to the outbox, and mark what their last
    round published before the client closes ([ADR 0025](adr/0025-outbox-relays-run-like-consumers.md)).
 9. **Events are cheap when unused.** Rust only builds events of kinds that logging or a hook

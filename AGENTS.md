@@ -185,6 +185,12 @@ protocol issue), fix, keep the test.
   included. CI runs one round; search longer with `FANFERRO_SOAK_ROUNDS=20
   FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py -n 4` (and
   `FANFERRO_TEST_EVENT_LOOP=uvloop`).
+* Fleets (`tests/unit/test_fleet.py`): several processes that share nothing but a queue, on a clock of their own that
+  never waits, so an hour takes milliseconds. Each runs the real Python `Consumer` on a model of SQS and of the engine
+  (`tests/fleet.py`: receive counts, FIFO groups, receipt handles, a redrive policy, heartbeats), while processes crash,
+  stall past their leases or are replaced, with the options drawn per seed. Whatever depends on what another process
+  did with a message (attempts, claims, hand-backs) gets its scenario there. CI runs 60 seeds in 2 s; search longer with
+  `FANFERRO_SOAK_ROUNDS=2400 uv run pytest tests/unit/test_fleet.py -n 4` (30 s).
 * The network (`tests/e2e/test_network_faults.py`, MiniStack behind `tests/fault_proxy.py`): a proxy that
   refuses, resets, freezes or cuts connections, answers in AWS's place, breaks batch answers, delays them or
   has a clock of its own, per operation, before the call reached MiniStack or after it was applied. A change
@@ -196,6 +202,10 @@ protocol issue), fix, keep the test.
   search longer with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_SECONDS=60 uv run pytest
   tests/e2e/test_network_soak.py -n 3` (`FANFERRO_SOAK_SEED` is the first seed; a seed draws the same weather, but
   what it hits depends on the timing).
+* The life cycle (`tests/unit/test_properties_lifecycle.py`): a state machine calls start, run, stop, close, cancel and the
+  like in any order while handlers fail, hang, ignore their cancellation or stop what runs them, and checks that all ends in
+  time, nothing is handled after a stop and no task, error or message is left behind. A change to starting or stopping gets
+  an example test in `tests/integration/test_stops.py`; search longer with `FANFERRO_HYPOTHESIS_SCALE=12`.
 * Races between threads: `tests/unit/test_threads.py` (several event loops in threads, each with a
   client of its own; what clients share) and the exit and fork tests of
   `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with

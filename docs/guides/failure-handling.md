@@ -6,8 +6,8 @@ When a handler raises:
 
 1. **Handler actions** decide explicitly: `fanferro.Retry(delay=...)`, `fanferro.Requeue(delay=...)`,
    `fanferro.Reject(reason)` (dead-letter now), `fanferro.Discard(reason)` (delete, no retries).
-   `Retry` and `Requeue` count as attempts: once the attempt number reached `max_attempts`,
-   `DeadLetterPolicy.on_exhausted` applies to them as in step 4. A delay is a non-negative number
+   `Retry` and `Requeue`, like `message.retry()` and `message.requeue()`, count as attempts: once the
+   attempt number reached `max_attempts`, `DeadLetterPolicy.on_exhausted` applies to them as in step 4. A delay is a non-negative number
    of seconds: `Retry(delay=-1)` and `message.retry(delay=-1)` raise `ConfigurationError` (also a
    `ValueError`) and leave the message unsettled.
 2. `RetryPolicy.classify(error)` (if set) may return `"retry"`, `"dead_letter"` or `"discard"`.
@@ -19,6 +19,38 @@ When a handler raises:
    case `DeadLetterPolicy.on_exhausted` applies (default: dead-letter). `on_exhausted="retry"`
    keeps retrying past `max_attempts`, with the backoff of each attempt, until the handler succeeds
    (or SQS redrive moves the message).
+
+The attempt number is SQS's receive count (plus the attempts of requeued copies), less the receives that this consumer
+knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
+untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
+failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
+`on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
+again by the process that saw it fail. Only more than five attempts past `max_attempts` (on a FIFO queue past attempt 20, or twice `max_attempts`
+if that is more) is it taken for one that crashes its workers, and given up without another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
+queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (5, and 20 on FIFO queues). Messages whose handler could not run, since
+[S3](#when-s3-or-sns-cannot-be-reached) or the [idempotency store](#when-a-store-or-a-registry-is-out) is out, are dead-lettered
+at `max_attempts` as before, with that error. A handler must therefore stand another run also with `max_attempts=1`, as
+delivery is at least once.
+
+### A message that crashes its workers
+
+A message whose handler takes the process down with it (out of memory, a segmentation fault) fails without anybody seeing
+it. So it comes back after its visibility timeout and crashes the next process, until a consumer takes it for what it is:
+
+| Queue | Crashes with `max_attempts=5` | with `max_attempts=3` | over about |
+| --- | --- | --- | --- |
+| standard | 10 (`max_attempts + 5`) | 8 | 10 minutes |
+| FIFO | 20 | 20 | 15 minutes |
+
+(At a visibility timeout of 30 seconds and processes that are back within a minute.) SQS ends it earlier where the queue
+has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
+queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
+minutes). On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
+price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
+give up messages that no handler has run. On a standard queue that can still happen to a message that waits in the same
+process behind the crashing one each time (`concurrency=1`, and more receives allowed than the table's crashes):
+`prefetch=0` avoids it, as the consumer then receives only what it can handle at once. Without a dead-letter queue, a message that is given up stays in its queue
+(`on_missing_queue`) but is not run any more.
 
 A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
 a task or future that something else cancelled) fails like any other handler: the consumer raises
@@ -78,7 +110,8 @@ Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetter
 While the DLQ does not answer, answers with an error of the server or throttles, the consumer keeps the message and tries the
 forward again for two minutes. After that, and at once when SQS refuses it (no permission, no such queue) or the
 consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue, without its error. If it
-has attempts left, its handler runs again. Otherwise it is forwarded as `maximum attempts exceeded`, or SQS moves it by
+has attempts left, or another process receives it, its handler runs again. Otherwise it is forwarded as `maximum attempts
+exceeded`, or SQS moves it by
 itself once it was received `max_receive_count` times, with its source but without a reason.
 The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
 where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
@@ -107,7 +140,7 @@ reached until its attempts were used up.
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
 | Payload, or certificate of an SNS signature, cannot be fetched for now | [goes back for about an hour in all](#when-s3-or-sns-cannot-be-reached), then `on_exhausted` | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
-| Attempt > `max_attempts` on receipt | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
+| Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
@@ -139,8 +172,11 @@ with the default of 5 attempts that makes about 27 minutes in all, so raise `max
   some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
 * With `reference="both"` such a fetch takes some 70 seconds, as it tries the URL as well: make that visibility timeout 90
-  seconds or more. Give a Lambda function a timeout above it too. One that ends earlier, while S3 is silent, is cut off
-  before it has handled the other records of its batch, each time, until SQS moves them to the dead-letter queue.
+  seconds or more.
+* In AWS Lambda a fetch ends with the time of the invocation (`timeout_margin` before the function times out), and its
+  message goes back as above. The other records of the batch do not wait for it, but on a FIFO queue those behind it in its
+  group go back too. The function returns only then, so such an invocation takes all of its time, until S3 is known to be silent
+  (three fetches in a row without an answer for 5 seconds or more, in one execution environment).
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
@@ -156,7 +192,8 @@ default `on_exhausted` applies (`"discard"` dead-letters it, as no handler has s
 applies after about 27 minutes by default: raise `max_attempts` to survive a longer outage.
 
 A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
-reported (`consumer.error`), and the message goes on as its handler decided. An error of the store that your own handler raises is an error of the handler, with the backoff of the
+reported (`consumer.error`), and the message goes on as its handler decided. These calls come after the handler, so their time does not
+count towards `handler_timeout`; in AWS Lambda they end with the time of the invocation. An error of the store that your own handler raises is an error of the handler, with the backoff of the
 `RetryPolicy`.
 
 ## Poison messages and redrive
@@ -215,6 +252,9 @@ moves messages until the queue has no visible messages left or `limit` were move
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong. A source that cannot
   be looked up for a reason that may pass is tried a few times, and again 30 seconds later at the earliest, if the
   redrive still goes on then: the next redrive moves the messages it lists meanwhile.
+* A message whose visibility timeout ran out before its turn came, as extending it failed until then, is listed
+  there too: another redrive of the queue can receive it again by then, and may have moved it. Redrive it again, with a
+  longer `visibility_timeout` or at a higher rate if that goes on.
 * A message that fails again while the redrive runs comes back to the dead-letter queue. The redrive
   moves each message once: it leaves such a message there and lists it in `result.not_moved`, also when
   it failed for another `reason` than the one the redrive was limited to. (Messages that say the same
