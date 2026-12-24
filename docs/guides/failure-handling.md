@@ -82,8 +82,7 @@ has attempts left, its handler runs again. Otherwise it is forwarded as `maximum
 itself once it was received `max_receive_count` times, with its source but without a reason.
 The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
 where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
-kept already (twice as many as may be in flight; on a FIFO queue one for every 20, but at least one unless only one message
-may be in flight).
+kept already (twice as many as may be in flight; on a FIFO queue one for every 20, and at least one).
 A copy whose answer was lost may be in the DLQ, so an outage can leave several there, as each receive always could.
 
 Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default) so SQS redrive

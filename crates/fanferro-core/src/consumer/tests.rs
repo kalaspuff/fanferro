@@ -3307,9 +3307,8 @@ async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
 
 #[tokio::test(start_paused = true)]
 async fn copies_hold_up_neither_other_groups_nor_a_handler() {
-    // With few messages in flight one place is left for others all the same.
     for (fifo, in_flight, at_once, waits) in
-        [(true, 20, false, 1), (true, 4, false, 1), (true, 1, false, 0), (false, 20, false, 4), (false, 20, true, 0)]
+        [(true, 20, false, 1), (true, 4, false, 1), (true, 1, false, 1), (false, 20, false, 4), (false, 20, true, 0)]
     {
         let config = ClientConfig::default();
         let fx = if fifo { fifo_fixture(config).await } else { fixture(config).await };
