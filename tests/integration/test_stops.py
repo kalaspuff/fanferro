@@ -341,6 +341,43 @@ async def test_a_handler_left_running_does_not_count_for_the_next_run(memory_cli
         assert not consumer._left_running
 
 
+async def test_a_later_stop_cuts_the_long_poll_of_the_first_short(memory_client: fanferro.Client) -> None:
+    policy = fanferro.ShutdownPolicy(abort_receives=False)
+    consumer = memory_client.consumer("stops-poll", _ignore, wait_time=20, shutdown=policy)
+    async with memory_client:
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.receive_requests == 1)
+        first = asyncio.create_task(consumer.stop())
+        await asyncio.sleep(0.2)
+        assert not first.done()  # it waits for the poll
+        await asyncio.wait_for(consumer.stop(abort_receives=True), 5)
+        await asyncio.wait_for(first, 5)
+
+
+async def test_a_later_stop_gives_handlers_the_time_it_names(memory_client: fanferro.Client) -> None:
+    queue, handling, ended = memory_client.queue("stops-sooner"), asyncio.Event(), []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handling.set()
+        try:
+            await asyncio.sleep(0.5 if message.json()["quick"] else 3600)
+        finally:
+            task = asyncio.current_task()
+            assert task is not None
+            ended.append((message.json()["quick"], bool(task.cancelling())))
+
+    consumer = memory_client.consumer(queue, handler, wait_time=1)
+    async with memory_client:
+        await queue.send_batch([{"quick": True}, {"quick": False}])
+        await consumer.start()
+        await asyncio.wait_for(handling.wait(), 5)
+        first = asyncio.create_task(consumer.stop(drain_timeout=None))
+        await _turns(5)
+        await asyncio.wait_for(consumer.stop(drain_timeout=2), 10)
+        await asyncio.wait_for(first, 5)
+    assert ended == [(True, False), (False, True)]
+
+
 @pytest.mark.parametrize("when", ["before", "starting", "restart"])
 async def test_a_pause_holds_until_resume(
     when: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
