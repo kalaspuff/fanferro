@@ -226,6 +226,10 @@ pub(crate) struct EngineInner {
     receive_token: CancellationToken,
     abort_token: CancellationToken,
     shutdown_token: CancellationToken,
+    /// Runs since the settlements have only a last time ([`ConsumerEngine::begin_grace`]).
+    grace: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Settlements were waited for long enough (see [`SETTLE_GRACE`]).
+    give_up: CancellationToken,
     paused: watch::Sender<bool>,
     state: Mutex<EngineState>,
     pollers: Mutex<Pollers>,
@@ -339,6 +343,12 @@ impl CertificateHealth {
 /// again, doubled with each receive up to [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
 const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
+/// few seconds with retries; without an answer, a delete and all its retries would hold up the shutdown for minutes,
+/// longer than orchestrators wait before they kill a process. After it each call left gets two seconds more
+/// (`settle::LAST_CALL`), and what is not settled then is received again: about 10 s
+/// in all, and 14 s at most (a copy, the delete of its original and the release of other messages, one after another).
+const SETTLE_GRACE: Duration = Duration::from_secs(8);
 /// How often a run of SNS certificate failures is reported with an event.
 const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failed fetch a run of SNS certificate failures ends without a message
@@ -483,7 +493,8 @@ impl EngineInner {
     pub(crate) async fn after_extension(&self, id: u64) {
         let extension = self.leases.lock().get(&id).and_then(|entry| entry.extending.clone());
         if let Some(extension) = extension {
-            let _ = tokio::time::timeout(self.extension_wait(), extension.cancelled()).await;
+            let ended = tokio::time::timeout(self.extension_wait(), extension.cancelled());
+            let _ = self.give_up.run_until_cancelled(ended).await;
         }
     }
 
@@ -1068,6 +1079,8 @@ impl ConsumerEngine {
                 receive_token: CancellationToken::new(),
                 abort_token: CancellationToken::new(),
                 shutdown_token: CancellationToken::new(),
+                give_up: CancellationToken::new(),
+                grace: Mutex::default(),
                 paused: watch::Sender::new(false),
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
@@ -1120,6 +1133,7 @@ impl ConsumerEngine {
                 linger: inner.settings.settle_linger,
                 retry: inner.settings.settle_retry.clone(),
                 backoff: inner.settings.settle_backoff,
+                give_up: inner.give_up.clone(),
             },
             queue,
         ));
@@ -1311,14 +1325,44 @@ impl ConsumerEngine {
         self.inner.leave_dropped.store(true, Ordering::SeqCst);
     }
 
+    /// Starts the time that settlements still get ([`SETTLE_GRACE`]), if it did not start before. [`ConsumerEngine::close`]
+    /// does so; call it earlier when no handler runs any more and none will, but settlements are waited for first.
+    pub fn begin_grace(&self) {
+        let mut grace = self.inner.grace.lock();
+        if grace.is_none() {
+            let give_up = self.inner.give_up.clone();
+            let timer = self.inner.runtime.spawn(async move {
+                tokio::time::sleep(SETTLE_GRACE).await;
+                give_up.cancel();
+            });
+            *grace = Some(timer.abort_handle());
+        }
+    }
+
     /// Closes the engine: releases (or abandons) unsettled messages, flushes pending
-    /// settlements and stops the heartbeat. Call after [`ConsumerEngine::stop_receiving`]
+    /// settlements (for about 10 s at most: what SQS does not answer is given up) and stops the heartbeat. Call after [`ConsumerEngine::stop_receiving`]
     /// and after in-flight handlers finished or were cancelled.
     pub async fn close(&self, release_unsettled: bool) {
         if !release_unsettled {
             self.leave_unsettled();
         }
         self.stop_receiving(false).await;
+        self.begin_grace();
+        self.settle_rest(release_unsettled).await;
+        if let Some(timer) = &*self.inner.grace.lock() {
+            timer.abort();
+        }
+        let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
+        if was != EngineState::Stopped {
+            self.inner.client.events().emit(EventKind::ConsumerStopped, || {
+                Event::new(EventKind::ConsumerStopped, "consumer stopped")
+                    .field("queue", self.inner.settings.queue_name())
+            });
+        }
+    }
+
+    /// Settles what the engine still holds and ends its tasks.
+    async fn settle_rest(&self, release_unsettled: bool) {
         // Background acks complete first: they need the settle loop, which stops below.
         self.inner.settlements.close();
         self.inner.settlements.wait().await;
@@ -1335,7 +1379,8 @@ impl ConsumerEngine {
             let wait = self.inner.extension_wait();
             let extensions = remaining.iter().filter_map(|(_, entry)| entry.extending.clone());
             futures::future::join_all(extensions.map(|extension| async move {
-                let _ = tokio::time::timeout(wait, extension.cancelled_owned()).await;
+                let ended = tokio::time::timeout(wait, extension.cancelled_owned());
+                let _ = self.inner.give_up.run_until_cancelled(ended).await;
             }))
             .await;
             let mut replies = Vec::new();
@@ -1364,13 +1409,6 @@ impl ConsumerEngine {
         let background: Vec<_> = self.inner.background.lock().drain(..).collect();
         for task in background {
             let _ = task.await;
-        }
-        let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
-        if was != EngineState::Stopped {
-            self.inner.client.events().emit(EventKind::ConsumerStopped, || {
-                Event::new(EventKind::ConsumerStopped, "consumer stopped")
-                    .field("queue", self.inner.settings.queue_name())
-            });
         }
     }
 

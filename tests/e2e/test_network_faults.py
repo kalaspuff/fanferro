@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, get_args
 
@@ -164,3 +165,57 @@ async def test_a_consumer_says_that_its_network_is_gone_and_goes_on_when_it_is_b
         await asyncio.wait_for(handled.wait(), 30)
         assert consumer.health().ready()
         await consumer.stop()
+
+
+async def test_stopping_in_an_outage_waits_once_for_everything(
+    proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """SQS falls silent while messages are handled, were received ahead, or wait for their batch to fill: the stop gives
+    their acks, retries and releases the same 10 seconds, whatever it waits for first."""
+    queues = {kind: direct.queue(name(kind)) for kind in ("ahead", "batch", "failing")}
+    for kind, queue in queues.items():
+        await direct.provision(queue)
+        for n in range({"ahead": 4, "batch": 3, "failing": 2}[kind]):
+            await queue.send({"n": n})
+    began: list[str] = []
+    finish = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.append("ahead")
+        await finish.wait()
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        began.append("failing")
+        await finish.wait()
+        if message.body["n"]:
+            raise ValueError("retry me")
+
+    batches = fanferro.Router()
+
+    @batches.route(batch=fanferro.Batch(max_size=2, max_wait=60), when=lambda message: True)
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        began.append("batch")
+        await finish.wait()
+
+    async def stop(consumer: fanferro.Consumer) -> float:
+        started = time.monotonic()
+        await consumer.stop()
+        return time.monotonic() - started
+
+    async with connect(proxy, timeouts=fanferro.Timeouts()) as client:
+        ahead, batch, failing = (client.queue(queue.name) for queue in queues.values())
+        consumers = [
+            client.consumer(ahead, handle, wait_time=1, concurrency=1, prefetch=3),
+            client.consumer(batch, batches, wait_time=1),
+            client.consumer(failing, fail, wait_time=1),
+        ]
+        for consumer in consumers:
+            await consumer.start()
+        await wait_for(lambda: sorted(began) == ["ahead", "batch", "failing", "failing"], timeout=20)
+        await wait_for(lambda: [c.stats().engine.in_flight for c in consumers] == [4, 3, 2], timeout=20)
+        with proxy.outage("blackhole"):
+            stops = [asyncio.ensure_future(stop(consumer)) for consumer in consumers]
+            await asyncio.sleep(0.2)
+            finish.set()
+            took = dict(zip(queues, await asyncio.gather(*stops), strict=True))
+            assert max(took.values()) < 15, took

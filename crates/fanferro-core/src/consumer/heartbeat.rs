@@ -137,7 +137,8 @@ pub(crate) async fn heartbeat_loop(inner: Arc<EngineInner>) {
             rounds.push(round);
         }
     }
-    while let Some(report) = rounds.next().await {
+    // The engine closes, and nothing is held any more: these calls are only seen through while it has time.
+    while let Some(Some(report)) = inner.give_up.run_until_cancelled(rounds.next()).await {
         report_round(&inner, report, &mut reports, &mut warned_access_denied);
     }
 }

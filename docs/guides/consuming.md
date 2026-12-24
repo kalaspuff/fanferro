@@ -379,7 +379,9 @@ Shutdown follows `ShutdownPolicy`:
    event loop);
 4. unfinished messages are released (`release_unfinished`) or left to time out;
 5. pending acks are flushed: automatic acks run in the background and complete, and so does a
-   settlement that started (`await message.ack()`...) even if its handler was cancelled.
+   settlement that started (`await message.ack()`...) even if its handler was cancelled. They take
+   milliseconds; while SQS does not answer, the stop waits about 10 s for them (14 s at most), and messages whose settlement
+   got no answer (`message.ack_failed` for an ack) may be received again.
 
 A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the drain: handlers
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in

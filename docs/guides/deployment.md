@@ -62,7 +62,8 @@ Orchestrators send SIGTERM and kill after a grace period (ECS: 30 s by default, 
 SIGTERM (and SIGINT): stop receiving (the long poll in flight is aborted; with
 `ShutdownPolicy(abort_receives=False)` it may finish instead, ≤ `wait_time`), drain handlers,
 release the rest; a second signal skips the drain. Make sure `ShutdownPolicy.drain_timeout` +
-`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period, plus the
+`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period, plus
+about 10 s (14 at most) for the last acks and releases while SQS does not answer (milliseconds otherwise), and the
 last rounds of an outbox relay: `client.run()` ends its relays once the consumers (of every run of the client) have drained, each after the
 round in progress and one more for what the last handlers added, which take milliseconds while AWS answers and
 at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay always waits

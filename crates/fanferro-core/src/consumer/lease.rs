@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
-use super::settle::{Reply, SettleCommand, SettleKind};
+use super::settle::{Reply, SettleCommand, SettleKind, gave_up, unless_given_up};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
@@ -240,8 +240,10 @@ impl Lease {
 
     /// Waits for a settling slot and enters it (see [`Lease::begin`]).
     pub(crate) async fn start_settling(&self, deletes: bool) {
-        // The semaphore is never closed, so this only fails if the engine is gone.
-        let permit = self.inner.settling.clone().acquire_owned().await.ok();
+        // The semaphore is never closed, so this only fails if the engine is gone. A closing engine that has waited
+        // long enough lets the rest go at once: slots that calls without an answer hold would come free too late.
+        let slot = self.inner.settling.clone().acquire_owned();
+        let permit = self.inner.give_up.run_until_cancelled(slot).await.and_then(Result::ok);
         self.enter_settling(permit, deletes);
     }
 
@@ -488,6 +490,16 @@ impl Lease {
         result
     }
 
+    /// Sends the copy of a message that is deleted afterwards. None is begun once the closing engine gave up: with
+    /// too little time left for both, the message would stay beside its copy.
+    async fn send_copy(&self, queue_url: &str, request: SendRequest) -> Result<()> {
+        if self.inner.give_up.is_cancelled() {
+            return Err(gave_up());
+        }
+        let sending = self.inner.client.backend().sqs.send_message(queue_url, request);
+        unless_given_up(&self.inner.give_up, sending).await.map(drop)
+    }
+
     async fn forward_to_dead_letter_queue(
         &self,
         dlq_url: &str,
@@ -534,15 +546,14 @@ impl Lease {
             deduplication_id: fifo.then(|| message.message_id.clone()),
             trace_header: message.system.aws_trace_header.clone(),
         };
-        let sqs = &self.inner.client.backend().sqs;
         // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
         let without_metadata =
             (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
-        match (sqs.send_message(dlq_url, request).await, without_metadata) {
+        match (self.send_copy(dlq_url, request).await, without_metadata) {
             (Err(error), Some(request)) if error.aws().is_some_and(|e| e.kind == AwsErrorKind::InvalidRequest) => {
-                sqs.send_message(dlq_url, request).await.map(|_| ())
+                self.send_copy(dlq_url, request).await
             }
-            (result, _) => result.map(|_| ()),
+            (result, _) => result,
         }
     }
 
@@ -569,8 +580,8 @@ impl Lease {
                 deduplication_id: fifo.then(|| format!("{}-r{attempt}", message.message_id)),
                 trace_header: message.system.aws_trace_header.clone(),
             };
-            match self.inner.client.backend().sqs.send_message(&self.inner.settings.queue_url, request).await {
-                Ok(_) => self.settle(SettleKind::Delete).await,
+            match self.send_copy(&self.inner.settings.queue_url, request).await {
+                Ok(()) => self.settle(SettleKind::Delete).await,
                 Err(error) => Err(error),
             }
         };
