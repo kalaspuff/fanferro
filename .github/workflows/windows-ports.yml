@@ -1,0 +1,72 @@
+name: Windows ports (temporary)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  UV_LOCKED: "1"
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+  PYTHONWARNDEFAULTENCODING: "1"
+
+jobs:
+  ports:
+    name: ${{ matrix.version }} ${{ matrix.n }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [before, after]
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.version == 'before' && '9b5be66' || github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          save-cache: false
+      - run: uv sync
+      - name: The two files alone
+        shell: pwsh
+        run: |
+          function Ports($when) {
+            $lines = netstat -anp tcp | Select-String '^\s+TCP'
+            $local = $lines | ForEach-Object { ($_.Line.Trim() -split '\s+')[1].Split(':')[-1] } | Sort-Object -Unique | Where-Object { [int]$_ -ge 49152 }
+            $states = $lines | ForEach-Object { ($_.Line.Trim() -split '\s+')[3] } | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }
+            Write-Host "PORTS ${when}: dynamic ports in use $($local.Count); $($states -join ' ')"
+          }
+          netsh int ipv4 show dynamicport tcp
+          Ports "at the start"
+          uv run --no-sync pytest -q tests/unit/test_properties_stores.py tests/unit/test_properties_roundtrip.py
+          Ports "after the two files"
+          foreach ($i in 1..5) { Start-Sleep 30; Ports "$($i * 30) s later" }
+      - name: The suite
+        shell: pwsh
+        run: |
+          $sampler = Start-Job {
+            while ($true) {
+              $n = (netstat -anp tcp | Select-String 'TIME_WAIT').Count
+              "$(Get-Date -Format HH:mm:ss) TIME_WAIT $n" | Add-Content $using:PWD/ports.log
+              Start-Sleep 5
+            }
+          }
+          uv run --no-sync pytest -n auto --dist worksteal -q -m "not e2e" -k "not ministack"
+          $code = $LASTEXITCODE
+          Stop-Job $sampler
+          $max = (Get-Content ports.log | ForEach-Object { [int]($_ -split ' ')[-1] } | Measure-Object -Maximum).Maximum
+          Write-Host "PORTS during the suite: at most $max in TIME_WAIT"
+          Get-Content ports.log | ForEach-Object { "PORTS $_" }
+          exit $code
