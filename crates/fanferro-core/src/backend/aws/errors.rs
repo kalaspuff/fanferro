@@ -5,7 +5,7 @@ use aws_smithy_runtime_api::http::Response as HttpResponse;
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use aws_types::request_id::RequestId;
 
-use super::answers::{Incomplete, given_code, has_request_id, is_foreign};
+use super::answers::{Incomplete, has_request_id, is_foreign};
 use super::credentials::{Refused, error_chain, load_failure};
 use crate::error::{AwsError, AwsErrorKind, Error, is_time_refusal};
 
@@ -45,23 +45,19 @@ where
         SdkError::ServiceError(context) => {
             let service_error = context.err();
             let head = operation == "HeadBucket";
-            let code = err
-                .raw_response()
-                .and_then(|response| given_code(service_error.code(), response, head))
-                .map(str::to_string);
+            let foreign = err.raw_response().is_some_and(|response| is_foreign(response, head));
+            let code = service_error.code().filter(|_| !foreign).map(str::to_string);
             let mut message = service_error.message().map(str::to_string);
             let empty = service_error.source().is_some_and(|source| source.is::<ErrorMetadata>());
             // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
-            if code.is_none() && message.is_none() {
+            if code.is_none() && (message.is_none() || foreign) {
                 message = err.raw_response().and_then(|response| foreign_answer(response, service_error, empty, head));
             }
             let refused = err.raw_response().and_then(|response| response.extension::<Refused>());
             let kind = match refused {
                 // Credentials that are loaded again: the next call gets others.
                 Some(Refused { passes: true }) => AwsErrorKind::Transient,
-                _ if err.raw_response().is_some_and(|response| is_foreign(code.as_deref(), response, head)) => {
-                    AwsErrorKind::Transient
-                }
+                _ if foreign => AwsErrorKind::Transient,
                 _ => classify(code.as_deref(), message.as_deref(), status),
             };
             (kind, code, message)

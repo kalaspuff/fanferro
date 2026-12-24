@@ -27,6 +27,9 @@ const CONNECT: Duration = Duration::from_millis(3100);
 /// payload, or a deadline of its own (an AWS Lambda function).
 const PATIENCE: Duration = Duration::from_secs(15);
 
+/// How long the document of a refusal may take: whether it is one of the store's is all that it is read for.
+const REFUSAL: Duration = Duration::from_secs(3);
+
 /// How long a fetch may take in all, for a server that sends a little at a time.
 const LONGEST: Duration = Duration::from_secs(300);
 
@@ -177,11 +180,14 @@ async fn is_of_store(response: &mut reqwest::Response) -> bool {
     }
     // The document is a few hundred bytes long.
     let mut start = Vec::new();
-    while start.len() < 1024
-        && let Ok(Some(chunk)) = response.chunk().await
-    {
-        start.extend_from_slice(&chunk);
-    }
+    let reading = async {
+        while start.len() < 1024
+            && let Ok(Some(chunk)) = response.chunk().await
+        {
+            start.extend_from_slice(&chunk);
+        }
+    };
+    let _ = tokio::time::timeout(REFUSAL, reading).await;
     let start = String::from_utf8_lossy(&start);
     start.contains("<Error") && start.contains("<Code>")
 }

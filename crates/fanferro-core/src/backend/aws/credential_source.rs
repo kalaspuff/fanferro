@@ -104,6 +104,8 @@ enum Answer {
     /// None yet, since then.
     Awaited(Instant),
     Status(u16),
+    /// A refusal of STS or SSO that names no request, so that it may be of a proxy on the way.
+    Unsigned(u16),
     /// None came in time.
     TimedOut,
     /// None came: what happened.
@@ -228,7 +230,18 @@ impl HttpConnector for ProviderConnector {
         HttpConnectorFuture::new(async move {
             let result = connector.call(request).await;
             let answer = match &result {
-                Ok(response) => Answer::Status(response.status().as_u16()),
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let far = matches!(service, Service::Sts | Service::Sso);
+                    let named = ["x-amzn-requestid", "x-amz-request-id", "x-amzn-errortype"]
+                        .iter()
+                        .any(|name| response.headers().contains_key(*name));
+                    if far && !named && (400..500).contains(&status) {
+                        Answer::Unsigned(status)
+                    } else {
+                        Answer::Status(status)
+                    }
+                }
                 Err(error) if error.is_timeout() => Answer::TimedOut,
                 Err(error) => Answer::Failed(format!("could not be reached: {}", cause(error))),
             };
@@ -398,6 +411,7 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
         }
         return failure(message, worked);
     }
+    let (code, text) = answered(error).unwrap_or_default();
     // Not when renewing the session's token failed because its service is away.
     let away = asked.is_some_and(|asked| match asked.answer {
         Answer::Status(status) => status >= 500 || matches!(status, 408 | 429),
@@ -462,8 +476,15 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
             Answer::Awaited(_) => return LoadFailure::timed_out(format!("{service} did not answer in time")),
             Answer::TimedOut => return LoadFailure::timed_out(format!("{service} did not answer in time")),
             Answer::Failed(what) => return failure(format!("{service} {what}"), true),
-            Answer::Status(status) => {
-                let (code, text) = answered(error).unwrap_or_default();
+            Answer::Unsigned(status) if code.is_empty() => {
+                return failure(
+                    format!(
+                        "{service} answered {status} without an error of AWS's, perhaps from a proxy on the way to it"
+                    ),
+                    true,
+                );
+            }
+            Answer::Status(status) | Answer::Unsigned(status) => {
                 let mistimed = is_time_refusal(Some(&code), &text.to_ascii_lowercase());
                 let transient = mistimed
                     || *status >= 500
