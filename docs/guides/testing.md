@@ -110,12 +110,12 @@ async def test_signup_flow() -> None:
 
 The broker models SQS/SNS/S3 behaviour that matters for processing, as real AWS behaves (see
 [parity with AWS](../parity/README.md)): visibility timeouts, receive counts, receipt handles of
-earlier receives, redrive to DLQs (the receive count carries over, and a `RedrivePolicy` SQS would
-refuse fails when it is set), FIFO groups and deduplication, delays, queue attributes SQS would
+earlier receives, redrive to DLQs (the receive count carries over, a `RedrivePolicy` SQS would
+refuse fails when it is set, and nothing moves to a DLQ whose `RedriveAllowPolicy` no longer allows the queue), FIFO groups and deduplication, delays, queue attributes SQS would
 refuse, the 60 seconds before a deleted queue's name can be used again and between two purges,
 SNS fan-out with filter policies (none to queues encrypted with `alias/aws/sqs`, which SNS cannot
 use, and none a queue's policy does not allow), dead-letter queues of subscriptions (also for
-messages a queue's policy refuses, as AWS documents; no run on AWS has confirmed that), raw and
+messages a queue's policy refuses), raw and
 wrapped delivery, X-Ray headers of active topics, presigned URLs. Filter policies support what SNS
 supports (exact values, `prefix`, `suffix`, `equals-ignore-case`, `wildcard`, `cidr`, `anything-but`, `numeric`, `exists`,
 `$or`, nested keys of `MessageBody` policies), with its limits, and a policy SNS would refuse fails
@@ -188,7 +188,8 @@ What each team has to set up is in
 [Provisioning → Topics and queues of two accounts](provisioning.md#topics-and-queues-of-two-accounts).
 The broker evaluates policies as IAM documents it (`Allow` and `Deny`, principals, wildcards, the
 string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over SQS's and SNS's quotas
-(a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
+(a queue's policy has at most 20 statements and 8,192 bytes), as well as a topic's policy that names an
+action SNS does not take there, such as `sns:*`. It has these limits: it knows accounts, not
 their users and roles, so an account may do anything with its own queues and topics, and a client is
 the role that a statement about its account means (whom it allows, in `Principal` or
 `aws:PrincipalArn`, or whom a `Deny` leaves out; an account's root ARN is the whole account in

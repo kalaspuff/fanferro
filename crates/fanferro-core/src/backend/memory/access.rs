@@ -105,9 +105,69 @@ pub(super) enum Decision {
     Denied,
 }
 
-/// The answer to a topic policy with two statements of one `Sid`, or two without one. No recorded run
-/// shows SNS's.
-pub(super) const UNIQUE_IDS: &str = "Every policy statement must have a unique ID";
+/// The service whose resource a policy is of: they refuse different documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Service {
+    Sqs,
+    Sns,
+}
+
+/// SNS's actions as IAM lists them ([service reference](https://servicereference.us-east-1.amazonaws.com/v1/sns/sns.json)),
+/// in lower case, and `Receive`, which its default policy once named.
+const SNS_ACTIONS: [&str; 41] = [
+    "addpermission",
+    "checkifphonenumberisoptedout",
+    "confirmsubscription",
+    "createplatformapplication",
+    "createplatformendpoint",
+    "createsmssandboxphonenumber",
+    "createtopic",
+    "deleteendpoint",
+    "deleteplatformapplication",
+    "deletesmssandboxphonenumber",
+    "deletetopic",
+    "getdataprotectionpolicy",
+    "getendpointattributes",
+    "getplatformapplicationattributes",
+    "getsmsattributes",
+    "getsmssandboxaccountstatus",
+    "getsubscriptionattributes",
+    "gettopicattributes",
+    "listendpointsbyplatformapplication",
+    "listoriginationnumbers",
+    "listphonenumbersoptedout",
+    "listplatformapplications",
+    "listsmssandboxphonenumbers",
+    "listsubscriptions",
+    "listsubscriptionsbytopic",
+    "listtagsforresource",
+    "listtopics",
+    "optinphonenumber",
+    "publish",
+    "putdataprotectionpolicy",
+    "receive",
+    "removepermission",
+    "setendpointattributes",
+    "setplatformapplicationattributes",
+    "setsmsattributes",
+    "setsubscriptionattributes",
+    "settopicattributes",
+    "subscribe",
+    "tagresource",
+    "untagresource",
+    "verifysmssandboxphonenumber",
+];
+
+/// Whether SNS takes `action` (in lower case) in a topic's policy. A run showed that it refuses `*`,
+/// `sns:*`, `sns:Unsubscribe` and actions it does not have (docs/parity X7). It documents
+/// [11 valid ones](https://docs.aws.amazon.com/sns/latest/dg/sns-access-policy-language-api-permissions-reference.html#sns-valid-policy-actions);
+/// whether it refuses its other actions (`sns:CreateTopic`) and patterns of some (`sns:Get*`) too was not
+/// asked, so they pass.
+fn topic_policy_may_name(action: &str) -> bool {
+    action.strip_prefix("sns:").is_some_and(|name| {
+        SNS_ACTIONS.contains(&name) || (name.contains(['*', '?']) && !name.bytes().all(|byte| byte == b'*'))
+    })
+}
 
 /// Why a policy is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,12 +175,14 @@ pub(super) enum Refusal {
     /// It is not a policy document. AWS does not say what is wrong with it, nor does the broker's
     /// answer: the reason is for tests and debugging.
     Malformed(String),
-    /// A statement has no `Resource`, the only missing part that a run has shown SQS to name.
+    /// A statement of a queue's policy has no `Resource`, the only missing part that SQS names.
     NoResource,
+    /// It is this many bytes long, more than the quota.
+    Bytes { count: usize, quota: usize },
     /// It has this many statements, more than the quota.
     Statements { count: usize, quota: usize },
-    /// A statement of a topic's policy is about an action of another service.
-    OtherService,
+    /// SNS refuses it, in these words.
+    Sns(&'static str),
     /// It breaks another rule: which, in the broker's words.
     Rule(String),
 }
@@ -157,6 +219,9 @@ const QUEUE_QUOTAS: Quotas =
 /// [Quotas of a topic's policy](https://docs.aws.amazon.com/sns/latest/dg/sns-access-policy-language-api-permissions-reference.html#sns-policy-quotas).
 const TOPIC_QUOTAS: Quotas =
     Quotas { bytes: 30 * 1024, statements: 100, principals: 200, actions: None, conditions: None };
+
+/// SNS's answer to a statement without a resource, and here to one with several.
+const SINGLE_RESOURCE: &str = "Policy statement must apply to a single resource!";
 
 /// A parsed policy document.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -196,7 +261,7 @@ struct Principals {
 impl Policy {
     /// Parses the policy of a queue. The error says what is wrong with it.
     pub(super) fn of_queue(document: &str) -> Result<Self, Refusal> {
-        let policy = Self::parse(document)?;
+        let policy = Self::parse(document, Service::Sqs)?;
         policy.check(document, QUEUE_QUOTAS)?;
         Ok(policy)
     }
@@ -204,21 +269,26 @@ impl Policy {
     /// Parses the policy of the topic `topic_arn`, each statement of which must be about that topic.
     /// The error says what is wrong with it.
     pub(super) fn of_topic(document: &str, topic_arn: &str) -> Result<Self, Refusal> {
-        let policy = Self::parse(document)?;
-        // docs/parity X7: probed with an action of SQS. `*` and all of SNS's pass, which no run has tried.
-        let of_sns = |action: &String| action == "*" || action.starts_with("sns:");
-        if !policy.statements.iter().all(|statement| statement.actions.listed.iter().all(of_sns)) {
-            return Err(Refusal::OtherService);
+        let policy = Self::parse(document, Service::Sns)?;
+        // What a `NotAction` may name was not asked.
+        let in_scope = |Except { listed, except }: &Except<Vec<String>>| {
+            listed.iter().all(|action| {
+                if *except { action == "*" || action.starts_with("sns:") } else { topic_policy_may_name(action) }
+            })
+        };
+        if !policy.statements.iter().all(|statement| in_scope(&statement.actions)) {
+            return Err(Refusal::Sns("Policy statement action out of service scope!"));
         }
         policy.check(document, TOPIC_QUOTAS)?;
         // Only one statement can do without an id.
         let ids: HashSet<&str> = policy.statements.iter().map(|statement| statement.id.as_str()).collect();
         if ids.len() < policy.statements.len() {
-            return Err(Refusal::Rule(UNIQUE_IDS.into()));
+            return Err(Refusal::Sns("Every policy statement must have a unique ID"));
         }
         for Statement { resources, .. } in &policy.statements {
             match resources.listed.as_slice() {
                 [resource] if !resources.except && wildcard_match(resource, topic_arn) => {}
+                [_, _, ..] if !resources.except => return Err(Refusal::Sns(SINGLE_RESOURCE)),
                 _ => {
                     return Err(Refusal::Rule(format!("the Resource of a statement must be the topic, {topic_arn}")));
                 }
@@ -235,7 +305,9 @@ impl Policy {
                 Ok(())
             }
         };
-        within("bytes", document.len(), quotas.bytes)?;
+        if document.len() > quotas.bytes {
+            return Err(Refusal::Bytes { count: document.len(), quota: quotas.bytes });
+        }
         if self.statements.len() > quotas.statements {
             return Err(Refusal::Statements { count: self.statements.len(), quota: quotas.statements });
         }
@@ -249,7 +321,7 @@ impl Policy {
     }
 
     /// Parses a policy document, whatever the size.
-    fn parse(document: &str) -> Result<Self, Refusal> {
+    fn parse(document: &str, service: Service) -> Result<Self, Refusal> {
         let document: Value = serde_json::from_str(document).map_err(|_| "the policy is not valid JSON".to_string())?;
         let document = document.as_object().ok_or("the policy is not a JSON object")?;
         // Without a version, a policy is of the first.
@@ -259,9 +331,9 @@ impl Policy {
         let statements = match document.get("Statement") {
             // Without a statement, a policy is refused rather than one that allows nothing.
             Some(Value::Array(statements)) if !statements.is_empty() => {
-                statements.iter().map(Statement::parse).collect::<Result<_, _>>()?
+                statements.iter().map(|statement| Statement::parse(statement, service)).collect::<Result<_, _>>()?
             }
-            Some(statement @ Value::Object(_)) => vec![Statement::parse(statement)?],
+            Some(statement @ Value::Object(_)) => vec![Statement::parse(statement, service)?],
             _ => return Err("the policy has no Statement".into()),
         };
         Ok(Self { statements })
@@ -283,7 +355,10 @@ impl Policy {
 }
 
 impl Statement {
-    fn parse(statement: &Value) -> Result<Self, Refusal> {
+    /// Parses a statement. SQS takes one without a `Principal` or an `Action`, and SNS does not
+    /// (docs/parity X7). Such a statement is about nobody or nothing here, whatever its `Effect`: what
+    /// SQS makes of it was not asked.
+    fn parse(statement: &Value, service: Service) -> Result<Self, Refusal> {
         let statement = statement.as_object().ok_or("a statement is not a JSON object")?;
         let either = |name: &str, not: &str| match (statement.get(name), statement.get(not)) {
             (Some(value), None) => Ok(Some((value.clone(), false))),
@@ -291,27 +366,41 @@ impl Statement {
             (None, None) => Ok(None),
             (Some(_), Some(_)) => Err(format!("a statement has both {name} and {not}")),
         };
-        // SQS names this one also when more is missing.
-        let (resources, except) = either("Resource", "NotResource")?.ok_or(Refusal::NoResource)?;
-        let resources = Except { listed: strings(&resources).ok_or("a Resource is not a string")?, except };
+        let resources = match either("Resource", "NotResource")? {
+            Some((resources, except)) => {
+                let listed = strings(&resources).ok_or("a Resource is not a string")?;
+                if listed.is_empty() {
+                    return Err("the Resource of a statement is an empty list".into());
+                }
+                Some(Except { listed, except })
+            }
+            // SQS names this one also when more is missing.
+            None if service == Service::Sqs => return Err(Refusal::NoResource),
+            None => None,
+        };
         let allow = match statement.get("Effect").and_then(Value::as_str) {
             Some("Allow") => true,
             Some("Deny") => false,
             _ => return Err("the Effect of a statement must be Allow or Deny".into()),
         };
-        let (principals, except) =
-            either("Principal", "NotPrincipal")?.ok_or("a statement of a resource's policy needs a Principal")?;
-        if allow && except {
-            return Err("NotPrincipal is not supported with the Effect Allow".into());
-        }
-        let principals = Except { listed: Principals::parse(&principals)?, except };
-        let (actions, except) = either("Action", "NotAction")?.ok_or("a statement has no Action")?;
-        let actions = strings(&actions).ok_or("an Action is not a string")?;
-        let actions: Except<Vec<String>> =
-            Except { listed: actions.iter().map(|action| action.to_ascii_lowercase()).collect(), except };
-        if actions.listed.is_empty() || resources.listed.is_empty() {
-            return Err("the Action or Resource of a statement is an empty list".into());
-        }
+        let principals = match either("Principal", "NotPrincipal")? {
+            Some((_, true)) if allow => return Err("NotPrincipal is not supported with the Effect Allow".into()),
+            Some((principals, except)) => Except { listed: Principals::parse(&principals)?, except },
+            None if service == Service::Sqs => Except { listed: Principals::default(), except: false },
+            None => return Err("a statement of a topic's policy needs a Principal".into()),
+        };
+        let actions = match either("Action", "NotAction")? {
+            Some((actions, except)) => {
+                let actions = strings(&actions).ok_or("an Action is not a string")?;
+                if actions.is_empty() {
+                    return Err("the Action of a statement is an empty list".into());
+                }
+                Except { listed: actions.iter().map(|action| action.to_ascii_lowercase()).collect(), except }
+            }
+            None if service == Service::Sqs => Except { listed: Vec::new(), except: false },
+            None => return Err(Refusal::Sns("Policy statement must specify an action")),
+        };
+        let resources = resources.ok_or(Refusal::Sns(SINGLE_RESOURCE))?;
         let mut conditions = Vec::new();
         match statement.get("Condition") {
             None => {}
@@ -493,6 +582,9 @@ impl Condition {
                 Quantifier::Any => self.if_exists,
                 Quantifier::None => self.negated || self.if_exists,
             },
+            // Nothing compares with what is no ARN, not even a negated operator: `ArnNotEquals` on
+            // `aws:SourceAccount` lets no account send (docs/parity X1).
+            Some(value) if self.comparison == Comparison::Arn && !is_arn(&value) => false,
             Some(value) => {
                 // The caller may be any user or role of its account, so the one the policy means:
                 // whom it allows, or whom it leaves out of a denial.
@@ -566,6 +658,11 @@ fn strings(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `value` has the six components of an ARN.
+fn is_arn(value: &str) -> bool {
+    value.starts_with("arn:") && value.splitn(6, ':').count() == 6
+}
+
 /// Whether `value` matches `pattern`, ARN component by component: a `*` does not span a colon,
 /// except in the last component.
 fn arn_match(pattern: &str, value: &str) -> bool {
@@ -629,7 +726,7 @@ mod tests {
 
     fn decide(statements: &Value, request: &Request<'_>) -> Decision {
         let document = json!({"Version": "2012-10-17", "Statement": statements}).to_string();
-        Policy::parse(&document).unwrap().decide(request)
+        Policy::parse(&document, Service::Sqs).unwrap().decide(request)
     }
 
     /// An `Allow` for SNS to send, under `condition`.
@@ -751,6 +848,14 @@ mod tests {
             (json!({"ForAnyValue:StringEquals": {"aws:SourceArn": TOPIC}}), true),
             (json!({"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}), false),
             (json!({"NotIpAddress": {"aws:SourceIp": "10.0.0.0/8"}}), true),
+            // An account id is no ARN: no ARN operator holds, negated or not (docs/parity X1).
+            (json!({"ArnEquals": {"aws:SourceAccount": "222222222222"}}), false),
+            (json!({"ArnLike": {"aws:SourceAccount": "*"}}), false),
+            (json!({"ArnNotEquals": {"aws:SourceAccount": "222222222222"}}), false),
+            (json!({"ArnNotEquals": {"aws:SourceAccount": "333333333333"}}), false),
+            (json!({"ArnNotLikeIfExists": {"aws:SourceAccount": "333333333333"}}), false),
+            // Without the key, a negated one does.
+            (json!({"ArnNotEquals": {"aws:SourceOwner": "333333333333"}}), true),
             (json!({"Null": {"aws:SourceArn": "true"}}), false),
             (json!({"Null": {"aws:SourceArn": false}}), true),
             (json!({"Null": {"aws:SourceVpc": "true"}}), true),
@@ -838,7 +943,7 @@ mod tests {
             json!({
                 "Effect": "Allow", "Resource": TOPIC,
                 "Principal": {"AWS": (0..principals).map(|i| format!("{i:012}")).collect::<Vec<_>>()},
-                "Action": (0..actions).map(|i| format!("sns:Action{i}")).collect::<Vec<_>>(),
+                "Action": SNS_ACTIONS[..actions].iter().map(|name| format!("sns:{name}")).collect::<Vec<_>>(),
             })
         };
         let statements = |count: usize| {
@@ -864,7 +969,8 @@ mod tests {
         assert!(Policy::of_topic(&document(vec![statement(20, 200)]), TOPIC).is_ok());
         assert!(Policy::of_topic(&document(vec![statement(1, 201)]), TOPIC).is_err());
         let padded = |length: usize| format!("{:<length$}", statements(1));
-        assert!(Policy::of_queue(&padded(8192)).is_ok() && Policy::of_queue(&padded(8193)).is_err());
+        assert!(Policy::of_queue(&padded(8192)).is_ok());
+        assert_eq!(Policy::of_queue(&padded(8193)).unwrap_err(), Refusal::Bytes { count: 8193, quota: 8192 });
         assert!(Policy::of_topic(&padded(30_720), TOPIC).is_ok() && Policy::of_topic(&padded(30_721), TOPIC).is_err());
         let conditions = |count: usize| {
             let keys: serde_json::Map<_, _> = (0..count).map(|i| (format!("aws:Key{i}"), json!("x"))).collect();
@@ -889,7 +995,11 @@ mod tests {
             Policy::of_topic(&json!({"Statement": [statement("1"), statement(second)]}).to_string(), TOPIC)
         };
         assert!(two("2").is_ok());
-        assert_eq!(two("1").unwrap_err(), Refusal::Rule(UNIQUE_IDS.into()));
+        assert_eq!(two("1").unwrap_err(), Refusal::Sns("Every policy statement must have a unique ID"));
+        assert_eq!(
+            Policy::of_topic(&document(json!([TOPIC, "*"])), TOPIC).unwrap_err(),
+            Refusal::Sns("Policy statement must apply to a single resource!")
+        );
         for resource in [json!(format!("{TOPIC}-2")), json!([TOPIC, "*"]), json!([])] {
             assert!(Policy::of_topic(&document(resource.clone()), TOPIC).is_err(), "{resource}");
         }
@@ -921,7 +1031,7 @@ mod tests {
     #[test]
     fn malformed_policies_are_refused() {
         let complete = json!({"Effect": "Allow", "Principal": "*", "Action": "a", "Resource": "*"});
-        let parse = |document: Value| Policy::parse(&document.to_string());
+        let parse = |document: Value| Policy::parse(&document.to_string(), Service::Sns);
         assert!(parse(json!({"Statement": complete})).is_ok());
         for document in [
             json!("text"),
@@ -957,7 +1067,48 @@ mod tests {
             statement.retain(|_, value| !value.is_null());
             assert!(parse(json!({"Statement": statement})).is_err(), "{change}");
         }
-        assert!(Policy::parse("{").is_err());
+        assert!(Policy::parse("{", Service::Sns).is_err());
+    }
+
+    #[test]
+    fn a_statement_of_a_queue_without_a_principal_or_an_action_allows_nothing() {
+        // SQS takes both (docs/parity X7).
+        let whole = json!({"Effect": "Allow", "Principal": "*", "Action": "sqs:*", "Resource": QUEUE});
+        assert_eq!(decide(&whole, &DELIVERY), Decision::Allowed);
+        for missing in ["Principal", "Action"] {
+            for effect in ["Allow", "Deny"] {
+                let mut statement = whole.clone();
+                statement["Effect"] = json!(effect);
+                statement.as_object_mut().unwrap().remove(missing);
+                assert_eq!(decide(&statement, &DELIVERY), Decision::NotAllowed, "{statement}");
+                assert_eq!(decide(&json!([statement, whole]), &DELIVERY), Decision::Allowed, "{statement}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_policy_of_a_topic_names_actions_that_topics_have() {
+        // docs/parity X7
+        for (action, accepted) in [
+            (json!("sns:Publish"), true),
+            (json!("SNS:Subscribe"), true),
+            (json!(["sns:GetTopicAttributes", "sns:Receive"]), true),
+            // Not asked: SNS may refuse these too.
+            (json!("sns:TagResource"), true),
+            (json!("sns:Get*"), true),
+            (json!("*"), false),
+            (json!("sns:*"), false),
+            (json!("sns:Unsubscribe"), false),
+            (json!("sns:NoSuchAction"), false),
+            (json!("sqs:SendMessage"), false),
+            (json!(["sns:Publish", "sns:Unsubscribe"]), false),
+        ] {
+            let document =
+                json!({"Statement": {"Effect": "Allow", "Principal": "*", "Action": action, "Resource": TOPIC}});
+            let refusal = Policy::of_topic(&document.to_string(), TOPIC).err();
+            let expected = Refusal::Sns("Policy statement action out of service scope!");
+            assert_eq!(refusal, (!accepted).then_some(expected), "{action}");
+        }
     }
 
     #[test]
@@ -1050,14 +1201,21 @@ mod tests {
             json!(["arn:aws:sns:us-east-1:222222222222:other", TOPIC]),
         ]);
         let conditions = proptest::collection::vec((operators, keys, values), 0..3);
-        let nots = (proptest::bool::weighted(0.1), proptest::bool::weighted(0.1));
-        (principals, actions, resources, conditions, nots).prop_map(
-            |(principal, action, resource, conditions, (not_action, not_resource))| {
+        let rarely = || proptest::bool::weighted(0.1);
+        let nots = (rarely(), rarely());
+        let missing = (rarely(), rarely());
+        (principals, actions, resources, conditions, nots, missing).prop_map(
+            |(principal, action, resource, conditions, (not_action, not_resource), (no_principal, no_action))| {
                 let mut statement = json!({"Effect": "Allow", "Principal": principal});
                 statement[if not_action { "NotAction" } else { "Action" }] = action;
                 statement[if not_resource { "NotResource" } else { "Resource" }] = resource;
                 for (operator, key, value) in conditions {
                     statement["Condition"][operator][key] = value;
+                }
+                for (name, missing) in [("Principal", no_principal), ("Action", no_action)] {
+                    if missing {
+                        statement.as_object_mut().unwrap().remove(name);
+                    }
                 }
                 statement
             },
@@ -1073,7 +1231,7 @@ mod tests {
         ) {
             use crate::provision::policy_doc::allows_topic;
             let document = json!({"Version": "2012-10-17", "Statement": statements});
-            let policy = Policy::parse(&document.to_string()).unwrap();
+            let policy = Policy::parse(&document.to_string(), Service::Sqs).unwrap();
             if allows_topic(&document, QUEUE, TOPIC) {
                 proptest::prop_assert_eq!(policy.decide(&DELIVERY), Decision::Allowed);
             }

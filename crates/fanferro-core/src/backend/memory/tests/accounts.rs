@@ -233,18 +233,21 @@ async fn what_a_queue_does_not_take_goes_to_the_subscriptions_dead_letter_queue(
 
     shared.publish("delivered").await;
     assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq).len()), (1, 0));
-    // The policy refuses the topic; the queue refuses the message; SNS may not use the queue's key.
+    // The policy refuses the topic (as on AWS, docs/parity X3); SNS may not use the queue's key.
     for (change, back) in [
         (attributes(&[("Policy", "")]), from_topic(QUEUE)),
-        (attributes(&[("MaximumMessageSize", "1024")]), attributes(&[("MaximumMessageSize", "262144")])),
         (attributes(&[("KmsMasterKeyId", "alias/aws/sqs")]), attributes(&[("KmsMasterKeyId", "")])),
     ] {
         sqs.set_queue_attributes(QUEUE_URL, &change).await.unwrap();
-        let message = "m".repeat(2000);
-        shared.publish(&message).await;
-        assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq)), (0, vec![message]), "{change:?}");
+        shared.publish("refused").await;
+        assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq)), (0, vec!["refused".into()]), "{change:?}");
         sqs.set_queue_attributes(QUEUE_URL, &back).await.unwrap();
     }
+    // The queue refuses more than 100 attributes, but no message as too long.
+    let too_many = (0..101).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect();
+    let request = PublishRequest { message: "m".into(), attributes: too_many, ..PublishRequest::default() };
+    shared.partner.sns.publish(TOPIC, request).await.unwrap();
+    assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq).len()), (0, 0), "nor does the dead-letter queue");
     // The dead-letter queue needs the topic's permission as well: without it, the message is lost.
     sqs.set_queue_attributes(&dlq, &attributes(&[("Policy", "")])).await.unwrap();
     sqs.delete_queue(QUEUE_URL).await.unwrap();
@@ -322,7 +325,10 @@ async fn accounts_use_each_others_topics_as_their_policies_allow() {
     refusal(stranger.set_topic_attribute(TOPIC, "DisplayName", "x").await);
     refusal(stranger.delete_topic(TOPIC).await);
 
-    let everything = to_account(OWN, &["sns:*"]);
+    // SNS refuses `sns:*` in a topic's policy.
+    let actions =
+        ["sns:SetTopicAttributes", "sns:GetTopicAttributes", "sns:ListTagsForResource", "sns:DeleteTopic"].as_slice();
+    let everything = to_account(OWN, actions);
     shared.partner.sns.set_topic_attribute(TOPIC, "Policy", &everything["Policy"]).await.unwrap();
     shared.own.sns.get_topic_attributes(TOPIC).await.unwrap();
     shared.own.sns.list_topic_tags(TOPIC).await.unwrap();
@@ -405,7 +411,7 @@ async fn malformed_policies_and_owners_are_refused() {
 
 #[tokio::test]
 async fn malformed_policies_are_refused_with_the_texts_of_aws() {
-    // What SQS and SNS answered on 2026-12-23 (docs/parity X7).
+    // What SQS and SNS answered in the two runs of 2026-12-23 (docs/parity X7).
     let (_, backend) = broker();
     let statement = |id: usize, action: &str, resource: &str| json!({"Sid": id.to_string(), "Effect": "Allow", "Principal": "*", "Action": action, "Resource": resource});
     let of = |count: usize, action: &str| {
@@ -438,6 +444,64 @@ async fn malformed_policies_are_refused_with_the_texts_of_aws() {
         let expected = of_topic.map(|text| format!("Invalid parameter: {prefix}{text}"));
         assert_eq!(answer, expected.map(|text| ("InvalidParameter".to_string(), text)), "{policy}");
     }
+}
+
+#[tokio::test]
+async fn policies_with_one_part_missing_or_unusual_are_answered_as_by_aws() {
+    // The run of 2026-12-23, 18:41 UTC (docs/parity X7): each change to a statement that is right.
+    let (_, backend) = broker();
+    let queue =
+        |reason: &str| Some(("InvalidAttributeValue", format!("Invalid value for the parameter Policy.{reason}")));
+    let topic = |reason: &str| Some(("InvalidParameter", format!("Invalid parameter: {reason}")));
+    let because = |reason: &str| topic(&format!("Attributes Reason: {reason}"));
+    let scope = || because("Policy statement action out of service scope!");
+    let null = || topic("Policy Error: null");
+    let sent = "sqs:SendMessage";
+    let cases = [
+        (sent, json!({}), None),
+        (sent, json!({"Principal": null}), None),
+        (sent, json!({"Action": null}), None),
+        (sent, json!({"Resource": null}), queue(" Reason: Missing required field Resource.")),
+        (sent, json!({"Effect": null}), queue("")),
+        ("sns:Publish", json!({}), None),
+        ("sns:Publish", json!({"Principal": null}), null()),
+        ("sns:Publish", json!({"Principal": null, "Resource": null}), null()),
+        ("sns:Publish", json!({"Resource": null}), because("Policy statement must apply to a single resource!")),
+        ("sns:Publish", json!({"Action": null}), because("Policy statement must specify an action")),
+        ("sns:Publish", json!({"Effect": null}), null()),
+        ("sns:Subscribe", json!({}), None),
+        ("sns:Unsubscribe", json!({}), scope()),
+        ("sns:NoSuchAction", json!({}), scope()),
+        ("sns:*", json!({}), scope()),
+        ("*", json!({}), scope()),
+    ];
+    for (n, (action, change, expected)) in cases.into_iter().enumerate() {
+        let mut statement = json!({"Effect": "Allow", "Principal": {"AWS": OWN}, "Action": action, "Resource": "*"});
+        let parts = statement.as_object_mut().unwrap();
+        parts.extend(change.as_object().unwrap().clone());
+        parts.retain(|_, value| !value.is_null());
+        let settings = policy(&statement);
+        let created = if action == sent {
+            backend.sqs.create_queue(&format!("q{n}"), &settings, &StringMap::new()).await
+        } else {
+            backend.sns.create_topic(&format!("t{n}"), &settings, &StringMap::new()).await
+        };
+        let answer = created.err().map(|error| code_and_message(&error));
+        assert_eq!(answer, expected.map(|(code, text)| (code.to_string(), text)), "{action} {change}");
+    }
+    let one = json!({"Sid": "one", "Effect": "Allow", "Principal": "*", "Action": "sns:Publish", "Resource": "*"});
+    let same_id = policy(&json!([one, one]));
+    let error = backend.sns.create_topic("same", &same_id, &StringMap::new()).await.unwrap_err();
+    let expected = because("Every policy statement must have a unique ID");
+    assert_eq!(Some(code_and_message(&error)), expected.map(|(code, text)| (code.to_string(), text)));
+
+    // 8,192 bytes, spaces included.
+    let text = policy(&json!({"Effect": "Allow", "Principal": "*", "Action": sent, "Resource": "*"}))["Policy"].clone();
+    let sized = |bytes: usize| attributes(&[("Policy", &format!("{text:<bytes$}"))]);
+    backend.sqs.create_queue("fits", &sized(8192), &StringMap::new()).await.unwrap();
+    let error = backend.sqs.create_queue("over", &sized(8193), &StringMap::new()).await.unwrap_err();
+    let expected = ("InvalidParameterValue".to_string(), "Submitted policy is over max allowed size.".to_string());
+    assert_eq!(code_and_message(&error), expected);
 }
 
 #[tokio::test(start_paused = true)]

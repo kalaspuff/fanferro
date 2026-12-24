@@ -84,7 +84,7 @@ pub(super) fn account_of(arn: &str) -> Option<&str> {
 
 /// Delivers a message of a topic to a queue as SNS does; whether the queue took it. Nothing
 /// arrives in a queue that is gone, whose policy does not let the topic send, that is encrypted
-/// with the AWS managed key (docs/parity S8), or that refuses the message (as too long, say).
+/// with the AWS managed key (docs/parity S8), or that refuses the message (as one with too many attributes, say, but not as too long).
 pub(super) fn deliver(
     state: &mut State,
     topic_arn: &str,

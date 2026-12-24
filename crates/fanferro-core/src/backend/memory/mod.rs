@@ -260,6 +260,7 @@ fn queue_policy_refused(operation: &'static str, refusal: &access::Refusal) -> E
             operation,
             format!("{count} statements were found in the submitted policy, max allowed is {quota}"),
         ),
+        access::Refusal::Bytes { .. } => invalid("sqs", operation, "Submitted policy is over max allowed size."),
         access::Refusal::NoResource => {
             invalid_queue_attribute_because(operation, "Policy", "Missing required field Resource.")
         }
@@ -339,6 +340,14 @@ impl Queue {
 
     fn max_message_size(&self) -> usize {
         self.attributes.get("MaximumMessageSize").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MAX_MESSAGE_SIZE)
+    }
+
+    /// Whether the queue's `RedriveAllowPolicy` lets `source_arn` use it as its dead-letter queue.
+    fn allows_redrive_from(&self, source_arn: &str) -> bool {
+        self.attributes
+            .get("RedriveAllowPolicy")
+            .and_then(|allow| RedriveAllowPolicy::parse(allow, &self.arn).ok())
+            .is_none_or(|allow| allow.allows(source_arn))
     }
 }
 
@@ -863,13 +872,7 @@ impl RedrivePolicy {
                     // SQS's text, with its two full stops.
                     Err("Dead-letter queue must be same type of queue as the source..".to_string())
                 }
-                Some(target)
-                    if !target
-                        .attributes
-                        .get("RedriveAllowPolicy")
-                        .and_then(|allow| RedriveAllowPolicy::parse(allow, &target.arn).ok())
-                        .is_none_or(|allow| allow.allows(source_arn)) =>
-                {
+                Some(target) if !target.allows_redrive_from(source_arn) => {
                     quoted = format!(
                         "RedrivePolicy(maxReceiveCount={}, deadLetterTargetArn={})",
                         policy.max_receive_count, policy.target_arn
@@ -1060,11 +1063,16 @@ fn enqueue(state: &mut State, queue_url: &str, operation: &'static str, request:
     }
     validate_each_attribute(&request.attributes).map_err(|err| invalid("sqs", operation, err.to_string()))?;
     let size = request.body.len() + attributes_encoded_len(&request.attributes);
-    // A notification that quotes a message of up to 1 MiB is longer than any message a sender may send:
-    // SQS takes it (docs/parity M14). Assumed: it moves it to a dead-letter queue too, and a queue with
-    // a lower maximum does not take one longer than that.
-    let from_service = matches!(operation, "SnsDelivery" | "Redrive");
-    if size > queue.max_message_size() && !(from_service && queue.max_message_size() == DEFAULT_MAX_MESSAGE_SIZE) {
+    // What SNS delivers may be longer than the queue takes from senders: a raw message of 2,000 bytes
+    // arrived in a queue of at most 1,024, and a notification that quotes a message of 1 MiB in one of
+    // 1 MiB (docs/parity M14). Assumed: SQS moves such a notification to a dead-letter queue too, but
+    // none longer than a lower maximum of that queue.
+    let unlimited = match operation {
+        "SnsDelivery" => true,
+        "Redrive" => queue.max_message_size() == DEFAULT_MAX_MESSAGE_SIZE,
+        _ => false,
+    };
+    if size > queue.max_message_size() && !unlimited {
         return Err(invalid(
             "sqs",
             operation,
@@ -1327,8 +1335,9 @@ fn normalized_number(value: &str) -> Option<String> {
 
 /// Moves messages that exhausted `maxReceiveCount` to the dead-letter queue.
 ///
-/// A message stays in the source queue when the dead-letter queue does not exist (any more) or
-/// refuses it, for example because it is larger than the dead-letter queue's `MaximumMessageSize`.
+/// A message stays in the source queue when the dead-letter queue does not exist (any more), when its
+/// `RedriveAllowPolicy` does not allow the source queue (any more: docs/parity Q11), or when it refuses
+/// the message, for example because it is larger than the dead-letter queue's `MaximumMessageSize`.
 fn apply_redrive(state: &mut State, queue_url: &str) {
     let Some(queue) = state.queues.get(queue_url) else { return };
     let Some(policy) = queue.attributes.get("RedrivePolicy").and_then(|raw| RedrivePolicy::parse(raw).ok()) else {
@@ -1336,6 +1345,10 @@ fn apply_redrive(state: &mut State, queue_url: &str) {
     };
     let Some(target_url) = state.queue_url_by_arn(&policy.target_arn) else { return };
     let source_arn = queue.arn.clone();
+    // Probed with a policy that became `denyAll`; assumed for a `byQueue` list that lost the queue.
+    if state.queues.get(&target_url).is_some_and(|target| !target.allows_redrive_from(&source_arn)) {
+        return;
+    }
     // Only messages received before can have reached the count.
     let exhausted: Vec<(u64, Enqueue)> = queue
         .messages
@@ -2019,11 +2032,13 @@ fn topic_policy(operation: &'static str, policy: &str, topic_arn: &str) -> Resul
         // docs/parity X7; the texts for the other rules are the broker's.
         let text = match refusal {
             access::Refusal::Malformed(_) | access::Refusal::NoResource => "Policy Error: null".to_string(),
-            access::Refusal::OtherService => format!("{prefix}Policy statement action out of service scope!"),
-            access::Refusal::Rule(reason) if reason == access::UNIQUE_IDS => format!("{prefix}{reason}"),
+            access::Refusal::Sns(reason) => format!("{prefix}{reason}"),
             access::Refusal::Rule(reason) => format!("{prefix}Policy Error: {reason}"),
             access::Refusal::Statements { count, quota } => {
                 format!("{prefix}Policy Error: {count} statements, of which {quota} are allowed")
+            }
+            access::Refusal::Bytes { count, quota } => {
+                format!("{prefix}Policy Error: {count} bytes, of which {quota} are allowed")
             }
         };
         sns_invalid(operation, format!("Invalid parameter: {text}"))

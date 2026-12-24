@@ -95,3 +95,47 @@ async def test_the_arn_to_add_is_that_of_the_url(memory_client: fanferro.Client,
         dlq = _dead_letter(name("dlq"), {"redrivePermission": "denyAll"})
         with pytest.raises(fanferro.ProvisioningError, match=rf"add arn:aws:sqs:us-east-1:000000000000:{source} to"):
             await client.queue("jobs", url=url, dead_letter=dlq, provisioning=fanferro.Provisioning.ensure()).resolve()
+
+
+@pytest.mark.parametrize(("on_exhausted", "forwarded"), [("dead_letter", True), ("leave", False)])
+async def test_a_closed_dead_letter_queue_gets_what_the_consumer_forwards(
+    name: Any, on_exhausted: Any, forwarded: bool
+) -> None:
+    # SQS no longer moves messages there (docs/parity Q11), so one that is left to it comes back. The consumer
+    # sends its dead letters itself, which the policy does not concern. MiniStack goes on moving them.
+    async with fanferro.testing.memory_client() as client:
+        dead_letter = fanferro.DeadLetterQueue(name("dlq"), max_receive_count=1)
+        queue = client.queue(name("source"), dead_letter=dead_letter)
+        await client.provision()
+        assert queue.dead_letter_queue is not None
+        deny = {"RedriveAllowPolicy": '{"redrivePermission":"denyAll"}'}
+        async with fanferro.testing.memory_client(broker=client.broker) as other:
+            await other.queue(dead_letter.name, attributes=deny).resolve()
+        await queue.send({"n": 1})
+        attempts: list[int] = []
+
+        async def fail(message: fanferro.Message[Any]) -> None:
+            attempts.append(message.attempt)
+            raise RuntimeError("poison")
+
+        consumer = client.consumer(
+            queue,
+            fail,
+            wait_time=0,
+            visibility_timeout=1,
+            retry=fanferro.RetryPolicy(max_attempts=1, backoff=fanferro.Backoff.constant(1)),
+            dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+        )
+        async with consumer:
+            # Left to SQS, it is received again and again, past max_receive_count.
+            source, closed = queue, queue.dead_letter_queue
+
+            async def settled() -> bool:
+                if forwarded:
+                    return bool(await fanferro.testing.peek(closed))
+                return any(message.receive_count >= 3 for message in await fanferro.testing.peek(source))
+
+            await fanferro.testing.wait_for(settled)
+        assert attempts == [1]
+        assert len(await fanferro.testing.peek(queue.dead_letter_queue)) == int(forwarded)
+        assert len(await fanferro.testing.peek(queue)) == int(not forwarded)
