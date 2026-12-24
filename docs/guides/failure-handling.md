@@ -25,12 +25,30 @@ knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot kn
 untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
 failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
 `on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
-again by the process that saw it fail. Only past attempt 20 (or twice `max_attempts`, if that is more) is it taken for one that crashes its workers, and given up without
-another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
+again by the process that saw it fail. Only more than five attempts past `max_attempts` (on a FIFO queue past attempt 20, or twice `max_attempts`
+if that is more) is it taken for one that crashes its workers, and given up without another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
 queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (5, and 20 on FIFO queues). Messages whose handler could not run, since
 [S3](#when-s3-or-sns-cannot-be-reached) or the [idempotency store](#when-a-store-or-a-registry-is-out) is out, are dead-lettered
 at `max_attempts` as before, with that error. A handler must therefore stand another run also with `max_attempts=1`, as
 delivery is at least once.
+
+### A message that crashes its workers
+
+A message whose handler takes the process down with it (out of memory, a segmentation fault) fails without anybody seeing
+it. So it comes back after its visibility timeout and crashes the next process, until a consumer takes it for what it is:
+
+| Queue | Crashes with `max_attempts=5` | with `max_attempts=3` | over about |
+| --- | --- | --- | --- |
+| standard | 10 (`max_attempts + 5`) | 8 | 10 minutes |
+| FIFO | 20 | 20 | 15 minutes |
+
+(At a visibility timeout of 30 seconds and processes that are back within a minute.) SQS ends it earlier where the queue
+has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
+queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
+minutes). On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
+price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
+give up messages that no handler has run. Without a dead-letter queue, a message that is given up stays in its queue
+(`on_missing_queue`) but is not run any more.
 
 A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
 a task or future that something else cancelled) fails like any other handler: the consumer raises
@@ -120,7 +138,7 @@ reached until its attempts were used up.
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
 | Payload, or certificate of an SNS signature, cannot be fetched for now | [goes back for about an hour in all](#when-s3-or-sns-cannot-be-reached), then `on_exhausted` | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
-| Past `max_attempts`, and its last attempt failed in this process, or past attempt 20, or twice `max_attempts` if that is more (it crashes its workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
+| Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |

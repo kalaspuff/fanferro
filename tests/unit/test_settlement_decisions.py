@@ -302,7 +302,7 @@ async def test_a_message_that_crashes_its_workers_is_given_up_although_a_store_p
             attempt, now = options["attempt"], now + options["delay"]
             continue
         await store.claim("it", lock_ttl=30)  # the middleware's clean-up did not run
-    assert crashes == 20
+    assert crashes == 10  # max_attempts, and five more
 
 
 async def _retry(message: fanferro.Message[Any]) -> None:

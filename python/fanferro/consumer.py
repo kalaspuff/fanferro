@@ -107,6 +107,8 @@ _DENIED_COPIES = 600.0
 """How long no message goes back as a copy after ``sqs:SendMessage`` on the queue was denied."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
+_UNSEEN_RECEIVES = 5
+"""Receives past ``max_attempts`` after which a standard queue's message is taken for one that crashes its workers."""
 _DEADLINE_GRACE = 0.25
 """Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
 _DELIVERY_WAIT = 0.5
@@ -1987,7 +1989,9 @@ class Consumer:
         limit = self.retry_policy.max_attempts
         if limit is None or message.attempt <= limit:
             return False
-        return message.sqs_message_id in self._tried or message.attempt > max(FIFO_MAX_RECEIVE_COUNT, 2 * limit)
+        # Behind failing messages of a FIFO group they add up, on other queues they are few.
+        most = max(FIFO_MAX_RECEIVE_COUNT, 2 * limit) if self._fifo else limit + _UNSEEN_RECEIVES
+        return message.attempt > most or message.sqs_message_id in self._tried
 
     def _note_tried(self, message: Message[Any]) -> None:
         """Remembers a message that was tried here if that was its last attempt, as it may stay in its queue.
