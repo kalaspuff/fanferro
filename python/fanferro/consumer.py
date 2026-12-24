@@ -1116,6 +1116,7 @@ class Consumer:
     async def _hand_back(self, record: Awaitable[Delivery | None]) -> None:
         delivery = await record
         if delivery is not None:
+            self._client._telemetry.record_consumed(self.queue.name, 1)
             self._note_handed_back(delivery)
             await self._release_quietly(delivery)
 
