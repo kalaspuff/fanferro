@@ -266,7 +266,7 @@ fn environment_endpoint(service: &str, sdk_config: &SdkConfig) -> Option<String>
         .or_else(|| sdk_config.endpoint_url().map(str::to_owned))?;
     Some(
         endpoint_without_secrets(&endpoint).unwrap_or_else(|_| {
-            format!("<AWS_ENDPOINT_URL or AWS_ENDPOINT_URL_{service}: no http:// or https:// URL>")
+            format!("<AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_{service} or endpoint_url of the AWS profile: no http:// or https:// URL>")
         }),
     )
 }
