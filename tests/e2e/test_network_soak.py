@@ -279,6 +279,29 @@ async def background(*work: Callable[[], Awaitable[None]]) -> AsyncIterator[None
                 raise result
 
 
+async def debug_missing(work, proxy, endpoint, names, healed, base):
+    calls = list(proxy.calls)
+    async with emulator_client(endpoint) as d:
+        for q in [*names.values(), f"{base}-dlq"]:
+            a = await d.queue(q).get_attributes()
+            print("DEBUG", q, {k[13:]: v for k, v in a.items() if k.startswith("Approx")})
+            for m in await d.queue(q).peek(200, wait_time=1, visibility_timeout=2):
+                print("DEBUG   holds", q[-12:], m.body[:60], {k: v.value[:80] for k, v in m.raw_attributes.items() if "id" in k or "dead" in k or "attempt" in k})
+    for queue, keys in work.missing().items():
+        for key in keys[:3]:
+            ids = set()
+            print("DEBUG KEY", queue, key, "refused", key in work.refused)
+            for c in calls:
+                text = str(c.fields)
+                if f'"key":"{key}"' in text or any(i in text for i in ids):
+                    entries = c.fields.get("Entries") or [c.fields]
+                    for e in entries:
+                        if f'"key":"{key}"' in str(e) or any(i in str(e) for i in ids):
+                            i = ((e.get("MessageAttributes") or {}).get("fanferro.id") or {}).get("StringValue") if isinstance(e, dict) else None
+                            if i: ids.add(i)
+                            print("DEBUG  ", round(c.at - healed, 2), c.operation, str(c.fields.get("QueueUrl"))[-14:], "of", len(entries), "entry", e.get("Id"), c.fault, "applied", c.applied, i)
+
+
 def open_files() -> int:
     try:
         return len(os.listdir("/proc/self/fd"))
@@ -390,7 +413,9 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
         await asyncio.sleep(rng.random() * 2)
         source = queues["standard"].dead_letter_queue
         assert source is not None
-        await work.timed("redrive", source.redrive(visibility_timeout=6), 90)
+        # Named, for the few whose copy was refused so often that it went without its metadata.
+        to = queues["standard"] if rng.random() < 0.3 else None
+        await work.timed("redrive", source.redrive(to, visibility_timeout=6), 90)
 
     def consumer(key: str) -> fanferro.Consumer:
         return client.consumer(
@@ -437,6 +462,8 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: not work.missing(), timeout=RECOVERY)
             recovery = time.monotonic() - healed
+            if work.missing():
+                await debug_missing(work, proxy, ministack_endpoint, queue_names, healed, base)
             stuck = {key: consumers[key].stats() for key in work.missing()}
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: client.health().healthy() and client.health().ready(), timeout=20)
