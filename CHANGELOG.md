@@ -8,6 +8,116 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-24
+
+This release is about what happens when AWS, the network or something your handlers need is away: messages wait instead of ending in the dead-letter queue, calls that failed are not reported as sent, and consumers, relays and shutdowns recover in seconds. Outbox relays now run like consumers. No wire format changed. Upgrade consumers first, then outbox relays, then publishers, and roll back in the reverse order; [the deployment guide](https://github.com/kalaspuff/fanferro/blob/v0.13.0/docs/guides/deployment.md#upgrading-fanferro) says what each step is for (#562).
+
+### Breaking changes
+
+- **client:** `client.run()` without arguments also runs the outbox relays that were created with the client. If you run a relay in a task of its own, remove that task: `client.run()` raises a `RuntimeError` that says so. A relay that you drive with `run_once()` is not run, and `run_once()` is refused while the relay runs. Relays with different stores in one client need a `name=` each. A stop now waits for the relay's last round: give the process 120 seconds until it is killed where a relay runs, and 60 with consumers alone (`terminationGracePeriodSeconds`, `stopTimeout`); the 45 of the guide's samples were too few for an outage (#511, #571).
+- **health:** `client.health()` and the probes of `fanferro.health` include the client's outbox relays. A client whose relay was created but does not run, or whose relay cannot publish or reach its store, is not ready. A web application that should go on taking orders meanwhile answers its probe from `client.health().connected`, or runs the relay in a process of its own (#509).
+- **outbox:** `topic.prepare()` and `queue.prepare()` raise what `publish()` and `send()` of the same client would raise before they call AWS, such as `MessageTooLargeError` and `ValidationError`, where they stored a message that could never be sent. If only your relay has `large_payloads=`, give the application's client the same setting; it uploads nothing by that. Rows that are stored already are relayed as before (#521).
+- **outbox:** `prepare()` raises `ShutdownError` in a forked child on a client that was created before `fork()`, as `publish()` does. Create the client in the child (#521).
+- **outbox:** `prepare()` raises `TypeError` for a field that is not text, such as `group_id=7`, and `PreparedMessage.from_json()` refuses a stored message with lone surrogates (#492).
+- **outbox:** A relay's round claims and publishes for at most 30 seconds. A record that needs longer by itself, such as a large payload over a slow link, is not published until you raise `OutboxRelay(round_timeout=...)`, which has to stay below the lease of the store; the log names the record. The `claim_batch(limit)` of a store of your own is asked for more than `batch_size` records at times (#508).
+- **consumer:** A message whose payload cannot be fetched from S3 for now (no answer, an error of S3, denied access, a disabled KMS key), or whose SNS certificate cannot, goes back to its queue for 10 seconds, 80 seconds, 11 minutes and 45 minutes. It reaches the dead-letter queue after about an hour, not at once or within seconds, and by `on_exhausted`, not `on_decode_error`. Alert on the new event `payload.unavailable` rather than on `message.decode_failed` or the depth of the dead-letter queue, and give consumers `s3:ListBucket` on the bucket: without it, S3 answers `AccessDenied` for an object that does not exist too, and its message is tried for an hour. While a bucket stays silent, messages that were not tried go back as copies, which takes `sqs:SendMessage` on the consumer's own queue: grant it, or such a message counts a receive each time. `sns.certificate_unavailable` has no `retry_in` any more (#548, #568).
+- **consumer:** The same goes for messages whose idempotency store cannot claim them, and for those whose codec cannot reach what it asks, such as a schema registry. These delays apply rather than the backoff of your `RetryPolicy`. A codec of your own whose error is, or comes from, a `ConnectionError` or `TimeoutError`, or has `retryable = True`, is tried again instead of dead-lettered at once. A call of the idempotency store fails after 10 seconds (#552).
+- **consumer:** With `on_exhausted="discard"`, a message that no handler has seen is dead-lettered, not deleted, in both cases above (#548, #552).
+- **health:** Only certificates from the SNS endpoint of the queue's own region count for `ready()`. Those of topics in other regions have figures of their own in `consumer.health()` (`foreign_certificate_failures` and two more): alert on `sns.certificate_unavailable` if you subscribe to topics of another region (#558).
+- **events:** `receive.failed`, `lease.extension_failed` and a relay's `publish.failed` are emitted at most once a minute for the same error, not for each failure. Count failures by the metrics. `consecutive_failures` of `receive.failed` counts those of the whole consumer (#524, #538).
+- **client:** An `endpoint_url` that is no `http://` or `https://` URL, such as `localhost:4566`, raises `ConfigurationError` when the client is created (#547).
+- **client:** Two limits are new for slow networks and S3-compatible stores: each try of an AWS call ends after `Timeouts(read=...)` and 50 seconds more, 60 in all by default, and uploads and downloads get longer by their size; `Timeouts(attempt=...)` sets another limit (#549), and an S3 answer without an `ETag` is taken for one that did not come from S3 (#523).
+- **client:** A client keeps the AWS identity it started with: the profile, and the kind of source its first credentials came from. Restart the application to change it (#519).
+- **testing:** `fanferro.testing.check_outbox_store()` also fails a store that stops claiming a record after some attempts, and one whose `release()` ends the claims of other relays (#494).
+- **testing:** The memory broker refuses more of what AWS refuses, so tests of a setup that would fail in production can fail now (#489, #497, #559):
+  - `aws:PrincipalArn` is read as IAM reads it: an account's root ARN is the root user alone, a role's session has the ARN of the role, and `StringEquals` takes no wildcards. Name the role, or put the account in `Principal`.
+  - Topic policies with `*`, `sns:*` or actions that are not SNS's for topics, and malformed or foreign `RedriveAllowPolicy` documents, are refused with AWS's errors.
+  - A dead-letter queue whose `RedriveAllowPolicy` no longer allows its source gets no more messages of it from SQS.
+
+### What may have hurt you on 0.12.0
+
+Messages that were lost, or left in a dead-letter queue or outbox:
+
+- **Sent, but not stored:** a proxy, load balancer or captive portal that answered in AWS's place with an empty `200 OK` was taken for AWS. `send()` reported a message as sent that nobody had stored, an offloaded message pointed at a payload that was never uploaded, and a consumer deleted a message whose dead-letter copy did not exist. Such answers are now errors that are retried (#523). In the same way, a proxy's `404`, `403` or `400` page no longer counts as a missing queue, a denied call or an invalid message (#535).
+- **Dead-lettered during an outage:** see the breaking changes on payloads, certificates, idempotency stores and schema registries. S3 that gave no answer at all also held up every message that needed nothing of it (#548, #552).
+- **Topics that never reached their queue:** three kinds of statements in a queue's own policy were taken for ones that allow the topic, though they don't, so SNS dropped its messages without an error. Queues get the missing statement the next time they are provisioned. 0.10.1 and 0.11.0 have this too (#488).
+- **Given up by the outbox for another's fault:** a relay counted errors that had nothing to do with a record, such as an S3 bucket that denied the upload, a wrong `TopicArn` or a client that was already closed, and gave up the whole backlog after `max_attempts`. Such records now wait. Look for rows with `abandoned = 1` (`abandoned_at` in the guide's PostgreSQL store) and set them back (#567).
+- **Failed in company:** a message that SNS refuses failed the up to nine others of its batch, also in outbox relays (#496).
+- **Crafted messages:** a message with a crafted payload pointer made a consumer panic, which took the other messages of its receive to the dead-letter queue after a few tries (#545, #546). One with a time past the year 9999 made `message.time` raise an error that `except Exception` does not catch (#543), one with a huge `fanferro.attempt` was never dead-lettered by fanferro (#539), and a body of a few hundred kilobytes could fill the log or block the event loop with its errors (#540).
+- **Dead letters without a reason:** a copy for the dead-letter queue that was refused in passing, or whose error text held characters SQS refuses, arrived without its reason and source, so `redrive()` left it there. While the dead-letter queue was out, a message that failed for good ran its handler again (#531, #536).
+- **Payload URLs:** with `LargePayloads(reference="url")` or `"both"`, a publisher whose clock was wrong wrote URLs that did not work (#542).
+
+Messages that were handled or published twice, or out of order:
+
+- **Outbox with several relays:** a relay whose claim had run out could end the claim of the relay that took over, or bring back a record that was given up, so that records of a FIFO group went out twice or out of order. **The PostgreSQL store of the guide still does the former**; the guide says to give the lease room (#494).
+- **Retries and releases:** a change of visibility that SQS may have applied, or refused only after another consumer could hold the message, was sent again and could make the message visible while it was being handled (#526, #554).
+- **Peeks:** a `peek()` that took longer than its `visibility_timeout` made messages visible that a consumer had received meanwhile, so they were handled twice (#569).
+- **Outbox records marked late:** a relay that was cancelled while it marked a round did not wait for that, so the records were published again after the lease (#492).
+
+Calls, consumers and shutdowns that hung or gave up:
+
+- **Credentials:** when the source of temporary credentials was slow or down as they were due, receives, deletes and lease extensions stalled for up to 22 seconds and failed, although the ones in hand were valid. They are now renewed about 15 minutes ahead, in the background (#519).
+- **Broken connections:** when many connections broke at once, most calls in flight failed without a retry, as all clients of a process shared a quota of about 35. Each client now has one of its own, for about 350 (#527). Idle connections that had died no longer fail a call after 50 seconds, one after the other (#528), and an answer that trickles in no longer holds up a call without end (#549). An STS that does not answer holds up the messages with large payloads once, not one after the other; `Client(account_id=...)` spares the call (#570).
+- **Outages of SQS:** a consumer noticed one only after three minutes, by when liveness probes had restarted it, and log lines came by the hundred a minute. It now reports a failed receive after one long poll, stays live, and handles messages again within seconds of the end (#524, #528).
+- **Shutdown:** stopping a consumer while SQS did not answer took minutes (202 seconds in a test). It now takes about 10 seconds after the drain, 14 at most (#525).
+- **Outbox rounds:** a store or a destination that did not answer held up a relay for as long as it took, past its lease, and the records of every other destination with it (#508).
+- **Wrong clocks:** after the clock of a host jumped, calls failed as if access was denied, and retried messages stayed hidden until their visibility timeout ended (#526).
+
+### Features
+
+- **Free-threaded Python:** fanferro supports free-threaded CPython from 3.14 on and leaves the GIL off. There are wheels for 3.14t and 3.15t on every platform (#445, #471)
+- **outbox:** `client.run()` runs relays beside the consumers, or alone, with signal handling and a shutdown in order: consumers drain, then the relays publish what the last handlers stored. `OutboxRelay(max_store_failures=...)` ends a relay whose database stays away (#511)
+- **outbox:** `OutboxRelay.health()`, `client.relays`, and relays in the health probes, with `oldest_pending_at` to alert on (#509)
+- **outbox:** The events `outbox.destination_refused`, `outbox.destination_recovered`, `outbox.store_failed` and `outbox.record_abandoned`, which replace the relay's own log lines, and four OpenTelemetry instruments for each relay (#512)
+- **outbox:** A destination in trouble no longer holds up the others: the relay looks past its records and tries it with one at a time (#508)
+- **provisioning:** A queue takes about 100 SNS topics instead of 20: one statement of its policy lists them. Existing statements are merged with the next write. A tool of yours that reads the policy finds a list in `aws:SourceArn` (#507)
+- **consumer:** `consumer.health()` has the failures to fetch payloads (`payload_failures`, `payload_failing_since`, `last_payload_error`) (#548)
+- **consumer:** A `config.warning` at the start when the dead-letter queue no longer allows the queue, since SQS then stops moving messages there without a word (#563)
+- **credentials:** The events `credentials.load_failed`, with the seconds left to act, and `credentials.recovered` (#519)
+- **testing:** `MemoryBroker.lag_message_counts()` answers with message counts of a while ago, as SQS does (#495)
+
+### Bug fixes
+
+- **client:** `stop()` and `close()` reach every `client.run()`, also a second one and one whose task has not begun yet: `await asyncio.sleep(0)` after `create_task(client.run())` is no longer needed (#520)
+- **client:** `repr(client)`, `queue.url` and the errors of the AWS SDK no longer show the password or the query of an `endpoint_url` (#547)
+- **client:** A consumer that stopped and was replaced by a new one no longer keeps its client from being ready, and is not started again by `client.run()` (#565)
+- **consumer:** One crafted SNS notification no longer makes a consumer unready (#558)
+- **consumer:** On FIFO queues, a message whose worker crashed no longer reaches the dead-letter queue before the crashed worker's idempotency claim ends: its postponements double with each receive, up to 15 minutes (#552)
+- **outbox:** What waited during an outage goes out within seconds of its end, also behind a large backlog (#530, #534)
+- **outbox:** `SqliteOutbox` leaves no rows claimed when a program ends (#493), and a relay notices that a destination has recovered behind records that are refused for themselves (#492)
+- **aws:** Payload URLs and SNS certificates are fetched again after a fault, for 15 seconds without data rather than 5 minutes (#529)
+- **aws:** `peek()`, `redrive()` and `delete_messages()` fail within about half a minute when SQS gives no answer, not 80 seconds (#549)
+- **redrive:** `result.unreached` no longer counts messages that the run itself holds on a FIFO queue, and is `None` where SQS's counts are out of date. Such a run may take up to 10 seconds longer (#495)
+- **publish:** `Number` attributes with more than 128 decimal places are accepted, as by AWS, down to 10^-128 (#498)
+- **provisioning:** The order of a list in a policy is no drift, so a policy built from a set is not written again at each start (#560)
+- **provisioning:** A queue whose dead-letter queue does not allow it gets an error that names the ARN to add (#499)
+- **lambda:** A queue declared with a URL and another name takes the records of the queue that the URL names, and provisioning uses its ARN (#503)
+- **codecs:** Unions behind generic aliases (`Maybe[B | A]`) are read in their own order (#491)
+- **testing:** `check_outbox_store()` names the error that broke a rule as the cause (#504)
+- **fork:** A fork waits, for up to 2 seconds, until the memory broker draws no random bytes, which could hang the child (#490)
+
+### Performance
+
+- **payloads:** A payload read from S3 is hashed once, not twice: about a quarter less CPU for 1 MB (#515)
+- **codecs:** Decoding into a class skips the search for a type alias that 0.12.0 added (#516)
+
+### Documentation
+
+- The [performance page](https://github.com/kalaspuff/fanferro/blob/v0.13.0/docs/performance.md) has the numbers of 0.12.0, and what they mean for a choice (#517)
+- The [patterns guide](https://github.com/kalaspuff/fanferro/blob/v0.13.0/docs/guides/patterns.md#transactional-outbox) has a relay process without supervision code, and outbox stores for PostgreSQL and SQLite (#513)
+- SQS's own redrive ("Start DLQ redrive") moves messages that fanferro dead-lettered only when it is given a destination (#500)
+- The deployment guide has the order in which to upgrade (#562) and longer grace periods (#571), and SECURITY.md says what a message can cost a consumer, and that its id is its sender's to choose (#550)
+
+### Build
+
+- Wheels and the sdist carry the licence texts of the Rust crates they link, in `THIRD-PARTY-LICENSES` (#566)
+- The sdist is uploaded before a wheel is built from it (#551)
+
+### Tests
+
+- The network between fanferro and AWS breaks at random in a test of everything at once, and mutation testing found what no test pinned in the outbox relay and the AWS client (#533, #555)
+- Tests that depended on the speed of the machine no longer do (#502, #506, #553, #556, #575), and the probes have more questions for real AWS (#501, #564)
+
 ## [0.12.0] - 2026-12-23
 
 This release fixes faults of 0.11.0 that lose, repeat or hold back messages. Most breaking changes are small, but read "Before you upgrade": what 0.11.0 has set aside does not come back by itself.
