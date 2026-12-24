@@ -422,7 +422,8 @@ pub(crate) enum OddReceive {
     Oversized,
     /// Never waits, however long the poll was asked to.
     Hurried,
-    /// The first receive that gets messages fails: its answer is lost.
+    /// The first receive that gets messages fails: its answer is lost. A FIFO queue gives it to the next receive
+    /// with the same attempt id.
     LosesAnswer,
 }
 
@@ -431,7 +432,7 @@ pub(crate) enum OddReceive {
 pub(crate) struct OddReceives {
     inner: Arc<dyn SqsApi>,
     odd: OddReceive,
-    lost: std::sync::atomic::AtomicBool,
+    lost: parking_lot::Mutex<Option<(Option<String>, Vec<ReceivedMessage>)>>,
 }
 
 impl OddReceives {
@@ -454,11 +455,14 @@ impl SqsApi for OddReceives {
             OddReceive::Hurried => ReceiveRequest { wait_time: Duration::ZERO, ..request },
             OddReceive::LosesAnswer => request,
         };
+        let attempt = request.attempt_id.clone();
+        if let Some((_, messages)) = self.lost.lock().as_ref().filter(|(id, _)| id.is_some() && *id == attempt) {
+            return Ok(messages.clone());
+        }
         let messages = self.inner.receive_messages(request).await?;
-        if self.odd == OddReceive::LosesAnswer
-            && !messages.is_empty()
-            && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        let mut lost = self.lost.lock();
+        if self.odd == OddReceive::LosesAnswer && !messages.is_empty() && lost.is_none() {
+            *lost = Some((attempt, messages));
             return Err(crate::error::Error::Timeout("the answer was lost".into()));
         }
         Ok(messages)
