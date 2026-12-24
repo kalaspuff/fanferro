@@ -181,8 +181,8 @@ class SqsEventHandler:
         """Registers a route on this handler's router (see :meth:`fanferro.Router.route`).
 
         A batch route (``batch=Batch(...)``) gets the records of an event it matches in one batch,
-        as soon as all of them joined it. It waits for ``max_wait`` at most, and only for records whose
-        payload is still being fetched.
+        as soon as all of them joined it. It waits for ``max_wait`` at most, and only while others are
+        still being fetched or handled.
         """
         return self.router.route(message_type, batch=batch, when=when, priority=priority, name=name)
 

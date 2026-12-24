@@ -732,3 +732,33 @@ async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why
         failed, scheduled = sorted(events, key=lambda event: event.kind)
         assert "invocation's time ran out" in str(failed.exception)
         assert scheduled.fields["delay_seconds"] == 10
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+async def test_records_that_need_nothing_fetched_are_handled_in_the_order_of_the_event(
+    monkeypatch: pytest.MonkeyPatch, batched: bool
+) -> None:
+    monkeypatch.setattr("fanferro.consumer._DECODED_TOGETHER", 10)  # a busy machine may take longer
+    client = memory_client()
+    client.queue("orders")
+    router = fanferro.Router()
+    handled: list[list[int]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled[-1].append(message.body["n"])
+
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        assert len(messages) == 10
+        handled[-1].extend(message.body["n"] for message in messages)
+
+    if batched:
+        router.route(batch=fanferro.Batch(max_wait=0))(handle_batch)
+    else:
+        router.default(handle)
+    handler = fanferro.aws_lambda.sqs_handler(client, router, concurrency=1)
+    records = [record(json.dumps({"n": n}), message_id=str(n)) for n in range(10)]
+    for _ in range(20):
+        handled.append([])
+        await handler.handle({"Records": records}, _Context(remaining=30))
+    assert handled == [list(range(10))] * 20
+    await client.close()

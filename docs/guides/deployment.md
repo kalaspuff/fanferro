@@ -580,8 +580,9 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * The handler keeps one event loop between invocations, and with it the client's connections; Rust
   events and running event hooks are flushed before each invocation returns. In code that runs an
   event loop already (tests, async adapters), `await handler.handle(event, context)`.
-* Each record is handled as soon as its own payload is there. A batch route waits for those of an event's other records,
-  though no longer than `Batch.max_wait` and half of the time that is left; what comes later forms another batch.
+* Each record is handled as soon as its own payload is there. A batch route waits for the event's other records while one
+  is still to come, but no longer than `Batch.max_wait`, and not in the second half of the invocation's time; what comes
+  later forms another batch.
 * The queue is resolved the first time records of it arrive (a cold start), like a consumer's,
   with its dead-letter queue (`DeadLetterPolicy(queue=...)`, the declaration's, or the redrive
   policy's target). Without `queue=`, the handler takes the queue each record names

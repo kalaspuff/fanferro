@@ -108,6 +108,8 @@ _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
 """Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
+_DECODED_TOGETHER = 0.05
+"""Seconds an invocation waits for all of its records to be decoded, before it handles those that are."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
 
@@ -499,9 +501,8 @@ class _Batcher:
             self.flush()
         elif self._timer is None:
             wait = self.batch.max_wait
-            if (deadline := self._consumer._deadline) is not None:
-                # One that waits for records whose payload does not come leaves its handler some time.
-                wait = min(wait, (deadline - loop.time()) / 2)
+            if (until := self._consumer._batches_until) is not None:
+                wait = min(wait, max(until - loop.time(), 0.0))
             self._timer = loop.call_later(wait, self.flush)
         return future
 
@@ -768,6 +769,8 @@ class Consumer:
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
         self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
+        # How long batches wait for records whose payload may never come: half of that time, not each of them again.
+        self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
 
     # -- routing shortcuts -----------------------------------------------------------------
@@ -1003,14 +1006,19 @@ class Consumer:
         """
         engine, loop = self._engine, asyncio.get_running_loop()
         self._deadline = None if timeout is None else loop.time() + timeout
+        self._batches_until = None if timeout is None else loop.time() + timeout / 2
+        accepted = engine.accept_records(records, timeout)
+        # Those that need nothing fetched are decoded together, and handled in the order of the event.
+        await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
-        for in_order in self._in_order(engine.accept_records(records, timeout)):
+        for in_order in self._in_order(accepted):
             self._waiting += 1  # the first one of each is on its way, which batches wait for
             self._spawn(self._run_records(in_order))
+        del accepted  # a delivery nothing else holds must be dropped when its task ends
         tasks = set(self._tasks)
         if tasks:
             # The handlers' own deadline comes first; what is left then did not start, or ignores it.
-            limit = None if timeout is None else timeout + _DEADLINE_GRACE
+            limit = None if self._deadline is None else self._deadline + _DEADLINE_GRACE - loop.time()
             _done, pending = await asyncio.wait(tasks, timeout=limit)
             if pending:
                 self._emit(
@@ -1029,7 +1037,9 @@ class Consumer:
                 self._semaphore = asyncio.Semaphore(self.concurrency)
                 self._close_batchers()
         settled = asyncio.ensure_future(engine.wait_settlements())
-        left = None if self._deadline is None else max(self._deadline - loop.time(), 0.0) + _DEADLINE_GRACE
+        left = None
+        if self._deadline is not None:
+            left = max(self._deadline + _DEADLINE_GRACE - loop.time(), _DEADLINE_GRACE / 2)
         _done, unsettled = await asyncio.wait([settled], timeout=left)
         if unsettled:  # SQS is silent: these come back, but what was handled must still be reported in time
             settled.cancel()
