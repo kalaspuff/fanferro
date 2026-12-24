@@ -323,7 +323,7 @@ class ReceiveFailure(_HealthSnapshot):
     """A call of a consumer that failed.
 
     A receive (:attr:`ConsumerHealth.last_error`), or the fetch of an SNS signing certificate
-    (:attr:`ConsumerHealth.last_sns_certificate_error`).
+    (:attr:`ConsumerHealth.last_sns_certificate_error`, :attr:`ConsumerHealth.last_foreign_certificate_error`).
 
     Attributes:
         error_type: Qualified name of the exception, e.g. ``fanferro.errors.ResourceNotFoundError``.
@@ -388,13 +388,21 @@ class ConsumerHealth(_HealthSnapshot):
             none).
         last_payload_error: The latest failed fetch of a payload, also after later ones succeeded (``None`` if none
             failed).
-        sns_certificate_failures: Likewise the certificates of SNS signatures that could not be fetched (a network
+        sns_certificate_failures: Likewise the certificates of SNS signatures that could not be fetched from the SNS
+            endpoint of the queue's own region (a network
             failure, a timeout, an error of the SNS endpoint: see :class:`~fanferro.Client`
             ``verify_sns_signatures``) since a signature was last checked.
         sns_certificate_failing_since: When the current run of :attr:`sns_certificate_failures`
             started (UTC; ``None`` while there is none).
         last_sns_certificate_error: The latest failed fetch of an SNS signing certificate, also after
             later ones succeeded (``None`` if none failed).
+        foreign_certificate_failures: Likewise those of other regions. They do not keep the consumer from being
+            :meth:`ready`: a message names the region, so whoever may send to the queue can name one that does not
+            exist.
+        foreign_certificate_failing_since: When the current run of :attr:`foreign_certificate_failures` started
+            (UTC; ``None`` while there is none).
+        last_foreign_certificate_error: The latest of them, also after later ones succeeded (``None`` if none
+            failed).
         last_dispatch_at: When the dispatcher, which hands received messages to handlers on the
             event loop, last ran (UTC; ``None`` before it first ran).
         dispatch_gap: Seconds since the dispatcher last ran (``None`` before it first ran). It runs
@@ -419,6 +427,9 @@ class ConsumerHealth(_HealthSnapshot):
     sns_certificate_failures: int = 0
     sns_certificate_failing_since: datetime.datetime | None = None
     last_sns_certificate_error: ReceiveFailure | None = None
+    foreign_certificate_failures: int = 0
+    foreign_certificate_failing_since: datetime.datetime | None = None
+    last_foreign_certificate_error: ReceiveFailure | None = None
     last_dispatch_at: datetime.datetime | None
     dispatch_gap: float | None
     active: int
@@ -487,7 +498,7 @@ class ConsumerHealth(_HealthSnapshot):
                 f" {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
             )
             findings.append((text, False))
-        since = self.sns_certificate_failing_since
+        since = self.sns_certificate_failing_since  # of the queue's region only, which no sender can choose
         if self.sns_certificate_failures and since is not None:
             failing = (datetime.datetime.now(datetime.UTC) - since).total_seconds()
             if failing > receive_limit:

@@ -31,7 +31,7 @@ use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::transport::claim_check::url_host;
 use crate::transport::silence::Silences;
-use crate::types::arn::{Arn, dns_suffix};
+use crate::types::arn::{Arn, dns_suffix, partition_for_region};
 
 /// The largest signing certificate fetched (SNS's are about 2 KiB).
 const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
@@ -221,6 +221,17 @@ const FOR_EMULATORS: &str = "a client of an emulator, and no other, sets verify_
 /// The longest URL of a certificate; SNS's have about 110 characters. SNS answers a much longer one with an empty 400.
 const MAX_URL_LENGTH: usize = 1024;
 
+/// The host of the SNS endpoint of `region` in `partition`.
+fn endpoint_host(partition: &str, region: &str) -> String {
+    format!("sns.{region}.{}", dns_suffix(partition))
+}
+
+/// Whether the certificate at `url` is served by the SNS endpoint of `region`, which is not the sender's to choose when
+/// `region` is the consumer's own: a document may name a topic of any region, also of one that does not exist.
+pub fn is_served_in(url: &str, region: &str) -> bool {
+    url_host(url).is_some_and(|host| host == endpoint_host(partition_for_region(region), region))
+}
+
 /// Fails unless `url` is an HTTPS URL of a `.pem` file on the SNS endpoint of the region of
 /// `topic_arn`, without credentials, a port other than 443 or a query.
 pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
@@ -234,7 +245,7 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
     }
     let region_ok =
         !arn.region.is_empty() && arn.region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    let expected = format!("sns.{}.{}", arn.region, dns_suffix(&arn.partition));
+    let expected = endpoint_host(&arn.partition, &arn.region);
     if !region_ok || parsed.host_str() != Some(expected.as_str()) {
         return invalid(&format!("not on {expected}, the SNS endpoint of the topic's region"));
     }
