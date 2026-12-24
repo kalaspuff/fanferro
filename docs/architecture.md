@@ -142,7 +142,8 @@ These are relied upon across layers; tests cover each of them.
    A redrive or filtered delete whose caller is cancelled finishes its batch and releases the messages it
    holds in a task of its own, which `client.close()` waits for
    ([ADR 0019](adr/0019-filtered-redrives-hold-what-they-skip.md)).
-   Outbox relays stop after the consumers, whose handlers add to the outbox, and mark what their last
+   `client.stop()` and `close()` reach every `client.run()`, from its call on.
+   Outbox relays stop after the consumers (of every run), whose handlers add to the outbox, and mark what their last
    round published before the client closes ([ADR 0025](adr/0025-outbox-relays-run-like-consumers.md)).
 9. **Events are cheap when unused.** Rust only builds events of kinds that logging or a hook
    wants (atomic flag check); the buffer is bounded and overflow is reported (`events.dropped`).

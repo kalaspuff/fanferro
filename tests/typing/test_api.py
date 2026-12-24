@@ -8,6 +8,7 @@ code is also correct at runtime. Write what applications write, the way the guid
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 from collections.abc import Callable, Mapping, Sequence
@@ -408,6 +409,15 @@ async def runs_consumers_and_relays(client: fanferro.Client, consumer: fanferro.
     assert_type(await client.run(consumer, relay), None)
     await client.run(relay, install_signal_handlers=False)
     await client.run()
+    running = asyncio.create_task(client.run(install_signal_handlers=False))
+    client.stop()
+    assert_type(await running, None)
+    assert_type(await asyncio.wait_for(client.run(consumer), 60), None)
+
+
+class ReportingClient(fanferro.Client):
+    async def run(self, *targets: fanferro.Consumer | OutboxRelay, install_signal_handlers: bool = True) -> None:
+        await super().run(*targets, install_signal_handlers=install_signal_handlers)
 
 
 async def test_application_protocols_and_middleware_are_accepted() -> None:

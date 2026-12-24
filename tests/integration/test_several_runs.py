@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import os
@@ -216,6 +217,7 @@ async def test_a_run_nobody_awaits_holds_nothing_up(memory_client: fanferro.Clie
         with pytest.raises(asyncio.CancelledError):
             await cancelled
         del cancelled
+        await asyncio.sleep(0)  # the event loop holds the task until this step ends
         gc.collect()
         assert not list(memory_client._runs)
 
@@ -352,3 +354,9 @@ def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
     asyncio.run(main())
     assert not abandoned.done()
     abandoned._log_destroy_pending = False  # type: ignore[attr-defined]
+    coroutine = abandoned.get_coro()
+    assert coroutine is not None
+    with warnings.catch_warnings(), contextlib.suppress(RuntimeError):  # here, not in a later test: it has no loop
+        warnings.simplefilter("ignore")
+        coroutine.close()
+        gc.collect()

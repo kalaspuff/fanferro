@@ -390,6 +390,12 @@ begins and the call returns at once, since the stop waits for that handler too.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
 
+`client.run()` may be called several times side by side, each with targets of its own, such as
+`client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()`, `client.close()` and
+signals end all of them, relays after the consumers of the other runs too, and a run called before the stop
+whose task has not begun yet starts nothing. A run that ends by itself, with an error or cancelled, leaves the
+others running: give everything to one `client.run()` when it should end together.
+
 A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
 stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
 messages are released (`release_unfinished`) instead of staying leased while the process lives.

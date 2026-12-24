@@ -1262,13 +1262,15 @@ class Client:
 
         A web application, whose server has the signals, runs it in a task between start and shutdown::
 
-            async with client:
-                running = asyncio.create_task(client.run(install_signal_handlers=False))
-                try:
-                    yield
-                finally:
-                    client.stop()
-                    await running
+            @contextlib.asynccontextmanager
+            async def lifespan(app: object) -> AsyncGenerator[None]:
+                async with client:
+                    running = asyncio.create_task(client.run(install_signal_handlers=False))
+                    try:
+                        yield
+                    finally:
+                        client.stop()
+                        await running
 
         :meth:`stop` and :meth:`close` reach a run from this call on, also before its task has begun: it then
         starts nothing. Several runs may go on side by side, each with targets of its own (consumers in one task,

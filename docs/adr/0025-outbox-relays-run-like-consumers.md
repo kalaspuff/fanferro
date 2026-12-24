@@ -15,6 +15,13 @@ publish. Applications wrote supervisors around it: restarts, timeouts, back-off 
 * `client.run()` runs the relays of the client beside its consumers, or alone. They stop after the
   consumers have drained, with one more round, since handlers add to the outbox, and each marks what it
   published before `run()` returns. A second signal cuts the rounds off. `client.close()` waits for relays as it does for consumers.
+* A client may have several runs side by side: an application starts its consumer in one task and its relay in
+  another without thinking of it, and signals reached each of them anyway. `stop()` and `close()` go through all
+  of them, and a relay waits for the consumers that are stopped with it in other runs too. Refusing the second
+  run would have turned that into an error at start and gained nothing.
+* `run()` counts from its call, not from when its task begins: it is a plain function that notes the run and
+  returns the coroutine (marked with `inspect.markcoroutinefunction`), so that a `stop()` in between is not lost.
+  An `async with client.running():` would have been a second way to run that leaves the first one with the gap.
 * A round ends within `round_timeout`, below the lease. What was published is marked, the rest released
   without counting an attempt. Marking has no limit: giving up a mark would publish the records again.
 * Nothing but a stop ends a relay. While nothing works it tries again, at most 10 seconds apart. With
