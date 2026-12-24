@@ -60,6 +60,7 @@ INVALID: dict[str, Callable[[], object]] = {
     "AwsRetry backoff": lambda: fanferro.AwsRetry(initial_backoff=-1),
     "Timeouts": lambda: fanferro.Timeouts(read=-1),
     "Client prefix": lambda: fanferro.Client(queue_prefix="a.fifo"),
+    "Client endpoint_url": lambda: fanferro.Client(endpoint_url="localhost:4566"),
     "message_type": lambda: fanferro.message_type(""),
     "event selector": lambda: memory_client().events.subscribe("no.such.*", lambda event: None),
     "sqs_handler timeout_margin": lambda: aws_lambda.sqs_handler(memory_client(), _noop, timeout_margin=61),

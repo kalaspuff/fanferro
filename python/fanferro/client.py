@@ -376,7 +376,10 @@ class Client:
         if large_payloads is not None:
             large_payloads.bucket_name(self.bucket_prefix)  # fail fast on a name S3 rejects
         self.region = region
-        self.endpoint_url = endpoint_url
+        self.endpoint_url: str | None = endpoint_url
+        # Checked on the way, and kept for repr(): the URL itself may hold a password.
+        shown = None if endpoint_url is None or broker is not None else _core.endpoint_without_secrets(endpoint_url)
+        self._shown_endpoint = shown
         self.profile = profile
         self.credentials = credentials
         self.account_id = account_id
@@ -1605,7 +1608,7 @@ class Client:
         return await core.account_id()
 
     def __repr__(self) -> str:
-        backend = "memory" if self.broker is not None else (self.endpoint_url or "aws")
+        backend = "memory" if self.broker is not None else (self._shown_endpoint or "aws")
         return f"Client(backend={backend!r}, region={self.region!r})"
 
 
