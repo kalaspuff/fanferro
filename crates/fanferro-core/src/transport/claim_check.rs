@@ -569,7 +569,11 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             // One that may pass is not hidden by the other way's, such as a URL that expired.
             Err(err) if last_error.as_ref().is_some_and(may_pass) => drop(err),
             // Who reads by URL may have no access to the bucket: that says nothing.
-            Err(err) if last_error.is_some() && !err.is_retryable() && method == FetchPreference::S3 => drop(err),
+            Err(err)
+                if last_error.is_some() && method == FetchPreference::S3 && (is_denied(&err) || !may_pass(&err)) =>
+            {
+                drop(err);
+            }
             Err(err) => last_error = Some(err),
         }
     }
@@ -640,6 +644,10 @@ fn may_pass(error: &Error) -> bool {
         }
         error => error.is_retryable(),
     }
+}
+
+fn is_denied(error: &Error) -> bool {
+    error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied)
 }
 
 /// Whether S3 answered that the payload object does not exist (deleted, or expired by a lifecycle
@@ -1097,6 +1105,31 @@ mod tests {
             let settings = FetchSettings { prefer, ..refused.clone() };
             let error = fetch(&backend, &settings, &pointer).await.unwrap_err().to_string();
             assert!(error.contains("payload URL is not accessible"), "{prefer:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_that_may_pass_is_not_hidden_by_the_other_ways() {
+        use crate::backend::memory::faults::Fault;
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let backend = broker.backend();
+        backend.objects.create_bucket("b").await.unwrap();
+        let pointer = offload(&backend, &settings("b"), "m1", Bytes::from_static(b"payload")).await.unwrap();
+        let expired = PayloadPointer { url: Some("memory://s3/b/k?expires=1".into()), ..pointer };
+        for (code, prefer, reported) in [
+            ("InternalError", FetchPreference::S3, "InternalError"),
+            ("InternalError", FetchPreference::Url, "InternalError"),
+            ("KMS.DisabledException", FetchPreference::S3, "KMS.DisabledException"),
+            ("KMS.DisabledException", FetchPreference::Url, "KMS.DisabledException"),
+            ("AccessDenied", FetchPreference::S3, "AccessDenied"),
+            // Who prefers URLs may have no access to the bucket.
+            ("AccessDenied", FetchPreference::Url, "payload URL expired"),
+        ] {
+            broker.clear_faults();
+            broker.fail(Fault::new("s3:GetObject", code)).unwrap();
+            let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &expired).await.unwrap_err();
+            assert!(error.to_string().contains(reported), "{code} {prefer:?}: {error}");
+            assert_eq!(may_pass(&error), reported == code, "{error}");
         }
     }
 
