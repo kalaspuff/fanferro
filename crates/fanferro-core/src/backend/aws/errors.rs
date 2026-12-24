@@ -354,9 +354,8 @@ mod tests {
             .force_path_style(true)
             .credentials_provider(Credentials::new("", "", None, None, "chain"))
             .identity_cache(failing(LoadFailure::lasting("no credentials"), Duration::ZERO))
-            .retry_config(RetryConfig::disabled())
-            .build();
-        let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));
+            .retry_config(RetryConfig::disabled());
+        let store = super::super::AwsObjectStore::new(config);
         let error = store.bucket_exists("payloads", None).await.unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
     }
