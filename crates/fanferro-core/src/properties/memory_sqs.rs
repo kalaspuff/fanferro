@@ -500,6 +500,7 @@ fn receive(url: &str, max: u8, visibility: u64, wait: u64) -> ReceiveRequest {
         wait_time: Duration::from_secs(wait),
         visibility_timeout: Some(Duration::from_secs(visibility)),
         attempt_id: None,
+        repeats: false,
     }
 }
 

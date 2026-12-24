@@ -245,8 +245,8 @@ visibility left, or a handler settled it too late without heartbeats or after `m
 on extending it. Messages received by an AWS Lambda event source mapping are not watched: their
 visibility is the mapping's. An extension that fails
 otherwise is retried: after a second for a transient error, and backing off from a second up to the
-heartbeat interval for throttling and errors a retry cannot fix, with one `lease.extension_failed`
-event per round of calls (its `messages` field counts the leases). When the queue denies the
+heartbeat interval for throttling and errors a retry cannot fix, with a `lease.extension_failed`
+event at most once a minute for the same error (its `messages` field counts the leases). When the queue denies the
 consumer `sqs:ChangeMessageVisibility`, a `config.warning` says so once. A heartbeat interval above
 half the visibility it extends is warned about too: one failed extension could then let a message
 become visible again while it is processed. Pass `heartbeat=False` to

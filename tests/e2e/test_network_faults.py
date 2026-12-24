@@ -136,3 +136,31 @@ async def test_errors_name_what_answered_instead_of_aws(kind: Kind, proxy: Fault
     status = kind[5:] if kind.startswith("html-") else "200"
     assert f"HTTP {status}" in str(caught.value)
     assert "AWS's" in str(caught.value)
+
+
+async def test_a_consumer_says_that_its_network_is_gone_and_goes_on_when_it_is_back(
+    proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """Every packet is lost: no connection breaks, and nothing answers any more."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    handled = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.set()
+
+    # Defaults, but for shorter long polls: they are given up 15 s after their wait time.
+    async with emulator_client(proxy.url) as client:
+        consumer = client.consumer(client.queue(queue.name), handle, wait_time=1)
+        await consumer.start()
+        await wait_for(lambda: bool(proxy.of("sqs:ReceiveMessage")), timeout=10)
+        with proxy.outage("blackhole"):
+            await wait_for(lambda: consumer.health().last_error is not None, timeout=25)
+            health = consumer.health()
+            assert health.last_error is not None
+            assert health.last_error.category == "timeout"
+            assert health.healthy()
+        await queue.send({"n": 1})
+        await asyncio.wait_for(handled.wait(), 30)
+        assert consumer.health().ready()
+        await consumer.stop()

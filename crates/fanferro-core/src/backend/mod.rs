@@ -85,6 +85,9 @@ pub struct ReceiveRequest {
     pub visibility_timeout: Option<Duration>,
     /// FIFO receive request attempt id (makes retried receives idempotent).
     pub attempt_id: Option<String>,
+    /// The caller receives again whatever happens, after a pause of its own, as receive loops do: it is to
+    /// hear of a failure soon, rather than after minutes of attempts.
+    pub repeats: bool,
 }
 
 /// Parameters for `SendMessage` / one `SendMessageBatch` entry.

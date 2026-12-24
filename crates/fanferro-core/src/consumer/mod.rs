@@ -31,6 +31,7 @@ mod heartbeat;
 mod lease;
 mod poller;
 pub mod records;
+mod reports;
 pub(crate) mod settle;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -64,6 +65,7 @@ use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
 use config::Settings;
 use lease::LeaseEntry;
+use reports::Reports;
 use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
 
 /// How often a consumer whose receives return nothing looks at the queue's counts at most (see
@@ -232,6 +234,9 @@ pub(crate) struct EngineInner {
     /// down, spawning drops the loop on the spot, and its [`PollerSlot`] takes that lock.
     /// (`poller_tasks` before `pollers` where both are held.)
     poller_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Attempt ids of the receives of a FIFO queue that failed, and since when they are used, for the receives that
+    /// repeat them (at most one per loop).
+    failed_attempts: Mutex<Vec<(String, Instant)>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -304,6 +309,8 @@ struct HealthState {
     waiting_since: Instant,
     consecutive_failures: u32,
     last_error: Option<ReceiveFailure>,
+    /// Failed receives reported with an event.
+    reports: Reports,
     sns_certificates: CertificateHealth,
 }
 
@@ -353,6 +360,7 @@ impl HealthState {
             waiting_since: now,
             consecutive_failures: 0,
             last_error: None,
+            reports: Reports::default(),
             sns_certificates: CertificateHealth::default(),
         }
     }
@@ -876,6 +884,15 @@ impl EngineInner {
         *self.paused.borrow()
     }
 
+    /// The attempt id for a receive of a FIFO queue: that of one that failed, while the messages it may have taken, at
+    /// the end of its long poll even, are still in flight and SQS remembers it (5 minutes), or a new one.
+    fn receive_attempt(&self) -> (String, Instant) {
+        let kept = (self.settings.wait_time + self.settings.visibility_timeout).min(Duration::from_secs(300));
+        let mut failed = self.failed_attempts.lock();
+        failed.retain(|(_, since)| since.elapsed() < kept);
+        failed.pop().unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), Instant::now()))
+    }
+
     /// Marks a receive loop as waiting for capacity (free in-flight slots, the rate limiter, a
     /// resume) until the returned guard is dropped: that time does not count in the receive gap.
     pub(crate) fn not_receiving(&self) -> NotReceiving<'_> {
@@ -895,11 +912,12 @@ impl EngineInner {
         health.consecutive_failures = 0;
     }
 
-    /// Records a receive that failed.
-    pub(crate) fn receive_failed(&self, error: &Error) {
+    /// Records a receive that failed. Returns how many did since one succeeded, if that is to be reported.
+    pub(crate) fn receive_failed(&self, error: &Error) -> Option<u32> {
         let mut health = self.health.lock();
         health.consecutive_failures = health.consecutive_failures.saturating_add(1);
         health.last_error = Some(ReceiveFailure { error: error.clone(), at: OffsetDateTime::now_utc() });
+        health.reports.due(error).then_some(health.consecutive_failures)
     }
 
     /// After a receive that returned nothing: tells whether the queue is empty or has as many messages
@@ -1054,6 +1072,7 @@ impl ConsumerEngine {
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
                 poller_tasks: Mutex::new(Vec::new()),
+                failed_attempts: Mutex::default(),
                 receives: Mutex::new(ReceivesInFlight::default()),
                 // Messages received by someone else are left to them (see `ConsumerConfig::external`).
                 leave_dropped: AtomicBool::new(settings.external),

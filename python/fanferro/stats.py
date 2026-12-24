@@ -49,7 +49,7 @@ DEFAULT_MAX_RECEIVE_GAP = 60.0
 """Seconds a running consumer may go without a successful receive before it counts as unhealthy.
 
 Long enough for a long poll (``wait_time`` of at most 20 seconds) and a few retried failures (the
-receive backoff starts at 1 second and doubles up to 30), short enough to catch a queue that is
+receive backoff starts at 1 second and doubles up to 10), short enough to catch a queue that is
 gone or credentials that stopped working within a minute or two."""
 
 DEFAULT_MAX_DISPATCH_GAP = 30.0
@@ -501,7 +501,7 @@ class ConsumerHealth(_HealthSnapshot):
     def _backing_off(self, receive_limit: float) -> bool:
         """Whether receives still fail with an error that may pass, rather than hang.
 
-        The latest failure must be recent: a consumer waits up to 30 s between failed receives, so
+        The latest failure must be recent: a receive may take 35 s to fail and the next one start 10 s later, so
         a limit below the default does not shorten that.
         """
         error = self.last_error

@@ -414,21 +414,36 @@ impl SqsApi for WrongDigests {
     }
 }
 
-/// SQS that answers every receive with up to ten messages, however few were asked for (which
-/// SQS does not do: it checks that the engine does not hold more messages than it asked for).
-#[derive(Debug)]
-pub(crate) struct OversizedReceives {
-    inner: Arc<dyn SqsApi>,
+/// What [`OddReceives`] does to receives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OddReceive {
+    /// Answers with up to ten messages, however few were asked for (which SQS does not do: it checks that the
+    /// engine does not hold more messages than it asked for).
+    Oversized,
+    /// Never waits, however long the poll was asked to.
+    Hurried,
+    /// Of the receives that get messages, the one after so many others fails: its answer is lost. A FIFO queue gives it to the next receive
+    /// with the same attempt id.
+    LosesAnswer(usize),
 }
 
-impl OversizedReceives {
-    pub(crate) fn new(inner: Arc<dyn SqsApi>) -> Self {
-        Self { inner }
+/// SQS whose receives are odd.
+#[derive(Debug)]
+pub(crate) struct OddReceives {
+    inner: Arc<dyn SqsApi>,
+    odd: OddReceive,
+    answered: AtomicUsize,
+    lost: parking_lot::Mutex<Option<(Option<String>, Vec<ReceivedMessage>)>>,
+}
+
+impl OddReceives {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>, odd: OddReceive) -> Self {
+        Self { inner, odd, answered: Default::default(), lost: Default::default() }
     }
 }
 
 #[async_trait]
-impl SqsApi for OversizedReceives {
+impl SqsApi for OddReceives {
     async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
         self.inner.send_message(queue_url, request).await
     }
@@ -436,7 +451,27 @@ impl SqsApi for OversizedReceives {
         self.inner.send_message_batch(queue_url, entries).await
     }
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
-        self.inner.receive_messages(ReceiveRequest { max_messages: 10, ..request }).await
+        let request = match self.odd {
+            OddReceive::Oversized => ReceiveRequest { max_messages: 10, ..request },
+            OddReceive::Hurried => ReceiveRequest { wait_time: Duration::ZERO, ..request },
+            OddReceive::LosesAnswer(_) => request,
+        };
+        let attempt = request.attempt_id.clone();
+        if let Some((_, messages)) = self.lost.lock().as_ref().filter(|(id, _)| id.is_some() && *id == attempt) {
+            return Ok(messages.clone());
+        }
+        let messages = self.inner.receive_messages(request).await?;
+        if self.odd != OddReceive::Oversized {
+            tokio::time::sleep(Duration::from_millis(10)).await; // a round trip, in which other loops receive
+        }
+        if let OddReceive::LosesAnswer(after) = self.odd
+            && !messages.is_empty()
+            && self.answered.fetch_add(1, Ordering::SeqCst) == after
+        {
+            *self.lost.lock() = Some((attempt, messages));
+            return Err(crate::error::Error::Timeout("the answer was lost".into()));
+        }
+        Ok(messages)
     }
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         self.inner.delete_message_batch(queue_url, receipt_handles).await

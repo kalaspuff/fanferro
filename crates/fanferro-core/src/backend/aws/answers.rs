@@ -178,7 +178,7 @@ impl ClassifyRetry for Answers {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -192,7 +192,7 @@ mod tests {
     use crate::error::{AwsErrorKind, Error};
 
     /// A server that gives every request the same answer, and counts them.
-    async fn answering(status: &str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+    pub(in crate::backend::aws) async fn answering(status: &str, body: &'static str) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -229,7 +229,7 @@ mod tests {
         (format!("http://{address}"), requests)
     }
 
-    async fn connect(endpoint: String) -> Backend {
+    pub(in crate::backend::aws) async fn connect(endpoint: String) -> Backend {
         // The clients of a process share the SDK's retry quota for a service and region: tests that run side by
         // side would use up each other's.
         static REGIONS: AtomicUsize = AtomicUsize::new(1);
@@ -263,6 +263,7 @@ mod tests {
                 wait_time: Duration::ZERO,
                 visibility_timeout: None,
                 attempt_id: None,
+                repeats: false,
             }
         }
         let sqs = &backend.sqs;
