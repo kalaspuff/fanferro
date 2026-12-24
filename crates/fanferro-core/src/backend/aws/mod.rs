@@ -284,8 +284,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs, sqs_rate).build());
     let sns_client = aws_sdk_sns::Client::from_conf(service_config!(aws_sdk_sns).build());
     let force_path_style = config.s3_force_path_style.unwrap_or(config.endpoint_url.is_some());
-    let s3_config = service_config!(aws_sdk_s3).force_path_style(force_path_style).build();
-    let s3_client = aws_sdk_s3::Client::from_conf(s3_config);
+    let s3_config = service_config!(aws_sdk_s3).force_path_style(force_path_style);
     let sts_client = aws_sdk_sts::Client::from_conf(service_config!(aws_sdk_sts).build());
 
     let identity = AwsIdentity { client: sts_client, account_id: OnceCell::new() };
@@ -300,7 +299,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
         in_flight_limit: IN_FLIGHT_LIMIT,
         sqs: Arc::new(AwsSqs::new(sqs_client, retry_partition("sqs-receives", &sqs_rate))),
         sns: Arc::new(AwsSns::new(sns_client)),
-        objects: Arc::new(AwsObjectStore::new(s3_client)),
+        objects: Arc::new(AwsObjectStore::new(s3_config)),
         http: Arc::new(ReqwestFetch::default()),
         identity: Arc::new(identity),
     })

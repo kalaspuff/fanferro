@@ -242,6 +242,25 @@ async def test_no_call_fails_when_the_clock_is_set(proxy: FaultProxy, direct: fa
             await client.queue(queue.name).send({"clock": clock})
 
 
+# MiniStack looks at the URL too, by the right clock: it must not have expired by then.
+@pytest.mark.parametrize(("ahead", "ttl"), [(7200, 3600), (-7200, 10800)], ids=["clock-behind", "clock-ahead"])
+async def test_a_payload_url_holds_although_the_clock_is_wrong(
+    ahead: float, ttl: float, proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """S3 would not take it yet, or no more: it judges by its own clock."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    payloads = fanferro.LargePayloads(
+        bucket="network-faults", create_bucket=True, always=True, reference="url", presign_ttl=ttl
+    )
+    fetch = fanferro.PayloadFetch(allowed_url_hosts=["127.0.0.1"])
+    proxy.clock = ahead
+    async with connect(proxy, large_payloads=payloads, payload_fetch=fetch) as client:
+        await client.queue(queue.name).send({"n": 1})
+        assert await received(client.queue(queue.name), 1) == [1]
+    assert all(call.applied for call in proxy.of("s3:GetObject"))
+
+
 async def test_stopping_in_an_outage_waits_once_for_everything(
     proxy: FaultProxy, direct: fanferro.Client, name: Any
 ) -> None:

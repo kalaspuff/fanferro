@@ -192,6 +192,10 @@ _DURATION_UNITS = (365 * 86_400_000_000, 30 * 86_400_000_000, 7 * 86_400_000_000
 _DURATION_TIME_UNITS = (3_600_000_000, 60_000_000, 1_000_000)
 
 
+_MOST_DURATION_DIGITS = 20
+"""Digits before the point of a duration's numbers: the longest ``timedelta`` has 14 in seconds."""
+
+
 def parse_duration(value: Any) -> datetime.timedelta:
     """Reads a ``timedelta``: an ISO 8601 duration, or seconds (a number, or a number in a string).
 
@@ -218,6 +222,9 @@ def parse_duration(value: Any) -> datetime.timedelta:
     time_part = numbers.pop(4)
     if all(number is None for number in numbers) or time_part == "T" or time_part == "t":
         raise ValueError("an ISO 8601 duration needs at least one number and unit")
+    if any(len(re.split("[.,]", number)[0].lstrip("0")) > _MOST_DURATION_DIGITS for number in numbers if number):
+        # The conversion below takes time that grows with the square of the digits.
+        raise OverflowError("the duration is beyond the range of timedelta")
     with decimal.localcontext(prec=80):
         total = sum(
             (
