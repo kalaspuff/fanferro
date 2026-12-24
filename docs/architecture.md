@@ -53,6 +53,7 @@ Python  obj ─ codec ─▶ Payload(data, content_type, type, id, time, source,
 Rust    transport: non-text body → base64 + fanferro.encoding
                    size > threshold or limit → S3 + pointer + fanferro.claim-check   (or AWS extended format)
                    size > limit without offloading → MessageTooLargeError (fail fast)
+                   (`prepare()` runs these checks too, `Client::check`: an outbox stores nothing they refuse)
         FIFO: group id required, dedup id defaults to the message id
         SendMessage/Publish (+ batches, partial-failure retries, optional MD5 verification)
 ```

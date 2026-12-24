@@ -119,9 +119,15 @@ offloaded payloads over `LargePayloads.max_bytes` (64 MiB by default) fail the s
 failed entries in `result.failed` rather than raising (`raise_on_failure=False` by default, unlike
 `publish_batch`: a relay settles each record by its own outcome). This is the basis of the
 [transactional outbox](patterns.md#transactional-outbox).
-`prepare()` checks the attributes as a publish does (count, names, values) and raises
-`ValidationError` for a message that could not be sent, so it fails before it is stored; offloading
-a payload to S3 takes one more attribute, which only the publish can tell.
+
+`prepare()` refuses what `publish()` of the same client would refuse before it calls AWS, with the same error,
+so that such a message fails before it is stored: `MessageTooLargeError` for one over the
+[size limit](#size-limits) without `large_payloads=`, or with a payload over its `max_bytes`, and
+`ValidationError` for its attributes, group id, deduplication id or delay. A payload to offload is uploaded only
+when the message is published, so the client that publishes it needs the same `large_payloads=`. What
+`prepare()` cannot know shows only then: what AWS refuses (a permission, a topic or bucket that is gone), a lower
+size limit of a destination declared with `Provisioning.assume()` (which counts the `max_message_size` you
+declare, or else the defaults above), and a presigned URL too long for a message full of attributes.
 
 ## Middleware
 

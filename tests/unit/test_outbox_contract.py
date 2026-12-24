@@ -819,13 +819,13 @@ async def test_a_damaged_sqlite_row_gives_no_other_up(database: Path, memory_cli
 async def test_a_sqlite_record_with_too_long_a_delay_is_given_up(
     database: Path, memory_client: fanferro.Client
 ) -> None:
-    # prepare() takes it and SQS does not: the row can be read, and is not one of a newer version.
+    # prepare() refuses it, but an earlier version did not: the row can be read, and is not one of a newer version.
     queue = memory_client.queue("late")
     outbox = SqliteOutbox(database)
     await outbox.create_table()
     add = _adder(database)
     async with memory_client:
-        late = await queue.prepare({"n": 1}, delay=3600)
+        late = dataclasses.replace(await queue.prepare({"n": 1}), delay=3600)
         add(late)
         add(await queue.prepare({"n": 2}))
         relay = fanferro.outbox.OutboxRelay(memory_client, outbox, max_attempts=2)

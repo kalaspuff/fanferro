@@ -29,3 +29,10 @@ def examples(count: int) -> int:
     import os
 
     return count * max(1, int(os.environ.get("FANFERRO_HYPOTHESIS_SCALE", "1")))
+
+
+def with_size_limit(prepared: fanferro.PreparedMessage, limit: int) -> fanferro.PreparedMessage:
+    """``prepared`` for a destination that takes at most ``limit`` bytes: a relay is refused it for its size, as a
+    row that a client with ``large_payloads`` stored is by a relay without. ``prepare()`` itself refuses one that is
+    too large."""
+    return dataclasses.replace(prepared, destination={**prepared.destination, "max_message_size": limit})

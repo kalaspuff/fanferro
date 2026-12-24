@@ -752,6 +752,27 @@ impl PyCoreClient {
         Ok(PyDestination { inner: destination_from(destination)? })
     }
 
+    /// Refuses a message that `publish` would refuse before it calls AWS, without sending it.
+    #[pyo3(signature = (destination, wire, message_id, *, group_id=None, deduplication_id=None, delay=None, subject=None, trace_header=None, transport=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn check<'py>(
+        &self,
+        destination: &Bound<'py, PyAny>,
+        wire: &Bound<'py, PyWireMessage>,
+        message_id: String,
+        group_id: Option<String>,
+        deduplication_id: Option<String>,
+        delay: Option<f64>,
+        subject: Option<String>,
+        trace_header: Option<String>,
+        transport: Option<&Bound<'py, PyTransport>>,
+    ) -> PyResult<()> {
+        let destination = destination_from(destination)?;
+        let message = message_from_kwargs(wire, message_id, group_id, deduplication_id, delay, subject, trace_header)?;
+        let transport = transport.map(|transport| transport.get().inner.as_ref());
+        self.client()?.check(transport, &destination, &message).map_err(to_py_err)
+    }
+
     /// Sends/publishes one message (awaitable receipt dict).
     #[pyo3(signature = (destination, wire, message_id, *, group_id=None, deduplication_id=None, delay=None, subject=None, trace_header=None, transport=None))]
     #[allow(clippy::too_many_arguments)]

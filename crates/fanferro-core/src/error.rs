@@ -176,8 +176,8 @@ pub enum Error {
     /// message is too large even with its payload offloaded (its attributes and the pointer).
     #[error("{}", too_large(*size, *limit, *offloaded))]
     MessageTooLarge {
-        /// Encoded size in bytes (body plus attributes; with `offloaded`, the attributes, and the
-        /// pointer when the payload was uploaded already: the least the message would take).
+        /// Encoded size in bytes (body plus attributes; with `offloaded`, the attributes and the
+        /// pointer, whose presigned URL counts only once the payload was uploaded: the least the message would take).
         size: usize,
         /// The applicable limit.
         limit: usize,
@@ -304,7 +304,7 @@ fn too_large(size: usize, limit: usize, offloaded: bool) -> String {
     } else {
         format!(
             "message too large: {size} bytes exceeds the limit of {limit} bytes; enable large payload offloading \
-             (claim check) to send bigger messages"
+             (claim check, large_payloads=) to send bigger messages, for an outbox on the relay's client too"
         )
     }
 }

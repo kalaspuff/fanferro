@@ -13,7 +13,7 @@ use crate::backend::memory::MemoryBroker;
 use crate::error::Error;
 use crate::transport::claim_check::{EncryptionSettings, ReferenceMode};
 use crate::transport::sns_notification::{self, SnsUnwrap};
-use crate::transport::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat, Transport, validate_wire};
+use crate::transport::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat, Transport};
 use crate::types::attributes::{MAX_ATTRIBUTES, validate_attributes};
 use crate::types::text::{as_sqs_safe_text, is_sqs_safe_char};
 use crate::types::{AttributeData, AttributeValue, MessageAttributes, WireMessage};
@@ -45,11 +45,13 @@ fn any_offload() -> impl Strategy<Value = Option<OffloadSettings>> {
             1usize..96,
             prop_oneof![Just(PointerFormat::Fanferro), Just(PointerFormat::AwsExtended)],
             prop_oneof![Just(ReferenceMode::S3), Just(ReferenceMode::Url), Just(ReferenceMode::Both)],
+            proptest::bool::weighted(0.2),
+            proptest::option::weighted(0.2, 1u64..300),
         )
-            .prop_map(|(threshold, format, reference)| {
+            .prop_map(|(threshold, format, reference, always, max_bytes)| {
                 // The AWS extended client's pointers name the bucket and key.
                 let reference = if format == PointerFormat::AwsExtended { ReferenceMode::S3 } else { reference };
-                offload_settings(threshold, format, reference)
+                OffloadSettings { always, max_bytes, ..offload_settings(threshold, format, reference) }
             }),
     )
 }
@@ -125,30 +127,37 @@ proptest! {
         body in long_body(),
         attributes in valid_attributes(),
         offload in any_offload(),
-        limit in prop_oneof![Just(262_144usize), 64usize..512],
+        limit in prop_oneof![Just(262_144usize), 64usize..512, 1usize..2048],
     ) {
         runtime().block_on(async {
             let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
             backend.objects.create_bucket("payloads").await.unwrap();
             let offloads = offload.is_some();
-            let transport = Transport::new(backend, offload, FetchSettings::default()).unwrap();
             let wire = WireMessage { body, attributes };
-            let validated = validate_wire(&wire);
+            let presigned = offload.as_ref().is_some_and(|settings| settings.reference != ReferenceMode::S3);
+            let transport = Transport::new(backend, offload, FetchSettings::default()).unwrap();
+            let checked = transport.check(&wire, "message-1", limit);
             let encoded = match transport.encode(wire.clone(), "message-1", limit).await {
                 Ok(encoded) => encoded,
-                Err(Error::MessageTooLarge { size, limit: reported, offloaded }) => {
-                    prop_assert!(offloads || !offloaded);
-                    prop_assert_eq!(reported, limit);
-                    prop_assert!(size > limit);
-                    return Ok(());
-                }
                 Err(error) => {
-                    // Offloading needs room for the pointer's attribute.
-                    prop_assert!(offloads && wire.attributes.len() >= MAX_ATTRIBUTES || validated.is_err(), "{error}");
+                    if let Error::MessageTooLarge { size, limit: reported, offloaded } = error {
+                        prop_assert!(offloads || !offloaded);
+                        prop_assert_eq!(reported, limit);
+                        prop_assert!(size > limit);
+                    }
+                    // What cannot be sent is refused by the check too, and for the same reason: but for a
+                    // presigned URL that is too long.
+                    match checked {
+                        Err(checked) => prop_assert_eq!(checked.to_string(), error.to_string()),
+                        Ok(()) => {
+                            let too_long = matches!(error, Error::MessageTooLarge { offloaded: true, .. });
+                            prop_assert!(presigned && too_long, "only the publish refuses it: {error}");
+                        }
+                    }
                     return Ok(());
                 }
             };
-            prop_assert!(validated.is_ok() || encoded.offloaded.is_some(), "{validated:?}");
+            prop_assert!(checked.is_ok(), "{checked:?}");
             prop_assert!(encoded.encoded_len() <= limit, "{} > {limit}", encoded.encoded_len());
             prop_assert!(as_sqs_safe_text(&encoded.body).is_some(), "the body is SQS text");
             prop_assert!(encoded.attributes.len() <= MAX_ATTRIBUTES);

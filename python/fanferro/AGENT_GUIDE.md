@@ -397,6 +397,11 @@ async with fanferro.health.serve(client, port=8080), client:
     await client.run()  # runs the relay beside the consumers, or alone; SIGTERM ends both in order
 ```
 
+`prepare()` refuses what `publish()` of that client would refuse before calling AWS: a message over the size limit
+without `large_payloads=` raises `fanferro.MessageTooLargeError` (a `ValidationError`) before the transaction, so
+answer the user's request with an error then. The payload is uploaded by the relay: give its client the same
+`large_payloads=`.
+
 Don't run the relay in a task of your own or restart it: `client.run()` does, retries through outages of AWS
 and the database, and marks the last round before the client closes. A web application that runs the
 relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`

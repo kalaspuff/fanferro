@@ -23,7 +23,6 @@ from fanferro._core import (
     TomodachiProtobufEnvelope,
     Transport,
     is_sqs_safe_text,
-    validate_wire,
 )
 from fanferro._utils import Duration, LoopLocal, encodable, optional_seconds, seconds
 from fanferro.envelopes import default_envelopes
@@ -434,7 +433,19 @@ class _Destination(_Resource):
         if self._pending_subscriptions:
             await self._resolve_pending_subscriptions()
         prepared = await self._prepare_message(message, info)
-        validate_wire(prepared.wire)
+        client = self._client
+        core = client._core_client if client._core_client is not None else await client._core()
+        core.check(
+            self._native_destination(core, prepared.destination),
+            prepared.wire,
+            prepared.message_id,
+            group_id=prepared.group_id,
+            deduplication_id=prepared.deduplication_id,
+            delay=prepared.delay,
+            subject=prepared.sns_subject,
+            trace_header=prepared.trace_header,
+            transport=None if self._large_payloads is _UNSET else await self._transport_for(),
+        )
         return prepared
 
     async def _publish(self, body: Any, options: Mapping[str, Any]) -> PublishResult:
@@ -684,12 +695,22 @@ class Topic(_Destination):
         """Encodes a message without sending it (e.g. to store it in a transactional outbox).
 
         Accepts the same options as :meth:`publish`. Send it later with ``client.publish_prepared``.
-        Its attributes are checked as a publish checks them before sending (count, names, values),
-        so that a message that could never be sent fails here, before it is stored. Its size is checked
-        as it is published, since that depends on the ``large_payloads`` of the client that does it.
+        What :meth:`publish` refuses before it calls AWS is refused here, so that a message that this client
+        could never send fails before it is stored: for its size, attributes, group id, deduplication id or
+        delay. The size limit is the destination's, and only a client with ``large_payloads`` takes messages
+        over it. The payload is uploaded when the message is published, so the client that does that (the
+        one of an outbox relay) needs the same ``large_payloads``.
+
+        What this client does not know passes, and shows only when the message is published: what AWS
+        refuses (a permission, a destination or bucket that is gone), a destination's lower size limit that was not
+        looked up (``Provisioning.assume()``, which takes the ``max_message_size`` you declare, or else 256 KiB
+        for a topic and 1 MiB for a queue, as a publish does), and a presigned URL that makes the pointer to a
+        payload too long (``LargePayloads(reference="url")``).
 
         Raises:
-            ValidationError: The message could not be published as it is.
+            MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
+                payload is over ``LargePayloads.max_bytes``.
+            ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)
 
@@ -932,12 +953,22 @@ class Queue(_Destination):
         """Encodes a message without sending it (e.g. to store it in a transactional outbox).
 
         Accepts the same options as :meth:`publish`. Send it later with ``client.publish_prepared``.
-        Its attributes are checked as a publish checks them before sending (count, names, values),
-        so that a message that could never be sent fails here, before it is stored. Its size is checked
-        as it is published, since that depends on the ``large_payloads`` of the client that does it.
+        What :meth:`publish` refuses before it calls AWS is refused here, so that a message that this client
+        could never send fails before it is stored: for its size, attributes, group id, deduplication id or
+        delay. The size limit is the destination's, and only a client with ``large_payloads`` takes messages
+        over it. The payload is uploaded when the message is published, so the client that does that (the
+        one of an outbox relay) needs the same ``large_payloads``.
+
+        What this client does not know passes, and shows only when the message is published: what AWS
+        refuses (a permission, a destination or bucket that is gone), a destination's lower size limit that was not
+        looked up (``Provisioning.assume()``, which takes the ``max_message_size`` you declare, or else 256 KiB
+        for a topic and 1 MiB for a queue, as a publish does), and a presigned URL that makes the pointer to a
+        payload too long (``LargePayloads(reference="url")``).
 
         Raises:
-            ValidationError: The message could not be published as it is.
+            MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
+                payload is over ``LargePayloads.max_bytes``.
+            ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)
 
