@@ -134,7 +134,14 @@ class OutboxStore(Protocol):
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
-    A relay calls its store one call at a time. Delivery stays at least once whatever the store
+    A relay calls its store one call at a time. Once it is to stop, it cancels a call that takes longer
+    than 30 seconds, or than 5 seconds more than twice the store's ``timeout`` if that is longer: a store
+    that waits for its database longer than that has an attribute ``timeout`` with the seconds it waits.
+    All calls after a cancelled one get 5 seconds together. So set a timeout in the database driver,
+    and let a cancelled call end. A method that closes the client awaits ``client.close()`` directly, not
+    through a task made for it (``asyncio.gather()``), as the relay would wait for that task.
+
+    Delivery stays at least once whatever the store
     does: a relay that dies between publishing and marking has its records published again.
     """
 
@@ -179,6 +186,12 @@ _REFUSED_BY_DESTINATION = frozenset({"access_denied", "kms", "not_found"})
 
 _LONGEST_PAUSE = 10.0
 """Seconds between the tries of a destination that fails, or of a store (or ``poll_interval``, if that is longer)."""
+
+_STOP_PATIENCE = 30.0
+"""Seconds that a call of the store may take once the relay was asked to stop, before it is cut off."""
+
+_LAST_ANSWERS = 5.0
+"""Seconds that all further calls may take together after that."""
 
 _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups of a destination a round publishes at once (each group's records one after another)."""
@@ -237,6 +250,10 @@ class _HeldBack(Exception):  # noqa: N818 - not an error of the record itself
     """A FIFO record not attempted because an earlier record of its group failed this round."""
 
     retryable = True
+
+
+class _NoAnswer(TimeoutError):  # noqa: N818 - reported by the name of what it is, a TimeoutError
+    """A call of the store that was cut off after a stop."""
 
 
 class _NotAttempted(Exception):  # noqa: N818 - not an error of the record itself
@@ -586,7 +603,7 @@ class _Round:
             return
         self.relay._calling = "mark_published"
         try:
-            await self.relay.store.mark_published(ids)
+            await self.relay._answer(self.relay.store.mark_published(ids))
         except Exception as error:  # noqa: BLE001 - reported, and marked again
             text = (
                 f"outbox store failed to mark {len(ids)} published records: trying again once before the next round,"
@@ -720,7 +737,7 @@ class _Round:
             self.relay._calling = "release" if release is not None else "mark_failed"
             try:
                 if release is not None:
-                    await release(unsettled_records)
+                    await self.relay._answer(release(unsettled_records))
                 else:
                     # The claims of records that wait run out by themselves (a write for each, every round,
                     # would be many), but for one of each destination, to try it with.
@@ -731,7 +748,8 @@ class _Round:
                             if destination in free or destination not in self.relay._troubles:
                                 continue
                             free.add(destination)
-                        await store.mark_failed(record, _NotAttempted("the relay round ended before this record"))
+                        reason = _NotAttempted("the relay round ended before this record")
+                        await self.relay._answer(store.mark_failed(record, reason))
                         self.relay._progressed()
             except Exception as error:  # noqa: BLE001 - reported: the claims run out
                 text = f"outbox store failed to release {len(unsettled_records)} claimed records"
@@ -1246,6 +1264,10 @@ class OutboxRelay:
         self._settling: set[asyncio.Task[None]] = set()
         self._working: set[asyncio.Future[Any]] = set()
         """The tasks of the round in progress, but for the one that settles it."""
+        self._clocks: set[asyncio.Timeout] = set()
+        """Those of the calls of the store in progress: they run from the stop on."""
+        self._answers_left: float | None = None
+        """Seconds left for the store's answers, once it did not answer in time after a stop."""
         self._register()
 
     def _register(self) -> None:
@@ -1437,7 +1459,7 @@ class OutboxRelay:
         self._calling = "claim_batch"
         try:
             async with clock:
-                records = list(await self.store.claim_batch(self._claims()))
+                records = list(await self._answer(self.store.claim_batch(self._claims())))
         except TimeoutError as error:
             if not clock.expired():
                 raise
@@ -1510,6 +1532,74 @@ class OutboxRelay:
         task.add_done_callback(self._settling.discard)
         return task
 
+    async def _answer[T](self, call: Awaitable[T]) -> T:
+        """Waits for a call of the store, for a while only once :meth:`run` is to stop.
+
+        It would never end if the call waited for that stop, or the database did not answer.
+        """
+        name, run = self._calling, self._ended
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        clock = asyncio.timeout_at(None)
+        try:
+            async with clock:
+                self._clocks.add(clock)  # first: a stop from now on finds it
+                try:
+                    clock.reschedule(self._last_answer_at())
+                    return await call
+                finally:
+                    self._clocks.discard(clock)
+                    # Only the store's time counts: the round may still publish to another destination meanwhile.
+                    if self._answers_left is not None and self._ended is run:
+                        self._answers_left = max(0.0, self._answers_left - (loop.time() - began))
+        except Exception as error:
+            if not clock.expired():
+                raise
+            # What is left to tell the store gets little time, and no round follows, unless the relay runs anew by now.
+            if self._answers_left is None and self._ended is run:
+                self._answers_left = _LAST_ANSWERS
+                self._hurried = True
+            raise _NoAnswer(
+                f"the outbox store did not answer {name}() after the relay was asked to stop. If the method waits for"
+                " client.close() or for the relay, it waits for itself: await client.close() in it directly, without a"
+                " task in between (asyncio.gather()), or close the client elsewhere"
+            ) from error
+
+    def _patience(self) -> float:
+        """Seconds that a call of the store may take once :meth:`run` is to stop: longer than its own timeout.
+
+        Twice that, as ``SqliteOutbox`` waits as long for writers as for readers.
+        """
+        own = getattr(self.store, "timeout", None)
+        return max(_STOP_PATIENCE, 2 * float(own) + _LAST_ANSWERS if isinstance(own, int | float) else 0.0)
+
+    def _limit_answers(self) -> None:
+        """Has the calls of the store in progress end in time, now that :meth:`run` is to stop."""
+        if self._ended is None:
+            return
+
+        def limit() -> None:
+            for clock in list(self._clocks):
+                if clock.when() is None:
+                    clock.reschedule(self._last_answer_at())
+
+        loop = self._ended.get_loop()
+        try:
+            here = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            here = False
+        if here:
+            limit()
+        else:  # a timer belongs to the loop of its task
+            with contextlib.suppress(RuntimeError):  # that one is closed
+                loop.call_soon_threadsafe(limit)
+
+    def _last_answer_at(self) -> float | None:
+        if self._state != "stopping" or self._ended is None:
+            return None
+        left = self._answers_left if self._answers_left is not None else self._patience()
+        return self._ended.get_loop().time() + left
+
     async def _mark_again(self, *, cancelled: bool = False) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
         ids, self._unmarked = self._unmarked, []
@@ -1519,7 +1609,7 @@ class OutboxRelay:
     async def _mark(self, ids: list[str]) -> None:
         self._calling = "mark_published"
         try:
-            await self.store.mark_published(ids)
+            await self._answer(self.store.mark_published(ids))
         except Exception as error:  # noqa: BLE001 - reported: the claims run out
             text = (
                 f"outbox store failed again to mark {len(ids)} published records: they are published again when their"
@@ -1609,6 +1699,8 @@ class OutboxRelay:
             if abandon is not None:
                 try:
                     if not await self._tells(record, error, "mark_abandoned", abandon):
+                        if isinstance(self._store_error, _NoAnswer):  # as below
+                            self._abandoned(record, error, count)
                         return False
                 except asyncio.CancelledError:
                     # The store may have done it, and then no round sees the record again.
@@ -1639,7 +1731,7 @@ class OutboxRelay:
         """Tells the store of a failed attempt: whether that worked (else the store's error is reported)."""
         self._calling = name
         try:
-            await method(record, error)
+            await self._answer(method(record, error))
         except Exception as store_error:  # noqa: BLE001 - reported, and the round goes on
             text = f"outbox store failed to record the failed attempt of record {record.id}"
             self._store_failed(store_error, text, record_id=record.id)
@@ -1742,6 +1834,7 @@ class OutboxRelay:
         self._stopped = asyncio.Event()  # of this event loop
         self._one_more = False
         self._hurried = False
+        self._answers_left = None
         self._ended = asyncio.get_running_loop().create_future()
 
     async def _run(self) -> None:
@@ -1837,6 +1930,9 @@ class OutboxRelay:
     def stop(self) -> None:
         """Stops :meth:`run` after the current round (one whose task has not begun yet does nothing).
 
+        From now on a call of the store has 30 seconds, or 5 more than twice the store's own ``timeout`` if that is
+        longer. One without an answer by then is cancelled and reported, and the relay ends.
+
         A :meth:`Client.run` that has not come to this relay yet, as its consumers still start, does without it.
         """
         keep = getattr(self.client, "_keep_from_starting", None)  # a stand-in for the client may lack it
@@ -1853,4 +1949,5 @@ class OutboxRelay:
         if self._state == "running":
             self._one_more = one_more or self._one_more
             self._state = "stopping"
+            self._limit_answers()
         self._stopped.set()
