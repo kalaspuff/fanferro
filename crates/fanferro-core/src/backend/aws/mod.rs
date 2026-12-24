@@ -439,6 +439,9 @@ fn timeout_config(settings: &TimeoutSettings) -> Result<TimeoutConfig> {
 /// A lookup of the account id that several callers may wait for.
 type Lookup = futures::future::BoxFuture<'static, Result<String>>;
 
+/// How long after it began a failed lookup still counts for those who join it.
+const TOGETHER: Duration = Duration::from_secs(1);
+
 /// STS-backed identity with a cached account id.
 #[derive(Debug)]
 struct AwsIdentity {
@@ -446,7 +449,7 @@ struct AwsIdentity {
     account_id: OnceCell<String>,
     /// The lookup in progress, which whoever asks meanwhile joins: one after the other, each would wait for an STS that
     /// does not answer. Its callers drive it, and it ends with the last of them.
-    lookup: parking_lot::Mutex<Option<WeakShared<Lookup>>>,
+    lookup: parking_lot::Mutex<Option<(WeakShared<Lookup>, tokio::time::Instant)>>,
 }
 
 impl AwsIdentity {
@@ -454,11 +457,13 @@ impl AwsIdentity {
         Self { client, account_id: OnceCell::new(), lookup: parking_lot::Mutex::new(None) }
     }
 
-    /// The lookup in progress, or a new one, and whether it had begun already.
+    /// The lookup in progress, or a new one, and whether it had begun a while ago.
     fn lookup(&self) -> (Shared<Lookup>, bool) {
         let mut current = self.lookup.lock();
-        if let Some(lookup) = current.as_ref().and_then(WeakShared::upgrade).filter(|lookup| lookup.peek().is_none()) {
-            return (lookup, true);
+        if let Some((lookup, began)) = current.as_ref()
+            && let Some(lookup) = lookup.upgrade().filter(|lookup| lookup.peek().is_none())
+        {
+            return (lookup, began.elapsed() > TOGETHER);
         }
         let call = self.client.get_caller_identity();
         let lookup = async move {
@@ -467,7 +472,7 @@ impl AwsIdentity {
         }
         .boxed()
         .shared();
-        *current = lookup.downgrade();
+        *current = lookup.downgrade().map(|lookup| (lookup, tokio::time::Instant::now()));
         (lookup, false)
     }
 }
@@ -478,10 +483,10 @@ impl IdentityApi for AwsIdentity {
         if let Some(account_id) = self.account_id.get() {
             return Ok(account_id.clone());
         }
-        let (lookup, joined) = self.lookup();
+        let (lookup, late) = self.lookup();
         let mut found = lookup.await;
-        if joined && found.is_err() {
-            // It began before this caller asked. Its failure would come early here, and look like a quick answer to
+        if late && found.is_err() {
+            // It began long before this caller asked. Its failure would come early here, and look like a quick answer to
             // those who tell a silent source by the time it takes (`Silences`).
             found = self.lookup().0.await;
         }
@@ -789,7 +794,7 @@ mod tests {
     }
 
     /// An STS that takes 300 ms for each answer and fails the first; counts the requests.
-    async fn slow_sts() -> (Backend, Arc<AtomicIsize>) {
+    async fn slow_sts(delay: Duration) -> (Backend, Arc<AtomicIsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicIsize::new(0));
@@ -801,7 +806,7 @@ mod tests {
                 tokio::spawn(async move {
                     let _ = connection.read(&mut [0u8; 4096]).await;
                     let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(delay).await;
                     let (status, body) = if first {
                         (
                             "500 Internal Server Error",
@@ -837,7 +842,7 @@ mod tests {
 
     #[tokio::test]
     async fn whoever_needs_the_account_at_once_shares_one_lookup_and_its_failure() {
-        let (backend, requests) = slow_sts().await;
+        let (backend, requests) = slow_sts(Duration::from_millis(300)).await;
         let ask = |callers: usize| futures::future::join_all((0..callers).map(|_| backend.identity.account_id()));
         assert!(ask(10).await.iter().all(Result::is_err));
         assert_eq!(requests.load(Ordering::SeqCst), 1, "one after the other, each would wait for STS");
@@ -854,10 +859,10 @@ mod tests {
     /// One that comes at the end of a lookup would fail at once, as if STS had answered.
     #[tokio::test]
     async fn a_failure_of_the_account_lookup_began_after_whoever_gets_it_asked() {
-        let (backend, requests) = slow_sts().await;
+        let (backend, requests) = slow_sts(Duration::from_millis(1500)).await;
         let first = backend.identity.account_id();
         let later = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(TOGETHER + Duration::from_millis(100)).await;
             futures::future::join_all((0..5).map(|_| backend.identity.account_id())).await
         };
         let (first, later) = tokio::join!(first, later);
