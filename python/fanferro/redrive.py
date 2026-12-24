@@ -13,7 +13,7 @@ import json
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any
 
-from fanferro.messages import _HIDDEN_ATTRIBUTES, _INTERNAL_PREFIX, DeadLetterInfo
+from fanferro.messages import _HIDDEN_ATTRIBUTES, _INTERNAL_PREFIX, DeadLetterInfo, requeued_attempts
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -101,13 +101,7 @@ class PeekedMessage:
 
         0 when the message was never requeued. A redrive removes the count unless told otherwise.
         """
-        value = self.raw_attributes.get("fanferro.attempt")
-        if value is None:
-            return 0
-        try:
-            return int(str(value.value))
-        except ValueError:
-            return 0
+        return requeued_attempts(self.raw_attributes)
 
     def json(self) -> Any:
         """The body parsed as JSON (raises ``ValueError`` when it is not JSON)."""

@@ -191,6 +191,7 @@ fn signing_certificates_come_only_from_the_sns_endpoint_of_the_topic_region() {
         "https://sns.us-west-2.amazonaws.com/",
         "https://sns.us-west-2.amazonaws.com/SimpleNotificationService-a.pem#x",
         "https://169.254.169.254/latest/meta-data/a.pem",
+        &format!("https://sns.us-west-2.amazonaws.com/{}.pem", "a".repeat(1100)),
         "not a url",
     ] {
         assert!(check(url, TOPIC).unwrap_err().contains("untrusted SigningCertURL"), "{url}");

@@ -1,3 +1,5 @@
+use time::format_description::well_known::Rfc3339;
+
 use super::*;
 use crate::envelope::{EnvelopeSet, RawEnvelope};
 use crate::types::{AttributeValue, HeaderValue};
