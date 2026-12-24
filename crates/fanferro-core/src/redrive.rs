@@ -56,7 +56,7 @@ use tokio_util::sync::CancellationToken;
 pub use self::delete::{DeleteOptions, DeleteReport};
 pub use self::filter::MessageFilter;
 use self::hold::Hold;
-use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest, VisibilityChange};
+use crate::backend::{ReceiveRequest, ReceivedMessage, SendRequest};
 use crate::client::Client;
 use crate::consumer::settle::may_have_applied;
 use crate::error::{AwsErrorKind, Error, Result};
@@ -249,12 +249,15 @@ impl Client {
     ///
     /// The messages are received (which counts as a receive in their `ApproximateReceiveCount`,
     /// and so towards the `maxReceiveCount` of a redrive policy the queue may have), held hidden
-    /// until enough are collected or a receive returns none, then made visible again. When the queue
+    /// until enough are collected or a receive returns none that is new, then made visible again (but those whose
+    /// visibility timeout ran out meanwhile, which another consumer may hold by then). When the queue
     /// has as many messages in flight as SQS allows, those received until then are returned; that
     /// none was is an `Err`.
     pub async fn peek(&self, queue_url: &str, options: &PeekOptions) -> Result<Vec<ReceivedMessage>> {
         validate_receive(options.visibility_timeout, options.wait_time)?;
         let sqs = &self.backend().sqs;
+        let hold = Hold::new(self, queue_url, options.visibility_timeout);
+        let mut last_received = Instant::now();
         let mut messages: Vec<ReceivedMessage> = Vec::new();
         let mut received = Ok(());
         while messages.len() < options.limit {
@@ -267,15 +270,22 @@ impl Client {
                 repeats: false,
             };
             match sqs.receive_messages(request).await {
-                Ok(batch) if batch.is_empty() => break,
-                Ok(batch) => messages.extend(batch),
+                Ok(batch) => {
+                    let before = messages.len();
+                    last_received = Instant::now();
+                    messages.extend(batch.into_iter().filter(|message| hold.take(message)));
+                    if messages.len() == before {
+                        break;
+                    }
+                }
                 Err(error) => {
                     received = Err(error);
                     break;
                 }
             }
         }
-        release(self, queue_url, messages.iter().map(|message| message.receipt_handle.clone()).collect()).await;
+        // By then the last of them come back by themselves, also when SQS does not answer.
+        let _ = tokio::time::timeout_at(last_received + options.visibility_timeout, hold.release()).await;
         if !messages.is_empty() && received.as_ref().err().is_some_and(is_over_limit) {
             return Ok(messages);
         }
@@ -383,16 +393,6 @@ impl Client {
                  policy first, and set it again afterwards"
             ))),
         }
-    }
-}
-
-/// Makes messages visible again (best effort: those not released reappear when their visibility
-/// timeout runs out).
-async fn release(client: &Client, queue_url: &str, receipt_handles: Vec<String>) {
-    for chunk in receipt_handles.chunks(BATCH) {
-        let entries =
-            chunk.iter().map(|handle| VisibilityChange { receipt_handle: handle.clone(), timeout: Duration::ZERO });
-        let _ = client.backend().sqs.change_visibility_batch(queue_url, entries.collect()).await;
     }
 }
 

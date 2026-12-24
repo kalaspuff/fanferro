@@ -4,7 +4,9 @@ use std::time::Duration;
 use super::hold::HELD_PER_SECOND;
 use super::*;
 use crate::backend::memory::MemoryBroker;
-use crate::backend::testing::{DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends};
+use crate::backend::testing::{
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends, SlowReceives,
+};
 use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
 use crate::types::{AttributeValue, MessageAttributes};
@@ -463,7 +465,7 @@ async fn the_limit_counts_matches_and_the_rate_what_is_moved() {
     let requests = (0..40).map(|i| typed(&format!("m{i}"), if i < 20 { "y" } else { "x" }));
     let (dlq, target) = filled(&client, "", requests).await;
     let mut backend = broker.backend();
-    backend.sqs = Arc::new(crate::backend::testing::SlowReceives::new(broker.backend().sqs, Duration::from_secs(10)));
+    backend.sqs = Arc::new(SlowReceives::new(broker.backend().sqs, Duration::from_secs(10)));
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let options = RedriveOptions {
         to: Some(target.clone()),
@@ -797,7 +799,6 @@ async fn a_run_stops_before_the_in_flight_limit() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_ends_when_held_messages_keep_coming_back() {
-    use crate::backend::testing::{FailingVisibility, SlowReceives};
     // Extensions are denied, and receives take longer than the visibility timeout.
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
@@ -1119,6 +1120,48 @@ async fn a_peek_the_in_flight_limit_cuts_short_returns_what_it_got() {
         let options = PeekOptions { limit: 10, wait_time: Duration::from_secs(wait_time), ..PeekOptions::default() };
         assert_eq!(client.peek(&dlq, &options).await.unwrap().len(), 3);
         assert_eq!(in_flight(&broker, &dlq), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peek_gives_back_no_message_that_another_consumer_may_hold() {
+    // Its second receive takes longer than the messages of the first are hidden, and a standard queue takes
+    // earlier receipt handles.
+    let (broker, plain) = client();
+    let (dlq, _) = filled(&plain, "", (0..3).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(SlowReceives::new(backend.sqs.clone(), Duration::from_secs(3)));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let options = PeekOptions { limit: 4, wait_time: Duration::ZERO, visibility_timeout: Duration::from_secs(2) };
+    let consumer = async {
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        plain.backend().sqs.receive_messages(short_poll(&dlq)).await.unwrap()
+    };
+    let (peeked, consumed) = tokio::join!(client.peek(&dlq, &options), consumer);
+    assert_eq!((peeked.unwrap().len(), consumed.len()), (3, 3));
+    assert_eq!(in_flight(&broker, &dlq), 3, "the consumer still holds them");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peek_returns_each_message_once_and_ends_when_it_gets_the_same_ones() {
+    let (broker, plain) = client();
+    let (dlq, _) = filled(&plain, "", (0..3).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(SlowReceives::new(backend.sqs.clone(), Duration::from_secs(3)));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let options = PeekOptions { limit: 10, wait_time: Duration::ZERO, visibility_timeout: Duration::from_secs(2) };
+    assert_eq!(client.peek(&dlq, &options).await.unwrap().len(), 3);
+    assert_eq!(in_flight(&broker, &dlq), 0);
+}
+
+fn short_poll(queue_url: &str) -> ReceiveRequest {
+    ReceiveRequest {
+        queue_url: queue_url.to_owned(),
+        max_messages: 10,
+        wait_time: Duration::ZERO,
+        visibility_timeout: Some(Duration::from_secs(60)),
+        attempt_id: None,
+        repeats: false,
     }
 }
 
