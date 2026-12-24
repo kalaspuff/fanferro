@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import pytest
@@ -271,3 +273,195 @@ async def test_a_handler_does_not_wait_for_a_dead_letter_queue_that_is_out() -> 
         await queue.send({"id": 1})
         with client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="orders-dlq"):
             await consume_until(consumer, lambda: len(raised) == 1, timeout=4)
+
+
+async def test_a_message_that_crashes_its_workers_is_given_up_although_a_store_postpones_it() -> None:
+    # A crash leaves the claim behind, so the next worker sends the message back as a copy, which starts at receive 1.
+    now, attempt = 0.0, 0
+    store = InMemoryIdempotencyStore(clock=lambda: now)
+    crashes = 0
+
+    async def crash(message: fanferro.Message[Any]) -> None:
+        nonlocal crashes
+        crashes += 1
+        raise GeneratorExit  # nothing is settled
+
+    for _ in range(100):
+        client = memory_client()
+        consumer = client.consumer(
+            client.queue("orders"), crash, middleware=[idempotent(store, key=lambda _: "it", lock_ttl=30)]
+        )
+        with contextlib.suppress(GeneratorExit):
+            attempt += 1
+            message = build_message({"id": 1}, attempt=attempt, receive_count=1)
+            result = await dispatch(consumer, message, dead_letter_queue=True)
+            if result.outcome == "dead_lettered":
+                break
+            [(call, options)] = result.calls
+            assert call == "requeue"
+            attempt, now = options["attempt"], now + options["delay"]
+            continue
+        await store.claim("it", lock_ttl=30)  # the middleware's clean-up did not run
+    assert crashes == 10  # max_attempts, and five more
+
+
+async def _retry(message: fanferro.Message[Any]) -> None:
+    await message.retry()
+
+
+async def _reject(message: fanferro.Message[Any]) -> None:
+    raise fanferro.Reject("never")
+
+
+async def _dead_letter(message: fanferro.Message[Any]) -> None:
+    await message.dead_letter()
+
+
+async def _dead_letter_and_fail(message: fanferro.Message[Any]) -> None:
+    await message.dead_letter()
+    raise ValueError("card declined")
+
+
+async def _release(message: fanferro.Message[Any]) -> None:
+    await message.release()
+
+
+async def _leave_unsettled(message: fanferro.Message[Any]) -> None:
+    pass
+
+
+@pytest.mark.parametrize(
+    "handler", [fails, _retry, _reject, _dead_letter, _dead_letter_and_fail, _release, _leave_unsettled]
+)
+@pytest.mark.parametrize("batch", [False, True])
+async def test_a_message_left_after_its_last_attempt_is_run_once_more_by_another_process_only(
+    handler: Callable[[fanferro.Message[Any]], Awaitable[None]], batch: bool
+) -> None:
+    runs: list[tuple[str, int]] = []
+
+    def consumer(name: str) -> fanferro.Consumer:
+        client = memory_client()
+        consumer = client.consumer(
+            client.queue("orders"),
+            retry=fanferro.RetryPolicy(max_attempts=2),
+            dead_letter=fanferro.DeadLetterPolicy(on_exhausted="leave", on_missing_queue="leave"),
+            auto_ack=False,
+        )
+
+        if batch:
+
+            @consumer.router.route(batch=fanferro.Batch(max_size=1))
+            async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+                runs.append((name, messages[0].attempt))
+                await handler(messages[0])
+
+        else:
+
+            @consumer.router.default
+            async def handle(message: fanferro.Message[Any]) -> None:
+                runs.append((name, message.attempt))
+                await handler(message)
+
+        return consumer
+
+    first, second = consumer("first"), consumer("second")
+    delivery = build_message({"id": 1}).delivery
+    assert delivery is not None
+    for attempt, received_by in enumerate((first, first, first, second, second, first), 1):
+        message = build_message({"id": 1}, attempt=attempt)
+        assert message.delivery is not None
+        message.delivery.sqs_message_id = delivery.sqs_message_id  # type: ignore[misc]
+        await dispatch(received_by, message, dead_letter_queue=False)
+    assert runs == [("first", 1), ("first", 2), ("second", 4)]
+
+
+@pytest.mark.parametrize("cause", ["no route", "body"])
+async def test_a_message_that_a_process_cannot_read_is_given_up_after_its_attempts(cause: str) -> None:
+    client = memory_client()
+    policy = fanferro.DeadLetterPolicy(on_unroutable="retry", on_decode_error="retry")
+    consumer = client.consumer(client.queue("orders"), retry=fanferro.RetryPolicy(max_attempts=2), dead_letter=policy)
+    if cause == "body":
+
+        @consumer.router.default
+        async def handle(message: fanferro.Message[int]) -> None:
+            raise AssertionError("the body is no number")
+
+    delivery = build_message({"id": 1}).delivery
+    assert delivery is not None
+    outcomes = []
+    for attempt in (1, 2, 3):
+        message = build_message({"id": 1}, attempt=attempt)
+        assert message.delivery is not None
+        message.delivery.sqs_message_id = delivery.sqs_message_id  # type: ignore[misc]
+        outcomes.append((await dispatch(consumer, message, dead_letter_queue=True)).outcome)
+    assert outcomes == ["retried", "retried", "dead_lettered"]
+
+
+async def test_a_handled_message_whose_delete_failed_is_handled_again_not_given_up() -> None:
+    runs: list[int] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        runs.append(message.attempt)
+        await message.ack()
+
+    client = memory_client()
+    consumer = client.consumer(client.queue("orders"), handle, retry=fanferro.RetryPolicy(max_attempts=1))
+    delivery = build_message({"id": 1}).delivery
+    assert delivery is not None
+    for attempt in (1, 2):
+        message = build_message({"id": 1}, attempt=attempt)
+        assert message.delivery is not None
+        message.delivery.sqs_message_id = delivery.sqs_message_id  # type: ignore[misc]
+        assert (await dispatch(consumer, message)).outcome == "acked"
+    assert runs == [1, 2]
+
+
+@pytest.mark.parametrize("requeue", ["raises Requeue", "calls requeue()"])
+async def test_requeued_copies_stop_at_the_last_attempt_however_the_handler_asks_for_them(requeue: str) -> None:
+    attempts: list[int] = []
+
+    async def again(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+        if requeue == "raises Requeue":
+            raise fanferro.Requeue(delay=0)
+        await message.requeue(delay=0)
+
+    client = memory_client()
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    async with client:
+        await client.provision()
+        await queue.send({"id": 1})
+        consumer = client.consumer(queue, again, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=3))
+        await consumer.run_until_idle(idle_for=0.5, timeout=20)
+        [letter] = await peek(client.queue("orders-dlq"))
+    assert attempts == [1, 2, 3]
+    assert letter.dead_letter_info is not None
+    assert letter.dead_letter_info.reason == "retries exhausted"
+
+
+@pytest.mark.parametrize(
+    ("ask", "processed"),
+    [("requeue", False), ("retry", False), ("dead_letter", False), ("discard", True), ("ack", True)],
+)
+async def test_a_message_that_was_dropped_instead_of_handed_back_is_not_marked_as_processed(
+    ask: str, processed: bool
+) -> None:
+    # Only a handler that drops it itself is done with it: sent again, any other one runs.
+    runs: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        runs.append(message.attempt)
+        await getattr(message, ask)()
+
+    client = memory_client()
+    consumer = client.consumer(
+        client.queue("orders"),
+        handler,
+        middleware=[idempotent(InMemoryIdempotencyStore())],
+        retry=fanferro.RetryPolicy(max_attempts=1),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted="discard", on_missing_queue="discard"),
+    )
+    for _ in range(2):
+        result = await dispatch(consumer, build_message({"id": 1}, id="order-1"))
+        assert processed or result.outcome == "discarded"
+    assert len(runs) == (1 if processed else 2)

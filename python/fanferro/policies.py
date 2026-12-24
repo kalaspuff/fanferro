@@ -166,10 +166,11 @@ class DeadLetterPolicy:
     Attributes:
         queue: Dead-letter queue name (the client's ``queue_prefix`` is prepended). Defaults to the
             queue's ``DeadLetterQueue`` declaration or the target of its ``RedrivePolicy``.
-        on_exhausted: Action when retries are exhausted, also for messages received past
-            ``max_attempts`` and those whose payload in S3 could not be fetched, or whose idempotency store
-            or codec could not reach what it asks, until then (which ``"discard"`` dead-letters, as
-            no handler has seen them). ``"retry"``
+        on_exhausted: Action when retries are exhausted, also for messages that crash their
+            workers (more than five attempts past ``max_attempts``; on FIFO queues past attempt 20, or
+            twice ``max_attempts`` if that is more), and those whose payload in S3
+            could not be fetched, or whose idempotency store or codec could not reach what it asks,
+            until then (which ``"discard"`` dead-letters, as no handler has seen them). ``"retry"``
             keeps retrying with backoff, running the handler each time (until SQS redrive moves the
             message, if the queue has a ``RedrivePolicy``); ``"leave"`` lets SQS redrive do it.
         on_decode_error: Action for messages that cannot be decoded (bad envelope or body).

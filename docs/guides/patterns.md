@@ -419,8 +419,9 @@ SQS's receive count); on FIFO queues its visibility changes, and only the consum
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS
 counts every receive toward `max_receive_count`. So there the delay doubles with each receive, up to 15
 minutes, and lasts `lock_ttl` once the next receive is another process's last attempt, so that a crashed worker's message is
-tried again rather than given up, unless it was at its last attempt or the one before. While the store is out, messages
-[go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back (`message.retry()`,
+tried again before SQS moves it; one whose worker crashed at its last attempt or the one before
+[gets another](failure-handling.md#decision-order). While the store is out, messages
+[go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back, even if `on_exhausted="discard"` then drops it (`message.retry()`,
 `requeue()`, `release()` or `dead_letter()`) leaves the id unclaimed, so the next delivery runs it
 again. When a stop cancels a message whose handler is done, the store is told all the same, for up to 5 seconds;
 only the release of a message that was handed back is not repeated, so its claim may last until `lock_ttl`. When the store fails to mark an id completed after the handler succeeded, the message is

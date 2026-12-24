@@ -1,0 +1,369 @@
+"""Fleets of processes that read one queue, which nothing connects but the queue (see ``tests/fleet.py``).
+
+Each seed draws a fleet and what happens to it: how the consumers retry and give up, whether a store guards the
+handlers, whether they take batches, messages that fail, processes that crash (in the middle of a handler, or once its
+effects are done), stall past their leases or are replaced by a deployment, a message that crashes every process that
+handles it, and an outage of what the handlers need. Whatever happens, no message may be lost, or given up by a
+consumer although no handler has failed on it (SQS moves those received ``maxReceiveCount`` times all the same); no
+process runs a message again that it saw fail its last attempt; a group is handled in order and one message at a time;
+a message has its effect once unless a process went away with it; and all of it ends in bounded time.
+
+``FANFERRO_SOAK_ROUNDS=2000`` searches longer (about 30 a second), ``FANFERRO_SOAK_SEED`` is the first seed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import dataclasses
+import logging
+import os
+import random
+import time
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Literal
+
+import pytest
+
+import fanferro
+from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
+from fanferro.testing import memory_client
+from tests.fleet import Clock, Fleet, Process, Sqs
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+@pytest.fixture(autouse=True)
+def quiet() -> Iterator[None]:
+    logger = logging.getLogger("fanferro")
+    level = logger.level
+    logger.setLevel(logging.CRITICAL + 1)
+    yield
+    logger.setLevel(level)
+
+
+@dataclasses.dataclass
+class Plan:
+    """A run: how the consumers are set up, what is sent and what goes wrong."""
+
+    seed: int = 1
+    fifo: bool = True
+    processes: int = 4
+    messages: int = 60
+    groups: int = 5
+    max_attempts: int | None = 5
+    strategy: Literal["visibility", "requeue"] = "visibility"
+    on_exhausted: Literal["dead_letter", "retry", "discard", "leave"] = "dead_letter"
+    max_receive_count: int = 20
+    store: bool = False
+    batch: fanferro.Batch | None = None
+    concurrency: int = 10
+    batch_size: int = 10
+    failing: float = 0.2
+    """How many of the messages fail at first."""
+    failures: tuple[int, ...] = (1, 2, 4, 99)
+    """How often those fail."""
+    crashes: int = 0
+    poison: int = 0
+    """How many messages crash every process that handles them (for ever with ``on_exhausted="retry"``)."""
+    suspensions: int = 0
+    deployments: int = 0
+    outage: float = 0.0
+    """Seconds in which every handler fails."""
+    lasts: float = 600.0
+    """Seconds in which the messages are sent and all of that happens."""
+
+    @classmethod
+    def drawn(cls, seed: int) -> Plan:
+        """The plan of a seed: every third one leaves the consumers at their defaults."""
+        rng = random.Random(f"plan {seed}")
+        fifo = rng.random() < 0.75
+        plan = cls(
+            seed=seed,
+            fifo=fifo,
+            processes=rng.choice((1, 2, 3, 5, 9)),
+            messages=rng.choice((20, 60, 120)),
+            groups=rng.choice((1, 3, 10, 1000)),
+            max_receive_count=20 if fifo else 5,
+            failing=rng.choice((0, 0.1, 0.4)),
+            crashes=rng.choice((0, 0, 3, 8)),
+            suspensions=rng.choice((0, 0, 0, 5)),
+            deployments=rng.choice((0, 0, 2, 5)),
+            outage=rng.choice((0, 0, 60, 300)),
+            store=rng.random() < 0.5,
+            poison=int(seed % 5 == 1),
+        )
+        if seed % 3 == 0:
+            return plan
+        max_attempts = rng.randint(1, 8)
+        return dataclasses.replace(
+            plan,
+            max_attempts=max_attempts,
+            max_receive_count=max(plan.max_receive_count, max_attempts),
+            strategy=rng.choice(("visibility", "requeue")),
+            on_exhausted=rng.choice(("dead_letter", "retry", "discard", "leave")),
+            concurrency=rng.choice((1, 3, 10)),
+            batch_size=rng.choice((1, 10)),
+            batch=rng.choice((None, fanferro.Batch(max_size=5, max_wait=rng.choice((0, 1, 20))))),
+        )
+
+
+class Ledger:
+    """What the handlers did with each message, by its number."""
+
+    def __init__(self, plan: Plan) -> None:
+        self.plan = plan
+        self.began: collections.Counter[int] = collections.Counter()
+        self.failed: collections.Counter[int] = collections.Counter()
+        self.last_failed: collections.Counter[tuple[int, str]] = collections.Counter()
+        """How often a message failed in a process at its last attempt or after it."""
+        self.effects: collections.Counter[int] = collections.Counter()
+        self.cut_off: collections.Counter[int] = collections.Counter()
+        """How often a crash, a suspension or a stop came while a process held the message."""
+        self.running: dict[int | str, set[str]] = collections.defaultdict(set)
+        self.order: dict[str, list[int]] = collections.defaultdict(list)
+        """For each group, the messages in the order of their effects."""
+        self.overlaps: list[str] = []
+
+
+@dataclasses.dataclass
+class Report:
+    plan: Plan
+    ledger: Ledger
+    sqs: Sqs
+    took: float
+    groups: dict[int, str]
+
+
+def simulate(plan: Plan) -> Report:
+    clock = Clock()
+    rng = random.Random(plan.seed)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("fanferro.consumer.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+        patch.setattr("fanferro.policies.random", rng)
+        return clock.run(_simulate(plan, rng, clock))
+
+
+async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
+    sqs = Sqs(fifo=plan.fifo, max_receive_count=plan.max_receive_count)
+    ledger = Ledger(plan)
+    store = InMemoryIdempotencyStore(clock=clock.monotonic)
+    needs = {n: rng.choice(plan.failures) if rng.random() < plan.failing else 0 for n in range(plan.messages)}
+    outage = clock.now + rng.uniform(0, plan.lasts / 2) if plan.outage else float("inf")
+    dies_with = set(rng.sample(range(plan.messages), min(plan.crashes // 2, plan.messages)))
+    """Messages whose first handler's process dies once their effects are done."""
+    poison = set(rng.sample(range(plan.messages), plan.poison)) if plan.on_exhausted != "retry" else set()
+
+    def failed(process: Process, messages: list[fanferro.Message[Any]]) -> None:
+        for message in messages:
+            n = message.json()["n"]
+            ledger.failed[n] += 1
+            ledger.last_failed[n, process.name] += message.attempt >= (plan.max_attempts or float("inf"))
+
+    def make_consumer(process: Process, client: fanferro.Client, queue: fanferro.Queue) -> fanferro.Consumer:
+        async def handle(messages: list[fanferro.Message[Any]]) -> None:
+            await process.gate()
+            numbers = [message.json()["n"] for message in messages]
+            for n, message in zip(numbers, messages, strict=True):
+                sqs.note(n, f"{process.name} handles it, attempt {message.attempt}")
+            for n in numbers:
+                ledger.began[n] += 1
+                alone = groups[n] if plan.fifo else n
+                if others := ledger.running[alone] - {process.name}:
+                    ledger.overlaps.append(f"message {n} is handled by {process.name} while {alone} is by {others}")
+                ledger.running[alone].add(process.name)
+            ended = False
+            try:
+                await process.gate(rng.choice((0.02, 0.2, 1, 5, 40)) * rng.random())
+                ended = True
+                if poison.intersection(numbers) and process in fleet.processes:
+                    kill(process)
+                    spawn(replace(rng.uniform(1, 60)))
+                    await process.gate()
+                if outage <= clock.now < outage + plan.outage:
+                    failed(process, messages)
+                    raise ConnectionError("the database is down")
+                failing = [n for n in numbers if ledger.failed[n] < needs[n]]
+                if failing:
+                    failed(process, messages)
+                    raise ValueError("a message that fails")
+                for n in numbers:
+                    ledger.effects[n] += 1
+                    sqs.note(n, "done")
+                    ledger.order[groups[n]].append(n)
+                if dying := dies_with.intersection(numbers):
+                    dies_with.difference_update(dying)
+                    if process in fleet.processes:
+                        kill(process)
+                        spawn(replace(rng.uniform(1, 60)))
+                    await process.gate()
+            finally:
+                for n in numbers:
+                    ledger.running[groups[n] if plan.fifo else n].discard(process.name)
+                    if not ended and not process.dead:
+                        ledger.cut_off[n] += 1
+
+        async def one(message: fanferro.Message[Any]) -> None:
+            await handle([message])
+
+        options: dict[str, Any] = {}
+        if plan.store:
+            options["middleware"] = [idempotent(process.store(store))]
+        consumer = client.consumer(
+            queue,
+            None if plan.batch else one,
+            concurrency=plan.concurrency,
+            batch_size=plan.batch_size,
+            retry=fanferro.RetryPolicy(max_attempts=plan.max_attempts, strategy=plan.strategy),
+            dead_letter=fanferro.DeadLetterPolicy(on_exhausted=plan.on_exhausted),
+            **options,
+        )
+        if plan.batch:
+            consumer.router.route(batch=plan.batch)(handle)  # type: ignore[call-overload]
+        return consumer
+
+    fleet = Fleet(sqs, make_consumer, rng)
+    tasks: set[asyncio.Task[Any]] = set()
+    errors: list[BaseException] = []
+
+    def spawn(coroutine: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coroutine)
+        tasks.add(task)
+        task.add_done_callback(ended)
+
+    def ended(task: asyncio.Task[Any]) -> None:
+        tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()):
+            errors.append(error)
+
+    async def replace(after: float) -> None:
+        await asyncio.sleep(after)
+        await fleet.start()
+
+    def kill(process: Process) -> None:
+        fleet.kill(process)
+        for n in process.holds():
+            ledger.cut_off[n] += 1
+            ledger.running[groups[n] if plan.fifo else n].discard(process.name)
+
+    async def crash(at: float) -> None:
+        await asyncio.sleep(at)
+        if fleet.processes:
+            kill(rng.choice(fleet.processes))
+            await replace(rng.uniform(1, 60))
+
+    async def suspend(at: float) -> None:
+        await asyncio.sleep(at)
+        if fleet.processes:
+            process = rng.choice(fleet.processes)
+            ledger.cut_off.update(process.holds())
+            until = clock.now + rng.choice((5, 40, 120, 1000)) * rng.uniform(0.5, 1)
+            process.suspended_until = max(process.suspended_until, until)
+
+    async def deploy(at: float) -> None:
+        await asyncio.sleep(at)
+        for process in list(fleet.processes):
+            if process in fleet.processes:
+                await fleet.start()
+            if process in fleet.processes:  # it did not crash meanwhile
+                ledger.cut_off.update(process.holds())
+                await fleet.stop(process)
+
+    for _ in range(plan.processes):
+        await fleet.start()
+    for _ in range(plan.crashes - plan.crashes // 2):
+        spawn(crash(rng.uniform(0, plan.lasts)))
+    for _ in range(plan.suspensions):
+        spawn(suspend(rng.uniform(0, plan.lasts)))
+    for _ in range(plan.deployments):
+        spawn(deploy(rng.uniform(0, plan.lasts)))
+
+    groups = {n: f"g{rng.randrange(plan.groups)}" for n in range(plan.messages)}
+    began = clock.now
+    envelope = memory_client().envelope
+    for n in range(plan.messages):
+        payload = fanferro.Payload(f'{{"n": {n}}}'.encode(), content_type="application/json", id=f"m{n}")
+        wire = envelope.wrap(payload)
+        sqs.send(wire, groups[n] if plan.fifo else None)
+        if rng.random() < 0.5:
+            await asyncio.sleep(rng.uniform(0, 4 * plan.lasts / plan.messages))
+    while (sqs.messages or tasks) and clock.now - began < 48 * 3600:  # noqa: ASYNC110 - of a clock that never waits
+        await asyncio.sleep(1)
+    took = clock.now - began
+    await fleet.end()
+    if errors:
+        raise errors[0]
+    return Report(plan, ledger, sqs, took, groups)
+
+
+def _problems(report: Report) -> list[str]:
+    plan, ledger, sqs = report.plan, report.ledger, report.sqs
+    problems = [f"{len(sqs.messages)} messages are left after {report.took:.0f} s"] if sqs.messages else []
+    gone = {number for number, _ in sqs.dead} | {n for n in range(plan.messages) if not ledger.effects[n]}
+
+    def problem(number: int, text: str) -> None:
+        problems.append("\n    ".join([f"message {number} ({report.groups[number]}) {text}:", *sqs.history[number]]))
+
+    for (n, process), times in ledger.last_failed.items():
+        if times > 1 and plan.on_exhausted != "retry" and plan.strategy == "visibility":  # a copy is another message
+            problem(n, f"was run {times} times by {process} after its last attempt")
+    for n in range(plan.messages):
+        dead = [why for number, why in sqs.dead if number == n]
+        if not ledger.effects[n] and not dead and plan.on_exhausted != "discard" and not sqs.messages:
+            problem(n, "is lost")
+        if dead == ["SQS"]:
+            continue  # it was received maxReceiveCount times, behind a failing one or by processes that went away
+        # Each attempt that a crash cut short is one, too.
+        if n in gone and not sqs.messages and not ledger.failed[n] and ledger.began[n] < (plan.max_attempts or 1):
+            problem(n, f"is given up ({', '.join(dead) or 'dropped'}), and no handler failed on it")
+        if ledger.effects[n] > 1 + ledger.cut_off[n]:
+            problem(n, f"had its effect {ledger.effects[n]} times")
+    if not plan.suspensions:
+        problems += ledger.overlaps
+    if plan.fifo and not plan.suspensions and plan.strategy == "visibility":
+        for group, order in ledger.order.items():
+            first = list(dict.fromkeys(order))
+            if first != sorted(first):
+                problems.append(f"group {group} had its effects in the order {first}")
+    return problems
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        # Those behind a failing message are received, and handed back, with each of its retries.
+        Plan(outage=300, lasts=300, messages=120),
+        # A stop hands back what its consumer prefetched.
+        Plan(fifo=False, max_receive_count=5, max_attempts=1, on_exhausted="discard", deployments=5, concurrency=1),
+        # And a crash costs the message, those prefetched and those behind it a receive.
+        Plan(crashes=10, store=True, max_attempts=2, failing=0),
+    ],
+    ids=["an outage", "deployments", "crashes"],
+)
+def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> None:
+    # Only the process that handed a message back knows that its receive was no attempt: another one gave it up.
+    problems = _problems(simulate(plan))
+    assert not problems, "\n".join(problems[:5])
+
+
+@pytest.mark.parametrize(("fifo", "max_attempts", "crashes"), [(False, 3, 8), (False, 5, 10), (True, 3, 20)])
+def test_a_message_that_crashes_every_process_is_given_up(fifo: bool, max_attempts: int, crashes: int) -> None:
+    plan = Plan(fifo=fifo, max_attempts=max_attempts, max_receive_count=1000, poison=1, failing=0, messages=20)
+    report = simulate(plan)
+    assert not _problems(report)
+    assert max(report.ledger.began.values()) == crashes
+    assert report.took < 3600
+
+
+_ROUNDS = int(os.environ.get("FANFERRO_SOAK_ROUNDS", "60"))
+_FIRST = int(os.environ.get("FANFERRO_SOAK_SEED", "1"))
+_PARTS = 6
+
+
+@pytest.mark.parametrize("part", range(_PARTS))
+def test_nothing_is_given_up_unseen_or_out_of_order_in_a_fleet(part: int) -> None:
+    for seed in range(_FIRST + part, _FIRST + _ROUNDS, _PARTS):
+        plan = Plan.drawn(seed)
+        problems = _problems(simulate(plan))
+        assert not problems, f"{plan}\n" + "\n".join(problems[:5])

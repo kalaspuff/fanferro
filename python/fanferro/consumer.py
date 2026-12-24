@@ -6,8 +6,9 @@ handlers on the asyncio event loop:
 
 1. transport decoding (SNS unwrapping, claim-check download, base64) happens in Rust;
 2. the envelope is unwrapped (first matching envelope);
-3. messages past ``RetryPolicy.max_attempts`` get ``DeadLetterPolicy.on_exhausted`` without running
-   a handler (dead-lettered by default), except with ``"retry"``, which keeps processing them;
+3. messages past ``RetryPolicy.max_attempts`` whose last attempt failed here, or that are so far past
+   it that they must crash their workers, get ``DeadLetterPolicy.on_exhausted`` without running a
+   handler (dead-lettered by default), except with ``"retry"``, which keeps processing them;
 4. the router picks a route; the body is decoded into the route's type;
 5. middleware and the handler run (with an optional timeout) inside an OpenTelemetry span; a
    batch route's messages join a batch at the end of their middleware, and its handler runs once
@@ -75,7 +76,7 @@ from fanferro.policies import (
     RetryPolicy,
     ShutdownPolicy,
 )
-from fanferro.provisioning import allows_source
+from fanferro.provisioning import FIFO_MAX_RECEIVE_COUNT, allows_source
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -108,6 +109,8 @@ _DENIED_COPIES = 600.0
 """How long no message goes back as a copy after ``sqs:SendMessage`` on the queue was denied."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
+_UNSEEN_RECEIVES = 5
+"""Receives past ``max_attempts`` after which a standard queue's message is taken for one that crashes its workers."""
 _DEADLINE_GRACE = 0.25
 """Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
 _DECODED_TOGETHER = 0.05
@@ -361,17 +364,9 @@ class _Settler:
         await self._consumer._after_ack(message)
 
     async def retry(self, message: Message[Any], delay: float | None, error: BaseException | None) -> None:
-        consumer = self._consumer
-        policy = consumer.retry_policy
-        if policy.exhausted(message.attempt):
-            consumer._emit(
-                EventKind.MESSAGE_FAILED,
-                f"retries exhausted after {message.attempt} attempts; "
-                f"applying {consumer.dead_letter_policy.on_exhausted!r}",
-                message=message,
-            )
-            await self.perform(message, consumer.dead_letter_policy.on_exhausted, "retries exhausted", error)
+        if await self._gave_up(message, error):
             return
+        policy = self._consumer.retry_policy
         if delay is None:
             delay = policy.backoff.delay(message.attempt)
         if policy.strategy == "requeue":
@@ -381,6 +376,21 @@ class _Settler:
             message.outcome = "requeued"
         else:
             await self._call(message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY)))
+
+    async def _gave_up(self, message: Message[Any], error: BaseException | None) -> bool:
+        """Applies ``on_exhausted`` instead of another try if this was the last attempt."""
+        consumer = self._consumer
+        if not consumer.retry_policy.exhausted(message.attempt):
+            return False
+        on_exhausted = consumer.dead_letter_policy.on_exhausted
+        consumer._emit(
+            EventKind.MESSAGE_FAILED,
+            f"retries exhausted after {message.attempt} attempts; applying {on_exhausted!r}",
+            message=message,
+        )
+        message._settled_as = f"its last attempt ended, so on_exhausted={on_exhausted!r} applied"
+        await self.perform(message, on_exhausted, "retries exhausted", error)
+        return True
 
     async def perform(
         self,
@@ -407,6 +417,9 @@ class _Settler:
             await self._call(message, lambda delivery: delivery.nack(min(backoff.maximum, _MAX_VISIBILITY_DELAY)))
 
     async def requeue(self, message: Message[Any], delay: float | None, error: BaseException | None) -> None:
+        # With "retry", copies go on: those that _unprepared() sends must not become receives, which SQS counts.
+        if self._consumer.dead_letter_policy.on_exhausted != "retry" and await self._gave_up(message, error):
+            return
         if delay is None:
             delay = self._consumer.retry_policy.backoff.delay(message.attempt)
         await self._call(message, lambda delivery: delivery.requeue(message.attempt, min(delay, _MAX_REQUEUE_DELAY)))
@@ -843,6 +856,7 @@ class Consumer:
         # Receives of a FIFO message that were not processing attempts: handed back unprocessed
         # while an earlier message of its group was retried (by SQS message id).
         self._handed_back: dict[str, int] = {}
+        self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
@@ -2285,15 +2299,35 @@ class Consumer:
         assert limit is not None
         return limit, f"exceeded {limit} seconds"
 
+    def _used_up(self, message: Message[Any]) -> bool:
+        """Whether a message that came back after its last attempt is given up without another one.
+
+        Not before many more, which tell of a message that crashes its workers. SQS also counts receives that no
+        handler saw: a FIFO message handed back behind an earlier one of its group, a prefetched one whose process
+        stopped or crashed, one whose claim another worker held. Only the process that had it knows, so for any other
+        the receive after the last attempt may be the first one that reaches a handler.
+        """
+        limit = self.retry_policy.max_attempts
+        if limit is None or message.attempt <= limit:
+            return False
+        # Behind failing messages of a FIFO group they add up, on other queues they are few.
+        most = max(FIFO_MAX_RECEIVE_COUNT, 2 * limit) if self._fifo else limit + _UNSEEN_RECEIVES
+        return message.attempt > most or message.sqs_message_id in self._tried
+
+    def _note_tried(self, message: Message[Any]) -> None:
+        """Remembers a message that was tried here if that was its last attempt, as it may stay in its queue.
+
+        It does with ``"leave"``, without a dead-letter queue, or when SQS refuses to take the message there.
+        """
+        if message.sqs_message_id is not None and self.retry_policy.exhausted(message.attempt):
+            self._tried[message.sqs_message_id] = None
+            if len(self._tried) > _MAX_HANDED_BACK:
+                del self._tried[next(iter(self._tried))]
+
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
-        policy = self.retry_policy
         # With on_exhausted="retry", retries go on past max_attempts: the handler runs each time.
-        if (
-            policy.max_attempts is not None
-            and message.attempt > policy.max_attempts
-            and self.dead_letter_policy.on_exhausted != "retry"
-        ):
+        if self._used_up(message) and self.dead_letter_policy.on_exhausted != "retry":
             slot.release()
             await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", None)
             return
@@ -2302,6 +2336,7 @@ class Consumer:
             self._stats.unroutable += 1
             self._emit(EventKind.MESSAGE_UNROUTABLE, _unroutable(message), message=message)
             slot.release()
+            self._note_tried(message)
             await self._apply_action(message, self.dead_letter_policy.on_unroutable, "no route matched", None)
             return
         try:
@@ -2320,6 +2355,7 @@ class Consumer:
                 route=route.name,
             )
             slot.release()
+            self._note_tried(message)
             await self._apply_action(message, self.dead_letter_policy.on_decode_error, "decode failed", error)
             return
         handler_started = monotonic()
@@ -2378,10 +2414,12 @@ class Consumer:
             except (LeaseError, FanferroError) as error:
                 self._emit(EventKind.MESSAGE_ACK_FAILED, "failed to ack message", message=message, exception=error)
                 return
-        elif not message.settled and message.delivery is not None:
-            # Left to time out: heartbeats stop and the slot is free, but the message can still be
-            # settled (by a task the handler started) until its visibility timeout runs out.
-            message.delivery.leave()
+        elif message.outcome not in ("acked", "discarded"):
+            self._note_tried(message)
+            if not message.settled and message.delivery is not None:
+                # Left to time out: heartbeats stop and the slot is free, but the message can still be
+                # settled (by a task the handler started) until its visibility timeout runs out.
+                message.delivery.leave()
         self._stats.processed += 1
         if self._client.events.is_enabled(EventKind.MESSAGE_PROCESSED):
             self._emit(
@@ -2572,6 +2610,7 @@ class Consumer:
 
     async def _failed(self, message: Message[Any], error: BaseException) -> None:
         if message.settled and not isinstance(error, HandlerAction):
+            self._note_tried(message)
             self._stats.failed += 1
             self._emit(
                 EventKind.MESSAGE_FAILED, "handler failed after settling the message", message=message, exception=error
@@ -2598,6 +2637,7 @@ class Consumer:
         if store_error is not None and any(cause is store_error for cause in _causes(error, context=False)):
             await self._unprepared(message, error)
             return
+        self._note_tried(message)
         self._stats.failed += 1
         action: str
         if isinstance(error, Reject):
@@ -2681,8 +2721,8 @@ class Consumer:
                     limit = self.retry_policy.max_attempts
                     given_up = self.dead_letter_policy.on_exhausted != "retry"
                     if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
-                        # And an attempt for any other process, for which the next receive is the last one: it must find
-                        # the claim over, or the message is given up although only the crashed worker has seen it.
+                        # And an attempt for any other process, for which the next receive is the last one: it should
+                        # find the claim over, as the receives after it lead to ``maxReceiveCount``.
                         delay = max(delay, claim)
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))

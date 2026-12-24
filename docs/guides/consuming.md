@@ -272,7 +272,8 @@ received again, which SQS counts, but it was not a processing attempt: the consu
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
 `maxReceiveCount` counts them, and so does another consumer process that receives the group next:
 one message that uses up `max_attempts` adds up to `max_attempts - 1` receives to each message
-behind it. Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
+behind it. Where several processes read the queue, such a message may so have fewer attempts than `max_attempts`, but
+[always one](failure-handling.md#decision-order). Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
 room for three such messages in a row with the default 5 attempts; a consumer warns below twice),
 or use `batch_size=1`, which never receives a group's later messages before its earlier ones are
 settled (one receive call per message). Otherwise SQS moves the messages behind a failing one to
