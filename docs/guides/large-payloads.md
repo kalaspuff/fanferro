@@ -49,9 +49,10 @@ send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores wi
 * `reference="both"`: consumers try the method `PayloadFetch(prefer=...)` names first (`"s3"` by
   default, else `"url"`) and fall back to the other.
 
-A download by URL is tried up to five times, like a call to S3. An attempt fails when nothing arrives for 10 seconds.
-While no attempt gets any data, the last one begins at most 15 seconds after the first, so a host that is out of reach
-costs about 20 seconds; a payload that arrives slowly may take 5 minutes in all.
+A download by URL is tried up to five times. An attempt fails when connecting takes 3.1 seconds or nothing arrives for
+10 (`Timeouts` and `AwsRetry` are for the calls of the AWS SDK). While no data arrives, the last one begins at most 15
+seconds after the first, so a host that is out of reach costs about 20 seconds; a payload that arrives slowly may take
+5 minutes in all.
 
 ## Safety
 

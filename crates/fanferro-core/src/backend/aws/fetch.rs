@@ -140,6 +140,8 @@ impl HttpFetch for ReqwestFetch {
     async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
         let began = Instant::now();
         let mut attempt = 0;
+        // Up to when another attempt may begin: a while after there was data, or since the first.
+        let mut patience = self.patience;
         loop {
             let failure = match self.try_get(url, max_bytes, self.longest.saturating_sub(began.elapsed())).await {
                 Ok(data) => return Ok(data),
@@ -147,8 +149,10 @@ impl HttpFetch for ReqwestFetch {
             };
             let pause = self.backoff.delay(attempt);
             attempt += 1;
-            let patience = if failure.progressed { self.longest } else { self.patience };
-            if !failure.passes || attempt == ATTEMPTS || began.elapsed() + pause >= patience {
+            if failure.progressed {
+                patience = began.elapsed() + self.patience;
+            }
+            if !failure.passes || attempt == ATTEMPTS || began.elapsed() + pause >= patience.min(self.longest) {
                 return Err(failure.error);
             }
             tokio::time::sleep(pause).await;
@@ -295,6 +299,17 @@ mod tests {
         let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
         assert_eq!(&fetch.get(&url, 1024).await.unwrap()[..], b"data");
         assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_long_download_that_breaks_off_survives_another_fault() {
+        // The first two attempts take 600 ms, longer than the patience.
+        const UNAVAILABLE: Does = Does::Answers("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n");
+        let half = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda");
+        let (url, requests) = server(Vec::leak(vec![half, half, UNAVAILABLE])).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        assert_eq!(&fetch.get(&url, 1024).await.unwrap()[..], b"data");
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
