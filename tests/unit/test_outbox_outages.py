@@ -51,6 +51,40 @@ def _hang(monkeypatch: pytest.MonkeyPatch, client: fanferro.Client, *prefixes: s
     return hanging
 
 
+@pytest.mark.parametrize("others", [False, True], ids=["alone", "beside-one-that-works"])
+async def test_a_try_that_hangs_is_followed_by_a_long_pause_only_for_the_sake_of_others(
+    others: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The network went away in the middle of a round: what waits goes out soon after it is back, not three rounds
+    later, unless another destination still works after the try."""
+    outbox = InMemoryOutbox()
+    dead, works = memory_client.queue("outbox-hanging"), memory_client.queue("outbox-working")
+    tries: list[float] = []
+    async with memory_client:
+        publish = memory_client.publish_prepared_batch
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if messages[0].destination_name == "outbox-hanging":
+                tries.append(time.monotonic())
+                await asyncio.Event().wait()
+            return await publish(messages)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
+        outbox.add(await dead.prepare({"n": 0}))
+        outbox.add(await works.prepare({"n": 0}))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.8, poll_interval=0.05)
+        async with _running(relay), asyncio.timeout(15):
+            while len(tries) < 2:
+                if others:
+                    outbox.add(await works.prepare({"n": 0}))
+                await asyncio.sleep(0.05)
+        (trouble,) = relay._troubles.values()
+        assert trouble.failure
+        assert (trouble.failure.category, trouble.failure.retryable) == ("timeout", True)
+    pause = tries[1] - tries[0] - 0.8
+    assert pause >= 1.5 if others else pause < 1.2
+
+
 @pytest.mark.parametrize("name", ["outbox-hanging", "outbox-hanging.fifo"])
 async def test_a_round_ends_when_aws_does_not_answer(
     name: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
@@ -682,7 +716,10 @@ async def test_a_destination_that_fails_slowly_leaves_the_others_most_of_the_tim
         outbox.add(await dead.prepare({"n": 0}))
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.7, poll_interval=0.01)
         async with _running(relay):
-            await wait_for(lambda: len(tries) == 3, timeout=10)
+            async with asyncio.timeout(10):
+                while len(tries) < 3:
+                    outbox.add(await works.prepare({"n": 0}))
+                    await asyncio.sleep(0.05)
             last = outbox.add(await works.prepare({"n": 0}))
             await wait_for(lambda: last in outbox.published, timeout=5)
     pauses = [after - before - 0.4 for before, after in itertools.pairwise(tries)]
