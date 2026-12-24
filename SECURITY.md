@@ -73,7 +73,7 @@ During 0.x only the latest minor release receives fixes.
 * **Message ids** are the sender's to choose, and so is the default key of the idempotency
   middleware, the queue's name and the message's id: whoever can send to a queue and guesses the id
   of somebody else's message can have it skipped as a duplicate. Where senders do not trust each
-  other, give each a queue. `key=lambda message: message.sqs_message_id` is safe too, as SQS chooses
+  other, give each a queue. A `key=` that takes `message.sqs_message_id` is safe too, as SQS chooses
   that id, but it does not recognize a message that its publisher sent twice.
 * **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle
   subscription confirmations only when SNS signed them (`Client(verify_sns_signatures=True)`, the
