@@ -53,6 +53,9 @@ const REPEATED_ATTEMPTS: u32 = 2;
 /// How soon a receive that its caller repeats must have failed for the SDK to try it again by itself.
 const SOON: Duration = Duration::from_secs(5);
 
+/// How long the answer to a receive may take beyond the wait for messages, at least.
+const ANSWER: Duration = Duration::from_secs(15);
+
 /// The time that a retry of a receive must have beyond the wait for messages.
 const MARGIN: Duration = Duration::from_secs(5);
 
@@ -61,9 +64,10 @@ const MARGIN: Duration = Duration::from_secs(5);
 struct Repeats {
     /// Not after this moment.
     until: Option<Instant>,
-    /// Whether it is when there was no answer. A long poll waits for one for 35 s: with the SDK's five attempts, a
-    /// receive loop whose network is gone would know, and say, nothing of it for three minutes.
-    after_silence: bool,
+    /// Until when it is although there was no answer; `None` for not at all. A long poll waits for one for 35 s: with
+    /// the SDK's five attempts, a receive loop whose network is gone would know, and say, nothing of it for three
+    /// minutes, and whoever called `peek()` would wait for 80 s.
+    after_silence: Option<Instant>,
 }
 
 impl Repeats {
@@ -73,7 +77,9 @@ impl Repeats {
         // One that is cut off in the middle goes on at SQS, and the messages it takes stay invisible.
         let enough = operation.map(|operation| now + operation.saturating_sub(wait + MARGIN));
         let soon = repeats.then(|| now + SOON);
-        Self { until: enough.into_iter().chain(soon).min(), after_silence: !repeats }
+        // Time for one attempt without an answer, not for two.
+        let after_silence = (!repeats).then(|| now + (wait + ANSWER).mul_f64(1.5));
+        Self { until: enough.into_iter().chain(soon).min(), after_silence }
     }
 }
 
@@ -92,7 +98,9 @@ impl ClassifyRetry for Repeats {
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
         let Some(Err(error)) = context.output_or_error() else { return RetryAction::NoActionIndicated };
         let silence = error.is_timeout_error() || error.as_connector_error().is_some_and(ConnectorError::is_timeout);
-        if self.until.is_some_and(|until| Instant::now() > until) || (silence && !self.after_silence) {
+        let now = Instant::now();
+        if self.until.is_some_and(|until| now > until) || silence && self.after_silence.is_none_or(|until| now > until)
+        {
             RetryAction::RetryForbidden
         } else {
             RetryAction::NoActionIndicated
@@ -515,7 +523,7 @@ impl SqsApi for AwsSqs {
 /// override inherit the client's): a poll cut short stays open on the server, where it may still take messages that
 /// then stay invisible.
 fn receive_timeouts(configured: Option<&TimeoutConfig>, wait: Duration) -> TimeoutConfig {
-    let budget = wait + Duration::from_secs(15);
+    let budget = wait + ANSWER;
     let at_least = |timeout: Option<Duration>, budget: Duration| timeout.map_or(budget, |timeout| timeout.max(budget));
     let read = at_least(configured.and_then(TimeoutConfig::read_timeout), budget);
     // After the read timeout, which tells a silence from a consumer that stops (see `connections`).
@@ -686,6 +694,11 @@ mod tests {
             assert_eq!(long.classify_retry(&context), RetryAction::NoActionIndicated);
             assert_eq!(none.classify_retry(&context), RetryAction::NoActionIndicated);
         }
+        // Two attempts without an answer, 16 s each, are enough to say so.
+        tokio::time::advance(seconds(16)).await;
+        assert_eq!(none.classify_retry(&context), RetryAction::RetryForbidden);
+        context.set_output_or_error(Err(OrchestratorError::connector(ConnectorError::io("reset".into()))));
+        assert_eq!(none.classify_retry(&context), RetryAction::NoActionIndicated, "that is an answer of a kind");
     }
 
     #[tokio::test]

@@ -41,6 +41,7 @@ type Kind = Literal[
     # answers
     "cut-off",  # closed after half of the answer
     "trickle",  # one byte at a time
+    "trickle-body",  # the same, once the headers are there
     "length-too-long",  # Content-Length promises more than comes, and the connection stays open
     "length-too-short",  # Content-Length ends the answer early
     "empty",  # 200 without a body
@@ -507,9 +508,13 @@ class _Connection:
             case "freeze":
                 self.writer.write(start)
                 await self._silent()
-            case "trickle":
+            case "trickle" | "trickle-body":
                 assert fault is not None
-                for byte in start + body:
+                slowly = start + body
+                if kind == "trickle-body":
+                    self.writer.write(start)
+                    slowly = body
+                for byte in slowly:
                     self.writer.write(bytes([byte]))
                     await self.writer.drain()
                     await asyncio.sleep(fault.delay)

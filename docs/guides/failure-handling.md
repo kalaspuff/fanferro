@@ -295,7 +295,9 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   `AwsRetry`) and has timeouts (`Timeouts`): a call whose response does not start within 10 s
   (a dead connection) fails and is retried, instead of waiting for as long as the connection
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
-  64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below).
+  64 KiB. An answer that began has 50 s more to arrive, a payload object in S3 five minutes and one more second per
+  64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below), and those of
+  `peek()`, `redrive()` and `delete_messages()` once more after one without an answer, so that they fail within about half a minute.
   In an outage a quota for each client and service keeps the retries to about four per second, so that they add
   little to the load of a service that fails; within seconds of its end calls are retried again.
 * After a call that got no answer the client opens new connections: those that lay idle are likely as dead (a NAT

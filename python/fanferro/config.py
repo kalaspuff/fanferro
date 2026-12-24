@@ -78,7 +78,7 @@ class AwsRetry:
 
 @dataclass(frozen=True, slots=True)
 class Timeouts:
-    """Timeouts of AWS API calls (``None`` keeps the SDK default: no timeout, except for connecting).
+    """Timeouts of AWS API calls (``None``: no timeout, except for ``connect`` and ``attempt``).
 
     Long polling receives get at least their wait time plus 15 seconds for ``read``, ``attempt``
     and ``operation``, and requests that upload a large body (offloaded payloads, big messages)
@@ -90,7 +90,8 @@ class Timeouts:
             call that gets no response (a dead connection) fails after it, and the SDK retries it
             (a consumer its receives).
         operation: Total time for a call including retries.
-        attempt: Time for a single attempt.
+        attempt: Time for a single attempt, its answer included. ``None``: 50 seconds more than
+            ``read`` (no limit without ``read``), for an answer that arrives a little at a time.
     """
 
     connect: Duration | None = 3.1
