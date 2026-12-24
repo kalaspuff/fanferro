@@ -268,6 +268,20 @@ async fn short_lived_credentials_are_tried_several_times_before_they_expire() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_source_that_is_back_shortly_before_the_expiry_is_asked_in_time() {
+    for left in [40, 20, 10] {
+        let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
+        assert_eq!(call(&cache).await.0, ok(1));
+        source.does(Does::Fails);
+        let (_, during) = use_for(&cache, 60 * MINUTE - left * SECOND).await;
+        source.does(Does::Gives(60 * MINUTE, SECOND));
+        let (keys, after) = use_for(&cache, MINUTE).await;
+        assert_eq!((during, after), Default::default(), "{left} s before");
+        assert_eq!(keys, [ok(1), ok(2)], "{left} s before");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn calls_that_wait_share_a_load_that_none_of_them_owns() {
     let (cache, source) = cache(Does::Gives(60 * MINUTE, 3 * SECOND));
     let calls: Vec<_> = (0..50)
@@ -415,6 +429,21 @@ async fn refused_credentials_stay_in_use_while_the_source_is_down() {
     source.does(Does::Gives(60 * MINUTE, Duration::ZERO));
     let (key, waited) = refused_call(&cache, Duration::ZERO).await;
     assert!(key == ok(2) && waited <= MAX_REST_WITHOUT, "{key:?} {waited:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_right_after_a_load_for_one_passes_if_the_source_is_down_meanwhile() {
+    let (cache, source) = cache(Does::Gives(30 * SECOND, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    for number in [2, 3] {
+        assert_eq!(refused_call(&cache, Duration::ZERO).await.0, ok(number));
+        assert_eq!(refuse(&cache, &in_hand(&cache), false), Verdict::Lasts, "the load did not help");
+        sleep(REFUSED_REST).await;
+    }
+    source.does(Does::Fails);
+    use_for(&cache, 9 * SECOND).await;
+    assert!(told(&cache).contains(&FAILS));
+    assert_eq!(refuse(&cache, &in_hand(&cache), false), Verdict::Passes, "it may have others once it is back");
 }
 
 #[tokio::test(start_paused = true)]
