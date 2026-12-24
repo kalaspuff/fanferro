@@ -3,6 +3,8 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use aws_smithy_types::DateTime;
+use aws_smithy_types::date_time::Format;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use time::macros::format_description;
@@ -10,9 +12,16 @@ use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::time::Instant;
 
 use super::PayloadBuffer;
+use super::errors::classify;
 use crate::backend::HttpFetch;
-use crate::error::{Error, Result};
+use crate::error::{AwsError, AwsErrorKind, CREDENTIAL_REFUSALS, Error, Result};
 use crate::retry::Backoff;
+
+/// The code of the error for a presigned URL that S3 will accept later, since the clock that it was signed by is ahead.
+const NOT_YET_VALID: &str = "UrlNotYetValid";
+
+/// How far ahead the clock of who signed a request may be for S3.
+const CLOCK_SKEW: time::Duration = time::Duration::minutes(15);
 
 /// How often a URL is asked for: calls of the AWS SDK have five attempts.
 const ATTEMPTS: u32 = 5;
@@ -27,7 +36,7 @@ const CONNECT: Duration = Duration::from_millis(3100);
 /// payload, or a deadline of its own (an AWS Lambda function).
 const PATIENCE: Duration = Duration::from_secs(15);
 
-/// How long the document of a refusal may take: whether it is one of the store's is all that it is read for.
+/// How long the document of a refusal may take.
 const REFUSAL: Duration = Duration::from_secs(3);
 
 /// How long a fetch may take in all, for a server that sends a little at a time.
@@ -110,7 +119,12 @@ impl ReqwestFetch {
                 // The connections that lie idle are likely as dead (see `connections`).
                 self.start_over(generation);
             }
-            Failure { error: Error::Http(redact_url_error(&err)), passes: true, progressed }
+            // One that cannot even be sent is no good, now or ever.
+            let error = redact_url_error(&err);
+            if err.is_builder() {
+                return Failure::from(Error::Payload(format!("payload URL cannot be requested: {error}")));
+            }
+            Failure { error: Error::Http(error), passes: true, progressed }
         };
         let mut response = client.get(url).timeout(limit).send().await.map_err(|err| broken(err, false))?;
         let status = response.status();
@@ -121,21 +135,19 @@ impl ReqwestFetch {
             ))));
         }
         if !status.is_success() {
-            let refused = status.is_client_error() && !matches!(status.as_u16(), 408 | 429);
-            if refused && !is_of_store(&mut response).await {
+            if !status.is_client_error() || matches!(status.as_u16(), 408 | 429) {
+                let error = Error::Http(format!("GET returned HTTP {status}"));
+                return Err(Failure { error, passes: true, progressed: false });
+            }
+            let Some(refusal) = Refusal::read(&mut response).await else {
                 let kind = response.headers().get("content-type").and_then(|kind| kind.to_str().ok());
                 let kind = kind.map(|kind| format!(" ({kind})")).unwrap_or_default();
                 let error = Error::Http(format!(
                     "GET returned HTTP {status}{kind} without an error of AWS's, perhaps from a proxy on the way to it"
                 ));
                 return Err(Failure { error, passes: true, progressed: false });
-            }
-            return Err(if status.as_u16() == 404 || status.as_u16() == 403 {
-                Failure::from(inaccessible_url_error(url, status, OffsetDateTime::now_utc()))
-            } else {
-                let error = Error::Http(format!("GET returned HTTP {status}"));
-                Failure { error, passes: !refused, progressed: false }
-            });
+            };
+            return Err(Failure::from(refusal.error(url)));
         }
         let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes)?;
         let mut progressed = false;
@@ -172,48 +184,107 @@ impl HttpFetch for ReqwestFetch {
     }
 }
 
-/// Whether AWS, or a store that speaks S3, gave this refusal: it says for which request, or has an error document.
-/// Another one, such as a proxy's page, says nothing about what the URL names.
-async fn is_of_store(response: &mut reqwest::Response) -> bool {
-    if ["x-amz-request-id", "x-amzn-requestid"].iter().any(|name| response.headers().contains_key(*name)) {
-        return true;
-    }
-    // The document is a few hundred bytes long.
-    let mut start = Vec::new();
-    let reading = async {
-        while start.len() < 1024
-            && let Ok(Some(chunk)) = response.chunk().await
-        {
-            start.extend_from_slice(&chunk);
-        }
-    };
-    let _ = tokio::time::timeout(REFUSAL, reading).await;
-    let start = String::from_utf8_lossy(&start);
-    start.contains("<Error") && start.contains("<Code>")
+/// What AWS, or a store that speaks S3, said when it refused a URL.
+#[derive(Debug)]
+struct Refusal {
+    status: reqwest::StatusCode,
+    code: Option<String>,
+    message: String,
+    /// Whether its document broke off, or did not come in time.
+    cut: bool,
+    /// The store's time, by which it judges a URL: this host's clock may be wrong.
+    now: OffsetDateTime,
 }
 
-/// Why a presigned URL was refused: it expired (by its `X-Amz-Date` and `X-Amz-Expires`), or it
-/// is not accessible for another reason. The URL itself is left out: it carries credentials.
-fn inaccessible_url_error(url: &str, status: reqwest::StatusCode, now: OffsetDateTime) -> Error {
-    let parsed = reqwest::Url::parse(url).ok();
-    let parameter =
-        |name: &str| parsed.as_ref()?.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
-    let signed_at = parameter("X-Amz-Date").and_then(|date| {
-        PrimitiveDateTime::parse(&date, format_description!("[year][month][day]T[hour][minute][second]Z")).ok()
-    });
-    let lifetime = parameter("X-Amz-Expires").and_then(|seconds| seconds.parse::<i64>().ok());
-    if let (Some(signed_at), Some(lifetime)) = (signed_at, lifetime) {
-        let expired_at = signed_at.assume_utc() + time::Duration::seconds(lifetime);
-        if expired_at <= now {
+impl Refusal {
+    /// Reads the document of a refusal. There is none for one that is not of the store, but a proxy's page, say, which
+    /// says nothing about what the URL names: the store says for which request it is, or has an error document.
+    async fn read(response: &mut reqwest::Response) -> Option<Self> {
+        let named = ["x-amz-request-id", "x-amzn-requestid"].iter().any(|name| response.headers().contains_key(*name));
+        let date = response.headers().get("date").and_then(|date| date.to_str().ok());
+        let now = date
+            .and_then(|date| DateTime::from_str(date, Format::HttpDate).ok())
+            .and_then(|date| OffsetDateTime::from_unix_timestamp(date.secs()).ok())
+            .unwrap_or_else(OffsetDateTime::now_utc);
+        // The document is a few hundred bytes long.
+        let mut start = Vec::new();
+        let reading = async {
+            while start.len() < 1024 {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => start.extend_from_slice(&chunk),
+                    end => return end.is_err(),
+                }
+            }
+            false
+        };
+        let cut = tokio::time::timeout(REFUSAL, reading).await.unwrap_or(true);
+        let document = String::from_utf8_lossy(&start);
+        let element = |name: &str| {
+            let (_, rest) = document.split_once(&format!("<{name}>"))?;
+            Some(rest.split_once("</")?.0.trim().to_string())
+        };
+        let code = document.contains("<Error").then(|| element("Code")).flatten();
+        let message = element("Message").unwrap_or_default();
+        (named || code.is_some()).then(|| Self { status: response.status(), code, message, cut, now })
+    }
+
+    /// What it means for the payload. The URL itself is left out: it carries credentials.
+    fn error(self, url: &str) -> Error {
+        let Self { status, code, message, cut, now } = self;
+        let parsed = reqwest::Url::parse(url).ok();
+        let parameter = |name: &str| {
+            parsed.as_ref()?.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
+        };
+        let signed_at = parameter("X-Amz-Date")
+            .and_then(|date| {
+                let format = format_description!("[year][month][day]T[hour][minute][second]Z");
+                PrimitiveDateTime::parse(&date, format).ok()
+            })
+            .map(PrimitiveDateTime::assume_utc);
+        let lifetime = parameter("X-Amz-Expires").and_then(|seconds| seconds.parse::<i64>().ok());
+        // The URL is the message's: such numbers may be anything.
+        let expired_at =
+            signed_at.zip(lifetime).and_then(|(at, lifetime)| at.checked_add(time::Duration::seconds(lifetime)));
+        let forbidden = status.as_u16() == 403;
+        if let Some(expired_at) = expired_at.filter(|at| forbidden && *at <= now) {
             return crate::transport::claim_check::expired_url_error(expired_at);
         }
+        let kind = classify(code.as_deref(), Some(&message), Some(status.as_u16()));
+        let refused = |kind, code: Option<String>, text: String| {
+            let mut error = AwsError::new("s3", "GetObject", kind, text);
+            error.code = code;
+            Error::from(error.with_status(status.as_u16()))
+        };
+        if forbidden && signed_at.is_some_and(|at| at - now > CLOCK_SKEW) {
+            // It will be: the clock of who signed it is ahead.
+            let text = "the payload URL is not valid yet: it was signed by a clock that is ahead".to_string();
+            return refused(AwsErrorKind::AccessDenied, Some(NOT_YET_VALID.to_string()), text);
+        }
+        if cut && code.is_none() && !forbidden && status.as_u16() != 404 {
+            return Error::Http(format!("GET returned HTTP {status}, and not why"));
+        }
+        let expired = message.to_ascii_lowercase().starts_with("request has expired")
+            || code.as_deref().is_some_and(|code| code.contains("Expired"));
+        // What it was signed with is no good, now or ever.
+        let credentials = code.as_deref().is_some_and(|code| {
+            CREDENTIAL_REFUSALS.contains(&code) || matches!(code, "SignatureDoesNotMatch" | "InvalidSecurity")
+        });
+        // Not about the URL, but a policy or a KMS key, say: whoever repairs that makes it work again.
+        let elsewhere = kind.is_retryable()
+            || matches!(kind, AwsErrorKind::AccessDenied | AwsErrorKind::Kms | AwsErrorKind::Service);
+        if elsewhere && !expired && !credentials {
+            return refused(kind, code, format!("payload URL refused: {message}"));
+        }
+        let named = code.as_deref().filter(|code| *code != "NoSuchKey");
+        let named = named.map(|code| format!(", {code}")).unwrap_or_default();
+        let reason = match (parameter("X-Amz-Security-Token").is_some(), expired) {
+            (true, true) => "it was signed with temporary credentials, which have expired",
+            (true, false) => "it was signed with temporary credentials, which may have expired",
+            (false, true) => "it has expired",
+            (false, false) => "it may have expired",
+        };
+        Error::Payload(format!("payload URL is not accessible (HTTP {status}{named}); {reason}"))
     }
-    let reason = if parameter("X-Amz-Security-Token").is_some() {
-        "it was signed with temporary credentials, which may have expired"
-    } else {
-        "it may have expired"
-    };
-    Error::Payload(format!("payload URL is not accessible (HTTP {status}); {reason}"))
 }
 
 /// Formats a reqwest error without the URL (presigned URLs contain credentials).
@@ -440,20 +511,87 @@ mod tests {
         assert!(!error.is_retryable(), "a redirect is not transient");
     }
 
-    #[test]
-    fn expired_presigned_urls_say_when_they_expired() {
+    fn url_with(url: &str, more: &str) -> String {
+        if more.contains("Expires") { url.replace("&X-Amz-Expires=3600", more) } else { format!("{url}{more}") }
+    }
+
+    /// What a store's refusal makes of a URL signed at 12:00 for an hour.
+    fn refused(status: u16, code: &str, message: &str, now: OffsetDateTime, more: &str) -> Error {
         let url = "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261016T120000Z\
                    &X-Amz-Expires=3600&X-Amz-Signature=abc";
-        let forbidden = reqwest::StatusCode::FORBIDDEN;
-        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 13:00 UTC)).to_string();
-        assert!(error.contains("expired at 2026-10-16T13:00:00Z"), "{error}");
-        assert!(!error.contains("Signature"), "the URL is left out: {error}");
-        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 12:59 UTC)).to_string();
-        assert!(error.contains("not accessible (HTTP 403 Forbidden); it may have expired"), "{error}");
-        let session = format!("{url}&X-Amz-Security-Token=token");
-        let error = inaccessible_url_error(&session, forbidden, datetime!(2026-10-16 12:30 UTC)).to_string();
-        assert!(error.contains("temporary credentials"), "{error}");
-        let error = inaccessible_url_error("not a url", reqwest::StatusCode::NOT_FOUND, OffsetDateTime::now_utc());
-        assert!(error.to_string().contains("HTTP 404"), "{error}");
+        let status = reqwest::StatusCode::from_u16(status).unwrap();
+        let code = Some(code.to_string()).filter(|code| !code.is_empty());
+        Refusal { status, code, message: message.into(), cut: false, now }.error(&url_with(url, more))
+    }
+
+    #[test]
+    fn a_refused_url_is_gone_or_waits() {
+        let (soon, late) = (datetime!(2026-10-16 12:30 UTC), datetime!(2026-10-16 13:00 UTC));
+        let token = "&X-Amz-Security-Token=token";
+        for (status, code, message, now, more, says) in [
+            (403, "AccessDenied", "Request has expired", late, "", "expired at 2026-10-16T13:00:00Z"),
+            // Signed for longer than its credentials lasted.
+            (400, "ExpiredToken", "The provided token has expired.", soon, token, "credentials, which have expired"),
+            (403, "InvalidAccessKeyId", "The key does not exist", soon, token, "which may have expired"),
+            (403, "SignatureDoesNotMatch", "", soon, "", "(HTTP 403 Forbidden, SignatureDoesNotMatch)"),
+            (400, "AuthorizationQueryParametersError", "", soon, "", "HTTP 400"),
+            (400, "AuthorizationQueryParametersError", "", soon, "&X-Amz-Expires=9223372036854775807", "HTTP 400"),
+            (404, "NoSuchKey", "The specified key does not exist.", soon, "", "(HTTP 404 Not Found); it may"),
+        ] {
+            let error = refused(status, code, message, now, more);
+            assert!(matches!(error, Error::Payload(_)), "{code}: {error:?}");
+            assert!(error.to_string().contains(says), "{error}");
+            assert!(!error.to_string().contains("abc"), "the URL is left out: {error}");
+        }
+        let denied = "User: arn:aws:iam::1:user/u is not authorized to perform: s3:GetObject on resource: \
+                      \"arn:aws:s3:::expired-orders/k\" because no identity-based policy allows it";
+        for (status, code, message, kind) in [
+            (403, "AccessDenied", "Access Denied", AwsErrorKind::AccessDenied),
+            (403, "AccessDenied", denied, AwsErrorKind::AccessDenied),
+            (403, "AccountProblem", "", AwsErrorKind::AccessDenied),
+            (403, "", "", AwsErrorKind::AccessDenied),
+            (400, "KMS.DisabledException", "The key is disabled", AwsErrorKind::Kms),
+            (400, "KMS.ThrottlingException", "", AwsErrorKind::Throttling),
+        ] {
+            let error = refused(status, code, message, soon, token);
+            assert_eq!(error.aws().map(|aws| aws.kind), Some(kind), "{code}: {error:?}");
+        }
+        // It gives no reason, as for a URL that is far too long.
+        assert!(!refused(400, "", "", soon, "").is_retryable());
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let error = Refusal { status, code: None, message: String::new(), cut: true, now: soon }.error("https://b/k");
+        assert!(error.is_retryable(), "its document broke off");
+        // The clock of the publisher is ahead. That says nothing of S3, which is not out.
+        for message in ["Request is not yet valid", "Request is not valid yet"] {
+            let error = refused(403, "AccessDenied", message, datetime!(2026-10-16 11:00 UTC), "");
+            assert_eq!(error.aws().unwrap().code.as_deref(), Some(NOT_YET_VALID));
+            assert!(!error.is_retryable() && error.to_string().contains("not valid yet"), "{error}");
+        }
+        // By less than S3 minds: it was refused for what S3 says.
+        let error = refused(403, "SignatureDoesNotMatch", "", datetime!(2026-10-16 11:50 UTC), "");
+        assert!(matches!(error, Error::Payload(_)) && error.to_string().contains("SignatureDoesNotMatch"), "{error}");
+        let error =
+            Refusal { status: 404_u16.try_into().unwrap(), code: None, message: String::new(), cut: false, now: soon };
+        assert!(error.error("not a url").to_string().contains("HTTP 404"));
+    }
+
+    #[tokio::test]
+    async fn a_url_expires_by_the_clock_of_the_store() {
+        let answer = |date: &str| {
+            let document = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+            let answer = format!(
+                "HTTP/1.1 403 Forbidden\r\ndate: {date}\r\ncontent-length: {}\r\n\r\n{document}",
+                document.len()
+            );
+            Does::Answers(String::leak(answer))
+        };
+        for (date, expired) in [("Fri, 16 Oct 2026 12:59:59 GMT", false), ("Fri, 16 Oct 2026 13:00:00 GMT", true)] {
+            let (url, requests) = server(Vec::leak(vec![answer(date)])).await;
+            let url = format!("{url}?X-Amz-Date=20261016T120000Z&X-Amz-Expires=3600");
+            let error = quick().get(&url, 1024).await.unwrap_err();
+            assert_eq!(matches!(error, Error::Payload(_)), expired, "{date}: {error}");
+            assert_eq!(error.aws().is_none(), expired, "{date}: {error}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
     }
 }
