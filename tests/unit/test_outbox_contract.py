@@ -13,7 +13,7 @@ import sqlite3
 import threading
 import time
 import types
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +35,14 @@ async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3)
 
 
 async def broken(new_store: Callable[[], InMemoryOutbox], *, lease: float = LEASE) -> OutboxContractError:
+    return await breaks(lambda: check(new_store(), lease=lease))
+
+
+async def breaks(checked: Callable[[], Coroutine[Any, Any, None]]) -> OutboxContractError:
+    """The error of a check that fails, which begins with a new store each time."""
     for again in (True, True, True, False):
         with pytest.raises((OutboxContractError, fanferro.ConfigurationError)) as failure:
-            await check(new_store(), lease=lease)
+            await checked()
         if isinstance(failure.value, OutboxContractError):
             break
         # The machine was busy for half a lease: the check says so, rather than blame the store.
@@ -366,7 +371,8 @@ async def test_claims_that_do_not_hold_for_their_own_relay() -> None:
     class Relay:
         """Hands a relay its own claims again, as ``WHERE claimed_by = $me OR claimed_until < now()`` does."""
 
-        def __init__(self) -> None:
+        def __init__(self, shared: InMemoryOutbox) -> None:
+            self.shared = shared
             self.mine: set[str] = set()
             self.mark_published = shared.mark_published
             self.mark_failed = shared.mark_failed
@@ -374,16 +380,18 @@ async def test_claims_that_do_not_hold_for_their_own_relay() -> None:
 
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
             for identifier in self.mine:
-                shared._claimed.pop(identifier, None)
-            records = await shared.claim_batch(limit)
+                self.shared._claimed.pop(identifier, None)
+            records = await self.shared.claim_batch(limit)
             self.mine = {record.id for record in records}
             return records
 
-    shared = InMemoryOutbox(lease=LEASE)
-    with pytest.raises(OutboxContractError) as failure:
-        await check_outbox_store(Relay, shared.add, lease=LEASE)
-    assert failure.value.rule == "exclusive claims"
-    assert "relay 1 claimed standard-1 while relay 1 held it" in str(failure.value)
+    async def checked() -> None:
+        shared = InMemoryOutbox(lease=LEASE)
+        await check_outbox_store(lambda: Relay(shared), shared.add, lease=LEASE)
+
+    error = await breaks(checked)
+    assert error.rule == "exclusive claims"
+    assert "relay 1 claimed standard-1 while relay 1 held it" in str(error)
 
 
 class _Reading(InMemoryOutbox):
