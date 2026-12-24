@@ -14,8 +14,9 @@ use tokio::time::Instant;
 use super::PayloadBuffer;
 use super::errors::classify;
 use crate::backend::HttpFetch;
-use crate::error::{AwsError, AwsErrorKind, Error, Result};
+use crate::error::{AwsError, AwsErrorKind, CREDENTIAL_REFUSALS, Error, Result};
 use crate::retry::Backoff;
+use crate::transport::claim_check::NOT_YET_VALID;
 
 /// How often a URL is asked for: calls of the AWS SDK have five attempts.
 const ATTEMPTS: u32 = 5;
@@ -227,35 +228,41 @@ impl Refusal {
             })
             .map(PrimitiveDateTime::assume_utc);
         let lifetime = parameter("X-Amz-Expires").and_then(|seconds| seconds.parse::<i64>().ok());
-        let expired_at = signed_at.zip(lifetime).map(|(at, lifetime)| at + time::Duration::seconds(lifetime));
-        if status.as_u16() == 403
-            && let Some(expired_at) = expired_at.filter(|at| *at <= now)
-        {
+        // The URL is the message's: such numbers may be anything.
+        let expired_at =
+            signed_at.zip(lifetime).and_then(|(at, lifetime)| at.checked_add(time::Duration::seconds(lifetime)));
+        let forbidden = status.as_u16() == 403;
+        if let Some(expired_at) = expired_at.filter(|at| forbidden && *at <= now) {
             return crate::transport::claim_check::expired_url_error(expired_at);
         }
-        let says = message.to_ascii_lowercase();
-        if says.contains("not yet valid") {
+        let kind = classify(code.as_deref(), Some(&message), Some(status.as_u16()));
+        let refused = |kind, code: Option<String>, text: String| {
+            let mut error = AwsError::new("s3", "GetObject", kind, text);
+            error.code = code;
+            Error::from(error.with_status(status.as_u16()))
+        };
+        if forbidden && signed_at.is_some_and(|at| at > now) {
             // It will be: the clock of who signed it is ahead.
-            return Error::Http(format!(
-                "payload URL is not valid yet (HTTP {status}): it was signed with a wrong clock"
-            ));
+            let text = "the payload URL is not valid yet: it was signed by a clock that is ahead".to_string();
+            return refused(AwsErrorKind::AccessDenied, Some(NOT_YET_VALID.to_string()), text);
         }
-        let expired = says.contains("expired") || code.as_deref().is_some_and(|code| code.contains("Expired"));
+        if code.is_none() && !forbidden && status.as_u16() != 404 {
+            return Error::Http(format!("GET returned HTTP {status} without a reason"));
+        }
+        let expired = message.to_ascii_lowercase().starts_with("request has expired")
+            || code.as_deref().is_some_and(|code| code.contains("Expired"));
+        // What it was signed with is no good, now or ever.
+        let credentials = code.as_deref().is_some_and(|code| {
+            CREDENTIAL_REFUSALS.contains(&code) || matches!(code, "SignatureDoesNotMatch" | "InvalidSecurity")
+        });
+        // Not about the URL, but a policy or a KMS key, say: whoever repairs that makes it work again.
+        let elsewhere = kind.is_retryable()
+            || matches!(kind, AwsErrorKind::AccessDenied | AwsErrorKind::Kms | AwsErrorKind::Service);
+        if elsewhere && !expired && !credentials {
+            return refused(kind, code, format!("payload URL refused: {message}"));
+        }
         let named = code.as_deref().filter(|code| *code != "NoSuchKey");
         let named = named.map(|code| format!(", {code}")).unwrap_or_default();
-        // A refusal that is not about the URL, but a policy or a KMS key: whoever repairs that makes it work again.
-        let kind = classify(code.as_deref(), Some(&message), Some(status.as_u16()));
-        let policy = kind == AwsErrorKind::Kms
-            || kind == AwsErrorKind::AccessDenied
-                && code.as_deref().is_none_or(|code| code == "AccessDenied" || code.starts_with("KMS."));
-        if policy && !expired {
-            let mut error = AwsError::new("s3", "GetObject", kind, format!("payload URL refused: {message}"));
-            error.code = code;
-            return error.with_status(status.as_u16()).into();
-        }
-        if kind.is_retryable() {
-            return Error::Http(format!("GET returned HTTP {status}{named}"));
-        }
         let reason = match (parameter("X-Amz-Security-Token").is_some(), expired) {
             (true, true) => "it was signed with temporary credentials, which have expired",
             (true, false) => "it was signed with temporary credentials, which may have expired",
@@ -490,13 +497,17 @@ mod tests {
         assert!(!error.is_retryable(), "a redirect is not transient");
     }
 
+    fn url_with(url: &str, more: &str) -> String {
+        if more.contains("Expires") { url.replace("&X-Amz-Expires=3600", more) } else { format!("{url}{more}") }
+    }
+
     /// What a store's refusal makes of a URL signed at 12:00 for an hour.
     fn refused(status: u16, code: &str, message: &str, now: OffsetDateTime, more: &str) -> Error {
         let url = "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261016T120000Z\
                    &X-Amz-Expires=3600&X-Amz-Signature=abc";
         let status = reqwest::StatusCode::from_u16(status).unwrap();
         let code = Some(code.to_string()).filter(|code| !code.is_empty());
-        Refusal { status, code, message: message.into(), now }.error(&format!("{url}{more}"))
+        Refusal { status, code, message: message.into(), now }.error(&url_with(url, more))
     }
 
     #[test]
@@ -510,6 +521,7 @@ mod tests {
             (403, "InvalidAccessKeyId", "The key does not exist", soon, token, "which may have expired"),
             (403, "SignatureDoesNotMatch", "", soon, "", "(HTTP 403 Forbidden, SignatureDoesNotMatch)"),
             (400, "AuthorizationQueryParametersError", "", soon, "", "HTTP 400"),
+            (400, "AuthorizationQueryParametersError", "", soon, "&X-Amz-Expires=9223372036854775807", "HTTP 400"),
             (404, "NoSuchKey", "The specified key does not exist.", soon, "", "(HTTP 404 Not Found); it may"),
         ] {
             let error = refused(status, code, message, now, more);
@@ -517,17 +529,27 @@ mod tests {
             assert!(error.to_string().contains(says), "{error}");
             assert!(!error.to_string().contains("abc"), "the URL is left out: {error}");
         }
+        let denied = "User: arn:aws:iam::1:user/u is not authorized to perform: s3:GetObject on resource: \
+                      \"arn:aws:s3:::expired-orders/k\" because no identity-based policy allows it";
         for (status, code, message, kind) in [
             (403, "AccessDenied", "Access Denied", AwsErrorKind::AccessDenied),
+            (403, "AccessDenied", denied, AwsErrorKind::AccessDenied),
+            (403, "AccountProblem", "", AwsErrorKind::AccessDenied),
             (403, "", "", AwsErrorKind::AccessDenied),
             (400, "KMS.DisabledException", "The key is disabled", AwsErrorKind::Kms),
+            (400, "KMS.ThrottlingException", "", AwsErrorKind::Throttling),
         ] {
             let error = refused(status, code, message, soon, token);
             assert_eq!(error.aws().map(|aws| aws.kind), Some(kind), "{code}: {error:?}");
         }
-        // The clock of the publisher is ahead.
-        let error = refused(403, "AccessDenied", "Request is not yet valid", datetime!(2026-10-16 11:00 UTC), "");
-        assert!(error.is_retryable() && error.to_string().contains("not valid yet"), "{error}");
+        // Its document did not arrive.
+        assert!(refused(400, "", "", soon, "").is_retryable());
+        // The clock of the publisher is ahead. That says nothing of S3, which is not out.
+        for message in ["Request is not yet valid", "Request is not valid yet"] {
+            let error = refused(403, "AccessDenied", message, datetime!(2026-10-16 11:00 UTC), "");
+            assert_eq!(error.aws().unwrap().code.as_deref(), Some(NOT_YET_VALID));
+            assert!(!error.is_retryable() && error.to_string().contains("not valid yet"), "{error}");
+        }
         let error = Refusal { status: 404_u16.try_into().unwrap(), code: None, message: String::new(), now: soon };
         assert!(error.error("not a url").to_string().contains("HTTP 404"));
     }

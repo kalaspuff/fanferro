@@ -37,7 +37,7 @@ use crate::error::Error;
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
 use crate::transport::DecodedBody;
-use crate::transport::claim_check::PayloadPointer;
+use crate::transport::claim_check::{PayloadPointer, is_early};
 use crate::transport::sns_notification::SnsInfo;
 
 /// How many messages wait before nothing more is received.
@@ -615,7 +615,7 @@ impl EngineInner {
             if let Some(error) = &waiting.error {
                 let now = source.state.lock().served;
                 // Without an answer it says nothing of the message, also when others get one now and then.
-                if !error.is_retryable() && served.is_some_and(|before| now > before) {
+                if !error.is_retryable() && !is_early(error) && served.is_some_and(|before| now > before) {
                     own += 1;
                     own_since.get_or_insert_with(Instant::now);
                 }

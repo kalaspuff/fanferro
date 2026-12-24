@@ -1,6 +1,6 @@
 //! Outages of S3 (and of the SNS endpoint) at a consumer's default settings, on a virtual clock.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
@@ -14,11 +14,11 @@ use crate::backend::testing::{Forbids, StuckVisibility};
 use crate::backend::{SendRequest, StringMap};
 use crate::client::{Client, ClientConfig};
 use crate::consumer::{ConsumerConfig, ConsumerEngine};
-use crate::error::Result;
+use crate::error::{AwsError, AwsErrorKind, Result};
 use crate::events::FieldValue;
 use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
-use crate::transport::claim_check::{EncryptionSettings, FetchPreference, PointerFormat, ReferenceMode};
+use crate::transport::claim_check::{EncryptionSettings, FetchPreference, NOT_YET_VALID, PointerFormat, ReferenceMode};
 use crate::types::{MessageAttributes, WireMessage};
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -767,6 +767,54 @@ async fn a_url_that_expired_is_no_outage_for_who_reads_by_url() {
     assert!(delivery.decoded.as_ref().unwrap_err().to_string().contains("expired"), "{:?}", delivery.decoded);
     assert!(delivery.received_at - received < Duration::from_secs(1));
     assert_eq!(engine.receive_health().payload_failures, 0);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn urls_that_are_not_valid_yet_wait_and_hold_up_no_others() {
+    /// Refuses the URLs that it is asked for in the first minute until 45 have passed.
+    #[derive(Debug)]
+    struct Early {
+        inner: Arc<dyn crate::backend::HttpFetch>,
+        began: Instant,
+        early: Mutex<HashSet<String>>,
+    }
+    #[async_trait::async_trait]
+    impl crate::backend::HttpFetch for Early {
+        async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+            let minutes = self.began.elapsed().as_secs() / 60;
+            if minutes == 0 {
+                self.early.lock().insert(url.to_string());
+            }
+            if minutes < 45 && self.early.lock().contains(url) {
+                let error = AwsError::new("s3", "GetObject", AwsErrorKind::AccessDenied, "not valid yet");
+                return Err(error.with_code(NOT_YET_VALID).into());
+            }
+            self.inner.get(url, max_bytes).await
+        }
+    }
+    let mut fx = fx(false).await;
+    let mut config = fx.client.config().clone();
+    let offload = config.offload.as_mut().unwrap();
+    (offload.reference, offload.presign_ttl) = (ReferenceMode::Url, 86400.0);
+    config.fetch.prefer = FetchPreference::Url;
+    let mut backend = fx.client.backend().clone();
+    backend.http =
+        Arc::new(Early { inner: backend.http.clone(), began: Instant::now(), early: Mutex::new(HashSet::new()) });
+    fx.client = Client::with_backend(backend, config).unwrap();
+    for n in 0..50 {
+        fx.send(&format!("early{n}"), true, "").await;
+    }
+    let engine = fx.engine(|_| {});
+    assert!(work(&engine, Duration::from_secs(60)).await.is_empty());
+    for n in 0..44 {
+        fx.send(&format!("good{n}"), true, "").await;
+        let handled = work(&engine, Duration::from_secs(59)).await;
+        assert_eq!(handled.len(), 1, "minute {n}: {handled:?}");
+        assert!(handled[0].2 < Duration::from_secs(5), "{handled:?}");
+    }
+    let handled = work(&engine, Duration::from_secs(120)).await;
+    assert_eq!(handled.iter().filter(|(name, receives, _)| name.starts_with("early") && *receives == 1).count(), 50);
     engine.close(true).await;
 }
 

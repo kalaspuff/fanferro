@@ -620,6 +620,14 @@ pub(crate) fn is_out(error: &Error) -> bool {
     }
 }
 
+/// The code of the error for a presigned URL that S3 will accept later, since the clock that it was signed by is ahead.
+pub(crate) const NOT_YET_VALID: &str = "UrlNotYetValid";
+
+/// Whether an error passes by itself, without anybody's doing: a refusal of [`NOT_YET_VALID`].
+pub(crate) fn is_early(error: &Error) -> bool {
+    error.aws().is_some_and(|aws| aws.code.as_deref() == Some(NOT_YET_VALID))
+}
+
 /// Whether an error is an answer about the payload itself: S3 has it no more, or it is not what was stored.
 pub(crate) fn is_answer(error: &Error) -> bool {
     is_missing_object(error) || matches!(error, Error::PayloadIntegrity(_) | Error::Checksum(_))
