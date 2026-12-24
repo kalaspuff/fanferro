@@ -499,6 +499,12 @@ def _begun_task(coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task
     return asyncio.Task(coroutine, loop=asyncio.get_running_loop(), name=name, eager_start=True)
 
 
+def _cancelled() -> bool:
+    """Whether the current task was cancelled, although what it ran went on."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 class _GroupSequencer:
     """Processes messages of the same FIFO group one at a time, in order.
 
@@ -557,6 +563,8 @@ class _GroupSequencer:
                     for other in queue:
                         self._consumer._note_handed_back(other)
                     queue.clear()
+                elif _cancelled():
+                    break  # settled all the same (its batch had ended), but nothing would cancel the next one
                 elif outcome not in ("acked", "discarded", "dead_lettered"):
                     # The message comes back: hand back the rest of its batch, so that SQS
                     # redelivers the group in order. What arrives meanwhile is that redelivery.
@@ -1212,6 +1220,8 @@ class Consumer:
                 outcome = await self._run(delivery, counted=counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._forget_handed_back(delivery)
+                if _cancelled():
+                    break  # as in _GroupSequencer
                 if outcome not in ("acked", "discarded", "dead_lettered"):
                     later, records = records, []
                     await asyncio.gather(*map(self._hand_back, later))

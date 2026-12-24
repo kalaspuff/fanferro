@@ -628,6 +628,31 @@ async def test_a_shorter_handler_timeout_still_ends_a_handler_first() -> None:
     await client.close()
 
 
+async def test_a_record_cancelled_as_its_batch_ends_is_the_last_of_its_group_in_the_invocation() -> None:
+    client = memory_client()
+    queue = client.queue("orders.fifo")
+    router = fanferro.Router()
+    handled: list[str] = []
+
+    @router.route(batch=fanferro.Batch(max_size=1))
+    async def handle(messages: list[fanferro.Message[dict[str, str]]]) -> None:
+        handled.extend(message.body["n"] for message in messages)
+        for task in asyncio.all_tasks():
+            if getattr(task.get_coro(), "__name__", "") == "_run_records":
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, strict_ordering=False)
+    async with client:
+        for n in ("1", "2", "3"):
+            await queue.send({"n": n}, group_id="a")
+        event = await fanferro.testing.receive_sqs_event(queue)
+        response = await handler.handle(event, _Context(remaining=30))
+    assert handled == ["1"]
+    assert [failure["itemIdentifier"] for failure in response["batchItemFailures"]] == [
+        record["messageId"] for record in event["Records"][1:]
+    ]
+
+
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 async def test_a_handlers_own_timeout_error_is_not_the_deadlines(batched: bool) -> None:
     # Any TimeoutError was reported as the invocation's time running out, with 20 s of it left.

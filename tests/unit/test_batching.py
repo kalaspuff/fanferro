@@ -364,3 +364,38 @@ async def test_a_stop_that_cancels_a_message_as_its_batch_ends_does_not_begin_th
         await asyncio.wait_for(stop, 10)
         assert handled == [0]
         assert (await queue.approximate_count()).visible == 2
+
+
+@pytest.mark.parametrize("stops", [True, False])
+async def test_a_message_cancelled_as_its_batch_ends_is_the_last_that_its_task_handles(stops: bool) -> None:
+    # The application cancels every task (which stops the consumer) or this one: the group's rest is handed back.
+    handled: list[bool] = []
+    async with memory_client() as client:
+        queue = client.queue("orders.fifo")
+        consumer = client.consumer(queue, strict_ordering=False)
+        cancelled: list[asyncio.Task[Any]] = []
+
+        @consumer.router.route("batch", batch=fanferro.Batch(max_size=1))
+        async def batch(messages: list[fanferro.Message[Any]]) -> None:
+            cancelled.extend(consumer._tasks - {asyncio.current_task()})
+            if stops:
+                assert consumer._dispatcher is not None
+                cancelled.append(consumer._dispatcher)
+            for task in cancelled:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        @consumer.router.route("single")
+        async def single(message: fanferro.Message[Any]) -> None:
+            handled.append(asyncio.current_task() in cancelled)
+
+        await queue.send({}, type="batch", group_id="a")
+        await queue.send({}, type="single", group_id="a")
+        await consumer.start()
+        if stops:
+            await wait_for(lambda: consumer.state == "stopped")
+            left = await queue.approximate_count()
+            assert (handled, left.visible, left.in_flight) == ([], 1, 0)
+        else:
+            await wait_for(lambda: bool(handled))
+            assert handled == [False]
+        await consumer.stop()
