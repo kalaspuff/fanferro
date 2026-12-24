@@ -91,7 +91,8 @@ class Timeouts:
             (a consumer its receives).
         operation: Total time for a call including retries.
         attempt: Time for a single attempt, its answer included. ``None``: 50 seconds more than
-            ``read`` (no limit without ``read``), for an answer that arrives a little at a time.
+            ``read`` (no limit without ``read``), for an answer that arrives a little at a time. A
+            payload object from S3 has its own time to arrive, five minutes and more for its size.
     """
 
     connect: Duration | None = 3.1

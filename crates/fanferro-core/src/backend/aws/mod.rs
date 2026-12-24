@@ -125,6 +125,13 @@ impl Default for TimeoutSettings {
 /// many bytes, so that a slow but working upload is not cut short.
 const UPLOAD_BYTES_PER_SECOND: usize = 64 * 1024;
 
+/// How long a body of `bytes` may take on its way, besides the time that any call may take: a power of two seconds, one
+/// for each 64 KiB at least.
+fn transfer_time(bytes: usize) -> Duration {
+    let steps = u64::try_from(bytes / UPLOAD_BYTES_PER_SECOND).unwrap_or(u64::MAX);
+    Duration::from_secs(if steps == 0 { 0 } else { steps.checked_next_power_of_two().unwrap_or(u64::MAX) })
+}
+
 /// The configured read, attempt and operation timeouts, extended for a request that uploads
 /// `bytes`. `None` when the request is small or has no such timeouts.
 ///
@@ -135,9 +142,8 @@ const UPLOAD_BYTES_PER_SECOND: usize = 64 * 1024;
 /// way SQS and SNS requests use at most 5 extended timeouts and uploads up to 64 MiB 11. Keep any
 /// other per-request timeout override to a few values for the same reason.
 pub(crate) fn upload_timeouts(configured: Option<&TimeoutConfig>, bytes: usize) -> Option<TimeoutConfig> {
-    let steps = u64::try_from(bytes / UPLOAD_BYTES_PER_SECOND).unwrap_or(u64::MAX);
-    let configured = configured.filter(|_| steps > 0)?;
-    let extra = Duration::from_secs(steps.checked_next_power_of_two().unwrap_or(u64::MAX));
+    let configured = configured.filter(|_| bytes >= UPLOAD_BYTES_PER_SECOND)?;
+    let extra = transfer_time(bytes);
     // Only what is configured: unset fields of an override inherit the client's.
     let mut builder = TimeoutConfig::builder();
     if let Some(timeout) = configured.read_timeout() {
@@ -351,7 +357,7 @@ fn retry_config(settings: &RetrySettings) -> Result<RetryConfig> {
 }
 
 /// How long an answer may take to arrive once it began, for a server or a network that delivers a little at a time.
-/// The SDK's stalled-stream protection cuts it off only below a byte per second.
+/// The SDK's stalled-stream protection cuts it off only when nothing comes at all.
 const ARRIVAL: f64 = 50.0;
 
 fn timeout_config(settings: &TimeoutSettings) -> Result<TimeoutConfig> {

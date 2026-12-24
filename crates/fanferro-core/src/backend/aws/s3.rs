@@ -24,12 +24,12 @@ use bytes::Bytes;
 
 use super::answers::has_request_id;
 use super::errors::{describe, map_sdk_error};
-use super::{PayloadBuffer, UPLOAD_BYTES_PER_SECOND, upload_timeouts};
+use super::{PayloadBuffer, transfer_time, upload_timeouts};
 use crate::backend::{ObjectEncryption, ObjectStoreApi, PutOptions};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 
 /// How long a payload object may take to arrive, for a server or a network that delivers a little at a time, besides
-/// the time that its size needs. As by URL (see `fetch`).
+/// the time that its size needs.
 const DOWNLOAD: Duration = Duration::from_secs(300);
 
 /// S3 backed by the AWS SDK.
@@ -98,7 +98,7 @@ async fn read_object(mut body: ByteStream, mut buffer: PayloadBuffer, length: u6
     let failed = |kind, why: String| {
         Error::from(AwsError::new("s3", "GetObject", kind, format!("failed to read the payload object: {why}")))
     };
-    let limit = DOWNLOAD + Duration::from_secs(length / UPLOAD_BYTES_PER_SECOND as u64);
+    let limit = DOWNLOAD.saturating_add(transfer_time(usize::try_from(length).unwrap_or(usize::MAX)));
     let reading = async {
         while let Some(chunk) = body.try_next().await.map_err(|err| failed(AwsErrorKind::Network, describe(&err)))? {
             buffer.push(&chunk)?;

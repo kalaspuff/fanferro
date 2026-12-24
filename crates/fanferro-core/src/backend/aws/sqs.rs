@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use tokio::time::Instant;
 
 use super::errors::map_sdk_error;
-use super::upload_timeouts;
+use super::{ARRIVAL, upload_timeouts};
 use crate::backend::{
     BatchEntryError, BatchResult, ReceiveRequest, ReceivedMessage, SendOutput, SendRequest, SqsApi, StringMap,
     SystemAttributes, VisibilityChange,
@@ -66,19 +66,19 @@ struct Repeats {
     until: Option<Instant>,
     /// Until when it is although there was no answer; `None` for not at all. A long poll waits for one for 35 s: with
     /// the SDK's five attempts, a receive loop whose network is gone would know, and say, nothing of it for three
-    /// minutes, and whoever called `peek()` would wait for 80 s.
+    /// minutes, and whoever called `peek()` would wait as long.
     after_silence: Option<Instant>,
 }
 
 impl Repeats {
-    /// For a receive that begins now and may take `operation` in all.
-    fn new(repeats: bool, wait: Duration, operation: Option<Duration>) -> Self {
+    /// For a receive that begins now.
+    fn new(repeats: bool, wait: Duration, timeouts: &TimeoutConfig) -> Self {
         let now = Instant::now();
         // One that is cut off in the middle goes on at SQS, and the messages it takes stay invisible.
-        let enough = operation.map(|operation| now + operation.saturating_sub(wait + MARGIN));
+        let enough = timeouts.operation_timeout().map(|operation| now + operation.saturating_sub(wait + MARGIN));
         let soon = repeats.then(|| now + SOON);
         // Time for one attempt without an answer, not for two.
-        let after_silence = (!repeats).then(|| now + (wait + ANSWER).mul_f64(1.5));
+        let after_silence = (!repeats).then(|| now + timeouts.read_timeout().unwrap_or(wait + ANSWER).mul_f64(1.5));
         Self { until: enough.into_iter().chain(soon).min(), after_silence }
     }
 }
@@ -326,7 +326,7 @@ impl SqsApi for AwsSqs {
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
         let wait = request.wait_time.min(Duration::from_secs(20));
         let timeouts = receive_timeouts(self.client.config().timeout_config(), wait);
-        let repeats = Repeats::new(request.repeats, wait, timeouts.operation_timeout());
+        let repeats = Repeats::new(request.repeats, wait, &timeouts);
         let mut override_config =
             aws_sdk_sqs::config::Builder::default().timeout_config(timeouts).retry_classifier(repeats);
         if request.repeats {
@@ -528,9 +528,13 @@ fn receive_timeouts(configured: Option<&TimeoutConfig>, wait: Duration) -> Timeo
     let read = at_least(configured.and_then(TimeoutConfig::read_timeout), budget);
     // After the read timeout, which tells a silence from a consumer that stops (see `connections`).
     let attempt = read + Duration::from_secs(1);
-    let mut timeouts = TimeoutConfig::builder()
-        .read_timeout(read)
-        .operation_attempt_timeout(at_least(configured.and_then(TimeoutConfig::operation_attempt_timeout), attempt));
+    // The default is no wish of anybody's: messages of an answer that took so long would be visible to others again.
+    let wished = configured.and_then(|configured| {
+        let default = configured.read_timeout().map(|read| read + Duration::from_secs_f64(ARRIVAL));
+        configured.operation_attempt_timeout().filter(|attempt| Some(*attempt) != default)
+    });
+    let mut timeouts =
+        TimeoutConfig::builder().read_timeout(read).operation_attempt_timeout(at_least(wished, attempt));
     if let Some(operation) = configured.and_then(TimeoutConfig::operation_timeout) {
         timeouts = timeouts.operation_timeout(operation.max(attempt));
     }
@@ -548,7 +552,9 @@ mod tests {
 
     use super::*;
     use crate::backend::aws::answers::tests::{answering, connect};
-    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect_for_test};
+    use crate::backend::aws::{
+        AwsConfig, RetrySettings, StaticCredentials, TimeoutSettings, connect_for_test, timeout_config,
+    };
 
     /// A server that answers every request with a server error, and counts them.
     async fn failing_server() -> (String, Arc<AtomicUsize>) {
@@ -674,6 +680,7 @@ mod tests {
             (Some(short.build()), 35, 36, Some(36)),
             (Some(long.build()), 60, 90, None),
             (Some(TimeoutConfig::builder().read_timeout(seconds(60)).build()), 60, 61, None),
+            (Some(timeout_config(&TimeoutSettings::default()).unwrap()), 35, 36, None),
         ] {
             let timeouts = receive_timeouts(configured.as_ref(), seconds(20));
             assert_eq!(timeouts.read_timeout(), Some(seconds(read)), "{configured:?}");
@@ -687,7 +694,10 @@ mod tests {
         let seconds = Duration::from_secs;
         let mut context = InterceptorContext::new(Input::erase(()));
         context.set_output_or_error(Err(OrchestratorError::timeout("16 s".into())));
-        let [none, short, long] = [None, Some(17), Some(60)].map(|s| Repeats::new(false, seconds(1), s.map(seconds)));
+        let [none, short, long] = [None, Some(17), Some(60)].map(|operation: Option<u64>| {
+            let timeouts = TimeoutConfig::builder().read_timeout(seconds(16));
+            Repeats::new(false, seconds(1), &timeouts.set_operation_timeout(operation.map(seconds)).build())
+        });
         for (elapsed, tight) in [(11, RetryAction::NoActionIndicated), (5, RetryAction::RetryForbidden)] {
             tokio::time::advance(seconds(elapsed)).await;
             assert_eq!(short.classify_retry(&context), tight, "of 17 s, {elapsed} s later");
@@ -699,6 +709,13 @@ mod tests {
         assert_eq!(none.classify_retry(&context), RetryAction::RetryForbidden);
         context.set_output_or_error(Err(OrchestratorError::connector(ConnectorError::io("reset".into()))));
         assert_eq!(none.classify_retry(&context), RetryAction::NoActionIndicated, "that is an answer of a kind");
+        // Two of whatever length somebody chose.
+        context.set_output_or_error(Err(OrchestratorError::timeout("60 s".into())));
+        let long = Repeats::new(false, seconds(1), &TimeoutConfig::builder().read_timeout(seconds(60)).build());
+        tokio::time::advance(seconds(60)).await;
+        assert_eq!(long.classify_retry(&context), RetryAction::NoActionIndicated);
+        tokio::time::advance(seconds(60)).await;
+        assert_eq!(long.classify_retry(&context), RetryAction::RetryForbidden);
     }
 
     #[tokio::test]
@@ -722,7 +739,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_receive_that_is_repeated_anyway_is_not_tried_again_after_a_silence() {
         type Failure = OrchestratorError<aws_smithy_runtime_api::client::interceptors::context::Error>;
-        let repeats = Repeats::new(true, Duration::from_secs(20), None);
+        let repeats = Repeats::new(true, Duration::from_secs(20), &TimeoutConfig::disabled());
         let classify = |error: Failure| {
             let mut context = InterceptorContext::new(Input::erase(()));
             context.set_output_or_error(Err(error));
