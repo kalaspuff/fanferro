@@ -549,12 +549,21 @@ impl Lease {
         // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
         let without_metadata =
             (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
-        match (self.send_copy(dlq_url, request).await, without_metadata) {
-            (Err(error), Some(request)) if error.aws().is_some_and(|e| e.kind == AwsErrorKind::InvalidRequest) => {
-                self.send_copy(dlq_url, request).await
-            }
-            (result, _) => result,
+        let invalid = |result: &Result<()>| {
+            let error = result.as_ref().err().and_then(Error::aws);
+            error.filter(|error| error.kind == AwsErrorKind::InvalidRequest).map(|error| error.code.clone())
+        };
+        let mut result = self.send_copy(dlq_url, request.clone()).await;
+        let Some(smaller) = without_metadata else { return result };
+        // SQS's code for a message that is too large. Any other is asked about once more first: it may have been in
+        // passing (a proxy's), and without the metadata nobody knows why the message is there, nor where to redrive it.
+        if invalid(&result).is_some_and(|code| code.as_deref() != Some("InvalidParameterValue")) {
+            result = self.send_copy(dlq_url, request).await;
         }
+        if invalid(&result).is_some() {
+            result = self.send_copy(dlq_url, smaller).await;
+        }
+        result
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
