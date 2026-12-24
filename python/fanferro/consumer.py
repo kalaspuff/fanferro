@@ -78,7 +78,7 @@ from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFa
 from fanferro.telemetry import monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
     from types import TracebackType
 
     from fanferro.batching import Batch
@@ -184,6 +184,41 @@ def _report_error(message: Message[Any], text: str, error: BaseException) -> Non
     settler = message._settler
     if isinstance(settler, _Settler):
         settler._consumer._emit(EventKind.CONSUMER_ERROR, text, message=message, exception=error)
+
+
+@contextlib.contextmanager
+def _after_handler(message: Message[Any], limit: float) -> Generator[float]:
+    """Keeps the time limit of a handler that is done from ending, or counting, what a middleware asks then.
+
+    Yields how long that may take: ``limit`` seconds, or what an invocation has left and half of the time from then on
+    until the message's task is cancelled and what became of the message is lost (another middleware may ask, too).
+    """
+    loop = asyncio.get_running_loop()
+    begun = loop.time()
+    settler, clock = message._settler, message._clock
+    deadline = settler._consumer._deadline if isinstance(settler, _Settler) else None
+    if deadline is not None:
+        late = max(deadline, begun)
+        left = deadline + _DEADLINE_GRACE - late
+        task = asyncio.current_task()
+        # The handler's time limit cancels it, too.
+        cancelled = task is not None and task.cancelling() > (clock is not None and clock.expired())
+        if cancelled or left <= 0:
+            left = _DEADLINE_GRACE  # what became of the message is decided, and the claim still worth a try
+        limit = min(limit, late + left / 2 - begun)
+    ends = None if clock is None or clock.expired() else clock.when()
+    if clock is None or ends is None:
+        yield limit
+        return
+    # A clock that cannot be set any more: the call is over, an outer middleware did not wait for this one.
+    with contextlib.suppress(RuntimeError):
+        clock.reschedule(None)
+    try:
+        yield limit
+    finally:
+        ends += loop.time() - begun
+        with contextlib.suppress(RuntimeError):
+            clock.reschedule(ends if deadline is None else min(ends, deadline))
 
 
 class _Stats:
