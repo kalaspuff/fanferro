@@ -144,7 +144,8 @@ async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
         await wait_for(lambda: len(aws.requests) > asked, timeout=30)
         assert await told(client) in ([], ["credentials.load_failed"]), "one event at most, however many calls"
         aws.mode = "ok"
-        await wait_for(lambda: time.monotonic() > expiry)
+        # Well past it, as the clocks of Python 3.12 on Windows go in steps of 16 ms.
+        await wait_for(lambda: time.monotonic() > expiry + 0.1)
         await send(client)
         assert services.distinct == 2
 
