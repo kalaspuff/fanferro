@@ -694,6 +694,8 @@ class Consumer:
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
         self._aborting = False  # the stop in progress aborts the long poll in flight
         self._abort_receiving: asyncio.Future[None] | None = None
+        #: The receives of a consumer that stops have ended.
+        self._received_last = False
         self._slot_waiters: set[asyncio.Task[Any]] = set()  # tasks of messages waiting for a slot
         self._releasing: set[asyncio.Task[Any]] = set()  # waiters cancelled to release their message
         self._batchers: dict[int, _Batcher] = {}  # of the batch routes, by Route.order (created on use)
@@ -1297,6 +1299,7 @@ class Consumer:
         timeout = policy.drain_timeout if isinstance(drain_timeout, EllipsisType) else drain_timeout
         self._drain_deadline = None if timeout is None else time.monotonic() + timeout
         self._hurry = asyncio.Event()
+        self._received_last = False
         self._aborting = policy.abort_receives if abort_receives is None else abort_receives
         self._abort_receiving = None
         self._state = "stopping"
@@ -1333,6 +1336,8 @@ class Consumer:
             else:
                 batcher.flush()
         stop_receiving = asyncio.ensure_future(engine.stop_receiving(self._aborting))
+        stop_receiving.add_done_callback(self._receiving_ended)
+        releases: asyncio.Future[Any] | None = None
         try:
             # The dispatcher exits on its own: `next_batch` returns as soon as receiving stops.
             if self._dispatcher is not None:
@@ -1344,7 +1349,6 @@ class Consumer:
                         await self._dispatcher
             if policy.release_prefetched:
                 self._release_waiting_messages()
-            self._begin_grace_if_idle()
             # Handlers keep running while a final long poll completes.
             await self._drain()
             await self._wait_for_receiving(stop_receiving)
@@ -1355,8 +1359,9 @@ class Consumer:
                     self._schedule(delivery)
             elif policy.release_prefetched or policy.release_unfinished:
                 # Past the drain deadline their tasks would be cancelled before they ran.
-                engine.begin_grace()
-                await asyncio.gather(*(self._release_quietly(delivery) for delivery in buffered))
+                # They are waited for last: handlers that still run get all their time.
+                releases = asyncio.gather(*(self._release_quietly(delivery) for delivery in buffered))
+                await asyncio.sleep(0)
             # Otherwise they are left to time out, like unfinished messages (engine.leave_unsettled()).
             await self._drain()
             if self._tasks:
@@ -1383,6 +1388,8 @@ class Consumer:
                     await self._abort_receiving
             self._close_batchers()
             await engine.close(policy.release_unfinished)
+            if releases is not None:
+                await releases
             self._client._unregister_consumer(self)
             self._client._release_pump()
             self._state = "stopped"
@@ -1420,9 +1427,18 @@ class Consumer:
                 hurry.clear()
         await stop_receiving
 
+    def _receiving_ended(self, _receiving: object) -> None:
+        self._received_last = True
+        self._begin_grace_if_idle()
+
     def _begin_grace_if_idle(self) -> None:
-        """Lets settlements take their last seconds once a stop has no handler to wait for, and starts none."""
-        if not self._active and self.shutdown_policy.release_prefetched and self._engine is not None:
+        """Lets settlements take their last seconds once a stop has no handler to wait for, and no message to come."""
+        if (
+            self._received_last
+            and not self._active
+            and self.shutdown_policy.release_prefetched
+            and self._engine is not None
+        ):
             self._engine.begin_grace()
 
     def _release_waiting_messages(self) -> None:
