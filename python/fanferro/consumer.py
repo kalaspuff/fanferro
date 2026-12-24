@@ -182,6 +182,8 @@ class _Slot:
             self._semaphore.release()
             if consumer._batchers:
                 consumer._flush_if_idle()
+            if consumer._stopping:
+                consumer._begin_grace_if_idle()
 
     def block(self) -> bool:
         """Notes that the handler waits for a settlement it requested (an explicit ``ack()``...).
@@ -692,8 +694,6 @@ class Consumer:
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
         self._aborting = False  # the stop in progress aborts the long poll in flight
         self._abort_receiving: asyncio.Future[None] | None = None
-        #: Releases that a stop started.
-        self._releases: list[asyncio.Future[None]] = []
         self._slot_waiters: set[asyncio.Task[Any]] = set()  # tasks of messages waiting for a slot
         self._releasing: set[asyncio.Task[Any]] = set()  # waiters cancelled to release their message
         self._batchers: dict[int, _Batcher] = {}  # of the batch routes, by Route.order (created on use)
@@ -1344,6 +1344,7 @@ class Consumer:
                         await self._dispatcher
             if policy.release_prefetched:
                 self._release_waiting_messages()
+            self._begin_grace_if_idle()
             # Handlers keep running while a final long poll completes.
             await self._drain()
             await self._wait_for_receiving(stop_receiving)
@@ -1354,6 +1355,7 @@ class Consumer:
                     self._schedule(delivery)
             elif policy.release_prefetched or policy.release_unfinished:
                 # Past the drain deadline their tasks would be cancelled before they ran.
+                engine.begin_grace()
                 await asyncio.gather(*(self._release_quietly(delivery) for delivery in buffered))
             # Otherwise they are left to time out, like unfinished messages (engine.leave_unsettled()).
             await self._drain()
@@ -1381,8 +1383,6 @@ class Consumer:
                     await self._abort_receiving
             self._close_batchers()
             await engine.close(policy.release_unfinished)
-            await asyncio.gather(*self._releases, return_exceptions=True)
-            self._releases.clear()
             self._client._unregister_consumer(self)
             self._client._release_pump()
             self._state = "stopped"
@@ -1419,6 +1419,11 @@ class Consumer:
             if hurry is not None:
                 hurry.clear()
         await stop_receiving
+
+    def _begin_grace_if_idle(self) -> None:
+        """Lets settlements take their last seconds once a stop has no handler to wait for, and starts none."""
+        if not self._active and self.shutdown_policy.release_prefetched and self._engine is not None:
+            self._engine.begin_grace()
 
     def _release_waiting_messages(self) -> None:
         """Releases the prefetched messages that wait for a handler slot (stopping: they never start)."""
@@ -1610,12 +1615,7 @@ class Consumer:
 
     async def _release_quietly(self, delivery: Delivery) -> None:
         with contextlib.suppress(FanferroError):
-            release = delivery.release()
-            if self._stopping:
-                # Not waited for here: the engine's close does, for as long as it waits for any settlement.
-                self._releases.append(asyncio.ensure_future(release))
-            else:
-                await release
+            await delivery.release()
 
     async def _run(self, delivery: Delivery, *, counted: bool = False, task: bool = False) -> Outcome | None:
         """Processes one delivery; ``task``: this call is the message's whole task (see :meth:`_spawn`)."""

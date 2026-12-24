@@ -214,30 +214,55 @@ async def test_no_call_fails_when_the_clock_is_set(proxy: FaultProxy, direct: fa
             await client.queue(queue.name).send({"clock": clock})
 
 
-async def test_stopping_in_an_outage_does_not_wait_for_one_message_after_the_other(
+async def test_stopping_in_an_outage_waits_once_for_everything(
     proxy: FaultProxy, direct: fanferro.Client, name: Any
 ) -> None:
-    """One message is handled and others were received ahead when SQS falls silent: the stop hands them all back at
-    once, instead of waiting for those first."""
-    queue = direct.queue(name("q"))
-    await direct.provision(queue)
-    for n in range(4):
-        await queue.send({"n": n})
-    began, finish = asyncio.Event(), asyncio.Event()
+    """SQS falls silent while messages are handled, were received ahead, or wait for their batch to fill: the stop gives
+    their acks, retries and releases the same 10 seconds, whatever it waits for first."""
+    queues = {kind: direct.queue(name(kind)) for kind in ("ahead", "batch", "failing")}
+    for kind, queue in queues.items():
+        await direct.provision(queue)
+        for n in range({"ahead": 4, "batch": 3, "failing": 2}[kind]):
+            await queue.send({"n": n})
+    began: list[str] = []
+    finish = asyncio.Event()
 
     async def handle(message: fanferro.Message[Any]) -> None:
-        began.set()
+        began.append("ahead")
         await finish.wait()
 
+    async def fail(message: fanferro.Message[Any]) -> None:
+        began.append("failing")
+        await finish.wait()
+        if message.body["n"]:
+            raise ValueError("retry me")
+
+    batches = fanferro.Router()
+
+    @batches.route(batch=fanferro.Batch(max_size=2, max_wait=60), when=lambda message: True)
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        began.append("batch")
+        await finish.wait()
+
+    async def stop(consumer: fanferro.Consumer) -> float:
+        started = time.monotonic()
+        await consumer.stop()
+        return time.monotonic() - started
+
     async with connect(proxy, timeouts=fanferro.Timeouts()) as client:
-        consumer = client.consumer(client.queue(queue.name), handle, wait_time=1, concurrency=1, prefetch=3)
-        await consumer.start()
-        await asyncio.wait_for(began.wait(), 10)
-        await wait_for(lambda: consumer.stats().engine.in_flight == 4, timeout=10)
+        ahead, batch, failing = (client.queue(queue.name) for queue in queues.values())
+        consumers = [
+            client.consumer(ahead, handle, wait_time=1, concurrency=1, prefetch=3),
+            client.consumer(batch, batches, wait_time=1),
+            client.consumer(failing, fail, wait_time=1),
+        ]
+        for consumer in consumers:
+            await consumer.start()
+        await wait_for(lambda: sorted(began) == ["ahead", "batch", "failing", "failing"], timeout=20)
+        await wait_for(lambda: [c.stats().engine.in_flight for c in consumers] == [4, 3, 2], timeout=20)
         with proxy.outage("blackhole"):
-            stopping = time.monotonic()
-            stopped = asyncio.ensure_future(consumer.stop())
+            stops = [asyncio.ensure_future(stop(consumer)) for consumer in consumers]
             await asyncio.sleep(0.2)
             finish.set()
-            await stopped
-            assert time.monotonic() - stopping < 15
+            took = dict(zip(queues, await asyncio.gather(*stops), strict=True))
+            assert max(took.values()) < 15, took
