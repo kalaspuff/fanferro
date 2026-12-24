@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import gc
 import gzip
+import logging
 import socket
 import urllib.error
+import weakref
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -223,6 +226,34 @@ async def test_a_store_that_hangs_has_failed(
         assert result.calls == [("nack", {"delay": 10.0})]
 
 
+async def test_a_message_that_waits_does_not_stay_in_memory() -> None:
+    kept: list[weakref.ref[ConnectionError]] = []
+
+    class OutError(ConnectionError):
+        def __init__(self) -> None:
+            super().__init__("the store is out")
+            kept.append(weakref.ref(self))
+
+    class Fails(InMemoryIdempotencyStore):
+        async def claim(self, key: str, *, lock_ttl: float) -> Claim:
+            raise OutError
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        raise AssertionError
+
+    logging.disable()  # pytest keeps the records, with their errors
+    gc.disable()  # it would free a cycle of the message and its error some time
+    try:
+        result = await dispatch(
+            handler, build_message({"id": 1}), client=memory_client(), middleware=[idempotent(Fails())]
+        )
+        assert result.outcome == "retried"
+        assert [error() for error in kept] == [None]
+    finally:
+        gc.enable()
+        logging.disable(logging.NOTSET)
+
+
 @pytest.mark.parametrize("handler_fails", [False, True])
 async def test_a_middleware_may_go_on_without_the_store(handler_fails: bool) -> None:
     async def without(message: fanferro.Message[Any], call_next: Any) -> None:
@@ -294,6 +325,22 @@ async def test_a_body_that_cannot_be_decoded_is_not_tried_again(delays: list[flo
         await wait_for(lambda: worker.consumer.stats().engine.messages_dead_lettered == 1, timeout=20)
         assert worker.consumer.stats().decode_failures == 1
     assert delays == []
+
+
+async def _never(message: fanferro.Message[Any]) -> None:
+    raise AssertionError(message)
+
+
+async def test_a_message_whose_source_was_not_asked_waits_no_longer_on_a_fifo_queue() -> None:
+    client = memory_client()
+
+    async def as_undecodable(message: fanferro.Message[Any], call_next: Any) -> None:
+        await consumer._postpone(message, 300.0)
+
+    consumer = client.consumer("orders.fifo", middleware=[as_undecodable])
+    consumer.default(_never)
+    result = await dispatch(consumer, build_message({"id": 1}, attempt=3, group_id="g"))
+    assert result.calls == [("nack", {"delay": 300.0})]
 
 
 async def test_a_fifo_message_outlasts_the_claim_of_a_worker_that_crashed() -> None:

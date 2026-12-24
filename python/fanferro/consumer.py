@@ -1866,6 +1866,7 @@ class Consumer:
                 # The traceback refers to this frame: no cycle that holds the delivery until the
                 # garbage collector runs.
                 error = None
+                message._unprepared = None
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
@@ -2194,7 +2195,7 @@ class Consumer:
             )
             return
         if isinstance(error, _Postpone):
-            await self._postpone(message, error.delay)
+            await self._postpone(message, error.delay, claimed=True)
             return
         if isinstance(error, _Release):
             if not message.settled:
@@ -2270,8 +2271,11 @@ class Consumer:
         except Exception:  # noqa: BLE001 - a subclass whose decide() raises anyway: retry
             return "retry"
 
-    async def _postpone(self, message: Message[Any], delay: float) -> None:
-        """Hands ``message`` back for ``delay`` seconds without spending a processing attempt."""
+    async def _postpone(self, message: Message[Any], delay: float, *, claimed: bool = False) -> None:
+        """Hands ``message`` back for ``delay`` seconds without spending a processing attempt.
+
+        ``claimed``: another worker holds the claim on it, or crashed with it.
+        """
         if message.settled or message.delivery is None:
             return
         delivery = message.delivery
@@ -2287,8 +2291,9 @@ class Consumer:
                 )
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
-                # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
-                delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
+                if claimed:
+                    # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
+                    delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
                 )
