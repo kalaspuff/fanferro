@@ -24,9 +24,13 @@ use bytes::Bytes;
 
 use super::answers::has_request_id;
 use super::errors::{describe, map_sdk_error};
-use super::{PayloadBuffer, upload_timeouts};
+use super::{PayloadBuffer, transfer_time, upload_timeouts};
 use crate::backend::{ObjectEncryption, ObjectStoreApi, PutOptions};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
+
+/// How long a payload object may take to arrive, for a server or a network that delivers a little at a time, besides
+/// the time that its size needs.
+const DOWNLOAD: Duration = Duration::from_secs(300);
 
 /// S3 backed by the AWS SDK.
 #[derive(Clone, Debug)]
@@ -85,6 +89,24 @@ impl Intercept for StoreClock {
         self.read(context.response(), SystemTime::now());
         Ok(())
     }
+}
+
+/// Reads a payload object that is `length` bytes long, or less.
+async fn read_object(mut body: ByteStream, mut buffer: PayloadBuffer, length: u64) -> Result<Bytes> {
+    // The connection broke off (or the SDK cut off a stalled transfer), or the payload arrives too slowly: like a
+    // request that failed, retrying may succeed.
+    let failed = |kind, why: String| {
+        Error::from(AwsError::new("s3", "GetObject", kind, format!("failed to read the payload object: {why}")))
+    };
+    let limit = DOWNLOAD.saturating_add(transfer_time(usize::try_from(length).unwrap_or(usize::MAX)));
+    let reading = async {
+        while let Some(chunk) = body.try_next().await.map_err(|err| failed(AwsErrorKind::Network, describe(&err)))? {
+            buffer.push(&chunk)?;
+        }
+        Ok(buffer.finish())
+    };
+    let late = |_| failed(AwsErrorKind::Timeout, format!("only a part of it arrived within {} s", limit.as_secs()));
+    tokio::time::timeout(limit, reading).await.map_err(late)?
 }
 
 impl AwsObjectStore {
@@ -225,21 +247,7 @@ impl ObjectStoreApi for AwsObjectStore {
         }
         let output = call.send().await.map_err(|err| map_sdk_error("s3", "GetObject", err))?;
         let length = output.content_length().and_then(|length| u64::try_from(length).ok());
-        let mut buffer = PayloadBuffer::new(length, max_bytes)?;
-        let mut body = output.body;
-        while let Some(chunk) = body.try_next().await.map_err(|err| {
-            // The connection broke off (or the SDK cut off a stalled transfer): like a request
-            // that failed, retrying may succeed.
-            Error::from(AwsError::new(
-                "s3",
-                "GetObject",
-                AwsErrorKind::Network,
-                format!("failed to read the payload object: {}", describe(&err)),
-            ))
-        })? {
-            buffer.push(&chunk)?;
-        }
-        Ok(buffer.finish())
+        read_object(output.body, PayloadBuffer::new(length, max_bytes)?, length.unwrap_or(max_bytes as u64)).await
     }
 
     async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()> {

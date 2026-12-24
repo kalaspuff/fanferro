@@ -254,8 +254,9 @@ failing, and one of its own for the receives of consumers; a call beyond it fail
 A receive of a consumer is tried at most twice, and once if it got no answer in time: the consumer repeats it.
 
 `Timeouts`: `connect` (3.1), `read` (10.0: until the response starts; long polls get at least
-their wait time plus 15 s, large uploads one more second per 64 KiB, rounded up to a power of two seconds), `operation`, `attempt`
-(`None`: none).
+their wait time plus 15 s, large uploads one more second per 64 KiB, rounded up to a power of two seconds), `attempt`
+(`None`: 50 s more than `read`, so 60 s, for an answer that arrives a little at a time; no limit without `read`; receives have one more second than their `read`), `operation`
+(`None`: none). A payload object in S3 has five minutes to arrive besides the time for its size, as for an upload, whatever these say.
 
 ## Environment variables
 

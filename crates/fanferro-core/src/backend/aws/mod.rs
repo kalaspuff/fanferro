@@ -100,8 +100,7 @@ impl Default for RetrySettings {
     }
 }
 
-/// Timeouts for AWS API calls (seconds). `None` keeps the SDK default (no timeout, except for
-/// connecting).
+/// Timeouts for AWS API calls (seconds). `None` for no timeout, except for `connect` and `attempt`.
 ///
 /// Long polls get at least their wait time plus 15 seconds for `read`, `attempt` and `operation`,
 /// and requests that upload a large body (payload objects, big messages) one more second per
@@ -115,7 +114,7 @@ pub struct TimeoutSettings {
     pub read: Option<f64>,
     /// Total time for a call including retries.
     pub operation: Option<f64>,
-    /// Time for a single attempt.
+    /// Time for a single attempt, its answer included. `None`: 50 seconds more than `read` (no limit without `read`).
     pub attempt: Option<f64>,
 }
 
@@ -129,6 +128,13 @@ impl Default for TimeoutSettings {
 /// many bytes, so that a slow but working upload is not cut short.
 const UPLOAD_BYTES_PER_SECOND: usize = 64 * 1024;
 
+/// How long a body of `bytes` may take on its way, besides the time that any call may take: a power of two seconds, one
+/// for each 64 KiB at least.
+fn transfer_time(bytes: usize) -> Duration {
+    let steps = u64::try_from(bytes / UPLOAD_BYTES_PER_SECOND).unwrap_or(u64::MAX);
+    Duration::from_secs(if steps == 0 { 0 } else { steps.checked_next_power_of_two().unwrap_or(u64::MAX) })
+}
+
 /// The configured read, attempt and operation timeouts, extended for a request that uploads
 /// `bytes`. `None` when the request is small or has no such timeouts.
 ///
@@ -139,9 +145,8 @@ const UPLOAD_BYTES_PER_SECOND: usize = 64 * 1024;
 /// way SQS and SNS requests use at most 5 extended timeouts and uploads up to 64 MiB 11. Keep any
 /// other per-request timeout override to a few values for the same reason.
 pub(crate) fn upload_timeouts(configured: Option<&TimeoutConfig>, bytes: usize) -> Option<TimeoutConfig> {
-    let steps = u64::try_from(bytes / UPLOAD_BYTES_PER_SECOND).unwrap_or(u64::MAX);
-    let configured = configured.filter(|_| steps > 0)?;
-    let extra = Duration::from_secs(steps.checked_next_power_of_two().unwrap_or(u64::MAX));
+    let configured = configured.filter(|_| bytes >= UPLOAD_BYTES_PER_SECOND)?;
+    let extra = transfer_time(bytes);
     // Only what is configured: unset fields of an override inherit the client's.
     let mut builder = TimeoutConfig::builder();
     if let Some(timeout) = configured.read_timeout() {
@@ -408,6 +413,10 @@ fn retry_config(settings: &RetrySettings) -> Result<RetryConfig> {
         .with_max_backoff(duration_from_secs(settings.max_backoff, "retry.max_backoff")?))
 }
 
+/// How long an answer may take to arrive once it began, for a server or a network that delivers a little at a time.
+/// The SDK's stalled-stream protection cuts it off only when nothing comes at all.
+const ARRIVAL: f64 = 50.0;
+
 fn timeout_config(settings: &TimeoutSettings) -> Result<TimeoutConfig> {
     let mut builder = TimeoutConfig::builder();
     if let Some(secs) = settings.connect {
@@ -419,7 +428,7 @@ fn timeout_config(settings: &TimeoutSettings) -> Result<TimeoutConfig> {
     if let Some(secs) = settings.operation {
         builder = builder.operation_timeout(duration_from_secs(secs, "timeouts.operation")?);
     }
-    if let Some(secs) = settings.attempt {
+    if let Some(secs) = settings.attempt.or_else(|| settings.read.map(|read| read + ARRIVAL)) {
         builder = builder.operation_attempt_timeout(duration_from_secs(secs, "timeouts.attempt")?);
     }
     Ok(builder.build())
@@ -458,7 +467,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::backend::ReceiveRequest;
+    use crate::backend::{ReceiveRequest, SendRequest};
     use crate::error::AwsErrorKind;
 
     #[test]
@@ -466,8 +475,11 @@ mod tests {
         let timeouts = timeout_config(&TimeoutSettings::default()).unwrap();
         assert_eq!(timeouts.read_timeout(), Some(Duration::from_secs(10)));
         assert_eq!(timeouts.connect_timeout(), Some(Duration::from_millis(3100)));
+        assert_eq!(timeouts.operation_attempt_timeout(), Some(Duration::from_secs(60)));
+        let own = timeout_config(&TimeoutSettings { attempt: Some(5.0), ..TimeoutSettings::default() }).unwrap();
+        assert_eq!(own.operation_attempt_timeout(), Some(Duration::from_secs(5)));
         let off = timeout_config(&TimeoutSettings { read: None, ..TimeoutSettings::default() }).unwrap();
-        assert_eq!(off.read_timeout(), None);
+        assert_eq!((off.read_timeout(), off.operation_attempt_timeout()), (None, None));
     }
 
     #[test]
@@ -707,6 +719,63 @@ mod tests {
         let error = backend.objects.get_object("payloads", "key", 1 << 20, None, true).await.unwrap_err();
         assert!(error.is_retryable(), "{error:?}");
         server.await.unwrap();
+    }
+
+    /// A client of a server that answers each request with `length` bytes, one every half a second.
+    async fn trickling(head: &'static str, length: usize) -> Backend {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let _ = connection.read(&mut [0u8; 4096]).await;
+                    let head = format!("HTTP/1.1 200 OK\r\n{head}Content-Length: {length}\r\n\r\n");
+                    let _ = connection.write_all(head.as_bytes()).await;
+                    for _ in 0..length {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if connection.write_all(b" ").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let config = AwsConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(format!("http://{address}")),
+            credentials: Some(StaticCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }),
+            retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
+            ..AwsConfig::default()
+        };
+        connect_for_test(&config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn answers_that_trickle_in_do_not_take_forever() {
+        let backend = trickling("ETag: \"e\"\r\n", 1 << 14).await;
+        tokio::time::pause();
+        let began = tokio::time::Instant::now();
+        let error = backend.objects.get_object("payloads", "key", 1 << 20, None, true).await.unwrap_err();
+        assert_eq!(error.aws().unwrap().kind, AwsErrorKind::Timeout, "{error:?}");
+        assert!((300..310).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+
+        let backend = trickling("x-amzn-RequestId: 1\r\nContent-Type: application/x-amz-json-1.0\r\n", 1 << 14).await;
+        let began = tokio::time::Instant::now();
+        let request = SendRequest { body: "m".into(), ..SendRequest::default() };
+        let error = backend.sqs.send_message("http://sqs/1/q", request).await.unwrap_err();
+        assert_eq!(error.aws().unwrap().kind, AwsErrorKind::Timeout, "{error:?}");
+        assert!((60..65).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+
+        // Slow, but not too slow.
+        let backend = trickling("ETag: \"e\"\r\n", 500).await;
+        assert_eq!(backend.objects.get_object("payloads", "key", 1 << 20, None, true).await.unwrap().len(), 500);
     }
 
     #[tokio::test]
