@@ -60,7 +60,15 @@ from fanferro.errors import (
 from fanferro.events import EventKind
 from fanferro.messages import MAX_ATTRIBUTES, Message, Outcome
 from fanferro.middleware import ConsumeMiddleware, chain_consume
-from fanferro.policies import Backoff, DeadLetterPolicy, FailureAction, Heartbeat, RateLimit, RetryPolicy, ShutdownPolicy
+from fanferro.policies import (
+    Backoff,
+    DeadLetterPolicy,
+    FailureAction,
+    Heartbeat,
+    RateLimit,
+    RetryPolicy,
+    ShutdownPolicy,
+)
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -85,7 +93,7 @@ _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
 _UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
 """How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
-and 45 minutes, about an hour in all with the default ``max_attempts``, also the default ``maxReceiveCount``, of five."""
+and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
