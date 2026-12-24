@@ -1065,6 +1065,31 @@ async fn slow_settlement_fixture(fifo: bool, answer_late: bool) -> (Fixture, Arc
     (Fixture { broker, client, url }, slow, dlq)
 }
 
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_settlements_that_nobody_answers() {
+    // Each call takes 20 s, as while the network is gone. One message was handled, another one still is.
+    for answer_late in [false, true] {
+        let (fx, slow, _) = slow_settlement_fixture(false, answer_late).await;
+        fx.send("handled").await;
+        fx.send("in a handler").await;
+        let engine = fx.engine(|_| {});
+        let mut deliveries = collect(&engine, 2).await.into_iter().map(Arc::new).collect::<Vec<_>>();
+        deliveries.sort_by_key(|delivery| body(delivery));
+        deliveries[0].ack_in_background().unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let began = Instant::now();
+        engine.close(true).await;
+        let took = began.elapsed();
+        assert!((SETTLE_GRACE..SETTLE_GRACE + Duration::from_secs(1)).contains(&took), "{took:?}");
+        assert_eq!(slow.deletes.load(Ordering::SeqCst), 1);
+        // Nobody knows whether it was deleted. The other one was released, as visibility changes work.
+        let metrics = engine.stats().metrics;
+        assert_eq!((metrics["ack_failures"], metrics["messages_released"]), (1, 1), "{metrics:?}");
+        assert_eq!(metrics["in_flight"], 0, "{metrics:?}");
+        assert_eq!(fx.stored().len(), if answer_late { 1 } else { 2 });
+    }
+}
+
 /// A settlement that deletes the message.
 #[derive(Clone, Copy, Debug)]
 enum Deleting {

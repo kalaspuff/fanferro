@@ -19,6 +19,7 @@ use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{BatchEntryError, VisibilityChange};
 use crate::client::Client;
@@ -222,6 +223,8 @@ pub(crate) struct SettleContext {
     pub linger: Duration,
     pub retry: RetrySettings,
     pub backoff: Backoff,
+    /// Cancelled when nobody waits for settlements any longer: those that are pending fail.
+    pub give_up: CancellationToken,
 }
 
 /// Sends what `queue` collects until it is closed, then sends what is left, waits for the calls in
@@ -258,6 +261,23 @@ async fn sleep_until_some(deadline: Option<Instant>) {
     }
 }
 
+/// The outcome of `work`, or `None` once the context gives up.
+async fn unless_given_up<T>(context: &SettleContext, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = context.give_up.cancelled() => None,
+        outcome = work => Some(outcome),
+    }
+}
+
+fn given_up() -> Error {
+    Error::Timeout(
+        "the consumer stopped before SQS answered; if the message was not settled, it comes back when its visibility \
+         runs out"
+            .into(),
+    )
+}
+
 /// Sends one batch (all deletes or all visibility changes), retrying retryable failures.
 async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
     let SettleContext { client, queue_url, metrics, retry, backoff, .. } = context;
@@ -272,11 +292,8 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
             metrics.visibility_requests.inc();
         }
         let call = if is_delete {
-            client
-                .backend()
-                .sqs
-                .delete_message_batch(queue_url, pending.iter().map(|c| c.receipt_handle.clone()).collect())
-                .await
+            let handles = pending.iter().map(|c| c.receipt_handle.clone()).collect();
+            unless_given_up(context, client.backend().sqs.delete_message_batch(queue_url, handles)).await
         } else {
             let entries = pending
                 .iter()
@@ -288,9 +305,10 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                     },
                 })
                 .collect();
-            client.backend().sqs.change_visibility_batch(queue_url, entries).await
+            unless_given_up(context, client.backend().sqs.change_visibility_batch(queue_url, entries)).await
         };
-        let last_attempt = attempt + 1 >= max_attempts;
+        let call = call.unwrap_or_else(|| Err(given_up()));
+        let last_attempt = attempt + 1 >= max_attempts || context.give_up.is_cancelled();
         match call {
             Ok(results) => {
                 let mut retry_later = Vec::new();
@@ -329,7 +347,8 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
         if pending.is_empty() {
             return;
         }
-        tokio::time::sleep(backoff.delay(attempt)).await;
+        // Given up meanwhile, the next attempt fails at once.
+        let _ = unless_given_up(context, tokio::time::sleep(backoff.delay(attempt))).await;
         attempt += 1;
     }
 }

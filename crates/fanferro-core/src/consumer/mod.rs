@@ -226,6 +226,8 @@ pub(crate) struct EngineInner {
     receive_token: CancellationToken,
     abort_token: CancellationToken,
     shutdown_token: CancellationToken,
+    /// Settlements are not waited for any longer (see [`SETTLE_GRACE`]).
+    give_up: CancellationToken,
     paused: watch::Sender<bool>,
     state: Mutex<EngineState>,
     pollers: Mutex<Pollers>,
@@ -336,6 +338,10 @@ impl CertificateHealth {
 /// again, doubled with each receive up to [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
 const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
+/// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
+/// few seconds with retries; without an answer, a delete and all its retries would hold up the shutdown for minutes,
+/// longer than orchestrators wait before they kill a process. What is not settled by then is received again.
+const SETTLE_GRACE: Duration = Duration::from_secs(10);
 /// How often a run of SNS certificate failures is reported with an event.
 const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failed fetch a run of SNS certificate failures ends without a message
@@ -1056,6 +1062,7 @@ impl ConsumerEngine {
                 receive_token: CancellationToken::new(),
                 abort_token: CancellationToken::new(),
                 shutdown_token: CancellationToken::new(),
+                give_up: CancellationToken::new(),
                 paused: watch::Sender::new(false),
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
@@ -1107,6 +1114,7 @@ impl ConsumerEngine {
                 linger: inner.settings.settle_linger,
                 retry: inner.settings.settle_retry.clone(),
                 backoff: inner.settings.settle_backoff,
+                give_up: inner.give_up.clone(),
             },
             queue,
         ));
@@ -1306,6 +1314,25 @@ impl ConsumerEngine {
             self.leave_unsettled();
         }
         self.stop_receiving(false).await;
+        {
+            let settling = self.settle_rest(release_unsettled);
+            tokio::pin!(settling);
+            if tokio::time::timeout(SETTLE_GRACE, &mut settling).await.is_err() {
+                self.inner.give_up.cancel();
+                settling.await;
+            }
+        }
+        let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
+        if was != EngineState::Stopped {
+            self.inner.client.events().emit(EventKind::ConsumerStopped, || {
+                Event::new(EventKind::ConsumerStopped, "consumer stopped")
+                    .field("queue", self.inner.settings.queue_name())
+            });
+        }
+    }
+
+    /// Settles what the engine still holds and ends its tasks.
+    async fn settle_rest(&self, release_unsettled: bool) {
         // Background acks complete first: they need the settle loop, which stops below.
         self.inner.settlements.close();
         self.inner.settlements.wait().await;
@@ -1351,13 +1378,6 @@ impl ConsumerEngine {
         let background: Vec<_> = self.inner.background.lock().drain(..).collect();
         for task in background {
             let _ = task.await;
-        }
-        let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
-        if was != EngineState::Stopped {
-            self.inner.client.events().emit(EventKind::ConsumerStopped, || {
-                Event::new(EventKind::ConsumerStopped, "consumer stopped")
-                    .field("queue", self.inner.settings.queue_name())
-            });
         }
     }
 

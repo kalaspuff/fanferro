@@ -34,6 +34,7 @@ impl Fixture {
             linger: Duration::ZERO,
             retry: RetrySettings { max_attempts: 3, ..RetrySettings::default() },
             backoff: Backoff::new(Duration::from_millis(100), Duration::from_secs(1)),
+            give_up: CancellationToken::new(),
         };
         Self { broker, deletes, context }
     }
