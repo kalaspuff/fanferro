@@ -50,6 +50,18 @@ During 0.x only the latest minor release receives fixes.
   matchers fail with `DecodeError`. Values senders choose are bounded where fanferro keeps them:
   a `fanferro.attempt` counts as 0 to 1,000,000,000 attempts, cached decoders are capped per content
   type, and idempotency keys of ids longer than 200 characters are their SHA-256.
+* **What a message can cost**: a message is at most 1 MiB, but one that points to a payload in S3
+  makes the consumer hold up to `PayloadFetch.max_bytes` (64 MiB), and by default a URL may name any
+  bucket's object, a sender's own too. A consumer holds as many as it leases, `concurrency` and
+  `prefetch` together (20 by default: 1.3 GB). Lower `max_bytes` to what your messages need, and set
+  `allowed_url_hosts` to your buckets' hosts, where senders are not trusted. Integers that a body
+  puts in a `set[int]` or a `dict[int, ...]` can be chosen to collide in Python's hash tables: 1 MiB
+  of them takes about ten seconds, during which the event loop stands still. Take a `list[int]` or
+  text keys from senders you do not trust.
+* **Message ids** are the sender's to choose, and so is the default key of the idempotency
+  middleware, the queue's name and the message's id: whoever can send to a queue and guesses the id
+  of somebody else's message can have it skipped as a duplicate. Where senders do not trust each
+  other, give each a queue, or pass a `key=` of something the sender cannot choose.
 * **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle
   subscription confirmations only when SNS signed them (`Client(verify_sns_signatures=True)`, the
   default): the signing certificate is fetched only over HTTPS from the SNS endpoint of the topic's
