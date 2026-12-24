@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -331,3 +332,35 @@ async def test_a_batch_that_waited_for_a_slot_leaves_out_the_messages_cancelled_
             free.set()
             await wait_for(lambda: consumer.stats().processed == 3)
     assert len(handled) == 2 - cancelled
+
+
+@pytest.mark.parametrize("strict_ordering", [True, False])
+async def test_a_stop_that_cancels_a_message_as_its_batch_ends_does_not_begin_the_next_of_its_group(
+    strict_ordering: bool,
+) -> None:
+    handled: list[int] = []
+    begun, stopping = asyncio.Event(), asyncio.Event()
+    async with memory_client() as client:
+        queue = client.queue("orders.fifo")
+        shutdown = fanferro.ShutdownPolicy(drain_timeout=0.2, release_prefetched=False)
+        consumer = client.consumer(queue, shutdown=shutdown, strict_ordering=strict_ordering)
+
+        @consumer.router.route(batch=fanferro.Batch(max_size=1))
+        async def handle(messages: list[fanferro.Message[Any]]) -> None:
+            handled.append(messages[0].json()["n"])
+            begun.set()
+            await stopping.wait()
+            time.sleep(0.3)  # noqa: ASYNC251 - the drain is over before the event loop goes on
+            for task in consumer._tasks - {asyncio.current_task()}:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        for n in range(3):
+            await queue.send({"n": n}, group_id="a")
+        await consumer.start()
+        await begun.wait()
+        stop = asyncio.create_task(consumer.stop())
+        await asyncio.sleep(0.05)
+        stopping.set()
+        await asyncio.wait_for(stop, 10)
+        assert handled == [0]
+        assert (await queue.approximate_count()).visible == 2
