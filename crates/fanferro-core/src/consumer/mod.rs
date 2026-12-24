@@ -97,6 +97,11 @@ impl Delivery {
     pub fn unfetched(&self) -> bool {
         self.decoded.as_ref().is_err_and(may_pass)
     }
+
+    /// Whether nobody was asked for it even, since the source is silent (`transport/silence.rs`): that was no attempt.
+    pub fn unasked(&self) -> bool {
+        matches!(self.decoded, Err(Error::NotAsked(_)))
+    }
 }
 
 /// The outcome of unwrapping a delivery with the engine's envelopes.
@@ -317,7 +322,7 @@ pub struct FetchHealth {
 impl FetchHealth {
     /// Ends a run of failures, since a fetch succeeded or none failed for long.
     fn end(&mut self) {
-        (self.failures, self.failing_since, self.reported_at) = (0, None, None);
+        (self.failures, self.failing_since) = (0, None);
     }
 
     /// Records a failure. Returns how many there are, if that is to be reported.

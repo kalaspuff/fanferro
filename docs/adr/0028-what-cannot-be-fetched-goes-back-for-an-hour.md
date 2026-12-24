@@ -22,12 +22,14 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   of seconds costs seconds. The rule is the same for standard and FIFO queues, without heartbeats and in AWS Lambda;
   on a FIFO queue the group waits as it does behind a handler that failed.
 * After its last attempt `on_exhausted` applies, not `on_decode_error`, with the error of the fetch in the dead-letter
-  details.
+  details. `"discard"` counts as `"dead_letter"` here: nobody has read the message.
 * `payload.unavailable` and `sns.certificate_unavailable` tell of it once a minute at most, and `consumer.health()` has
   the figures. Payloads do not make a consumer unready: whoever may send to its queue can name an object that S3 denies.
 * A source (a bucket, the host of a URL, the SNS endpoint) that gave no answer three times in a row, after five
-  seconds or more each, is asked once in 15 seconds; the messages that need it go back at once meanwhile. With that, all
-  the messages without a payload were handled in 50 to 100 seconds, where 0.2 to 2 a second were before.
+  seconds or more each, is asked once in 15 seconds. The messages that need it meanwhile go back for five minutes, as those whose claim another
+  worker holds do: on standard queues as a copy, so that this is neither an attempt nor a receive. With that, all
+  the messages without a payload were handled in 50 to 100 seconds, where 0.2 to 2 a second were before, and a backlog does not
+  use up its attempts faster than S3 can be asked.
 
 ## Alternatives
 
@@ -45,6 +47,8 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
 * An outage of more than about an hour still fills the dead-letter queue; `redrive()` brings the messages back. A higher
   `max_attempts` and `maxReceiveCount` add 45 minutes for each attempt.
 * After an outage a message may come back up to 45 minutes late, and with it its FIFO group.
+* On FIFO queues SQS counts the receives of messages whose source was not asked, and it needs a visibility timeout above the
+  time that a fetch takes (some 50 seconds) where there are no heartbeats: else SQS counts more of them.
 * Attempts used up here are gone for the handler: one that fails after an outage may have none left.
 * Consumers need `s3:ListBucket`. Without it S3 denies access to an object that does not exist, so its message waits
   for an hour.

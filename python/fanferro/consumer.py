@@ -94,6 +94,8 @@ _MAX_REQUEUE_DELAY = 900.0
 _UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
 """How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
 and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
+_UNASKED_DELAY = 300.0
+"""The least that one goes back for whose source was not even asked, since it is silent. That is no attempt."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
@@ -302,9 +304,14 @@ class _Settler:
             await self._call(message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY)))
 
     async def perform(
-        self, message: Message[Any], action: FailureAction, reason: str, error: BaseException | None
+        self,
+        message: Message[Any],
+        action: FailureAction,
+        reason: str,
+        error: BaseException | None,
+        delay: float | None = None,
     ) -> None:
-        """Applies a failure action to an already-begun settlement (sets the final outcome)."""
+        """Applies a failure action to an already-begun settlement (sets the final outcome); ``delay`` is a retry's."""
         backoff = self._consumer.retry_policy.backoff
         if action == "dead_letter":
             message.outcome = "dead_lettered"
@@ -314,9 +321,8 @@ class _Settler:
             await self.discard(message, reason)
         elif action == "retry":
             message.outcome = "retried"
-            await self._call(
-                message, lambda delivery: delivery.nack(min(backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY))
-            )
+            delay = min(backoff.delay(message.attempt) if delay is None else delay, _MAX_VISIBILITY_DELAY)
+            await self._call(message, lambda delivery: delivery.nack(delay))
         else:
             message.outcome = "retried"
             await self._call(message, lambda delivery: delivery.nack(min(backoff.maximum, _MAX_VISIBILITY_DELAY)))
@@ -2244,13 +2250,18 @@ class Consumer:
             )
 
     async def _apply_action(
-        self, message: Message[Any], action: FailureAction, reason: str, error: BaseException | None
+        self,
+        message: Message[Any],
+        action: FailureAction,
+        reason: str,
+        error: BaseException | None,
+        delay: float | None = None,
     ) -> None:
         if message.settled:
             return
         message._begin("retried")
         try:
-            await self._settler_of(message).perform(message, action, reason, error)
+            await self._settler_of(message).perform(message, action, reason, error, delay)
         except (LeaseError, ShutdownError) as settle_error:
             self._emit(
                 EventKind.MESSAGE_ACK_FAILED,
@@ -2307,10 +2318,14 @@ class Consumer:
 
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
         message = self._undecoded_message(delivery)
+        if delivery.unasked:
+            await self._postpone(message, max(_UNASKED_DELAY, _UNFETCHED_BACKOFF.delay(delivery.receive_count)))
+            return None if message._settlement_failed else message.outcome
         if delivery.unfetched and not self.retry_policy.exhausted(message.attempt):
-            # Reported by the engine, once a minute.
+            # Reported by the engine, once a minute. Whatever the retry strategy: a copy waits for 15 minutes at most,
+            # and not at all on a FIFO queue.
             delay = _UNFETCHED_BACKOFF.delay(message.attempt)
-            await self._settle_safely(message, "retry", error, delay=delay)
+            await self._apply_action(message, "retry", "not fetched", error, delay)
             return None if message._settlement_failed else message.outcome
         self._stats.decode_failures += 1
         retryable = bool(getattr(error, "retryable", False))
@@ -2323,7 +2338,10 @@ class Consumer:
             retryable=retryable,
         )
         if delivery.unfetched:
-            await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", error)
+            # Not dropped: nobody has read it.
+            action = self.dead_letter_policy.on_exhausted
+            action = "dead_letter" if action == "discard" else action
+            await self._apply_action(message, action, "maximum attempts exceeded", error)
         elif retryable and not self.retry_policy.exhausted(message.attempt):
             await self._apply_action(message, "retry", "transient decode failure", error)
         else:

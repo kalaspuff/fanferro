@@ -59,11 +59,17 @@ def _notification(number: int) -> bytes:
 
 
 @pytest.mark.parametrize(
-    ("code", "heartbeat", "fifo"),
-    [(DENIED, True, False), (KMS, False, False), (SERVER, True, False), (SERVER, True, True), (DENIED, False, True)],
+    ("code", "heartbeat", "fifo", "strategy"),
+    [
+        (DENIED, True, False, "visibility"),
+        (KMS, False, False, "visibility"),
+        (SERVER, True, False, "requeue"),
+        (SERVER, True, True, "requeue"),
+        (DENIED, False, True, "visibility"),
+    ],
 )
 async def test_a_message_goes_back_for_an_hour_until_its_payload_can_be_fetched(
-    broker: fanferro.MemoryBroker, name: Any, delays: list[float], code: str, heartbeat: bool, fifo: bool
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float], code: str, heartbeat: bool, fifo: bool, strategy: Any
 ) -> None:
     bucket, suffix = name("payloads"), ".fifo" if fifo else ""
     async with memory_client(broker=broker, large_payloads=_payloads(bucket)) as client:
@@ -79,7 +85,7 @@ async def test_a_message_goes_back_for_an_hour_until_its_payload_can_be_fetched(
             handled.append(message)
 
         broker.fail("s3:GetObject", code=code, resource=bucket, times=4)
-        consumer = client.consumer(queue, handle, heartbeat=heartbeat)
+        consumer = client.consumer(queue, handle, heartbeat=heartbeat, retry=fanferro.RetryPolicy(strategy=strategy))
         async with consumer:
             await wait_for(lambda: bool(handled), timeout=30)
             await wait_for(lambda: consumer.stats().engine.messages_acked == 1)

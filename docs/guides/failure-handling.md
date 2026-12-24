@@ -125,7 +125,11 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 * Alarm on `payload.unavailable` and `sns.certificate_unavailable`: they tell of it with the first message, and then once a
   minute at most. `consumer.health()` has the figures.
 * A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
-  need it go back meanwhile, so that messages without a payload in S3 find a place.
+  need it go back for five minutes or more meanwhile (`message.requeued`), which is no attempt, so that messages without a payload in S3
+  find a place. On a FIFO queue SQS counts the receive.
+* Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute: a fetch that gets no answer takes
+  some 50 seconds, and a message that becomes visible meanwhile is received again.
+* `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
