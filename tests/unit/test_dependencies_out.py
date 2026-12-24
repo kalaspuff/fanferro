@@ -196,7 +196,9 @@ class Hangs(InMemoryIdempotencyStore):
         ("claim", None, "retried", "did not answer within 0.2 s"),
         ("claim", 0.05, "retried", "exceeded"),  # no fault of the handler either
         ("complete", None, "acked", "could not mark"),
+        ("complete", 0.05, "acked", "could not mark"),  # its effects are done: it ran again
         ("release", None, "dead_lettered", "could not release"),
+        ("release", 0.05, "dead_lettered", "could not release"),  # as it decided: it was retried
     ],
 )
 async def test_a_store_that_hangs_has_failed(
@@ -224,6 +226,35 @@ async def test_a_store_that_hangs_has_failed(
     assert any(seen in f"{event.message} {event.exception}" for event in events), events
     if call == "claim":
         assert result.calls == [("nack", {"delay": 10.0})]
+
+
+@pytest.mark.parametrize("after", [0.0, 5.0])
+async def test_the_handlers_time_goes_on_after_the_store_and_does_not_count_it(after: float) -> None:
+    class Slow(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.4)
+            await super().complete(key, ttl=ttl)
+
+    async def outer(message: fanferro.Message[Any], call_next: Any) -> None:
+        await call_next(message)
+        await asyncio.sleep(after)
+
+    async def handler(message: fanferro.Message[Any]) -> None: ...
+
+    client, store = memory_client(), Slow()
+    events: list[fanferro.Event] = []
+    client.on(["message.failed", "consumer.error"], events.append)
+    middleware = [outer, idempotent(store)]
+    result = await dispatch(
+        handler, build_message({"id": 1}), client=client, middleware=middleware, handler_timeout=0.3
+    )
+    await client.events.flush()
+    assert len(store._completed) == 1
+    if after:
+        assert result.outcome == "retried"
+        assert "exceeded 0.3 seconds" in str(events[0].exception)
+    else:
+        assert (result.outcome, events) == ("acked", [])
 
 
 async def test_a_message_that_waits_does_not_stay_in_memory() -> None:

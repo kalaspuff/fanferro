@@ -159,7 +159,8 @@ default `on_exhausted` applies (`"discard"` dead-letters it, as no handler has s
 applies after about 27 minutes by default: raise `max_attempts` to survive a longer outage.
 
 A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
-reported (`consumer.error`), and the message goes on as its handler decided. An error of the store that your own handler raises is an error of the handler, with the backoff of the
+reported (`consumer.error`), and the message goes on as its handler decided. These calls come after the handler, so their time does not
+count towards `handler_timeout`; in AWS Lambda they end with the time of the invocation. An error of the store that your own handler raises is an error of the handler, with the backoff of the
 `RetryPolicy`.
 
 ## Poison messages and redrive

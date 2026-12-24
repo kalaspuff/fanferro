@@ -732,3 +732,51 @@ async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why
         failed, scheduled = sorted(events, key=lambda event: event.kind)
         assert "invocation's time ran out" in str(failed.exception)
         assert scheduled.fields["delay_seconds"] == 10
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize("call", ["complete", "release"])
+async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: str, batched: bool) -> None:
+    # The time of the invocation ends while it is asked: a record whose handler was done came back and ran again, and
+    # one whose handler was cut off came back at once.
+    client = memory_client()
+    queue = client.queue("orders")
+    router = fanferro.Router()
+
+    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(3600)
+
+        async def release(self, key: str) -> None:
+            await asyncio.sleep(3600)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if call == "release":
+            await asyncio.sleep(3600)
+
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        await handle(messages[0])
+
+    if batched:
+        router.route(batch=fanferro.Batch())(handle_batch)
+    else:
+        router.default(handle)
+    handler = fanferro.aws_lambda.sqs_handler(
+        client,
+        router,
+        queue=queue,
+        middleware=[fanferro.idempotency.idempotent(Store())],
+        retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60)),
+    )
+    events: list[fanferro.Event] = []
+    client.on(["message.retry_scheduled", "message.released", "message.processed", "consumer.error"], events.append)
+    async with client:
+        await queue.send({"n": "1"})
+        response = await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=1.5))
+    error, outcome = events
+    assert "did not answer" in str(error.exception)
+    if call == "complete":
+        assert (outcome.kind, response["batchItemFailures"]) == ("message.processed", [])
+    else:
+        assert (outcome.kind, outcome.fields["delay_seconds"]) == ("message.retry_scheduled", 60)
+        assert len(response["batchItemFailures"]) == 1
