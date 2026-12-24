@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import gc
 import itertools
 import logging
@@ -20,6 +21,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 import fanferro
 from fanferro import testing
+from fanferro.envelopes import CloudEventsEnvelope
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.stats import EngineStats
 from fanferro.telemetry import Carrier, Propagation
@@ -309,6 +311,10 @@ async def test_each_publish_carries_its_own_trace_context(otel: Any, name: Any) 
     assert trace_ids == {f"{span.context.trace_id:032x}" for span in requests.values()}
 
 
+_NOON = datetime.datetime(2026, 12, 24, 12, tzinfo=datetime.UTC)
+"""A time for messages whose size counts: that of now is shorter when its microseconds end in zeros."""
+
+
 def _request_context_with_tracestate() -> Any:
     """A remote parent context whose trace state a vendor filled (as in incoming request headers)."""
     parent = trace.SpanContext(
@@ -406,12 +412,12 @@ async def test_trace_context_never_pushes_a_message_over_the_size_limit(how: str
         for size in range(450, 1025, 3):
             # The payload, or the attributes beside the pointer to one, take up the room.
             body: Any = b"x" * 2000 if payloads is not None else b"x" * size
-            options: dict[str, Any] = {"id": "1"}
+            options: dict[str, Any] = {"id": "1", "time": _NOON}
             if payloads is not None:
                 options["attributes"] = {"filler": "x" * size}
             try:
                 if how == "send_batch":
-                    await queue.send_batch([fanferro.OutgoingMessage(body, id="1")])
+                    await queue.send_batch([fanferro.OutgoingMessage(body, **options)])
                 elif how == "prepare":
                     await client.publish_prepared(await queue.prepare(body, **options))
                 else:
@@ -442,6 +448,61 @@ async def test_trace_context_never_pushes_a_message_over_the_size_limit(how: str
     [warning] = [event for event in warnings if "trace context" in event.message]
     assert warning.fields["attributes"] == ["tracestate"]
     assert "1024 bytes" in warning.message
+
+
+@pytest.mark.parametrize("how", ["envelope", "envelope alone", "custom types", "not to be offloaded"])
+async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str, otel: Any, name: Any) -> None:
+    # The trace context in a CloudEvents envelope counts too, as do the names of types, and what makes a message one
+    # that has to be offloaded but may not be.
+    tracer_provider, _, meter_provider, _ = otel
+    inject: tuple[Carrier, ...] = (Carrier.MESSAGE_ATTRIBUTES,)
+    if how.startswith("envelope"):
+        inject = (Carrier.ENVELOPE,) if how.endswith("alone") else (Carrier.MESSAGE_ATTRIBUTES, Carrier.ENVELOPE)
+    telemetry = fanferro.Telemetry(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        propagation=Propagation(inject=inject),
+    )
+    payloads, attributes = None, {}
+    if how == "not to be offloaded":
+        payloads = fanferro.LargePayloads(bucket="payloads", max_bytes=100)
+    elif how == "custom types":
+        attributes = {f"a{n}": fanferro.AttributeValue("String." + "t" * 200, "v") for n in range(7)}
+
+    async def taken(client: fanferro.Client) -> tuple[list[bool], list[bool]]:
+        """Which sizes the queue takes, and whether the messages that it took carry the trace."""
+        assert client.broker is not None
+        client.broker.create_bucket("payloads")
+        limit = {"custom types": 2048, "not to be offloaded": 8192}.get(how, 1024)
+        queue = client.queue(
+            name("size-fits"),
+            attributes=fanferro.QueueAttributes(max_message_size=limit),
+            large_payloads=payloads,
+            envelope=CloudEventsEnvelope() if how.startswith("envelope") else None,
+        )
+        sizes = []
+        for size in range(300, 1100, 7) if limit < 8192 else range(7400, 8200, 7):
+            try:
+                await queue.send(b"x" * size, id="1", time=_NOON, attributes=attributes)
+            except fanferro.MessageTooLargeError:
+                sizes.append(False)
+            else:
+                sizes.append(True)
+        traced = ['"traceparent"' in m.body or "traceparent" in m.raw_attributes for m in await testing.peek(queue)]
+        return sizes, traced
+
+    async with testing.memory_client(telemetry=fanferro.Telemetry.disabled()) as plain:
+        expected, _ = await taken(plain)
+    assert True in expected
+    assert False in expected
+    async with testing.memory_client(telemetry=telemetry) as client:
+        token = otel_context.attach(_request_context_with_tracestate())
+        try:
+            sizes, traced = await taken(client)
+        finally:
+            otel_context.detach(token)
+    assert sizes == expected
+    assert [carried for carried, _ in itertools.groupby(traced)] == [True, False]
 
 
 async def test_link_mode_and_errors(otel: Any, name: Any) -> None:

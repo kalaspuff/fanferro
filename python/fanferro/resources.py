@@ -70,11 +70,17 @@ if TYPE_CHECKING:
     from fanferro.codecs import Codec
     from fanferro.consumer import Consumer
     from fanferro.envelopes import Envelope
+    from fanferro.messages import HeaderValue
     from fanferro.options import ConsumerOptions, QueuePublishOptions, SubscriptionOptions, TopicPublishOptions
     from fanferro.payloads import LargePayloads
     from fanferro.routing import AnyHandler, Router
 
 __all__ = ["Queue", "Subscription", "Topic"]
+
+
+def _most_bytes(name: str, value: AttributeValue) -> int:
+    """The most that an attribute counts toward the size of its message, however the transport encodes it."""
+    return len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
 
 
 class _Unset(enum.Enum):
@@ -341,9 +347,11 @@ class _Destination(_Resource):
         # AWS services send their notifications without trace context (and without attributes):
         # those sent as they do (tests that put S3 or EventBridge events on a queue) carry none, so
         # their consumer's span does not join the sender's trace.
+        own_headers = frozenset(message.headers)
         trace_attributes = (
             None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
         )
+        trace_headers = message.headers.keys() - own_headers
         codec = message.codec if message.codec is not None else self._codec
         if isinstance(codec, str):
             codec = client.codecs.by_name(codec)
@@ -355,22 +363,25 @@ class _Destination(_Resource):
         headers, data_schema = message.headers, message.data_schema
         if isinstance(envelope, MetadataProtobufEnvelope):
             headers, data_schema = _outgoing_metadata(envelope, message.body, content_type, headers, data_schema)
-        payload = Payload(
-            encoded.data,
-            content_type=content_type,
-            message_type=message_type,
-            id=message.id,
-            time=message.time,
-            source=message.source or client.source,
-            subject=message.subject,
-            data_schema=data_schema,
-            headers=headers,
-        )
-        if isinstance(envelope, _DESTINATION_ENVELOPES):
-            # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
-            wire = envelope.wrap_for(payload, self.kind, self.name.removeprefix(client.topic_prefix))
-        else:
-            wire = envelope.wrap(payload)
+
+        def wrap(headers: Mapping[str, HeaderValue]) -> WireMessage:
+            payload = Payload(
+                encoded.data,
+                content_type=content_type,
+                message_type=message_type,
+                id=message.id,
+                time=message.time,
+                source=message.source or client.source,
+                subject=message.subject,
+                data_schema=data_schema,
+                headers=headers,
+            )
+            if isinstance(envelope, _DESTINATION_ENVELOPES):
+                # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
+                return envelope.wrap_for(payload, self.kind, self.name.removeprefix(client.topic_prefix))
+            return envelope.wrap(payload)
+
+        wire = wrap(headers)
         if message.attributes or trace_attributes:
             attributes = dict(wire.attributes)
             for name, value in message.attributes.items():
@@ -380,8 +391,14 @@ class _Destination(_Resource):
             if trace_attributes:
                 self._add_trace_attributes(attributes, trace_attributes, wire.body, message)
             wire = wire.replace(attributes=attributes)
-            if trace_attributes:
-                wire = self._fit_trace_attributes(wire, attributes, trace_attributes, message)
+        if trace_attributes or trace_headers:
+
+            def without_headers() -> WireMessage:
+                return wrap({name: value for name, value in headers.items() if name not in trace_headers})
+
+            wire = self._fit_trace(
+                wire, trace_attributes or {}, message, sorted(trace_headers, reverse=True), without_headers
+            )
         return wire, message_type
 
     def _add_trace_attributes(
@@ -412,17 +429,19 @@ class _Destination(_Resource):
                 dropped, message, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
             )
 
-    def _fit_trace_attributes(
+    def _fit_trace(
         self,
         wire: WireMessage,
-        attributes: dict[str, AttributeValue],
         trace: dict[str, str],
         message: OutgoingMessage,
+        headers: list[str],
+        without_headers: Callable[[], WireMessage],
     ) -> WireMessage:
-        """Takes the trace context attributes out again that take the message over the destination's size limit.
+        """Takes the trace context out again as far as it takes the message over the destination's size limit.
 
-        In the order of :meth:`_add_trace_attributes`. A message that is too large without them keeps them: it is
-        refused, and its error tells the size.
+        First the ``headers`` that it added to the envelope (attributes, where there are any, say the same), then the
+        attributes, the last one of :meth:`_add_trace_attributes` first. A message that is too large without them keeps
+        them: it is refused, and its error tells the size.
         """
         core, info = self._client._core_client, self._info
         if core is None or info is None:
@@ -430,20 +449,31 @@ class _Destination(_Resource):
         limit = info.max_message_size or _MAX_MESSAGE_SIZE[self.kind]
         # The exact size takes the transport's encoding: asked only of messages that may come near the limit. What
         # is offloaded leaves a pointer, whose length is mostly that of the object's key.
-        body = 4096 if self.large_payloads is not None else 2 * len(wire.body)
-        if body + sum(len(name) + 4 * len(str(value.value)) + 64 for name, value in attributes.items()) <= limit:
+        body, near, payloads = 2 * len(wire.body), limit, self.large_payloads
+        if payloads is not None:
+            if payloads.max_bytes is None or body <= payloads.max_bytes:
+                body = 4096
+            else:  # it may be too large to be offloaded, which the trace may make it
+                near = min(limit, payloads.threshold)
+        attributes = dict(wire.attributes)
+        if body + sum(_most_bytes(name, value) for name, value in attributes.items()) <= near:
             return wire
-        added = [key for key in trace if key in attributes]
+        added = [key for key in trace if key in attributes and key not in message.attributes]
         dropped: list[str] = []
         fitting = wire
         while not self._fits(core, info, fitting, message):
-            if not added:
+            if headers:
+                dropped, headers = headers, []
+                fitting = without_headers().replace(attributes=attributes)
+            elif added:
+                dropped.append(added.pop())
+                del attributes[dropped[-1]]
+                fitting = fitting.replace(attributes=attributes)
+            else:
                 return wire
-            dropped.insert(0, added.pop())
-            del attributes[dropped[0]]
-            fitting = wire.replace(attributes=attributes)
-        if dropped:
-            self._warn_of_trace_left_out(dropped, message, f"it would be larger than {limit} bytes", "the size")
+        lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added]
+        if lost:
+            self._warn_of_trace_left_out(lost, message, f"it would be larger than {limit} bytes", "the size")
         return fitting
 
     def _fits(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool:
@@ -474,7 +504,7 @@ class _Destination(_Resource):
         )
         self._client.events.emit(
             EventKind.CONFIG_WARNING,
-            f"left trace context attributes {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
+            f"left trace context {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
             f"{limit} and {fallback}; "
             f"reduce {reduce} of its messages to propagate it (reported once per destination)",
             destination=self.name,
