@@ -142,7 +142,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                         .field("queue", inner.settings.queue_name())
                         .field("count", messages.len())
                 });
-                if inner.settings.fifo && messages.iter().any(|m| m.system.approximate_receive_count > 2) {
+                if inner.settings.fifo && holds_up_others(&messages, batch_size == 1) {
                     inner.receive_one_by_one();
                 }
                 let full = messages.len() == batch_size;
@@ -259,4 +259,14 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
         inner.metrics.release_failures.add(count.saturating_sub(released));
         entries = rest;
     }
+}
+
+/// Whether a message that keeps coming back brought others of its group along, which go back with it (or would have,
+/// if the receive had asked for more than one).
+fn holds_up_others(messages: &[ReceivedMessage], one: bool) -> bool {
+    messages.iter().enumerate().any(|(index, message)| {
+        let group = &message.system.message_group_id;
+        message.system.approximate_receive_count > 2
+            && (one || messages[index + 1..].iter().any(|later| later.system.message_group_id == *group))
+    })
 }

@@ -2850,6 +2850,31 @@ async fn messages_behind_one_that_keeps_coming_back_are_not_received_with_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_that_keeps_coming_back_alone_leaves_receives_full() {
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    let send = |group: &str, body: String| SendRequest {
+        body: body.clone(),
+        group_id: Some(group.into()),
+        deduplication_id: Some(body),
+        ..SendRequest::default()
+    };
+    let sqs = fixture.client.backend().sqs.clone();
+    sqs.send_message(&fixture.url, send("failing", "failing".into())).await.unwrap();
+    let engine = fixture.engine(|_| {});
+    for _ in 0..5 {
+        collect(&engine, 1).await[0].lease.nack(Duration::from_secs(1)).await.unwrap();
+    }
+    for index in 0..10 {
+        sqs.send_message(&fixture.url, send(&format!("g{index}"), index.to_string())).await.unwrap();
+    }
+    let received = engine.stats().metrics["receive_requests"];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(engine.drain_buffered().len(), 10);
+    assert!(engine.stats().metrics["receive_requests"] - received <= 3, "{:?}", engine.stats());
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() {
     // Its messages are in flight: only the same attempt gets them again before their visibility runs out. The
     // later ones are receives of extra loops, which end with a failure.

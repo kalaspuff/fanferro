@@ -269,14 +269,19 @@ group's later messages.
 A message that was released unprocessed because an earlier message of its group was retried is
 received again, which SQS counts, but it was not a processing attempt: the consumer remembers its
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
-`maxReceiveCount` counts them, and so does another consumer process that receives the group next:
-one message that uses up `max_attempts` adds up to `max_attempts - 1` receives to each message
-behind it. Where several processes read the queue, such a message may so have fewer attempts than `max_attempts`, but
+`maxReceiveCount` counts them, and so does another consumer process that receives the group next.
+So a consumer that receives a message for the third time or more together with others of its group asks for one message
+at a time from then on, until 15 minutes after the last time one came back like that: SQS then hands out nothing behind the
+failing message, whose retries no longer add receives to the others. Meanwhile this consumer makes a receive call for each
+message, of any group. That limits a consumer whose handlers are quick: at the defaults and 10 ms a receive to about 300
+messages a second instead of 2,000. One with a higher `concurrency` has more receive loops (`max_pollers`) and loses less.
+
+The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
+so have fewer attempts than `max_attempts`, but
 [always one](failure-handling.md#decision-order). Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
-room for three such messages in a row with the default 5 attempts; a consumer warns below twice),
+a consumer warns below twice),
 or use `batch_size=1`, which never receives a group's later messages before its earlier ones are
-settled (one receive call per message). Otherwise SQS moves the messages behind a failing one to
-the dead-letter queue without their handler ever running.
+settled (one receive call per message, always).
 
 ## SNS subscriptions
 

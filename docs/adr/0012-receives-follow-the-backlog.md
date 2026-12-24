@@ -42,4 +42,8 @@ handlers: more receives alone reached about 1,450 messages per second in that be
   then stay close to one at a time.
 * While a backlog drains, each extra loop ends with one receive that is not full: a few more
   requests per backlog, not per `wait_time`.
+* On a FIFO queue, receives ask for one message at a time for 15 minutes after a message that was received
+  more than twice brought others of its group along (`receive_size`): each of its retries costs those behind it a
+  receive, of which `maxReceiveCount` allows few. A receive of one that returns one counts as full, so the extra loops
+  make up for part of it.
 * `consumer.stats().engine.pollers` shows the receive loops running.

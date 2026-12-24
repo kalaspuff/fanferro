@@ -36,6 +36,8 @@ if TYPE_CHECKING:
     from fanferro.idempotency import IdempotencyStore
 
 _ARN = "arn:aws:sqs:us-east-1:000000000000:"
+ONE_BY_ONE = 900.0
+"""How long a consumer receives one message at a time (the constant of poller.rs)."""
 _EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
 
@@ -269,6 +271,12 @@ class _Delivery:
         return self._begin(copy, self._delete)
 
 
+def _holds_up_others(received: list[tuple[_Stored, int]], one: bool) -> bool:
+    """Whether a message that keeps coming back brought others of its group (``holds_up_others`` in poller.rs)."""
+    groups = [stored.group for stored, _ in received]
+    return any(count > 2 and (one or groups[n] in groups[n + 1 :]) for n, (_, count) in enumerate(received))
+
+
 class _Engine:
     """Receives, extends leases and settles, as the Rust core does for a consumer."""
 
@@ -283,6 +291,7 @@ class _Engine:
         self._ready = asyncio.Event()
         self._receiving = True
         self._leave = False
+        self._one_by_one_until = 0.0
         self._tasks: list[asyncio.Task[None]] = []
 
     def start(self) -> None:
@@ -297,7 +306,11 @@ class _Engine:
                 await self.freed.wait()
                 continue
             await self.process.gate(self.process.latency())
-            received = self.sqs.receive(min(free, self.config["batch_size"]))
+            now = asyncio.get_running_loop().time()
+            limit = 1 if now < self._one_by_one_until else self.config["batch_size"]
+            received = self.sqs.receive(min(free, limit))
+            if self.sqs.fifo and _holds_up_others(received, limit == 1):
+                self._one_by_one_until = now + ONE_BY_ONE
             for stored, handle in received:
                 self.sqs.note(stored.number, f"{self.process.name} receives it ({handle})")
                 delivery = _Delivery(self, stored, handle)

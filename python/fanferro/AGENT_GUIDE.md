@@ -343,10 +343,10 @@ deduplication id by default) must be 1-128 ASCII letters, digits and punctuation
 others raise `ValidationError` before sending.
 
 A failing message holds its group back while it is retried: the group's later messages, received
-with it, are handed back unprocessed each time, and SQS counts those receives toward the queue's
-`maxReceiveCount`. A FIFO queue's `DeadLetterQueue` therefore defaults to `max_receive_count=20`
-(consumers warn below twice `RetryPolicy.max_attempts`); raise it where several messages of a group
-may fail in a row, or SQS moves the messages behind them to the dead-letter queue unprocessed. A
+with it, are handed back unprocessed, and SQS counts those receives toward the queue's
+`maxReceiveCount` (from its third receive on, the consumer therefore receives one message at a time for 15 minutes). A FIFO queue's `DeadLetterQueue` therefore defaults to `max_receive_count=20`
+(consumers warn below twice `RetryPolicy.max_attempts`); raise it where many consumer processes come and go while
+messages of a group fail, or SQS may move the messages behind them to the dead-letter queue unprocessed. A
 message whose retries run out is dead-lettered and its group goes on without it: where later
 messages depend on it (balances, state machines), retry it for longer (`max_attempts`, `Backoff`)
 and alert on `message.dead_lettered`.
