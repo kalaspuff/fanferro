@@ -13,7 +13,7 @@ import pytest
 
 import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
-from fanferro.testing import build_message, dispatch, dispatch_batch, memory_client
+from fanferro.testing import build_message, dispatch, dispatch_batch, memory_client, wait_for
 
 
 @fanferro.message_type("unit.batch_order.v1")
@@ -245,3 +245,46 @@ async def test_dispatch_batch_rejects_a_message_given_twice() -> None:
     message = build_message(Order(1))
     with pytest.raises(TypeError, match="each message once"):
         await dispatch_batch(fanferro.Router(), [message, message])
+
+
+async def test_a_batch_is_not_handled_for_messages_whose_tasks_were_cancelled() -> None:
+    # The first one's end handed the others over: cancelled as well, but not run since.
+    client, handled = memory_client(), []
+    arrived, never = asyncio.Event(), asyncio.Event()
+
+    async def slow(message: fanferro.Message[Any], call_next: Any) -> None:
+        if message.json()["n"] == 0:
+            arrived.set()
+            await never.wait()
+        await call_next(message)
+
+    consumer = client.consumer(client.queue("orders"), middleware=[slow])
+
+    @consumer.router.route(batch=fanferro.Batch(max_size=5, max_wait=30))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        handled.extend(message.json()["n"] for message in messages)
+
+    tasks = [asyncio.create_task(dispatch(consumer, build_message({"n": n}))) for n in range(3)]
+    await arrived.wait()
+    await wait_for(lambda: consumer._batched == 3 and len(next(iter(consumer._batchers.values()))._entries) == 2)
+    for task in tasks:
+        task.cancel()
+    await asyncio.wait(tasks)
+    await asyncio.sleep(0.05)
+    assert (handled, consumer._tasks) == ([], set())
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_message_cancelled_as_its_batch_ends_is_settled_as_the_batch_ended(fails: bool) -> None:
+    # It went back to its queue, and was handled again.
+    client = memory_client()
+    consumer = client.consumer(client.queue("orders"), retry=fanferro.RetryPolicy(max_attempts=1))
+
+    @consumer.router.route(batch=fanferro.Batch(max_size=1))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        asyncio.get_running_loop().call_soon(task.cancel)
+        if fails:
+            raise ValueError("card declined")
+
+    task = asyncio.create_task(dispatch(consumer, build_message({"n": 1}), dead_letter_queue=True))
+    assert (await task).outcome == ("dead_lettered" if fails else "acked")

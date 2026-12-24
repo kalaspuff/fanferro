@@ -513,7 +513,9 @@ class _Batcher:
     def flush(self) -> None:
         """Hands the batch being collected to its handler (no-op when it is empty)."""
         self._cancel_timer()
-        entries, self._entries = self._entries, []
+        # Without those whose tasks were cancelled and have not run since, to call discard().
+        entries = [(message, future) for message, future in self._entries if not future.done()]
+        self._entries = []
         if entries:
             self._consumer._spawn_batch(self._route, entries)
 
@@ -2094,7 +2096,9 @@ class Consumer:
             failure = await future
         except asyncio.CancelledError:
             batcher.discard(future)
-            raise
+            if not future.done() or future.cancelled():
+                raise
+            failure = future.result()  # the batch was handled just before: the message is settled as it says
         if failure is not None:
             error, traceback = failure
             # The batch's messages share the error: each raises it with the handler's traceback.
