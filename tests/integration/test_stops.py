@@ -583,3 +583,14 @@ async def test_an_event_hook_can_close_the_client(memory_client: fanferro.Client
         async with consumer:
             pass
         await asyncio.wait_for(closed.wait(), 3)
+
+
+async def test_a_client_closed_within_its_block_is_closed_by_the_next_one_too(memory_client: fanferro.Client) -> None:
+    consumer = memory_client.consumer("stops-again", _ignore, wait_time=1)
+    async with memory_client:
+        await consumer.start()
+        await memory_client.close()
+        assert consumer.state == "stopped"
+    async with memory_client:
+        await consumer.start()
+    assert consumer.state == "stopped"
