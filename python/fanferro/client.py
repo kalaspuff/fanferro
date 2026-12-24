@@ -577,6 +577,8 @@ class Client:
         messages. Closes the client also inside nested ``async with client``
         blocks.
         """
+        from fanferro.consumer import _begun_task
+
         self._closed = True  # not ready from now on, see health()
         for closed in self._starting:
             closed.set()
@@ -597,11 +599,11 @@ class Client:
                 # Kept: the loop holds tasks weakly.
                 self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return
-        try:
-            stops = await asyncio.gather(*(consumer._stop_for_run() for consumer in consumers), return_exceptions=True)
-        finally:
-            for relay in relays:  # also when this close() is cancelled
-                relay._stop_for_run(one_more=bool(consumers))
+        # Shielded: when this close() is cancelled, the consumers go on stopping, and the relays publish what the last
+        # handlers add.
+        stops = await asyncio.shield(_begun_task(_stop_in_order(consumers, relays), "fanferro-client-close"))
+        for relay in relays:  # also one that ended and was run again meanwhile
+            relay._stop_for_run(one_more=bool(consumers))
         await asyncio.gather(*(relay._wait_ended() for relay in relays))
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         await self._stop_redrives()
@@ -1739,6 +1741,17 @@ class Client:
     def __repr__(self) -> str:
         backend = "memory" if self.broker is not None else (self._shown_endpoint or "aws")
         return f"Client(backend={backend!r}, region={self.region!r})"
+
+
+async def _stop_in_order(consumers: list[Consumer], relays: list[OutboxRelay]) -> list[BaseException | None]:
+    """Stops the consumers, then tells the relays to stop, and returns what the consumers' stops raised."""
+    runs = [(relay, relay._ended) for relay in relays]
+    try:
+        return await asyncio.gather(*(consumer._stop_for_run() for consumer in consumers), return_exceptions=True)
+    finally:
+        for relay, run in runs:
+            if relay._ended is run:  # not one that ended and was run again meanwhile
+                relay._stop_for_run(one_more=bool(consumers))
 
 
 async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool) -> None:

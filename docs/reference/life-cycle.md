@@ -23,6 +23,7 @@ Three rules hold for all of them:
 | `request_stop()` | a `run()` that has not begun starts nothing | `run()` stops it once it started | `run()` or `run_until_idle()` stops it; one that `start()` started goes on | cancels the handlers and aborts the long poll |
 | `stop()` | a `run()` that has not begun starts nothing, a `client.run()` that has not come to it leaves it out | stops it once it started | drains and stops it | waits for the stop in progress; an earlier `drain_timeout` or `abort_receives=True` cuts it short |
 | `pause()`, `resume()` | it starts paused | it starts paused | receiving pauses or goes on | kept for the next start |
+| `client.remove(consumer)` | the client forgets it | `ConsumerStateError` | `ConsumerStateError` | `ConsumerStateError` |
 
 * `request_stop()` twice before the consumer runs also cancels the handlers at once.
 * Only a `run()` counts from its call on: `start()` and `run_until_idle()` begin with their task, and a stop before that
@@ -32,6 +33,9 @@ Three rules hold for all of them:
   directly. Through a task made for the call (`asyncio.gather()`, a task group) it waits for itself, since fanferro cannot
   tell that anyone waits for that task: a handler until the `drain_timeout` cancels it, a store for 30 seconds.
 * `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
+* `client.remove()` is for a consumer that is not to run again: a stopped one keeps the client not ready. It leaves
+  `client.consumers`, `client.health()` and `client.metrics()`, and a `client.run()` called before does not start it.
+  Starting it again makes it count again.
 * A stop ends `run()` and `run_until_idle()`, which raise the error that stopped the consumer if there was one.
 * A handler that ignores its cancellation is left behind after `cancel_timeout` (`consumer.error`). A later run of the
   consumer does not wait for it, nor count it.
@@ -66,5 +70,8 @@ the consumers (`client.run()` without arguments runs both), or in a task of its 
 * A `client.run()` whose consumers were all stopped one by one goes on until `client.stop()` or a signal.
 * `client.stop()` ends the calls of `client.run()`. Consumers and relays that the application runs itself
   (`consumer.run()`, `consumer.start()`, `relay.run()`) end with their own `stop()` or with `client.close()`.
+* `client.close()` stops the relays after the consumers that it stops, so that they publish what the last handlers added.
+  When whoever waits for it is cancelled, both still stop in this order: a `relay.run()` goes on until the consumers have
+  drained.
 * `client.close()` may be called by a handler or by an event hook. It ends the client also inside nested
   `async with client` blocks; leaving one of them closes it only when it is the last one open.

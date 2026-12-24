@@ -1260,3 +1260,72 @@ async def test_what_a_store_was_told_without_an_answer_is_reported(
         await _ends(relay.run())
     assert not outbox.pending
     assert sorted(event.kind.value for event in events) == ["outbox.record_abandoned", "outbox.store_failed"]
+
+
+@pytest.mark.parametrize("closes", [1, 2])
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_relays_publish_what_the_last_handlers_add_also_when_the_close_is_cancelled(
+    cancelled: bool, closes: int
+) -> None:
+    # The relay ended at the cancellation, before the consumer had drained: the record stayed until the next start.
+    client, store = new_memory_client(), InMemoryOutbox()
+    began, end = asyncio.Event(), asyncio.Event()
+    target = client.queue("stops-last-record")
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.set()
+        await end.wait()
+        store.add(await target.prepare({"n": 1}))
+
+    consumer = client.consumer("stops-last", handle, wait_time=1)
+    relay = OutboxRelay(client, store, poll_interval=0.05)
+    await client.connect()
+    await target.resolve()
+    await consumer.start()
+    running = asyncio.create_task(relay.run())
+    await consumer.queue.send({"n": 0})
+    await began.wait()
+    closing = [asyncio.create_task(client.close()) for _ in range(closes)]
+    await _turns(5)
+    if cancelled:
+        closing[0].cancel()
+        await asyncio.wait([closing[0]])
+        await asyncio.sleep(0.2)  # rounds of the relay, had it been told to stop
+    end.set()
+    await asyncio.wait([running], timeout=10)
+    assert (consumer.state, relay.state, store.pending) == ("stopped", "stopped", [])
+    await asyncio.wait(closing)
+    await client.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_later_run_of_a_relay_is_stopped_by_a_close_unless_that_was_cancelled(cancelled: bool) -> None:
+    client, began, end = new_memory_client(), asyncio.Event(), asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.set()
+        await end.wait()
+
+    consumer = client.consumer("stops-later-run", handle, wait_time=1)
+    relay = OutboxRelay(client, InMemoryOutbox(), poll_interval=0.05)
+    await client.connect()
+    await consumer.start()
+    running = asyncio.create_task(relay.run())
+    await consumer.queue.send({"n": 0})
+    await began.wait()
+    closing = asyncio.create_task(client.close())
+    await _turns(5)
+    if cancelled:
+        closing.cancel()
+    relay.stop()
+    await running
+    again = asyncio.create_task(relay.run())
+    end.set()
+    await wait_for(lambda: consumer.state == "stopped")
+    if not cancelled:
+        await asyncio.wait([closing, again], timeout=10)
+        assert (closing.done(), relay.state) == (True, "stopped")
+    await _turns(5)
+    assert relay.state == ("running" if cancelled else "stopped")
+    await client.close()
+    await again
