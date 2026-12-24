@@ -423,7 +423,7 @@ class Client:
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
         self._replaced: set[Consumer] = set()
-        """Those that still stop, while another was created in their place."""
+        """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
         """The calls of :meth:`run` that have not returned. The coroutine of each holds it: one that nobody awaits
         takes it along."""
@@ -1241,7 +1241,7 @@ class Client:
             if (other.name, other.queue) == (consumer.name, consumer.queue):
                 if other.state == "stopped":
                     self._forget(other)
-                elif other.state == "stopping":
+                elif other._asked_to_stop():
                     self._replaced.add(other)
         self._consumers.append(consumer)
         return consumer

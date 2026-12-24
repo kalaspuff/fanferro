@@ -315,6 +315,30 @@ async def test_a_consumer_replaced_while_it_stops_leaves_once_it_has(memory_clie
         assert not memory_client.health().ready()
 
 
+@pytest.mark.parametrize("starting", [False, True])
+async def test_a_consumer_replaced_as_soon_as_it_was_asked_to_stop_leaves_too(
+    starting: bool, memory_client: fanferro.Client
+) -> None:
+    async with memory_client:
+        queue = memory_client.queue("health-asked")
+        old = memory_client.consumer(queue, _ignore, wait_time=1)
+        ending = asyncio.create_task(old.run(install_signal_handlers=False))
+        await wait_for(lambda: old.state == ("starting" if starting else "running"), interval=0)
+        if starting:
+            stopping = asyncio.create_task(old.stop())
+            await asyncio.sleep(0)
+        else:
+            old.request_stop()
+        assert old.state != "stopping"
+        new = memory_client.consumer(queue, _ignore, wait_time=1)
+        async with new:
+            await asyncio.wait_for(ending, 10)
+            if starting:
+                await stopping
+            assert memory_client.consumers == [new]
+            await wait_for(lambda: memory_client.health().ready())
+
+
 async def test_run_starts_no_consumer_beside_its_successor(memory_client: fanferro.Client) -> None:
     async with memory_client:
         queue = memory_client.queue("health-run")
