@@ -164,11 +164,13 @@ class _Postpone(HandlerAction):
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
     for a ``RedrivePolicy``); FIFO queues, and messages without room for ``fanferro.attempt``, change
     the visibility, and only the consumer that postponed the message knows it was no attempt.
+    ``claim`` is how long the claim lasts at most.
     """
 
-    def __init__(self, reason: str, *, delay: float) -> None:
+    def __init__(self, reason: str, *, delay: float, claim: float) -> None:
         super().__init__(reason)
         self.delay = delay
+        self.claim = claim
 
 
 class _Release(HandlerAction):
@@ -2250,7 +2252,7 @@ class Consumer:
             )
             return
         if isinstance(error, _Postpone):
-            await self._postpone(message, error.delay, claimed=True)
+            await self._postpone(message, error.delay, claim=error.claim)
             return
         if isinstance(error, _Release):
             if not message.settled:
@@ -2326,10 +2328,10 @@ class Consumer:
         except Exception:  # noqa: BLE001 - a subclass whose decide() raises anyway: retry
             return "retry"
 
-    async def _postpone(self, message: Message[Any], delay: float, *, claimed: bool = False) -> None:
+    async def _postpone(self, message: Message[Any], delay: float, *, claim: float | None = None) -> None:
         """Hands ``message`` back for ``delay`` seconds without spending a processing attempt.
 
-        ``claimed``: another worker holds the claim on it, or crashed with it.
+        ``claim``: another worker holds the claim on it for so many seconds at most, or crashed with it.
         """
         if message.settled or message.delivery is None:
             return
@@ -2347,9 +2349,15 @@ class Consumer:
                 )
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
-                if claimed:
+                if claim is not None:
                     # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
                     delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
+                    limit = self.retry_policy.max_attempts
+                    given_up = self.dead_letter_policy.on_exhausted != "retry"
+                    if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
+                        # And an attempt for any other process, for which the next receive is the last one: it must find
+                        # the claim over, or the message is given up although only the crashed worker has seen it.
+                        delay = max(delay, claim)
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
                 )

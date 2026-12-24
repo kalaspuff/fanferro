@@ -150,6 +150,77 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
 
 
+@pytest.mark.parametrize(
+    ("max_attempts", "on_exhausted", "receive", "delay"),
+    [
+        (3, "dead_letter", 1, 30),
+        (3, "dead_letter", 2, 900),  # the next receive is the last attempt of any other process
+        (3, "dead_letter", 3, 120),  # and the one after it none: a longer wait saves nothing
+        (3, "retry", 2, 60),  # never given up
+        (1, "dead_letter", 1, 30),
+        (None, "dead_letter", 4, 240),
+    ],
+)
+async def test_a_postponed_fifo_message_waits_for_the_claim_only_where_it_helps(
+    max_attempts: int | None, on_exhausted: Literal["dead_letter", "retry"], receive: int, delay: float
+) -> None:
+    store = InMemoryIdempotencyStore()
+    await store.claim("taken", lock_ttl=900)
+    client = memory_client()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        raise AssertionError("it is claimed")
+
+    consumer = client.consumer(
+        client.queue("orders.fifo"),
+        handler,
+        middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=900, retry_delay=30)],
+        retry=fanferro.RetryPolicy(max_attempts=max_attempts),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+    )
+    result = await dispatch(consumer, build_message({"id": 1}, attempt=receive, group_id="g"))
+    assert result.calls == [("nack", {"delay": delay})]
+
+
+@pytest.mark.parametrize(
+    ("max_attempts", "lock_ttl", "retry_delay"),
+    [(5, 900, 30), (3, 900, 30), (5, 3600, 1), (4, 60, 600), (8, 40_000, 5)],
+)
+@pytest.mark.parametrize("on_exhausted", ["dead_letter", "discard"])
+async def test_a_crashed_workers_message_is_tried_again_by_a_fleet(
+    max_attempts: int, lock_ttl: float, retry_delay: float, on_exhausted: Literal["dead_letter", "discard"]
+) -> None:
+    # Each receive of a FIFO message goes to another process, which counts the postponements of the others as
+    # attempts. With the defaults the sixth receive came just as the claim ran out, 900 s after the crash: the
+    # message was dead-lettered, or dropped ("discard"), although no handler but the crashed one had seen it.
+    now = 0.0
+    store = InMemoryIdempotencyStore(clock=lambda: now)
+    await store.claim("taken", lock_ttl=lock_ttl)  # by the worker that crashed with the first receive
+    handled: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.attempt)
+
+    outcomes: list[object] = []
+    for receive in range(2, max_attempts + 2):
+        client = memory_client()
+        consumer = client.consumer(
+            client.queue("orders.fifo"),
+            handler,
+            middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=lock_ttl, retry_delay=retry_delay)],
+            retry=fanferro.RetryPolicy(max_attempts=max_attempts),
+            dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+        )
+        result = await dispatch(consumer, build_message({"id": 1}, attempt=receive, group_id="g"))
+        outcomes.append(result.outcome)
+        if result.outcome != "retried":
+            break
+        [(_, options)] = result.calls
+        now += options["delay"]
+    assert outcomes[-1] == "acked", outcomes
+    assert len(handled) == 1
+
+
 @pytest.mark.parametrize("error", [ValueError, fanferro.Reject])
 async def test_error_texts_that_no_message_can_carry_reach_the_dead_letter_queue_escaped(
     error: type[Exception], caplog: pytest.LogCaptureFixture
