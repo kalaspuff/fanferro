@@ -199,7 +199,10 @@ def _after_handler(message: Message[Any], limit: float) -> Generator[float]:
     deadline = settler._consumer._deadline if isinstance(settler, _Settler) else None
     if deadline is not None:
         late = max(deadline, begun)
-        limit = min(limit, late + (deadline + _DEADLINE_GRACE - late) / 2 - begun)
+        left = deadline + _DEADLINE_GRACE - late
+        if left < _DEADLINE_GRACE / 10:  # cancelled already (timers may be early), or about to be
+            left = _DEADLINE_GRACE  # what became of the message is decided, and the claim still worth a try
+        limit = min(limit, late + left / 2 - begun)
     ends = None if clock is None or clock.expired() else clock.when()
     if clock is None or ends is None:
         yield limit
