@@ -662,9 +662,11 @@ impl EngineInner {
         }
     }
 
-    /// When the message of a lease becomes visible by itself (`None`: whoever received it knows).
+    /// When the message of a lease becomes visible by itself (`None`: whoever received it knows, or an extension in
+    /// flight may change it).
     pub(crate) fn visible_until(&self, entry: &LeaseEntry) -> Option<Instant> {
-        (!self.settings.external).then_some(entry.visible_until)
+        let extending = entry.extending.as_ref().is_some_and(|extension| !extension.is_cancelled());
+        (!self.settings.external && !extending).then_some(entry.visible_until)
     }
 
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it

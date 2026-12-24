@@ -291,6 +291,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
     let SettleContext { client, queue_url, metrics, retry, backoff, give_up, .. } = context;
     let max_attempts = retry.max_attempts.max(1);
     let mut attempt = 0;
+    let mut refused = None;
     while !pending.is_empty() {
         let is_delete = pending[0].kind == SettleKind::Delete;
         let operation = if is_delete { "DeleteMessageBatch" } else { "ChangeMessageVisibilityBatch" };
@@ -326,6 +327,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                             let error = entry_error(operation, &entry);
                             let safe = !matches!(command.kind, SettleKind::Visibility(_)) || !may_have_applied(&error);
                             if error.is_retryable() && !last_attempt && safe {
+                                refused = Some(error);
                                 retry_later.push(command);
                             } else {
                                 reply(command, Err(error));
@@ -335,7 +337,9 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                 }
                 pending = retry_later;
             }
-            Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {}
+            Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {
+                refused = Some(error);
+            }
             Err(error) if error.is_retryable() && !last_attempt => {
                 // Retries and releases that may have been applied fail; extensions are sent again.
                 let (extensions, others): (Vec<_>, Vec<_>) =
@@ -365,9 +369,9 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
             matches!(command.kind, SettleKind::Visibility(_)) && command.visible_until.is_some_and(|until| until <= now)
         });
         for command in late {
-            let text =
-                "SQS did not take the change before the visibility of the message ran out, which is visible again";
-            reply(command, Err(Error::Lease(text.into())));
+            let refused = refused.as_ref().map(ToString::to_string).unwrap_or_default();
+            let text = format!("SQS did not take the change before the visibility of the message ran out: {refused}");
+            reply(command, Err(Error::Lease(text)));
         }
         pending = in_time;
     }

@@ -129,6 +129,8 @@ pub struct Lease {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     /// Settling slot: held while the settlement is in progress.
     settling: Mutex<Option<OwnedSemaphorePermit>>,
+    /// When the message becomes visible by itself, once the lease was left (see [`Lease::leave`]).
+    left: Mutex<Option<Instant>>,
     settled: AtomicBool,
     /// The next settlement is awaited by a handler (see [`Lease::mark_awaited`]).
     awaited: AtomicBool,
@@ -195,6 +197,7 @@ impl Lease {
             message,
             permit: Mutex::new(permit),
             settling: Mutex::new(None),
+            left: Mutex::new(None),
             settled: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
@@ -233,7 +236,9 @@ impl Lease {
         if self.is_settled() {
             return;
         }
-        if self.inner.leases.lock().remove(&self.id).is_some() {
+        let entry = self.inner.leases.lock().remove(&self.id);
+        if let Some(entry) = entry {
+            *self.left.lock() = self.inner.visible_until(&entry);
             self.inner.metrics.in_flight.add(-1);
         }
         self.permit.lock().take();
@@ -357,8 +362,11 @@ impl Lease {
             return;
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
-        command.visible_until =
-            self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
+        if matches!(kind, SettleKind::Visibility(_)) {
+            let left = *self.left.lock();
+            let held = self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
+            command.visible_until = held.or(left);
+        }
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
         if let Err(Some(reply)) = queue.push(command) {

@@ -642,6 +642,49 @@ fn failed_extensions_back_off_unless_retrying_soon_may_help() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_throttled_change_of_a_message_that_is_visible_again_is_tried_once() {
+    for (waited, expected) in [(0, 3), (6, 1)] {
+        for how in ["retry", "left", "dropped", "closed"] {
+            let broker = MemoryBroker::new("us-east-1", "000000000000");
+            let mut backend = broker.backend();
+            let throttled = Arc::new(
+                FailingVisibility::new(backend.sqs.clone()).with_error(AwsErrorKind::Throttling, "ThrottlingException"),
+            );
+            backend.sqs = throttled.clone();
+            let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+            let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+            let fx = Fixture { broker, client, url };
+            fx.send("one").await;
+            let engine = fx.engine(|c| {
+                c.visibility_timeout = 5.0;
+                c.heartbeat.enabled = false;
+                c.max_in_flight = 1;
+                c.settle.retry.max_attempts = 3;
+            });
+            let delivery = collect(&engine, 1).await.remove(0);
+            tokio::time::sleep(Duration::from_secs(waited)).await;
+            match how {
+                "retry" => drop(delivery.lease.nack(Duration::ZERO).await.unwrap_err()),
+                "left" => {
+                    delivery.lease.leave();
+                    delivery.lease.nack(Duration::ZERO).await.unwrap_err();
+                }
+                "dropped" => {
+                    drop(delivery);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                _ => {
+                    engine.close(true).await;
+                    drop(delivery);
+                }
+            }
+            let calls = throttled.calls.load(Ordering::SeqCst);
+            assert_eq!(calls, expected, "{how} after {waited} s");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn denied_extensions_back_off_and_are_reported_once_a_minute() {
     // A policy without sqs:ChangeMessageVisibility: retrying every second would make two calls and
     // a warning a second for these 20 leases until their visibility runs out.

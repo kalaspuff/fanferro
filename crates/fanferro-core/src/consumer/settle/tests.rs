@@ -259,7 +259,8 @@ async fn a_throttled_visibility_change_is_not_sent_again_once_another_consumer_m
     let (in_time, in_time_result) = change(1, release, Duration::from_secs(3600));
     let (extension, extension_result) = change(0, SettleKind::Extend(Duration::from_secs(30)), Duration::ZERO);
     flush(&context, vec![late, in_time, extension]).await;
-    assert!(matches!(late_result.await.unwrap(), Err(Error::Lease(_))));
+    let error = late_result.await.unwrap().unwrap_err();
+    assert!(matches!(&error, Error::Lease(text) if text.contains("ThrottlingException")), "{error:?}");
     in_time_result.await.unwrap().unwrap();
     extension_result.await.unwrap().unwrap();
     assert_eq!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
