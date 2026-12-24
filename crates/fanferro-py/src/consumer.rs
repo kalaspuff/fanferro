@@ -10,6 +10,7 @@ use fanferro_core::types::reserved;
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
+use tokio::time::Instant;
 
 use crate::client::pointer_to_py;
 use crate::convert::{Repr, StringMap, attributes_to_py, message_time_to_py, seconds, time_to_py};
@@ -69,22 +70,41 @@ impl PyConsumerEngine {
         })
     }
 
-    /// Leases and decodes the records of an SQS event an AWS Lambda event source mapping
-    /// received (`event["Records"]`); resolves to their deliveries, in order (engines configured
-    /// with `external` only).
-    fn accept_records<'py>(&self, py: Python<'py>, records: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    /// Leases the records of an SQS event an AWS Lambda event source mapping received
+    /// (`event["Records"]`, engines configured with `external` only) and begins to decode them. Returns each
+    /// one's message group and an awaitable of its delivery (`None` for an SNS subscription confirmation, which is
+    /// handled here), in their order. What is not fetched after `timeout` seconds cannot be fetched for now.
+    #[pyo3(signature = (records, timeout=None))]
+    fn accept_records<'py>(
+        &self,
+        py: Python<'py>,
+        records: &Bound<'py, PyAny>,
+        timeout: Option<f64>,
+    ) -> PyResult<Vec<(Option<String>, Bound<'py, PyAny>)>> {
         let engine = self.engine()?;
+        let until = seconds(timeout, "timeout")?.and_then(|timeout| Instant::now().checked_add(timeout));
         let records: Vec<SqsEventRecord> = pythonize::depythonize(records)
             .map_err(|err| ValidationError::new_err(format!("invalid SQS event records: {err}")))?;
         let messages = records.into_iter().map(SqsEventRecord::into_received).collect::<Result<Vec<_>, _>>();
         let messages = messages.map_err(|error| to_py_err_with(py, &error))?;
-        future_into_py(py, async move {
-            let deliveries = engine.accept_records(messages).await;
-            Convert(move |py: Python<'_>| match deliveries {
-                Ok(deliveries) => deliveries_to_py(py, deliveries),
-                Err(error) => Err(to_py_err_with(py, &error)),
+        let pid = std::process::id();
+        let accepted = engine.accept_records(messages).map_err(|error| to_py_err_with(py, &error))?;
+        accepted
+            .into_iter()
+            .map(|record| {
+                let group = record.message().system.message_group_id.clone();
+                let delivery = future_into_py(py, async move {
+                    let delivery = record.decode(until).await;
+                    Convert(move |py: Python<'_>| {
+                        delivery
+                            .map(|inner| Py::new(py, PyDelivery { inner: Arc::new(inner), pid }))
+                            .transpose()?
+                            .into_py_any(py)
+                    })
+                })?;
+                Ok((group, delivery))
             })
-        })
+            .collect()
     }
 
     /// Takes the receipt handles of the accepted records settled with a delete since the last

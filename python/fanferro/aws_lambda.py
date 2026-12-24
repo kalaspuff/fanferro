@@ -23,7 +23,8 @@ How outcomes map to the response:
   the dead-letter queue by fanferro) and requeued (a copy sent to the queue) records are left out:
   Lambda deletes them;
 * retried, released or unsettled records (``auto_ack=False``), records whose settlement failed and
-  records still running when the invocation's time runs out are listed: they stay in the queue. A
+  records still running when the invocation's time runs out are listed: they stay in the queue, as do
+  those whose payload or SNS certificate could not be fetched by then (the others do not wait for them). A
   retry also sets the record's visibility timeout to the retry policy's backoff, as a consumer
   does (``ChangeMessageVisibility``; when that fails, the record comes back after the queue's
   visibility timeout);
@@ -180,7 +181,8 @@ class SqsEventHandler:
         """Registers a route on this handler's router (see :meth:`fanferro.Router.route`).
 
         A batch route (``batch=Batch(...)``) gets the records of an event it matches in one batch,
-        as soon as all of them joined it (``max_wait`` is not waited for).
+        as soon as all of them joined it. It waits for ``max_wait`` at most, and only for records whose
+        payload is still being fetched.
         """
         return self.router.route(message_type, batch=batch, when=when, priority=priority, name=name)
 
@@ -209,7 +211,8 @@ class SqsEventHandler:
             event: The event Lambda invoked the function with (``{"Records": [...]}``).
             context: Lambda's context object: handlers still running ``timeout_margin`` seconds
                 before the invocation times out are cancelled, which counts as a failure: their
-                records are reported as failed and come back after the retry policy's backoff.
+                records are reported as failed and come back after the retry policy's backoff. So are
+                fetches of payloads, whose records come back like any that cannot be fetched for now.
                 ``None`` sets no limit.
 
         Returns:

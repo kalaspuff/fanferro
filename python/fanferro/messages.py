@@ -338,6 +338,7 @@ class Message[T]:
 
     __slots__ = (
         "_body",
+        "_clock",
         "_data",
         "_handed_back",
         "_json",
@@ -393,6 +394,7 @@ class Message[T]:
         self._settlement_failed = False  # a settlement call raised (see the consumer's _Settler)
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
+        self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -425,6 +427,7 @@ class Message[T]:
         message._settlement_failed = False
         message._settlements = None
         message._slot = None
+        message._clock = None
         message._unprepared = None
         message._body = _UNSET
         message._data = None

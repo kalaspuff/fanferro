@@ -107,6 +107,35 @@ impl Delivery {
     }
 }
 
+/// A message that someone else received, leased and not decoded yet (see [`ConsumerEngine::accept_records`]).
+#[derive(Debug)]
+pub struct AcceptedRecord(Lease);
+
+impl AcceptedRecord {
+    /// The message as received from SQS.
+    pub fn message(&self) -> &ReceivedMessage {
+        self.0.message()
+    }
+
+    /// Decodes it like a received message. `None` for an SNS subscription confirmation, which is handled here. A
+    /// payload or certificate that is not there by `until` counts as one that cannot be fetched for now
+    /// ([`Delivery::unfetched`]).
+    pub async fn decode(self, until: Option<Instant>) -> Option<Delivery> {
+        let inner = self.0.inner.clone();
+        inner.decode(self.0, until).await
+    }
+}
+
+/// What `fetching` brings, unless it is not there by `until`.
+async fn fetched<T>(fetching: impl Future<Output = Result<T>>, until: Option<Instant>) -> Result<T> {
+    let Some(until) = until else { return fetching.await };
+    tokio::time::timeout_at(until, fetching).await.unwrap_or_else(|_| {
+        Err(Error::Timeout(
+            "what the message needs of S3 or SNS did not arrive before the invocation's time ran out".into(),
+        ))
+    })
+}
+
 /// The outcome of unwrapping a delivery with the engine's envelopes.
 #[derive(Debug)]
 pub enum Unwrapped {
@@ -632,7 +661,7 @@ impl EngineInner {
         self.decoders.spawn(async move {
             // Decoded concurrently (claim-check downloads overlap), handed over in order and
             // together, so the dispatcher sees the whole receive batch at once.
-            let decode = futures::future::join_all(leased.into_iter().map(|lease| inner.decode(lease)));
+            let decode = futures::future::join_all(leased.into_iter().map(|lease| inner.decode(lease, None)));
             // A stop that aborts receiving does not wait for downloads (which may take minutes,
             // past a container's grace period, #188): dropping the decodes drops their leases,
             // which releases the messages (or leaves them, after `leave_unsettled`).
@@ -712,15 +741,17 @@ impl EngineInner {
         }
     }
 
-    /// Decodes a message (`None`: it was settled, or released to come back later).
+    /// Decodes a message (`None`: it was settled, or released to come back later). What it needs of S3 or SNS and
+    /// did not get by `until` cannot be fetched for now ([`Delivery::unfetched`]).
     ///
     /// A panic costs this message only, which then counts as one that cannot be decoded: the others that were received
     /// with it are decoded by the same task.
-    async fn decode(self: &Arc<Self>, lease: Lease) -> Option<Delivery> {
+    async fn decode(self: &Arc<Self>, lease: Lease, until: Option<Instant>) -> Option<Delivery> {
         let received_at = OffsetDateTime::now_utc();
         let message = lease.message.clone();
         let mut held = Some(lease);
-        if let Ok(decoded) = AssertUnwindSafe(self.decode_held(message, received_at, &mut held)).catch_unwind().await {
+        let decode = self.decode_held(message, received_at, until, &mut held);
+        if let Ok(decoded) = AssertUnwindSafe(decode).catch_unwind().await {
             return decoded;
         }
         self.metrics.decode_failures.inc();
@@ -741,6 +772,7 @@ impl EngineInner {
         self: &Arc<Self>,
         message: Arc<ReceivedMessage>,
         received_at: OffsetDateTime,
+        until: Option<Instant>,
         held: &mut Option<Lease>,
     ) -> Option<Delivery> {
         if self.settings.verify_md5 {
@@ -774,7 +806,7 @@ impl EngineInner {
         if let Ok(Some(document)) = &mut unwrapped {
             let url = document.signed.signing_cert_url.as_deref().unwrap_or_default();
             let own_region = is_served_in(url, self.client.region());
-            match self.client.verify_sns_signature(&document.signed).await {
+            match fetched(self.client.verify_sns_signature(&document.signed), until).await {
                 Ok(verified) => {
                     document.info.verified = verified;
                     if verified {
@@ -827,7 +859,7 @@ impl EngineInner {
                 };
             }
         }
-        let decoded = self.client.transport().decode(body, attributes).await;
+        let decoded = fetched(self.client.transport().decode(body, attributes), until).await;
         match &decoded {
             Ok(DecodedBody { pointer: Some(pointer), wire }) => {
                 self.health.lock().payloads.end();
@@ -1234,18 +1266,16 @@ impl ConsumerEngine {
         Ok(())
     }
 
-    /// Leases and decodes messages that someone else received (an AWS Lambda event source
-    /// mapping), like received messages, and returns their deliveries in order (SNS subscription
-    /// confirmations are handled and left out, as when receiving). Settling them records deletes
-    /// instead of sending them ([`Self::take_deleted`]); visibility changes, dead-letter and
-    /// requeue copies are sent. Their in-flight slots are not limited: whoever received the
+    /// Leases messages that someone else received (an AWS Lambda event source mapping), to be decoded one by one, in
+    /// their order. Settling them records deletes instead of sending them ([`Self::take_deleted`]); visibility
+    /// changes, dead-letter and requeue copies are sent. Their in-flight slots are not limited: whoever received the
     /// messages bounds how many arrive at once.
     ///
     /// # Errors
     ///
     /// [`Error::Config`] unless the engine was configured with `external` messages and is
     /// running.
-    pub async fn accept_records(&self, messages: Vec<ReceivedMessage>) -> Result<Vec<Delivery>> {
+    pub fn accept_records(&self, messages: Vec<ReceivedMessage>) -> Result<Vec<AcceptedRecord>> {
         let inner = &self.inner;
         if !inner.settings.external {
             return Err(Error::config("accept_records needs a consumer engine configured with external = true"));
@@ -1268,8 +1298,7 @@ impl ConsumerEngine {
                 .collect()
         };
         inner.received(&leased);
-        let decoded = futures::future::join_all(leased.into_iter().map(|lease| inner.decode(lease))).await;
-        Ok(decoded.into_iter().flatten().collect())
+        Ok(leased.into_iter().map(AcceptedRecord).collect())
     }
 
     /// Takes the receipt handles of the messages settled with a delete (acked, dead-lettered,

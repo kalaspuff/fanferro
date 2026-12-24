@@ -644,7 +644,8 @@ Tests call `build(fanferro.testing.memory_client())`, send messages to the queue
 `await fanferro.testing.invoke_sqs_handler(handler, queue)`: it receives up to 10 messages as the
 event source mapping would, awaits `handler.handle(event)` and deletes the records the response does
 not list. `await handler.handle({"Records": [...]})` takes an event built by hand. A batch route
-gets the records of an invocation that it matches in one batch (`Batch.max_wait` is not waited for).
+gets the records of an invocation that it matches in one batch (it waits for `Batch.max_wait` at most, and only for
+records whose payload is still being fetched).
 
 The function returns `batchItemFailures` (typed `fanferro.aws_lambda.SqsBatchResponse`): acked, discarded, dead-lettered and requeued records are
 left out (Lambda deletes them), retried, released and unsettled ones listed (a retry also sets the

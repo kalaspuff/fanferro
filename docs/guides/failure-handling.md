@@ -139,8 +139,11 @@ with the default of 5 attempts that makes about 27 minutes in all, so raise `max
   some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
 * With `reference="both"` such a fetch takes some 70 seconds, as it tries the URL as well: make that visibility timeout 90
-  seconds or more. Give a Lambda function a timeout above it too. One that ends earlier, while S3 is silent, is cut off
-  before it has handled the other records of its batch, each time, until SQS moves them to the dead-letter queue.
+  seconds or more.
+* In AWS Lambda a fetch ends with the time of the invocation (`timeout_margin` before the function times out), and its
+  message goes back as above. The other records of the batch do not wait for it, but on a FIFO queue those behind it in its
+  group go back too. The function returns only then, so while S3 is silent an invocation with such a record takes all of its
+  time.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
