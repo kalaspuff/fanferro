@@ -471,12 +471,14 @@ class _GroupSequencer:
         self._consumer._spawn(self._drain(group))
 
     def _over(self) -> bool:
-        """Whether no message may begin any more: the consumer stopped (and maybe started again), or drained enough."""
+        """Whether what waits is to be dropped: the consumer stopped (and maybe started again), or drained enough."""
         consumer = self._consumer
         if consumer._sequencer is not self or consumer._state == "stopped":
             return True
+        if consumer._state != "stopping" or consumer.shutdown_policy.release_prefetched:
+            return False  # a stop that releases what waits does so message by message, in _run()
         deadline = consumer._drain_deadline
-        return consumer._state == "stopping" and deadline is not None and time.monotonic() >= deadline
+        return deadline is not None and time.monotonic() >= deadline
 
     async def _drain(self, group: str) -> None:
         queue = self._pending[group]

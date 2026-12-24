@@ -232,7 +232,13 @@ async def test_a_group_ends_with_the_run_of_its_handler(
         assert (await queue.approximate_count()).visible == 1
 
 
-async def test_a_group_begins_no_message_after_the_drain_deadline(memory_client: fanferro.Client) -> None:
+@pytest.mark.parametrize(
+    ("release_prefetched", "release_unfinished", "visible"),
+    [(True, True, 2), (True, False, 2), (False, True, 2), (False, False, 0)],
+)
+async def test_a_group_begins_no_message_after_the_drain_deadline(
+    release_prefetched: bool, release_unfinished: bool, visible: int, memory_client: fanferro.Client
+) -> None:
     # It did once a cancelled handler returned as if nothing was, and the stop released the message meanwhile.
     queue, handled = memory_client.queue("stops-late.fifo"), []
 
@@ -241,7 +247,9 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(memory_client:
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.sleep(3600)
 
-    policy = fanferro.ShutdownPolicy(drain_timeout=0, release_prefetched=False)
+    policy = fanferro.ShutdownPolicy(
+        drain_timeout=0, release_prefetched=release_prefetched, release_unfinished=release_unfinished
+    )
     consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60, shutdown=policy)
     async with memory_client:
         await queue.send_batch([fanferro.OutgoingMessage(body={"n": n}, group_id="g") for n in range(3)])
@@ -249,7 +257,7 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(memory_client:
         await wait_for(lambda: bool(handled) and not consumer.stats().engine.buffered)
         await consumer.stop()
         assert handled == [0]
-        assert (await queue.approximate_count()).visible == 2
+        assert (await queue.approximate_count()).visible == visible
 
 
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
