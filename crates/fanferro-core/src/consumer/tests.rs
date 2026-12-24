@@ -3240,11 +3240,14 @@ async fn messages_near_the_size_limit_are_dead_lettered() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_dead_letter_copy_refused_in_passing_keeps_its_metadata() {
-    // Refused once, each time that it has the metadata, and as too large, which it would be again.
-    for (code, times, metadata) in
-        [("InvalidAddress", 1, true), ("InvalidAddress", 2, false), ("InvalidParameterValue", 1, false)]
-    {
+async fn a_dead_letter_copy_goes_without_its_metadata_only_where_that_is_too_large() {
+    // How often SQS refuses the copy, and whether it lies in the dead-letter queue then, with the metadata.
+    for (code, times, copied) in [
+        ("InvalidAddress", 1, Some(true)),
+        ("InvalidAddress", 2, None),
+        ("InvalidParameterValue", 1, Some(false)),
+        ("AWS.SimpleQueueService.InvalidParameterValue", 1, Some(false)),
+    ] {
         let fx = fixture(ClientConfig::default()).await;
         let sqs = fx.client.backend().sqs.clone();
         let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
@@ -3252,12 +3255,94 @@ async fn a_dead_letter_copy_refused_in_passing_keeps_its_metadata() {
         let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
         let delivery = collect(&engine, 1).await.remove(0);
         fx.broker.fail(Fault { times: Some(times), ..Fault::new("sqs:SendMessage", code) }).unwrap();
-        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
-        let [dead] = <[_; 1]>::try_from(fx.broker.queue_messages(&dlq).unwrap()).ok().unwrap();
-        assert_eq!(dead.attributes.contains_key("fanferro.dead-letter"), metadata, "{code}, {times} times");
-        assert!(fx.stored().is_empty());
+        let result = delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await;
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        let metadata = dead.first().map(|dead| dead.attributes.contains_key("fanferro.dead-letter"));
+        assert_eq!(metadata, copied, "{code}, {times} times");
+        assert_eq!(result.is_ok(), copied.is_some(), "{code}, {times} times");
+        assert_eq!(fx.stored().is_empty(), copied.is_some(), "it stays until there is a copy");
         engine.close(true).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
+    // How long the outage lasts, what SQS says, whether heartbeats keep the message, and when the call is over.
+    for (outage, code, heartbeat, copied, within) in [
+        (90, "ServiceUnavailable", true, true, 90..110),
+        (600, "ServiceUnavailable", true, false, 100..150),
+        (90, "AccessDenied", true, false, 0..2),
+        (90, "ServiceUnavailable", false, false, 0..2),
+    ] {
+        let fx = fixture(ClientConfig::default()).await;
+        let sqs = fx.client.backend().sqs.clone();
+        let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+        fx.send("m").await;
+        let engine = fx.engine(|c| {
+            c.dead_letter_queue_url = Some(dlq.clone());
+            c.heartbeat.enabled = heartbeat;
+            c.visibility_timeout = 30.0;
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        fx.broker.fail(Fault { times: None, ..Fault::new("sqs:SendMessage", code) }).unwrap();
+        let began = tokio::time::Instant::now();
+        let heal = async {
+            tokio::time::sleep(Duration::from_secs(outage)).await;
+            fx.broker.clear_faults();
+        };
+        let details = BTreeMap::from([("error_message".to_string(), "no such order".to_string())]);
+        let dead_letter = async { (delivery.lease.dead_letter("handler failed", &details).await, began.elapsed()) };
+        let ((result, took), ()) = tokio::join!(dead_letter, heal);
+        assert_eq!(result.is_ok(), copied, "{outage} s of {code}: {result:?}");
+        assert!(within.contains(&took.as_secs()), "{outage} s of {code}: {took:?}");
+        let dead = fx.broker.queue_messages(&dlq).unwrap();
+        assert_eq!(dead.len(), usize::from(copied));
+        if let [dead] = &dead[..] {
+            assert!(dead.attributes["fanferro.dead-letter"].as_text().unwrap().contains("no such order"));
+            assert!(fx.stored().is_empty());
+        }
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_does_not_wait_for_a_dead_letter_queue_that_is_out() {
+    let fx = fixture(ClientConfig::default()).await;
+    let sqs = fx.client.backend().sqs.clone();
+    let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    fx.send("m").await;
+    let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+    let delivery = collect(&engine, 1).await.remove(0);
+    fx.broker.fail(Fault { times: None, ..Fault::new("sqs:SendMessage", "ServiceUnavailable") }).unwrap();
+    let details = BTreeMap::new();
+    let stop = async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        engine.stop_receiving(false).await;
+        tokio::time::Instant::now()
+    };
+    let (result, stopped) = tokio::join!(delivery.lease.dead_letter("handler failed", &details), stop);
+    assert!(result.is_err());
+    assert!(stopped.elapsed() < Duration::from_secs(1), "{:?}", stopped.elapsed());
+    engine.close(true).await;
+    assert_eq!(fx.stored().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_letter_metadata_may_hold_any_text() {
+    // SQS takes neither U+FFFE nor U+FFFF, and JSON leaves them as they are.
+    let fx = fixture(ClientConfig::default()).await;
+    let sqs = fx.client.backend().sqs.clone();
+    let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    fx.send("m").await;
+    let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+    let delivery = collect(&engine, 1).await.remove(0);
+    let text = "\0\u{b}\u{fffe}\u{ffff}\u{fffd}\\\u{10ffff}";
+    delivery.lease.dead_letter(text, &BTreeMap::from([(text.to_string(), text.to_string())])).await.unwrap();
+    let dead = fx.broker.queue_messages(&dlq).unwrap().remove(0);
+    let info: serde_json::Value =
+        serde_json::from_str(dead.attributes["fanferro.dead-letter"].as_text().unwrap()).unwrap();
+    assert_eq!((info["reason"].as_str(), info[text].as_str()), (Some(text), Some(text)));
+    engine.close(true).await;
 }
 
 #[tokio::test(start_paused = true)]

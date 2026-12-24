@@ -10,7 +10,7 @@ import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
-from fanferro.testing import build_message, dispatch, memory_client
+from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek
 
 # Retries wait the attempt's delay (2 s for attempt 2), leaving a message waits the longest.
 _BACKOFF = fanferro.Backoff(initial=1.0, maximum=60.0, multiplier=2.0, jitter=False)
@@ -147,3 +147,32 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
     assert await _postponed("orders", full) == [("nack", {"delay": 7.0})]
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 7.0})]
+
+
+@pytest.mark.parametrize("error", [ValueError, fanferro.Reject])
+async def test_error_texts_that_no_message_can_carry_reach_the_dead_letter_queue_escaped(
+    error: type[Exception],
+) -> None:
+    # The name of a file that is not UTF-8 has lone surrogates, and SQS refuses U+FFFF.
+    client = memory_client()
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    failed: list[fanferro.Event] = []
+    client.on("message.dead_letter_failed", failed.append)
+    handled: list[object] = []
+
+    async def cannot_open(message: fanferro.Message[Any]) -> None:
+        handled.append(message.body)
+        raise error("cannot open 'caf\udce9\uffff.txt'")
+
+    consumer = client.consumer(queue, wait_time=0, retry=fanferro.RetryPolicy(max_attempts=1))
+    consumer.default(cannot_open)
+    async with client:
+        await client.provision()
+        await queue.send({"id": 1})
+        await consume_until(consumer, lambda: consumer.stats().engine.messages_dead_lettered == 1)
+        [dead] = await peek(client.queue("orders-dlq"))
+    info = dead.dead_letter_info
+    assert info is not None
+    assert info.error_message == "cannot open 'caf\\udce9\uffff.txt'"
+    assert info.error_type == f"{error.__module__}.{error.__qualname__}"
+    assert (len(handled), failed) == (1, [])
