@@ -315,7 +315,7 @@ class _Destination(_Resource):
         return self._encode_now(context.message, info)
 
     def _encode_now(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
-        wire, message_type = self._encode_wire(message)
+        wire, message_type, trace_header = self._encode_wire(message)
         return PreparedMessage(
             destination=self._destination_for(info),
             destination_name=self.name,
@@ -327,11 +327,11 @@ class _Destination(_Resource):
             # Middleware may have set a timedelta after the message was created.
             delay=optional_seconds(message.delay, "delay"),
             sns_subject=message.sns_subject,
-            trace_header=message.trace_header,
+            trace_header=trace_header,
         )
 
-    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None]:
-        """Encodes and wraps ``message`` (setting its group id and trace header): its wire message and type."""
+    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None, str | None]:
+        """Encodes and wraps ``message`` (setting its group id): its wire message, type and AWS trace header."""
         client = self._client
         if message.group_id is None and self._group_id is not None:
             message.group_id = self._group_id(message) if callable(self._group_id) else self._group_id
@@ -342,13 +342,17 @@ class _Destination(_Resource):
         # AWS services send their notifications without trace context (and without attributes):
         # those sent as they do (tests that put S3 or EventBridge events on a queue) carry none, so
         # their consumer's span does not join the sender's trace.
+        #
+        # What inject() adds is of this send only, also when it fails: the application may send the message again.
         own_headers = frozenset(message.headers) if message.headers else _NO_NAMES
+        own_trace_header = message.trace_header
         trace_attributes = (
             None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
         )
         trace_headers = message.headers.keys() - own_headers if len(message.headers) > len(own_headers) else _NO_NAMES
         headers, data_schema = message.headers, message.data_schema
-        if trace_headers:  # of this send only, also when it fails: the application may send the message again
+        trace_header, message.trace_header = message.trace_header, own_trace_header
+        if trace_headers:
             headers = dict(headers)
             for name in trace_headers:
                 del message.headers[name]
@@ -382,13 +386,15 @@ class _Destination(_Resource):
                     raise ValidationError(f"attribute {name!r} uses the reserved 'fanferro.' prefix")
                 attributes[name] = to_attribute_value(value)
             if trace_attributes:
-                self._add_trace_attributes(attributes, trace_attributes, wire.body, message)
+                self._add_trace_attributes(attributes, trace_attributes, wire.body, trace_header)
             wire = wire.replace(attributes=attributes)
         if trace_attributes or trace_headers:
             if attributes is None:
                 attributes = dict(wire.attributes)
-            wire = self._fit_trace(wire, attributes, trace_attributes or {}, trace_headers, message, payload, envelope)
-        return wire, message_type
+            wire = self._fit_trace(
+                wire, attributes, trace_attributes or {}, trace_headers, trace_header, message, payload, envelope
+            )
+        return wire, message_type, trace_header
 
     def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
         if isinstance(envelope, _DESTINATION_ENVELOPES):
@@ -401,7 +407,7 @@ class _Destination(_Resource):
         attributes: dict[str, AttributeValue],
         trace: dict[str, str],
         body: bytes,
-        message: OutgoingMessage,
+        trace_header: str | None,
     ) -> None:
         """Adds the trace context attributes that fit into the attribute limit.
 
@@ -421,7 +427,7 @@ class _Destination(_Resource):
         dropped = [key for key in trace if key not in attributes]
         if dropped and len(attributes) <= MAX_ATTRIBUTES:
             self._warn_of_trace_left_out(
-                dropped, message, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
+                dropped, trace_header, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
             )
 
     def _fit_trace(
@@ -430,6 +436,7 @@ class _Destination(_Resource):
         attributes: dict[str, AttributeValue],
         trace: dict[str, str],
         headers: Collection[str],
+        trace_header: str | None,
         message: OutgoingMessage,
         payload: Payload,
         envelope: Envelope,
@@ -474,7 +481,7 @@ class _Destination(_Resource):
                 return wire
         lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added and key not in carried]
         if lost:
-            self._warn_of_trace_left_out(lost, message, f"it would be larger than {limit} bytes", "the size")
+            self._warn_of_trace_left_out(lost, trace_header, f"it would be larger than {limit} bytes", "the size")
         return fitting
 
     def _fits(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool:
@@ -494,13 +501,13 @@ class _Destination(_Resource):
             pass  # refused for something else, with or without the trace
         return True
 
-    def _warn_of_trace_left_out(self, dropped: list[str], message: OutgoingMessage, limit: str, reduce: str) -> None:
+    def _warn_of_trace_left_out(self, dropped: list[str], trace_header: str | None, limit: str, reduce: str) -> None:
         if limit in self._trace_warned:
             return
         self._trace_warned.add(limit)
         fallback = (
             "the trace continues through the AWS trace header"
-            if message.trace_header is not None
+            if trace_header is not None
             else "the trace context is not propagated"
         )
         self._client.events.emit(
@@ -563,11 +570,11 @@ class _Destination(_Resource):
                     delay, sns_subject, trace_header = prepared.delay, prepared.sns_subject, prepared.trace_header
                 else:
                     # Without middleware nothing reads a PreparedMessage: pass the fields directly.
-                    wire, message_type = self._encode_wire(message)
+                    wire, message_type, trace_header = self._encode_wire(message)
                     destination = self._destination_for(info)
                     message_id, group_id, deduplication_id = message.id, message.group_id, message.deduplication_id
                     delay = optional_seconds(message.delay, "delay")  # may have been changed after creation
-                    sns_subject, trace_header = message.sns_subject, message.trace_header
+                    sns_subject = message.sns_subject
                 receipt = await core.publish(
                     self._native_destination(core, destination),
                     wire,

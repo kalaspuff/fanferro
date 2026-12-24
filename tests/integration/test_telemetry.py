@@ -513,6 +513,34 @@ async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str,
     assert [carried for carried, _ in itertools.groupby(traced)] == [["traceparent", "tracestate"], ["traceparent"], []]
 
 
+@pytest.mark.parametrize("middleware", [False, True])
+async def test_a_message_sent_again_has_the_trace_of_each_send(middleware: bool, otel: Any, name: Any) -> None:
+    tracer_provider, _, meter_provider, _ = otel
+    everywhere = (Carrier.MESSAGE_ATTRIBUTES, Carrier.ENVELOPE, Carrier.AWS_TRACE_HEADER)
+    telemetry = fanferro.Telemetry(
+        tracer_provider=tracer_provider, meter_provider=meter_provider, propagation=Propagation(inject=everywhere)
+    )
+    tracer = tracer_provider.get_tracer("test")
+    async with testing.memory_client(telemetry=telemetry) as client:
+        if middleware:
+            client.publish_middleware.append(lambda context, call_next: call_next(context))
+        queue = client.queue(name("sent-again"), envelope=CloudEventsEnvelope())
+        message = fanferro.OutgoingMessage({"n": 1})
+        for _ in range(2):
+            with tracer.start_as_current_span("request"):
+                await queue.send(message)
+            assert (message.trace_header, message.headers) == (None, {})
+        traces = []
+        for received in await testing.drain(queue):
+            assert received.trace_header is not None
+            attribute, header = received.raw_attributes["traceparent"].value, received.headers["traceparent"]
+            trace = str(attribute).split("-")[1]
+            assert str(header).split("-")[1] == trace
+            assert f"1-{trace[:8]}-{trace[8:]}" in received.trace_header
+            traces.append(trace)
+        assert len(set(traces)) == 2
+
+
 async def test_a_message_that_could_not_be_encoded_keeps_no_trace(otel: Any, name: Any) -> None:
     # Else its headers count as the application's when it is sent again: with the trace of the first try.
     tracer_provider, _, meter_provider, _ = otel
