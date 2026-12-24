@@ -1,0 +1,408 @@
+//! Fetching by URL: payloads that a pointer names with a presigned URL, and the certificates that SNS signs with.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use time::macros::format_description;
+use time::{OffsetDateTime, PrimitiveDateTime};
+use tokio::time::Instant;
+
+use super::PayloadBuffer;
+use crate::backend::HttpFetch;
+use crate::error::{Error, Result};
+use crate::retry::Backoff;
+
+/// How often a URL is asked for: calls of the AWS SDK have five attempts.
+const ATTEMPTS: u32 = 5;
+
+/// How long the server may say nothing, before its answer or in the middle of it (as `Timeouts.read`).
+const SILENCE: Duration = Duration::from_secs(10);
+
+/// How long connecting may take (as `Timeouts.connect`).
+const CONNECT: Duration = Duration::from_millis(3100);
+
+/// How long a URL is asked for again although no attempt got any data: the caller may have another way to the
+/// payload, or a deadline of its own (an AWS Lambda function).
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// How long a fetch may take in all, for a server that sends a little at a time.
+const LONGEST: Duration = Duration::from_secs(300);
+
+/// `reqwest`-based fetcher for presigned URLs. Its client is built on first use: building it loads
+/// the system's root certificates (milliseconds), which most applications never need.
+///
+/// Redirects are not followed: the transport checks the URL of a pointer against the allowed hosts
+/// before fetching it, and a redirect would lead the request to a host it never checked.
+#[derive(Debug)]
+pub(super) struct ReqwestFetch {
+    client: Mutex<Current>,
+    silence: Duration,
+    patience: Duration,
+    longest: Duration,
+    backoff: Backoff,
+}
+
+#[derive(Debug, Default)]
+struct Current {
+    client: Option<reqwest::Client>,
+    /// How often it was given up.
+    generation: u64,
+}
+
+/// Why an attempt failed.
+struct Failure {
+    error: Error,
+    /// Whether another one may do better.
+    passes: bool,
+    /// Whether it had received some of the payload.
+    progressed: bool,
+}
+
+impl From<Error> for Failure {
+    /// One that lasts.
+    fn from(error: Error) -> Self {
+        Self { error, passes: false, progressed: false }
+    }
+}
+
+impl Default for ReqwestFetch {
+    fn default() -> Self {
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        Self { client: Mutex::default(), silence: SILENCE, patience: PATIENCE, longest: LONGEST, backoff }
+    }
+}
+
+impl ReqwestFetch {
+    /// The client, and which one it is.
+    fn client(&self) -> Result<(reqwest::Client, u64)> {
+        let mut current = self.client.lock();
+        if let Some(client) = &current.client {
+            return Ok((client.clone(), current.generation));
+        }
+        let built = reqwest::Client::builder()
+            .connect_timeout(CONNECT)
+            .read_timeout(self.silence)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("fanferro/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|err| Error::config(format!("cannot build HTTP client: {err}")))?;
+        current.client = Some(built.clone());
+        Ok((built, current.generation))
+    }
+
+    /// Drops the idle connections, unless that happened since `generation`.
+    fn start_over(&self, generation: u64) {
+        let mut current = self.client.lock();
+        if current.generation == generation {
+            *current = Current { client: None, generation: generation + 1 };
+        }
+    }
+
+    async fn try_get(&self, url: &str, max_bytes: usize, limit: Duration) -> std::result::Result<Bytes, Failure> {
+        let (client, generation) = self.client()?;
+        let broken = |err: reqwest::Error, progressed: bool| {
+            if err.is_timeout() && !err.is_connect() {
+                // The connections that lie idle are likely as dead (see `connections`).
+                self.start_over(generation);
+            }
+            Failure { error: Error::Http(redact_url_error(&err)), passes: true, progressed }
+        };
+        let mut response = client.get(url).timeout(limit).send().await.map_err(|err| broken(err, false))?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(Failure::from(Error::Payload(format!(
+                "payload URL answered with a redirect (HTTP {status}); redirects are not followed, so that a \
+                 pointer cannot lead to a host outside the allowed hosts"
+            ))));
+        }
+        if !status.is_success() {
+            return Err(if status.as_u16() == 404 || status.as_u16() == 403 {
+                Failure::from(inaccessible_url_error(url, status, OffsetDateTime::now_utc()))
+            } else {
+                let passes = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+                Failure { error: Error::Http(format!("GET returned HTTP {status}")), passes, progressed: false }
+            });
+        }
+        let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes)?;
+        let mut progressed = false;
+        while let Some(chunk) = response.chunk().await.map_err(|err| broken(err, progressed))? {
+            buffer.push(&chunk)?;
+            progressed = true;
+        }
+        Ok(buffer.finish())
+    }
+}
+
+#[async_trait]
+impl HttpFetch for ReqwestFetch {
+    async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+        let began = Instant::now();
+        let mut attempt = 0;
+        // Up to when another attempt may begin: a while after there was data, or since the first.
+        let mut patience = self.patience;
+        loop {
+            let failure = match self.try_get(url, max_bytes, self.longest.saturating_sub(began.elapsed())).await {
+                Ok(data) => return Ok(data),
+                Err(failure) => failure,
+            };
+            let pause = self.backoff.delay(attempt);
+            attempt += 1;
+            if failure.progressed {
+                patience = began.elapsed() + self.patience;
+            }
+            if !failure.passes || attempt == ATTEMPTS || began.elapsed() + pause >= patience.min(self.longest) {
+                return Err(failure.error);
+            }
+            tokio::time::sleep(pause).await;
+        }
+    }
+}
+
+/// Why a presigned URL was refused: it expired (by its `X-Amz-Date` and `X-Amz-Expires`), or it
+/// is not accessible for another reason. The URL itself is left out: it carries credentials.
+fn inaccessible_url_error(url: &str, status: reqwest::StatusCode, now: OffsetDateTime) -> Error {
+    let parsed = reqwest::Url::parse(url).ok();
+    let parameter =
+        |name: &str| parsed.as_ref()?.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
+    let signed_at = parameter("X-Amz-Date").and_then(|date| {
+        PrimitiveDateTime::parse(&date, format_description!("[year][month][day]T[hour][minute][second]Z")).ok()
+    });
+    let lifetime = parameter("X-Amz-Expires").and_then(|seconds| seconds.parse::<i64>().ok());
+    if let (Some(signed_at), Some(lifetime)) = (signed_at, lifetime) {
+        let expired_at = signed_at.assume_utc() + time::Duration::seconds(lifetime);
+        if expired_at <= now {
+            return crate::transport::claim_check::expired_url_error(expired_at);
+        }
+    }
+    let reason = if parameter("X-Amz-Security-Token").is_some() {
+        "it was signed with temporary credentials, which may have expired"
+    } else {
+        "it may have expired"
+    };
+    Error::Payload(format!("payload URL is not accessible (HTTP {status}); {reason}"))
+}
+
+/// Formats a reqwest error without the URL (presigned URLs contain credentials).
+fn redact_url_error(err: &reqwest::Error) -> String {
+    let mut text = err.to_string();
+    if let Some(url) = err.url() {
+        text = text.replace(url.as_str(), "<redacted url>");
+    }
+    if err.is_timeout() {
+        text.push_str(" (timeout)");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use time::macros::datetime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// What the server does with a request.
+    #[derive(Clone, Copy, Debug)]
+    enum Does {
+        Answers(&'static str),
+        /// Answers, and closes the connection in the middle or after it.
+        Closes(&'static str),
+        SaysNothing,
+        /// Announces a payload and sends a byte of it every 20 ms.
+        Drips,
+    }
+
+    const PAYLOAD: Does = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ndata");
+
+    /// A server that does these things with its first requests and then answers, and how many it got.
+    async fn server(does: &'static [Does]) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/payload", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let requests = counted.clone();
+                tokio::spawn(async move {
+                    let mut request = [0; 4096];
+                    while connection.read(&mut request).await.is_ok_and(|read| read > 0) {
+                        let number = requests.fetch_add(1, Ordering::SeqCst);
+                        match does.get(number).copied().unwrap_or(PAYLOAD) {
+                            Does::Answers(answer) => connection.write_all(answer.as_bytes()).await.unwrap(),
+                            Does::Closes(answer) => return connection.write_all(answer.as_bytes()).await.unwrap(),
+                            Does::SaysNothing => std::future::pending().await,
+                            Does::Drips => {
+                                let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n";
+                                connection.write_all(head).await.unwrap();
+                                while connection.write_all(b"x").await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (url, requests)
+    }
+
+    fn quick() -> ReqwestFetch {
+        let backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(1));
+        ReqwestFetch { silence: Duration::from_millis(300), backoff, ..ReqwestFetch::default() }
+    }
+
+    #[tokio::test]
+    async fn a_fault_in_passing_does_not_fail_a_fetch() {
+        const FAULTS: [&[Does]; 5] = [
+            &[Does::SaysNothing],
+            &[Does::Closes("")],
+            &[Does::Closes("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda")],
+            // Half of the payload, and then nothing.
+            &[Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda")],
+            &[Does::Answers("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n"); 4],
+        ];
+        for faults in FAULTS {
+            let (url, requests) = server(faults).await;
+            let fetched = tokio::time::timeout(Duration::from_secs(10), quick().get(&url, 1024)).await;
+            assert_eq!(&fetched.expect("it hangs").unwrap()[..], b"data", "{faults:?}");
+            assert_eq!(requests.load(Ordering::SeqCst), faults.len() + 1, "{faults:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stays_away_fails_a_fetch_with_an_error_to_retry() {
+        let (url, requests) = server(&[Does::Closes(""); 20]).await;
+        let error = quick().get(&url, 1024).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_an_answer_is_given_up_before_all_attempts() {
+        let (url, requests) = server(&[Does::SaysNothing; 20]).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        let error = fetch.get(&url, 1024).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "no attempt begins after the first half second");
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_stops_in_the_middle_gets_all_attempts() {
+        let half = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda");
+        let (url, requests) = server(Vec::leak(vec![half; 4])).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        assert_eq!(&fetch.get(&url, 1024).await.unwrap()[..], b"data");
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_long_download_that_breaks_off_survives_another_fault() {
+        // The first two attempts take 600 ms, longer than the patience.
+        const UNAVAILABLE: Does = Does::Answers("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n");
+        let half = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda");
+        let (url, requests) = server(Vec::leak(vec![half, half, UNAVAILABLE])).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        assert_eq!(&fetch.get(&url, 1024).await.unwrap()[..], b"data");
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_takes_too_long_is_not_downloaded_again() {
+        let (url, requests) = server(&[Does::Drips; 20]).await;
+        let fetch = ReqwestFetch { longest: Duration::from_secs(1), silence: SILENCE, ..quick() };
+        let error = fetch.get(&url, 1024).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_timeout_gives_up_only_the_connections_of_its_time() {
+        let fetch = ReqwestFetch::default();
+        let (_, first) = fetch.client().unwrap();
+        fetch.start_over(first);
+        let (_, second) = fetch.client().unwrap();
+        fetch.start_over(first);
+        assert!(fetch.client.lock().client.is_some(), "a call of the first client came back later");
+        fetch.start_over(second);
+        assert!(fetch.client.lock().client.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_will_not_change_is_not_asked_for_again() {
+        for answer in [
+            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 5000\r\n\r\n",
+        ] {
+            let (url, requests) = server(Vec::leak(vec![Does::Answers(answer)])).await;
+            assert!(quick().get(&url, 1024).await.is_err(), "{answer}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_urls_are_not_redirected() {
+        use std::sync::atomic::AtomicBool;
+
+        async fn answer(listener: tokio::net::TcpListener, response: String) {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = connection.read(&mut request).await.unwrap();
+            connection.write_all(response.as_bytes()).await.unwrap();
+        }
+
+        // An allowed host that redirects to another one: the transport checked only the first.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_address = target.local_addr().unwrap();
+        let visited = Arc::new(AtomicBool::new(false));
+        let target = tokio::spawn({
+            let visited = visited.clone();
+            async move {
+                let (mut connection, _) = target.accept().await.unwrap();
+                visited.store(true, Ordering::SeqCst);
+                let mut request = [0u8; 1024];
+                let _ = connection.read(&mut request).await.unwrap();
+                let response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
+                connection.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let redirecting = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = redirecting.local_addr().unwrap();
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/latest/meta-data/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let server = tokio::spawn(answer(redirecting, redirect));
+        let result = ReqwestFetch::default().get(&format!("http://{address}/payload"), 1024).await;
+        server.await.unwrap();
+        target.abort();
+        assert!(!visited.load(Ordering::SeqCst), "the redirect target was requested");
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Payload(_)), "{error:?}");
+        assert!(error.to_string().contains("HTTP 302"), "{error}");
+        assert!(!error.is_retryable(), "a redirect is not transient");
+    }
+
+    #[test]
+    fn expired_presigned_urls_say_when_they_expired() {
+        let url = "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261016T120000Z\
+                   &X-Amz-Expires=3600&X-Amz-Signature=abc";
+        let forbidden = reqwest::StatusCode::FORBIDDEN;
+        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 13:00 UTC)).to_string();
+        assert!(error.contains("expired at 2026-10-16T13:00:00Z"), "{error}");
+        assert!(!error.contains("Signature"), "the URL is left out: {error}");
+        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 12:59 UTC)).to_string();
+        assert!(error.contains("not accessible (HTTP 403 Forbidden); it may have expired"), "{error}");
+        let session = format!("{url}&X-Amz-Security-Token=token");
+        let error = inaccessible_url_error(&session, forbidden, datetime!(2026-10-16 12:30 UTC)).to_string();
+        assert!(error.contains("temporary credentials"), "{error}");
+        let error = inaccessible_url_error("not a url", reqwest::StatusCode::NOT_FOUND, OffsetDateTime::now_utc());
+        assert!(error.to_string().contains("HTTP 404"), "{error}");
+    }
+}
