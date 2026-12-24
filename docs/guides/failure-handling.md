@@ -215,7 +215,9 @@ moves messages until the queue has no visible messages left or `limit` were move
   group, so a queue whose messages share one group is moved more slowly.
 * Messages that cannot be moved (no known source, a source queue that no longer exists, a failed
   send) stay in the dead-letter queue, visible again, and are listed in `result.not_moved` with the
-  error; `result.ok` is false then. Redrive them with `to=` once you know where they belong.
+  error; `result.ok` is false then. Redrive them with `to=` once you know where they belong. A source that cannot
+  be looked up for a reason that may pass is tried a few times, and again 30 seconds later at the earliest, if the
+  redrive still goes on then: the next redrive moves the messages it lists meanwhile.
 * A message that fails again while the redrive runs comes back to the dead-letter queue. The redrive
   moves each message once: it leaves such a message there and lists it in `result.not_moved`, also when
   it failed for another `reason` than the one the redrive was limited to. (Messages that say the same
