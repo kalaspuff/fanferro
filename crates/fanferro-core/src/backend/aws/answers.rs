@@ -93,10 +93,11 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
         PutObjectOutput: |it| text(it.e_tag()) || is_page(response) => "the object's ETag",
         GetObjectOutput: |it| text(it.e_tag()) => "the object's ETag",
         GetCallerIdentityOutput: |it| text(it.account()) => "the account",
-        // Without a body, and other stores than AWS's give no request id: whether it is theirs cannot be told.
-        HeadBucketOutput: |_it| false => "",
-        CreateBucketOutput: |_it| false => "",
-        DeleteObjectOutput: |_it| false => "",
+        // Without a body, and other stores than AWS's give no request id: only of a page it is certain that it is
+        // not theirs.
+        HeadBucketOutput: |_it| is_page(response) => "a request id",
+        CreateBucketOutput: |_it| is_page(response) => "a request id",
+        DeleteObjectOutput: |_it| is_page(response) => "a request id",
     }
     // Of the others some say nothing (`{}` for a queue without messages, or for one whose attributes were set),
     // but always for which request.
@@ -351,12 +352,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_page_with_an_etag_is_no_stored_object() {
-        let (endpoint, requests) = answering("200 OK\r\netag: \"1\"", "<!DOCTYPE html><html>").await;
-        let backend = connect(endpoint).await;
-        let error = backend.objects.put_object("b", "k", Bytes::new(), &PutOptions::default(), None).await.unwrap_err();
-        assert!(error.is_retryable(), "{error}");
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    async fn a_page_is_no_answer_of_a_store() {
+        // Web servers have ETags too.
+        let (endpoint, _) = answering("200 OK\r\netag: \"1\"", "<!DOCTYPE html><html>").await;
+        let page = connect(endpoint).await.objects;
+        // Stores other than S3 may answer without a body or a request id.
+        let (endpoint, _) = answering("200 OK\r\netag: \"1\"", "").await;
+        let store = connect(endpoint).await.objects;
+        for (objects, stored) in [(page, false), (store, true)] {
+            for result in [
+                objects.put_object("b", "k", Bytes::new(), &PutOptions::default(), None).await,
+                objects.create_bucket("b").await,
+                objects.delete_object("b", "k", None).await,
+            ] {
+                assert_eq!(result.is_ok(), stored, "{result:?}");
+                assert!(result.err().is_none_or(|error| error.is_retryable()));
+            }
+        }
     }
 
     #[tokio::test]
