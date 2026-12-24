@@ -50,18 +50,36 @@ impl AwsSqs {
 /// failure in passing, which nobody needs to hear of.
 const REPEATED_ATTEMPTS: u32 = 2;
 
-/// How soon a receive must have failed for the SDK to try it again by itself (see [`IfSoon`]).
+/// How soon a receive that its caller repeats must have failed for the SDK to try it again by itself.
 const SOON: Duration = Duration::from_secs(5);
 
-/// Has a call tried again only if it failed soon after this moment, and not for want of an answer. A long poll waits
-/// for 35 s: with the SDK's five attempts, a receive loop whose network is gone would know, and say, nothing of it
-/// for three minutes.
-#[derive(Clone, Copy, Debug)]
-struct IfSoon(Instant);
+/// The time that a retry of a receive must have beyond the wait for messages.
+const MARGIN: Duration = Duration::from_secs(5);
 
-impl ClassifyRetry for IfSoon {
+/// Whether a receive that failed is tried again, besides what others say of the failure.
+#[derive(Clone, Copy, Debug)]
+struct Repeats {
+    /// Not after this moment.
+    until: Option<Instant>,
+    /// Whether it is when there was no answer. A long poll waits for one for 35 s: with the SDK's five attempts, a
+    /// receive loop whose network is gone would know, and say, nothing of it for three minutes.
+    after_silence: bool,
+}
+
+impl Repeats {
+    /// For a receive that begins now and may take `operation` in all.
+    fn new(repeats: bool, wait: Duration, operation: Option<Duration>) -> Self {
+        let now = Instant::now();
+        // One that is cut off in the middle goes on at SQS, and the messages it takes stay invisible.
+        let enough = operation.map(|operation| now + operation.saturating_sub(wait + MARGIN));
+        let soon = repeats.then(|| now + SOON);
+        Self { until: enough.into_iter().chain(soon).min(), after_silence: !repeats }
+    }
+}
+
+impl ClassifyRetry for Repeats {
     fn name(&self) -> &'static str {
-        "fanferro::IfSoon"
+        "fanferro::Repeats"
     }
 
     fn priority(&self) -> RetryClassifierPriority {
@@ -72,15 +90,12 @@ impl ClassifyRetry for IfSoon {
     }
 
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
-        match context.output_or_error() {
-            Some(Err(error))
-                if self.0.elapsed() > SOON
-                    || error.is_timeout_error()
-                    || error.as_connector_error().is_some_and(ConnectorError::is_timeout) =>
-            {
-                RetryAction::RetryForbidden
-            }
-            _ => RetryAction::NoActionIndicated,
+        let Some(Err(error)) = context.output_or_error() else { return RetryAction::NoActionIndicated };
+        let silence = error.is_timeout_error() || error.as_connector_error().is_some_and(ConnectorError::is_timeout);
+        if self.until.is_some_and(|until| Instant::now() > until) || (silence && !self.after_silence) {
+            RetryAction::RetryForbidden
+        } else {
+            RetryAction::NoActionIndicated
         }
     }
 }
@@ -303,14 +318,15 @@ impl SqsApi for AwsSqs {
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
         let wait = request.wait_time.min(Duration::from_secs(20));
         let timeouts = receive_timeouts(self.client.config().timeout_config(), wait);
-        let mut override_config = aws_sdk_sqs::config::Builder::default().timeout_config(timeouts);
+        let repeats = Repeats::new(request.repeats, wait, timeouts.operation_timeout());
+        let mut override_config =
+            aws_sdk_sqs::config::Builder::default().timeout_config(timeouts).retry_classifier(repeats);
         if request.repeats {
             let retries = self.client.config().retry_config().cloned().unwrap_or_else(RetryConfig::standard);
             let attempts = retries.max_attempts().min(REPEATED_ATTEMPTS);
             override_config = override_config
                 .retry_config(retries.with_max_attempts(attempts))
-                .retry_partition(self.receives.clone())
-                .retry_classifier(IfSoon(Instant::now()));
+                .retry_partition(self.receives.clone());
         }
         let output = self
             .client
@@ -658,6 +674,20 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_receive_is_tried_again_only_while_there_is_time_for_all_of_it() {
+        let seconds = Duration::from_secs;
+        let mut context = InterceptorContext::new(Input::erase(()));
+        context.set_output_or_error(Err(OrchestratorError::timeout("16 s".into())));
+        let [none, short, long] = [None, Some(17), Some(60)].map(|s| Repeats::new(false, seconds(1), s.map(seconds)));
+        for (elapsed, tight) in [(11, RetryAction::NoActionIndicated), (5, RetryAction::RetryForbidden)] {
+            tokio::time::advance(seconds(elapsed)).await;
+            assert_eq!(short.classify_retry(&context), tight, "of 17 s, {elapsed} s later");
+            assert_eq!(long.classify_retry(&context), RetryAction::NoActionIndicated);
+            assert_eq!(none.classify_retry(&context), RetryAction::NoActionIndicated);
+        }
+    }
+
     #[tokio::test]
     async fn a_receive_that_is_repeated_anyway_is_tried_again_once() {
         // What broke in passing is mended without a word; more is for the receive loop to say.
@@ -679,11 +709,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_receive_that_is_repeated_anyway_is_not_tried_again_after_a_silence() {
         type Failure = OrchestratorError<aws_smithy_runtime_api::client::interceptors::context::Error>;
-        let began = Instant::now();
+        let repeats = Repeats::new(true, Duration::from_secs(20), None);
         let classify = |error: Failure| {
             let mut context = InterceptorContext::new(Input::erase(()));
             context.set_output_or_error(Err(error));
-            IfSoon(began).classify_retry(&context)
+            repeats.classify_retry(&context)
         };
         // No answer within the time of the call, no connection within its own, and one that was reset.
         assert_eq!(classify(OrchestratorError::timeout("35 s".into())), RetryAction::RetryForbidden);
