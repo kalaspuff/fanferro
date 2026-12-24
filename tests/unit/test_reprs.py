@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+from pathlib import Path
 
 import pytest
 
@@ -174,3 +175,92 @@ def test_python_reprs_leave_out_bodies_attribute_values_and_presigned_urls() -> 
     assert "acme" not in repr(peeked)
     expected = "PeekedMessage(sqs_message_id='s-1', body=<18 characters>, raw_attributes=['tenant'], receive_count=1"
     assert repr(peeked).startswith(expected)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "shown"),
+    [
+        ("http://localhost:4566", "http://localhost:4566"),
+        ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
+        ("http://127.0.0.1:9/?token=hidden@hidden", "http://127.0.0.1:9/"),
+    ],
+)
+def test_clients_show_no_password_of_their_endpoint(endpoint: str, shown: str) -> None:
+    assert repr(fanferro.Client(endpoint_url=endpoint)) == f"Client(backend={shown!r}, region=None)"
+
+
+HIDDEN_ENDPOINTS = [
+    "user:hidden@127.0.0.1",
+    "http://user:hidden@127.0.0.1:9\n",
+    "http://user:hidden hidden@127.0.0.1:9",
+    "http://user:hidden/hidden@127.0.0.1:9",
+    "http://user:12/hidden@127.0.0.1:9",
+    "http://user:hidden?hidden@127.0.0.1:9",
+]
+
+
+@pytest.mark.parametrize("endpoint", HIDDEN_ENDPOINTS)
+def test_an_endpoint_the_sdk_cannot_read_is_not_quoted(endpoint: str) -> None:
+    # The AWS SDK quoted it in an error that looked like one of the network, so it was tried again and logged.
+    with pytest.raises(fanferro.ConfigurationError) as caught:
+        fanferro.Client(endpoint_url=endpoint)
+    assert "hidden" not in str(caught.value)
+
+
+@pytest.mark.parametrize("variable", ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SQS"])
+@pytest.mark.parametrize("endpoint", HIDDEN_ENDPOINTS)
+async def test_an_endpoint_of_the_environment_that_is_no_url_is_not_quoted(
+    endpoint: str, variable: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(variable, endpoint)
+    monkeypatch.setenv("AWS_ENDPOINT_URL_STS", endpoint)  # not used, so no harm
+    with pytest.raises(fanferro.FanferroError, match=r"AWS_ENDPOINT_URL_SQS or .* profile: no http:") as caught:
+        await _send(fanferro.Client(**_OFFLINE))
+    assert "hidden" not in f"{caught.value} {caplog.text}"
+
+
+async def test_an_endpoint_of_the_profile_that_is_no_url_is_not_quoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path / "config"
+    config.write_text("[default]\nendpoint_url = user:hidden@127.0.0.1\n", encoding="utf-8")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    with pytest.raises(fanferro.FanferroError, match=r"endpoint_url of the AWS profile: no http://") as caught:
+        await _send(fanferro.Client(**_OFFLINE))
+    assert "hidden" not in str(caught.value)
+
+
+@pytest.mark.parametrize("by_variable", [False, True])
+async def test_the_query_of_an_endpoint_is_left_out(by_variable: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # S3's client refused it with an error that quoted it, where SQS's left it out.
+    endpoint = "http://user:hidden@127.0.0.1:9/aws?token=hidden#hidden"
+    if by_variable:
+        monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint)
+    client = fanferro.Client(
+        **_OFFLINE,
+        endpoint_url=None if by_variable else endpoint,
+        large_payloads=fanferro.LargePayloads("payloads", threshold=1),
+    )
+    with pytest.raises(fanferro.FanferroError, match=r"s3:PutObject failed \(network\)") as caught:
+        await _send(client)
+    assert "hidden" not in str(caught.value)
+
+
+async def test_assumed_queue_urls_hold_no_password() -> None:
+    async with fanferro.Client(**_OFFLINE, endpoint_url="http://user:hidden@127.0.0.1:9/") as client:
+        info = await client.queue("work").resolve()
+    assert info.url == "http://127.0.0.1:9/123456789012/work"
+
+
+_OFFLINE: fanferro.ClientOptions = {
+    "region": "eu-west-1",
+    "account_id": "123456789012",
+    "credentials": fanferro.Credentials("key", "secret"),
+    "aws_retry": fanferro.AwsRetry(max_attempts=1),
+    "provisioning": fanferro.Provisioning.assume(),
+}
+
+
+async def _send(client: fanferro.Client) -> None:
+    async with client:
+        await client.queue(url="https://sqs.eu-west-1.amazonaws.com/123456789012/work").send(b"x")
