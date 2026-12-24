@@ -564,7 +564,7 @@ class Client:
 
         Called by a consumer's handler, it begins that consumer's stop, which waits for the
         handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
-        once the consumer stopped. So it does when the store of a running outbox relay calls it.
+        once the consumer stopped. So it does when a method of a running outbox relay's store awaits it.
         Redrives and deletes in progress stop with a :class:`RedriveError <fanferro.RedriveError>`
         or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they released their
         messages. Closes the client also inside nested ``async with client``

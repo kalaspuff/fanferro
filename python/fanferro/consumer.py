@@ -528,6 +528,7 @@ class _GroupSequencer:
     async def _hand_back(self) -> None:
         """Hands back what waited behind a cancelled message, so that SQS redelivers its group in order."""
         try:
+            await asyncio.sleep(0)  # an eager task factory would run this before a stop has begun
             if self._consumer._stopping:
                 return  # as its policy says
             left, self._left = self._left, []
@@ -1917,6 +1918,7 @@ class Consumer:
         As a task of its own: an application that cancels all its tasks may cancel the message's before the run's.
         """
         try:
+            await asyncio.sleep(0)  # an eager task factory would run this before the stop has begun
             if not self._stopping:
                 await self._release_quietly(delivery)
         finally:

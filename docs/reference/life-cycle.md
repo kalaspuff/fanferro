@@ -28,7 +28,8 @@ Three rules hold for all of them:
 * Only a `run()` counts from its call on: `start()` and `run_until_idle()` begin with their task, and a stop before that
   says nothing to them.
 * `stop()` called by one of the consumer's own handlers begins the stop and returns at once, as the stop waits for that
-  handler. So does `client.close()`, also when the store of a running outbox relay calls it.
+  handler. So does `client.close()`, also when a method of a running outbox relay's store awaits it. Await them there
+  directly: a task made for the call (`asyncio.gather()`) waits for the handler or the store, which waits for the task.
 * `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
 * A stop ends `run()` and `run_until_idle()`, which raise the error that stopped the consumer if there was one.
 * A handler that ignores its cancellation is left behind after `cancel_timeout` (`consumer.error`). A later run of the

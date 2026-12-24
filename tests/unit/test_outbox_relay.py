@@ -313,28 +313,43 @@ async def test_a_second_cancellation_ends_a_relay_whose_last_marking_hangs(memor
             marking.cancel()
 
 
-@pytest.mark.parametrize("method", ["claim_batch", "mark_published"])
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("method", ["claim_batch", "mark_published", "marks again"])
 async def test_a_store_that_closes_the_client_does_not_wait_for_itself(
-    method: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+    method: str, eager: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if eager:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
     # The close waited for the relay, and the relay for the call of the store.
     store = InMemoryOutbox()
-    original = getattr(store, method)
+    name = "claim_batch" if method == "claim_batch" else "mark_published"
+    original = getattr(store, name)
     closed: list[str] = []
+    stuck: list[bool] = []
+    failures = [ConnectionError("the database restarts")] if method == "marks again" else []
 
     async def closing(*args: object) -> object:
-        await memory_client.close()
+        if failures:
+            raise failures.pop()
+        if not stuck:
+            await memory_client.close()
         closed.append(relay.state)
         return await original(*args)
 
-    monkeypatch.setattr(store, method, closing)
+    monkeypatch.setattr(store, name, closing)
     queue = memory_client.queue("outbox-closes")
-    relay = OutboxRelay(memory_client, store)
+    relay = OutboxRelay(memory_client, store, poll_interval=0.01)
     async with memory_client:
         store.add(await queue.prepare({"n": 1}))
-        await asyncio.wait_for(relay.run(), 5)
+        running = asyncio.create_task(relay.run())
+        await asyncio.wait([running], timeout=5)
+        if not running.done():  # nothing else ends what waits for itself
+            stuck.append(True)
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                task.cancel()
+            pytest.fail("the store and the relay wait for each other")
         assert closed
-        assert closed[0] == "running", "it goes on once the call returned"
+        assert closed[0] != "stopped", "it goes on once the call returned"
         assert (relay.state, store.claimed) == ("stopped", [])
         assert memory_client._closing is not None
         await asyncio.wait_for(memory_client._closing, 5)

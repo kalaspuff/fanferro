@@ -327,7 +327,9 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyn
             return error
         return None
 
-    tasks.extend(asyncio.ensure_future(guarded(coroutine)) for coroutine in coroutines)
+    loop = asyncio.get_running_loop()
+    # None begins before it is known, whatever the loop's task factory does.
+    tasks.extend(asyncio.Task(guarded(coroutine), loop=loop, eager_start=False) for coroutine in coroutines)
     known.update(tasks)
     for task in tasks:
         task.add_done_callback(known.discard)
@@ -1495,7 +1497,8 @@ class OutboxRelay:
             raise
 
     def _settle(self, work: Callable[[], Coroutine[Any, Any, None]]) -> asyncio.Task[None]:
-        task = asyncio.create_task(work())
+        # It does not begin before it is known, whatever the loop's task factory does.
+        task = asyncio.Task(work(), loop=asyncio.get_running_loop(), eager_start=False)
         self._settling.add(task)
         task.add_done_callback(self._settling.discard)
         return task

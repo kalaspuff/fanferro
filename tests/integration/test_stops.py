@@ -287,11 +287,14 @@ async def test_a_group_goes_on_after_a_handler_that_cancels_itself(
     assert handled == [0, 0, 1, 2]
 
 
+@pytest.mark.parametrize("eager", [False, True])
 @pytest.mark.parametrize("runs", ["consumer", "client"])
 @pytest.mark.parametrize("handler_first", [True, False])
 async def test_an_application_that_cancels_every_task_leaves_unfinished_messages(
-    handler_first: bool, runs: str, memory_client: fanferro.Client
+    handler_first: bool, runs: str, eager: bool, memory_client: fanferro.Client
 ) -> None:
+    if eager:
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
     queue, handling = memory_client.queue("stops-all-left.fifo"), asyncio.Event()
 
     async def handler(message: fanferro.Message[Any]) -> None:
@@ -306,7 +309,8 @@ async def test_an_application_that_cancels_every_task_leaves_unfinished_messages
             (consumer if runs == "consumer" else memory_client).run(install_signal_handlers=False)
         )
         await asyncio.wait_for(handling.wait(), 5)
-        others = asyncio.all_tasks() - {asyncio.current_task(), run}
+        tasks = asyncio.all_tasks() - {asyncio.current_task(), run}
+        others = sorted(tasks, key=lambda task: task.get_name().startswith("fanferro-"))  # the handler's before those
         for task in [*others, run] if handler_first else [run, *others]:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
