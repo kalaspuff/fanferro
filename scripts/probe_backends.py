@@ -2837,31 +2837,52 @@ def delete_rule(events: Any, name: str) -> None:
     events.delete_rule(Name=name)
 
 
-def compare_documents(written: str, returned: str) -> dict[str, bool]:
-    """In what the JSON document an API returned is the same as the one written: the text, the keys and
-    their order (but for whitespace), the order of the lists, the content whatever the order."""
+def compare_documents(written: str, returned: str) -> dict[str, Any]:
+    """Whether the text of the JSON document an API returned is the one written and, if not, where they differ:
+    the paths of objects with their ``keys`` in another order, of ``lists`` in another order, of a ``single`` value
+    in a list or out of it, and of any other ``content``."""
+    found: dict[str, set[str]] = {"keys": set(), "lists": set(), "single": set(), "content": set()}
 
     def unordered(value: Any) -> Any:
         if isinstance(value, dict):
             return {key: unordered(item) for key, item in value.items()}
         if isinstance(value, list):
-            items = sorted((unordered(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True))
-            return items[0] if len(items) == 1 else items  # one value may stand alone
+            items = sorted((unordered(item) for item in value), key=text)
+            return items[0] if len(items) == 1 else items
         return value
 
-    def with_pairs(text: str) -> Any:
-        return json.loads(text, object_pairs_hook=lambda pairs: ["object", *pairs])
+    def text(value: Any) -> str:
+        return json.dumps(value, sort_keys=True)
+
+    def compare(before: Any, after: Any, path: str) -> None:
+        if isinstance(before, dict) and isinstance(after, dict):
+            if before.keys() != after.keys():
+                found["content"].add(path)
+            elif list(before) != list(after):
+                found["keys"].add(path)
+            for key in before.keys() & after.keys():
+                compare(before[key], after[key], f"{path}.{key}")
+        elif isinstance(before, list) or isinstance(after, list):
+            if not (isinstance(before, list) and isinstance(after, list)):
+                found["single"].add(path)
+            items = [value if isinstance(value, list) else [value] for value in (before, after)]
+            one, other = ([text(unordered(item)) for item in value] for value in items)
+            if sorted(one) != sorted(other):
+                found["content"].add(path)
+                return
+            if one != other:
+                found["lists"].add(path)
+            by_content = [sorted(value, key=lambda item: text(unordered(item))) for value in items]
+            for first, second in zip(*by_content, strict=True):
+                compare(first, second, f"{path}[]")
+        elif before != after:
+            found["content"].add(path)
 
     try:
-        before, after = json.loads(written), json.loads(returned)
+        compare(json.loads(written), json.loads(returned), "$")
     except ValueError:
-        return {"text": written == returned, "keys": False, "lists": False, "content": False}
-    return {
-        "text": written == returned,
-        "keys": with_pairs(written) == with_pairs(returned),
-        "lists": before == after,
-        "content": unordered(before) == unordered(after),
-    }
+        found["content"].add("$")
+    return {"text": written == returned, **{kind: sorted(paths) for kind, paths in found.items()}}
 
 
 @scenario("sns.topic_lists", timeout=600)
@@ -2873,15 +2894,27 @@ async def sns_topic_lists(probe: Probe) -> None:
     arn = (await topic.resolve()).arn
     sns = {"Service": "sns.amazonaws.com"}
 
-    def listing(count: int) -> str:
-        """A policy that lists ``count`` topics, the one that exists last."""
-        others = [f"{arn.rsplit(':', 1)[0]}:other-{number:03}" for number in range(count - 1)]
+    def listing(count: int, *more: dict[str, Any]) -> str:
+        """A policy that lists ``count`` topics, the one that exists last, the others in descending order."""
+        others = [f"{arn.rsplit(':', 1)[0]}:other-{number:03}" for number in reversed(range(count - 1))]
         statement = allow_sns(sns, {"ArnEquals": {"aws:SourceArn": [*others, arn]}}, Sid="topics")
-        return json.dumps({"Version": "2012-10-17", "Statement": [statement]}, separators=(",", ":"))
+        return json.dumps({"Version": "2012-10-17", "Statement": [statement, *more]}, separators=(",", ":"))
 
+    # Statements, actions and principals in an order that sorting them changes.
+    more = [
+        allow_sns(
+            {"AWS": "*"}, {"ArnLike": {"aws:SourceArn": arn}}, Sid=sid, Action=["sqs:SendMessage", "sqs:GetQueueUrl"]
+        )
+        for sid in ("second", "a-third")
+    ]
     listed: dict[int, fanferro.Queue] = {}
-    for count in (1, 11, 21, 100):
-        policy = listing(count)
+    for count, policy in {
+        1: listing(1),
+        3: listing(3, *more),
+        11: listing(11),
+        21: listing(21),
+        100: listing(100),
+    }.items():
         queue = client.queue(probe.name(f"list-{count}"), attributes={"Policy": policy})
         if await probe.outcome(f"list_{count}.queue", queue.resolve()) is None:
             continue
@@ -2951,8 +2984,10 @@ async def sns_topic_lists(probe: Probe) -> None:
 
 SUBJECTS = {
     "plain": "Order received",
+    "length_99": "s" * 99,
     "length_100": "s" * 100,
     "length_101": "s" * 101,
+    "length_99_of_198_bytes": "\u00f6" * 99,
     "length_100_of_200_bytes": "\u00f6" * 100,
     "empty": "",
     "space_alone": " ",
