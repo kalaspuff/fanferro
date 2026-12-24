@@ -264,6 +264,7 @@ impl Client {
                 wait_time: options.wait_time,
                 visibility_timeout: Some(options.visibility_timeout),
                 attempt_id: None,
+                repeats: false,
             };
             match sqs.receive_messages(request).await {
                 Ok(batch) if batch.is_empty() => break,
@@ -468,6 +469,7 @@ impl<'a> Scan<'a> {
                 wait_time: self.wait_time,
                 visibility_timeout: Some(self.visibility_timeout),
                 attempt_id: None,
+                repeats: false,
             };
             let mut batch = match self.client.backend().sqs.receive_messages(request).await {
                 Ok(batch) if !batch.is_empty() => batch,

@@ -24,6 +24,7 @@ fn receive(url: &str, max: u8, visibility: Option<u64>) -> ReceiveRequest {
         wait_time: Duration::ZERO,
         visibility_timeout: visibility.map(Duration::from_secs),
         attempt_id: None,
+        repeats: false,
     }
 }
 
@@ -626,6 +627,7 @@ async fn long_poll_wakes_on_send_and_delays_apply() {
             wait_time: Duration::from_secs(20),
             visibility_timeout: None,
             attempt_id: None,
+            repeats: false,
         })
         .await
     });

@@ -10,6 +10,9 @@ use aws_sdk_sqs::types::{
     MessageSystemAttributeName, MessageSystemAttributeNameForSends, MessageSystemAttributeValue, QueueAttributeName,
     SendMessageBatchRequestEntry,
 };
+use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
+use aws_smithy_runtime_api::client::result::ConnectorError;
+use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority};
 use aws_smithy_types::Blob;
 use aws_smithy_types::timeout::TimeoutConfig;
 use bytes::Bytes;
@@ -36,6 +39,39 @@ impl AwsSqs {
     /// Wraps an SDK client.
     pub fn new(client: aws_sdk_sqs::Client) -> Self {
         Self { client }
+    }
+}
+
+/// How often the SDK tries a receive that its caller repeats: once more, for a connection that broke or a
+/// failure in passing, which nobody needs to hear of.
+const REPEATED_ATTEMPTS: u32 = 2;
+
+/// Has no call tried again that got no answer in time. A long poll waits for 35 s: with the SDK's five attempts, a
+/// receive loop whose network is gone would know, and say, nothing of it for three minutes.
+#[derive(Clone, Copy, Debug)]
+struct UnlessSilent;
+
+impl ClassifyRetry for UnlessSilent {
+    fn name(&self) -> &'static str {
+        "fanferro::UnlessSilent"
+    }
+
+    fn priority(&self) -> RetryClassifierPriority {
+        // After `Refusals` and `Answers`, whose say this overrules.
+        RetryClassifierPriority::run_after(RetryClassifierPriority::run_after(
+            RetryClassifierPriority::transient_error_classifier(),
+        ))
+    }
+
+    fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
+        match context.output_or_error() {
+            Some(Err(error))
+                if error.is_timeout_error() || error.as_connector_error().is_some_and(ConnectorError::is_timeout) =>
+            {
+                RetryAction::RetryForbidden
+            }
+            _ => RetryAction::NoActionIndicated,
+        }
     }
 }
 
@@ -268,7 +304,13 @@ impl SqsApi for AwsSqs {
         if let Some(operation) = configured.and_then(TimeoutConfig::operation_timeout) {
             timeouts = timeouts.operation_timeout(operation.max(budget));
         }
-        let override_config = aws_sdk_sqs::config::Builder::default().timeout_config(timeouts.build());
+        let mut override_config = aws_sdk_sqs::config::Builder::default().timeout_config(timeouts.build());
+        if request.repeats {
+            let retries = self.client.config().retry_config().cloned().unwrap_or_else(RetryConfig::standard);
+            let attempts = retries.max_attempts().min(REPEATED_ATTEMPTS);
+            override_config =
+                override_config.retry_config(retries.with_max_attempts(attempts)).retry_classifier(UnlessSilent);
+        }
         let output = self
             .client
             .receive_message()
@@ -455,9 +497,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use aws_smithy_runtime_api::client::interceptors::context::Input;
+    use aws_smithy_runtime_api::client::orchestrator::OrchestratorError;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+    use crate::backend::aws::answers::tests::{answering, connect};
     use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect_for_test};
 
     /// A server that answers every request with a server error, and counts them.
@@ -569,5 +614,39 @@ mod tests {
         assert_eq!(parsed.unix_timestamp(), 1_700_000_000);
         assert_eq!(parsed.millisecond(), 123);
         assert!(millis_to_time(Some(&"nope".to_string())).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_receive_that_is_repeated_anyway_is_tried_again_once() {
+        // What broke in passing is mended without a word; more is for the receive loop to say.
+        for (repeats, attempts) in [(false, 3), (true, 2)] {
+            let (endpoint, requests) = answering("503 Service Unavailable", "").await;
+            let request = ReceiveRequest {
+                queue_url: "http://sqs/1/q".into(),
+                max_messages: 10,
+                wait_time: Duration::from_secs(20),
+                visibility_timeout: None,
+                attempt_id: None,
+                repeats,
+            };
+            connect(endpoint).await.sqs.receive_messages(request).await.unwrap_err();
+            assert_eq!(requests.load(Ordering::SeqCst), attempts, "repeats: {repeats}");
+        }
+    }
+
+    #[test]
+    fn a_receive_that_is_repeated_anyway_is_not_tried_again_after_a_silence() {
+        type Failure = OrchestratorError<aws_smithy_runtime_api::client::interceptors::context::Error>;
+        let classify = |error: Failure| {
+            let mut context = InterceptorContext::new(Input::erase(()));
+            context.set_output_or_error(Err(error));
+            UnlessSilent.classify_retry(&context)
+        };
+        // No answer within the time of the call, no connection within its own, and one that was reset.
+        assert_eq!(classify(OrchestratorError::timeout("35 s".into())), RetryAction::RetryForbidden);
+        let connecting = ConnectorError::timeout("3 s".into());
+        assert_eq!(classify(OrchestratorError::connector(connecting)), RetryAction::RetryForbidden);
+        let reset = ConnectorError::io("reset".into());
+        assert_eq!(classify(OrchestratorError::connector(reset)), RetryAction::NoActionIndicated);
     }
 }

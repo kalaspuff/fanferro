@@ -1,6 +1,7 @@
 //! Receive loops.
 
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 
 use crate::backend::{ReceiveRequest, ReceivedMessage, VisibilityChange};
 use crate::events::{Event, EventKind};
@@ -8,8 +9,9 @@ use crate::retry::sleep_or_cancel;
 
 use super::{EngineInner, PollerSlot};
 
-/// How long a poller with `wait_time` 0 (short polling) waits after an empty receive.
-const EMPTY_SHORT_POLL_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+/// The least time between two receives of a loop that return nothing. A short poll (`wait_time` 0) of an empty
+/// queue returns at once, and so may a long poll that something on the way to SQS cuts short.
+const EMPTY_RECEIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The longest an extra receive loop waits for messages: when the backlog is gone, its in-flight
 /// slots are back after this instead of after a whole `wait_time`.
@@ -23,6 +25,8 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
     let batch_size = usize::from(inner.settings.batch_size);
     let wait_time = if extra { inner.settings.wait_time.min(EXTRA_WAIT_TIME) } else { inner.settings.wait_time };
     let mut consecutive_failures: u32 = 0;
+    // Of a receive that failed: FIFO queues hand out what it may have taken again to its next attempt.
+    let mut attempt_id = None;
     loop {
         inner.trim_permits();
         // Waiting for a resume, free slots or the rate limiter: the engine does not want messages
@@ -61,12 +65,16 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             }
             continue;
         }
+        if inner.settings.fifo && attempt_id.is_none() {
+            attempt_id = Some(uuid::Uuid::new_v4().to_string());
+        }
         let request = ReceiveRequest {
             queue_url: inner.settings.queue_url.clone(),
             max_messages: u8::try_from(requested).unwrap_or(10),
             wait_time,
             visibility_timeout: Some(inner.settings.visibility_timeout),
-            attempt_id: inner.settings.fifo.then(|| uuid::Uuid::new_v4().to_string()),
+            attempt_id: attempt_id.clone(),
+            repeats: true,
         };
         let Some(receiving) = inner.begin_receive() else {
             if let Some(limiter) = &inner.rate_limiter {
@@ -75,6 +83,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             break;
         };
         inner.metrics.receive_requests.inc();
+        let began = Instant::now();
         let result = tokio::select! {
             () = inner.abort_token.cancelled() => {
                 if let Some(limiter) = &inner.rate_limiter {
@@ -97,6 +106,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
         match result {
             Ok(mut messages) => {
                 consecutive_failures = 0;
+                attempt_id = None;
                 inner.receive_succeeded();
                 if let Some(limiter) = &inner.rate_limiter {
                     limiter.refund(u32::try_from(requested.saturating_sub(messages.len())).unwrap_or(0));
@@ -112,10 +122,8 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                     }
                     drop(permits);
                     inner.explain_empty_receive().await;
-                    // A short poll of an empty queue returns at once: do not call again right away.
-                    if inner.settings.wait_time.is_zero()
-                        && !sleep_or_cancel(EMPTY_SHORT_POLL_PAUSE, &inner.receive_token).await
-                    {
+                    let pause = EMPTY_RECEIVE_INTERVAL.saturating_sub(began.elapsed());
+                    if !pause.is_zero() && !sleep_or_cancel(pause, &inner.receive_token).await {
                         break;
                     }
                     continue;
@@ -145,16 +153,17 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                     limiter.refund(u32::try_from(requested).unwrap_or(0));
                 }
                 inner.metrics.receive_errors.inc();
-                inner.receive_failed(&error);
                 let delay = inner.settings.receive_backoff.delay(consecutive_failures);
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                inner.client.events().emit(EventKind::ReceiveFailed, || {
-                    Event::new(EventKind::ReceiveFailed, "receive failed; backing off")
-                        .field("queue", inner.settings.queue_name())
-                        .field("consecutive_failures", consecutive_failures)
-                        .field("retry_in_seconds", delay.as_secs_f64())
-                        .error(&error)
-                });
+                if let Some(failures) = inner.receive_failed(&error) {
+                    inner.client.events().emit(EventKind::ReceiveFailed, || {
+                        Event::new(EventKind::ReceiveFailed, "receive failed; backing off")
+                            .field("queue", inner.settings.queue_name())
+                            .field("consecutive_failures", failures)
+                            .field("retry_in_seconds", delay.as_secs_f64())
+                            .error(&error)
+                    });
+                }
                 // Extra loops leave the backing off to the loops that always run.
                 if extra || !sleep_or_cancel(delay, &inner.receive_token).await {
                     break;

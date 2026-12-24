@@ -6,8 +6,9 @@ use bytes::Bytes;
 
 use super::*;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OversizedReceives, SlowBatches,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, SlowBatches,
     SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
 };
 use crate::backend::{SendRequest, StringMap};
@@ -640,9 +641,9 @@ fn failed_extensions_back_off_unless_retrying_soon_may_help() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn denied_extensions_back_off_and_are_reported_once_per_round() {
+async fn denied_extensions_back_off_and_are_reported_once_a_minute() {
     // A policy without sqs:ChangeMessageVisibility: retrying every second would make two calls and
-    // two warnings a second for these 20 leases until their visibility runs out.
+    // a warning a second for these 20 leases until their visibility runs out.
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
     let denied = Arc::new(FailingVisibility::new(backend.sqs.clone()));
@@ -668,8 +669,8 @@ async fn denied_extensions_back_off_and_are_reported_once_per_round() {
     assert!((10..=14).contains(&calls), "{calls} calls");
     let events = fx.client.events().drain(100);
     let failed: Vec<_> = events.iter().filter(|e| e.kind == EventKind::LeaseExtensionFailed).collect();
-    assert_eq!(failed.len() * 2, calls, "one event per round");
-    assert!(failed.iter().all(|e| e.fields.get("messages") == Some(&FieldValue::from(20usize))));
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].fields.get("messages"), Some(&FieldValue::from(20usize)));
     assert_eq!(failed[0].error.as_ref().unwrap().code.as_deref(), Some("AccessDenied"));
     let warnings: Vec<_> = events.iter().filter(|e| e.kind == EventKind::ConfigWarning).collect();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
@@ -683,7 +684,7 @@ async fn denied_extensions_back_off_and_are_reported_once_per_round() {
 #[tokio::test(start_paused = true)]
 async fn failed_extensions_of_one_lease_back_off_and_name_its_message() {
     // Whether the whole call fails or only the lease's entry: retries back off from 1 s to the
-    // interval (calls at 10, 11, 13, 17, 25 and 35 s), and each failure names the message.
+    // interval (calls at 10, 11, 13, 17, 25 and 35 s), and the event names the message.
     for entries in [false, true] {
         let broker = MemoryBroker::new("us-east-1", "000000000000");
         let mut backend = broker.backend();
@@ -706,13 +707,11 @@ async fn failed_extensions_of_one_lease_back_off_and_name_its_message() {
         tokio::time::sleep(Duration::from_secs(40)).await;
         assert_eq!(denied.calls.load(Ordering::SeqCst), 6, "entries: {entries}");
         let events = fx.client.events().drain(100);
-        assert_eq!(events.len(), 6, "entries: {entries}: {events:?}");
+        assert_eq!(events.len(), 1, "entries: {entries}: {events:?}");
         let message_id = delivery.lease.message().message_id.as_str();
-        for event in &events {
-            assert_eq!(event.message, "failed to extend the visibility of a message; retrying");
-            assert_eq!(event.fields.get("messages"), Some(&FieldValue::from(1usize)));
-            assert_eq!(event.fields.get("sqs_message_id"), Some(&FieldValue::from(message_id)), "entries: {entries}");
-        }
+        assert_eq!(events[0].message, "failed to extend the visibility of a message; retrying");
+        assert_eq!(events[0].fields.get("messages"), Some(&FieldValue::from(1usize)));
+        assert_eq!(events[0].fields.get("sqs_message_id"), Some(&FieldValue::from(message_id)), "entries: {entries}");
         delivery.lease.ack().await.unwrap();
         engine.close(true).await;
     }
@@ -1602,7 +1601,7 @@ async fn messages_beyond_those_asked_for_are_released_at_once() {
     // would hold messages it has no in-flight slot for.
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
-    backend.sqs = Arc::new(OversizedReceives::new(backend.sqs.clone()));
+    backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::Oversized));
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
     let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
     let fx = Fixture { broker, client, url };
@@ -1922,6 +1921,7 @@ async fn lost_leases_are_detected() {
             wait_time: Duration::ZERO,
             visibility_timeout: Some(Duration::from_secs(60)),
             attempt_id: None,
+            repeats: false,
         })
         .await
         .unwrap();
@@ -2466,6 +2466,74 @@ async fn receive_errors_back_off_and_recover() {
     engine.close(true).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_reported_once_a_minute_and_over_within_seconds() {
+    // Ten receive loops fail for an hour, a message is in a handler all the while.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::ReceiveFailed, EventKind::LeaseExtensionFailed]);
+    fx.send("busy").await;
+    let engine = fx.engine(|c| {
+        c.pollers = 10;
+        c.max_in_flight = 100;
+    });
+    let _busy = collect(&engine, 1).await;
+    fx.broker.fail(Fault::new("sqs:*", "InternalError")).unwrap();
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let events = fx.client.events().drain(100_000);
+    for kind in [EventKind::ReceiveFailed, EventKind::LeaseExtensionFailed] {
+        let count = events.iter().filter(|event| event.kind == kind).count();
+        assert!((55..=61).contains(&count), "{count} of {kind:?}");
+    }
+    let health = engine.receive_health();
+    let failures = health.consecutive_failures;
+    let last = events.iter().rfind(|event| event.kind == EventKind::ReceiveFailed).unwrap();
+    let FieldValue::Int(reported) = last.fields["consecutive_failures"] else { panic!("{last:?}") };
+    assert!(reported > i64::from(failures) * 9 / 10, "{reported}: of the consumer, not of one loop");
+    // Neither a storm nor a long wait: each loop pauses for up to 10 s.
+    assert!((10 * 360..10 * 1200).contains(&failures), "{failures} receives");
+    assert!((OffsetDateTime::now_utc() - health.last_error.unwrap().at) < Duration::from_secs(11));
+
+    fx.broker.clear_faults();
+    fx.send("after").await;
+    let began = Instant::now();
+    let after = collect_within(&engine, 1, Duration::from_secs(60)).await.remove(0);
+    assert_eq!(body(&after), "after");
+    assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_polls_that_are_cut_short_do_not_become_a_storm() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::Hurried));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let engine = Fixture { broker, client, url }.engine(|c| c.wait_time = 20.0);
+    tokio::time::sleep(Duration::from_millis(9_500)).await;
+    assert_eq!(engine.stats().metrics["receive_requests"], 10);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() {
+    // Its messages are in flight: only the same attempt gets them again before their visibility runs out.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::LosesAnswer));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
+    let url = client.backend().sqs.create_queue("work.fifo", &fifo, &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("first").await;
+    let engine = fx.engine(|c| c.visibility_timeout = 600.0);
+    let delivery = collect_within(&engine, 1, Duration::from_secs(10)).await.remove(0);
+    assert_eq!(body(&delivery), "first");
+    assert_eq!(engine.stats().metrics["receive_errors"], 1);
+    delivery.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
 /// Receives up to ten messages of `fx`'s queue directly and converts them into the records an
 /// AWS Lambda event source mapping would hand a function (and back).
 async fn lambda_records(fx: &Fixture) -> Vec<ReceivedMessage> {
@@ -2475,6 +2543,7 @@ async fn lambda_records(fx: &Fixture) -> Vec<ReceivedMessage> {
         wait_time: Duration::ZERO,
         visibility_timeout: Some(Duration::from_secs(30)),
         attempt_id: None,
+        repeats: false,
     };
     let received = fx.client.backend().sqs.receive_messages(request).await.unwrap();
     received
@@ -3029,6 +3098,7 @@ async fn at_the_limit(limit: usize, held: u8, messages: usize) -> (Fixture, Vec<
         wait_time: Duration::ZERO,
         visibility_timeout: Some(Duration::from_secs(3600)),
         attempt_id: None,
+        repeats: false,
     };
     let received = fx.client.backend().sqs.receive_messages(request).await.unwrap();
     assert_eq!(received.len(), usize::from(held));

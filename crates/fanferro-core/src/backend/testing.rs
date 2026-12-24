@@ -414,21 +414,34 @@ impl SqsApi for WrongDigests {
     }
 }
 
-/// SQS that answers every receive with up to ten messages, however few were asked for (which
-/// SQS does not do: it checks that the engine does not hold more messages than it asked for).
-#[derive(Debug)]
-pub(crate) struct OversizedReceives {
-    inner: Arc<dyn SqsApi>,
+/// What [`OddReceives`] does to receives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OddReceive {
+    /// Answers with up to ten messages, however few were asked for (which SQS does not do: it checks that the
+    /// engine does not hold more messages than it asked for).
+    Oversized,
+    /// Never waits, however long the poll was asked to.
+    Hurried,
+    /// The first receive that gets messages fails: its answer is lost.
+    LosesAnswer,
 }
 
-impl OversizedReceives {
-    pub(crate) fn new(inner: Arc<dyn SqsApi>) -> Self {
-        Self { inner }
+/// SQS whose receives are odd.
+#[derive(Debug)]
+pub(crate) struct OddReceives {
+    inner: Arc<dyn SqsApi>,
+    odd: OddReceive,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl OddReceives {
+    pub(crate) fn new(inner: Arc<dyn SqsApi>, odd: OddReceive) -> Self {
+        Self { inner, odd, lost: Default::default() }
     }
 }
 
 #[async_trait]
-impl SqsApi for OversizedReceives {
+impl SqsApi for OddReceives {
     async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
         self.inner.send_message(queue_url, request).await
     }
@@ -436,7 +449,19 @@ impl SqsApi for OversizedReceives {
         self.inner.send_message_batch(queue_url, entries).await
     }
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
-        self.inner.receive_messages(ReceiveRequest { max_messages: 10, ..request }).await
+        let request = match self.odd {
+            OddReceive::Oversized => ReceiveRequest { max_messages: 10, ..request },
+            OddReceive::Hurried => ReceiveRequest { wait_time: Duration::ZERO, ..request },
+            OddReceive::LosesAnswer => request,
+        };
+        let messages = self.inner.receive_messages(request).await?;
+        if self.odd == OddReceive::LosesAnswer
+            && !messages.is_empty()
+            && !self.lost.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::Error::Timeout("the answer was lost".into()));
+        }
+        Ok(messages)
     }
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         self.inner.delete_message_batch(queue_url, receipt_handles).await

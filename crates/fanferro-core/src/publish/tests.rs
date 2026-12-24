@@ -300,6 +300,7 @@ async fn batch_publishes_to_topics_split_by_trace_header_when_configured() {
             wait_time: Duration::ZERO,
             visibility_timeout: Some(Duration::from_secs(30)),
             attempt_id: None,
+            repeats: false,
         };
         let received = backend.sqs.receive_messages(request.clone()).await.unwrap();
         let mut seen: Vec<(String, Option<String>)> =

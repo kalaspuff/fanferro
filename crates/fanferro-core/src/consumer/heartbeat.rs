@@ -4,8 +4,8 @@
 //! rounds in flight next to its tick, so one slow call does not hold back the leases that come
 //! due meanwhile (a lease with an extension in flight is skipped until the call ended). A lease
 //! whose extension failed is retried after a delay that grows with its consecutive failures when
-//! retrying soon cannot help (throttling, access denied, a deleted queue), and each round reports
-//! its failures in one `lease.extension_failed` event. A lease whose visibility ran out meanwhile
+//! retrying soon cannot help (throttling, access denied, a deleted queue), and a round reports its
+//! failures in one `lease.extension_failed` event, unless one said the same within the last minute. A lease whose visibility ran out meanwhile
 //! is reported once (`lease.lapsed`) and still extended: see `LeaseEntry::lapse`.
 //!
 //! Leases are extended while they are buffered or processed, and while their settlement deletes
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
 use super::lease::{LeaseEntry, LeaseStatus, is_lost};
+use super::reports::Reports;
 use crate::backend::{ReceivedMessage, VisibilityChange};
 use crate::error::{AwsErrorKind, Error};
 use crate::events::{Event, EventKind};
@@ -120,12 +121,13 @@ impl RoundReport {
 pub(crate) async fn heartbeat_loop(inner: Arc<EngineInner>) {
     let mut rounds = FuturesUnordered::new();
     let mut warned_access_denied = false;
+    let mut reports = Reports::default();
     let mut next_tick = Instant::now() + inner.settings.heartbeat_tick;
     loop {
         tokio::select! {
             () = inner.shutdown_token.cancelled() => break,
             Some(report) = rounds.next(), if !rounds.is_empty() => {
-                report_round(&inner, report, &mut warned_access_denied);
+                report_round(&inner, report, &mut reports, &mut warned_access_denied);
                 continue;
             }
             () = tokio::time::sleep_until(next_tick) => {}
@@ -136,7 +138,7 @@ pub(crate) async fn heartbeat_loop(inner: Arc<EngineInner>) {
         }
     }
     while let Some(report) = rounds.next().await {
-        report_round(&inner, report, &mut warned_access_denied);
+        report_round(&inner, report, &mut reports, &mut warned_access_denied);
     }
 }
 
@@ -213,10 +215,12 @@ fn start_round(inner: &Arc<EngineInner>) -> Option<impl Future<Output = RoundRep
     })
 }
 
-/// Emits one `lease.extension_failed` event for the failures of a round, and a `config.warning`
+/// Emits a `lease.extension_failed` event for the failures of a round, once a minute if they go on, and a `config.warning`
 /// the first time the queue refuses the consumer's visibility changes.
-fn report_round(inner: &EngineInner, report: RoundReport, warned_access_denied: &mut bool) {
-    if let Some(error) = &report.error {
+fn report_round(inner: &EngineInner, report: RoundReport, reports: &mut Reports, warned_access_denied: &mut bool) {
+    if let Some(error) = &report.error
+        && reports.due(error)
+    {
         inner.client.events().emit(EventKind::LeaseExtensionFailed, || {
             let message = if report.failed == 1 {
                 "failed to extend the visibility of a message; retrying".to_string()

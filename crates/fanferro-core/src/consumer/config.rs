@@ -196,8 +196,9 @@ pub struct ConsumerConfig {
     pub external: bool,
 }
 
+/// The longest pause is how long a consumer may take to notice that an outage is over.
 fn default_receive_backoff() -> RetrySettings {
-    RetrySettings { max_attempts: u32::MAX, initial_backoff: 1.0, max_backoff: 30.0 }
+    RetrySettings { max_attempts: u32::MAX, initial_backoff: 1.0, max_backoff: 10.0 }
 }
 
 /// Validated settings with durations.

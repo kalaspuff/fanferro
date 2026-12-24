@@ -31,6 +31,7 @@ mod heartbeat;
 mod lease;
 mod poller;
 pub mod records;
+mod reports;
 pub(crate) mod settle;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -64,6 +65,7 @@ use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
 use config::Settings;
 use lease::LeaseEntry;
+use reports::Reports;
 use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
 
 /// How often a consumer whose receives return nothing looks at the queue's counts at most (see
@@ -304,6 +306,8 @@ struct HealthState {
     waiting_since: Instant,
     consecutive_failures: u32,
     last_error: Option<ReceiveFailure>,
+    /// Failed receives reported with an event.
+    reports: Reports,
     sns_certificates: CertificateHealth,
 }
 
@@ -353,6 +357,7 @@ impl HealthState {
             waiting_since: now,
             consecutive_failures: 0,
             last_error: None,
+            reports: Reports::default(),
             sns_certificates: CertificateHealth::default(),
         }
     }
@@ -895,11 +900,12 @@ impl EngineInner {
         health.consecutive_failures = 0;
     }
 
-    /// Records a receive that failed.
-    pub(crate) fn receive_failed(&self, error: &Error) {
+    /// Records a receive that failed. Returns how many did since one succeeded, if that is to be reported.
+    pub(crate) fn receive_failed(&self, error: &Error) -> Option<u32> {
         let mut health = self.health.lock();
         health.consecutive_failures = health.consecutive_failures.saturating_add(1);
         health.last_error = Some(ReceiveFailure { error: error.clone(), at: OffsetDateTime::now_utc() });
+        health.reports.due(error).then_some(health.consecutive_failures)
     }
 
     /// After a receive that returned nothing: tells whether the queue is empty or has as many messages
