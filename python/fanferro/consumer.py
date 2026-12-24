@@ -1507,9 +1507,9 @@ class Consumer:
     async def _stop_as_requested(self) -> None:
         """Stops the consumer, without a drain when :meth:`request_stop` was called twice."""
         if self._force_stop:
-            await self.stop(drain_timeout=0, abort_receives=True)
+            await self._stop_for_run(0, True)
         else:
-            await self.stop()
+            await self._stop_for_run()
 
     async def _still_busy(self, handlers: int, in_flight: int, pending: bool) -> str:
         """What kept :meth:`run_until_idle` from returning, for its timeout error."""
@@ -1532,8 +1532,9 @@ class Consumer:
     ) -> None:
         """Gracefully stops the consumer (see :class:`~fanferro.ShutdownPolicy`).
 
-        A consumer that is starting is stopped as soon as its start completed, and a :meth:`run` whose task
-        has not begun yet starts nothing. While a stop is in
+        A consumer that is starting is stopped as soon as its start completed. A :meth:`run` whose task
+        has not begun yet starts nothing, and a :meth:`Client.run` that has not come to this consumer yet starts
+        the others only. While a stop is in
         progress, ``stop()`` waits for it; a shorter ``drain_timeout`` or ``abort_receives=True``
         then cuts it short (``drain_timeout=0`` stops waiting for handlers at once). Called by one
         of the consumer's handlers, it begins the stop and returns at once: the stop waits for that
@@ -1546,6 +1547,13 @@ class Consumer:
         """
         if not isinstance(drain_timeout, EllipsisType):
             drain_timeout = optional_seconds(drain_timeout, "drain_timeout")
+        self._client._keep_from_starting(self)
+        await self._stop_for_run(drain_timeout, abort_receives)
+
+    async def _stop_for_run(
+        self, drain_timeout: float | EllipsisType | None = ..., abort_receives: bool | None = None
+    ) -> None:
+        """:meth:`stop`, called by what ran the consumer: a :meth:`Client.run` called since may start it again."""
         self._stop_pending_runs()
         if self._state == "starting" and self._starting is not None:
             self._stops_waiting += 1

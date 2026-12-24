@@ -860,3 +860,67 @@ async def test_a_client_closed_within_its_block_is_closed_by_the_next_one_too(me
     async with memory_client:
         await consumer.start()
     assert consumer.state == "stopped"
+
+
+@pytest.mark.parametrize("begun", [False, True])
+async def test_a_run_does_not_start_a_consumer_that_was_stopped_before_its_turn(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch, begun: bool
+) -> None:
+    # The stop found it created, and the run that was still starting the ones before it started it afterwards.
+    seen: list[Any] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        seen.append(message.json())
+
+    async with memory_client:
+        first, stopped, last = (memory_client.consumer(name, handler, wait_time=1) for name in ("a", "b", "c"))
+        await stopped.queue.send({"n": 1})
+        starting, go_on = asyncio.Event(), asyncio.Event()
+        start = first._start
+
+        async def slow_start() -> None:
+            starting.set()
+            await go_on.wait()
+            await start()
+
+        monkeypatch.setattr(first, "_start", slow_start)
+        run = asyncio.create_task(memory_client.run(first, stopped, last, install_signal_handlers=False))
+        if begun:
+            await starting.wait()
+        await stopped.stop()
+        go_on.set()
+        await wait_for(lambda: last.state == "running")
+        assert (first.state, stopped.state) == ("running", "created")
+        memory_client.stop()
+        await run
+        assert seen == []
+        # One that is called after the stop starts it.
+        again = asyncio.create_task(memory_client.run(stopped, install_signal_handlers=False))
+        await wait_for(lambda: seen == [{"n": 1}])
+        memory_client.stop()
+        await again
+
+
+async def test_a_run_that_ends_does_not_keep_the_next_one_from_starting_its_consumer(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with memory_client:
+        first, second = (memory_client.consumer(name, _ignore, wait_time=1) for name in ("a", "b"))
+        before = asyncio.create_task(memory_client.run(second, install_signal_handlers=False))
+        await wait_for(lambda: second.state == "running")
+        go_on = asyncio.Event()
+        start = first._start
+
+        async def slow_start() -> None:
+            await go_on.wait()
+            await start()
+
+        monkeypatch.setattr(first, "_start", slow_start)
+        memory_client.stop()
+        after = asyncio.create_task(memory_client.run(first, second, install_signal_handlers=False))
+        await before
+        assert second.state == "stopped"
+        go_on.set()
+        await wait_for(lambda: second.state == "running")
+        memory_client.stop()
+        await after
