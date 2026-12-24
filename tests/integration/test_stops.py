@@ -18,6 +18,7 @@ import fanferro
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import memory_client as new_memory_client
 from fanferro.testing import wait_for
+from tests.helpers import OrderCreated
 
 
 async def _ignore(message: fanferro.Message[Any]) -> None:
@@ -261,6 +262,39 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(
         assert handled == [0]
         # What the handler had is unfinished, unless it returned: then it is acked.
         assert (await queue.approximate_count()).visible == visible + (release_unfinished and not swallows)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("ends", ["stop", "close"])
+async def test_a_handler_stops_its_consumer_with_an_eager_task_factory(
+    ends: str, batch: bool, memory_client: fanferro.Client
+) -> None:
+    # Its task began before the consumer knew it, and the stop waited for the handler that waited for the stop.
+    asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+    queue, returned = memory_client.queue("stops-eager"), []
+    consumer = memory_client.consumer(queue, wait_time=1, shutdown=fanferro.ShutdownPolicy(drain_timeout=20))
+
+    async def end() -> None:
+        await (consumer.stop() if ends == "stop" else memory_client.close())
+        returned.append(consumer.state)
+
+    if batch:
+
+        @consumer.route(OrderCreated, batch=fanferro.Batch(max_size=1))
+        async def handle_batch(messages: list[fanferro.Message[OrderCreated]]) -> None:
+            await end()
+    else:
+
+        @consumer.default
+        async def handle(message: fanferro.Message[Any]) -> None:
+            await end()
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        run = asyncio.create_task(consumer.run(install_signal_handlers=False))
+        await asyncio.wait_for(run, 5)
+    assert returned == ["stopping"]
+    assert _visible(memory_client, queue) == 0
 
 
 @pytest.mark.parametrize("release_unfinished", [True, False])

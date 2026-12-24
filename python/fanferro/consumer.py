@@ -1855,8 +1855,11 @@ class Consumer:
             self._spawn(self._run(delivery, counted=True, task=True))
 
     def _spawn(self, coroutine: Any) -> None:
-        """Runs ``coroutine`` as a task (it calls :meth:`_task_ended` when it ends: no done callback)."""
-        self._tasks.add(asyncio.get_running_loop().create_task(coroutine))
+        """Runs ``coroutine`` as a task (it calls :meth:`_task_ended` when it ends: no done callback).
+
+        It does not begin before it is known, whatever the loop's task factory does (see :meth:`_within_handler`).
+        """
+        self._tasks.add(asyncio.Task(coroutine, loop=asyncio.get_running_loop(), eager_start=False))
 
     def _task_ended(self) -> None:
         """Forgets the running task (called by the task itself, at its very end)."""
@@ -2312,7 +2315,7 @@ class Consumer:
         assert self._batch_context is not None
         context = self._batch_context.copy()
         loop = asyncio.get_running_loop()
-        self._tasks.add(loop.create_task(self._run_batch(route, entries), context=context))
+        self._tasks.add(asyncio.Task(self._run_batch(route, entries), loop=loop, context=context, eager_start=False))
 
     async def _run_batch(
         self, route: Route, entries: list[tuple[Message[Any], asyncio.Future[_Failure | None]]]
