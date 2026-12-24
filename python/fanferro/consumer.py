@@ -61,7 +61,15 @@ from fanferro.errors import (
 from fanferro.events import EventKind
 from fanferro.messages import MAX_ATTRIBUTES, Message, Outcome
 from fanferro.middleware import ConsumeMiddleware, chain_consume
-from fanferro.policies import DeadLetterPolicy, FailureAction, Heartbeat, RateLimit, RetryPolicy, ShutdownPolicy
+from fanferro.policies import (
+    Backoff,
+    DeadLetterPolicy,
+    FailureAction,
+    Heartbeat,
+    RateLimit,
+    RetryPolicy,
+    ShutdownPolicy,
+)
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -84,6 +92,11 @@ type ConsumerState = Literal["created", "starting", "running", "stopping", "stop
 
 _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
+_UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
+"""How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
+and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
+_UNASKED_DELAY = 300.0
+"""The least that one goes back for whose source was not even asked, since it is silent. That is no attempt."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
@@ -292,9 +305,14 @@ class _Settler:
             await self._call(message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY)))
 
     async def perform(
-        self, message: Message[Any], action: FailureAction, reason: str, error: BaseException | None
+        self,
+        message: Message[Any],
+        action: FailureAction,
+        reason: str,
+        error: BaseException | None,
+        delay: float | None = None,
     ) -> None:
-        """Applies a failure action to an already-begun settlement (sets the final outcome)."""
+        """Applies a failure action to an already-begun settlement (sets the final outcome); ``delay`` is a retry's."""
         backoff = self._consumer.retry_policy.backoff
         if action == "dead_letter":
             message.outcome = "dead_lettered"
@@ -304,9 +322,8 @@ class _Settler:
             await self.discard(message, reason)
         elif action == "retry":
             message.outcome = "retried"
-            await self._call(
-                message, lambda delivery: delivery.nack(min(backoff.delay(message.attempt), _MAX_VISIBILITY_DELAY))
-            )
+            delay = min(backoff.delay(message.attempt) if delay is None else delay, _MAX_VISIBILITY_DELAY)
+            await self._call(message, lambda delivery: delivery.nack(delay))
         else:
             message.outcome = "retried"
             await self._call(message, lambda delivery: delivery.nack(min(backoff.maximum, _MAX_VISIBILITY_DELAY)))
@@ -828,8 +845,11 @@ class Consumer:
         """
         engine = self._engine
         raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
-        error = raw.get("last_error")
-        certificate_error = raw.get("last_sns_certificate_error")
+
+        def failure(name: str) -> ReceiveFailure | None:
+            error = raw.get(name)
+            return ReceiveFailure._from_error(error, raw[f"{name}_at"]) if error is not None else None
+
         dispatched = self._dispatched
         in_flight = 0
         if engine is not None:
@@ -842,14 +862,13 @@ class Consumer:
             last_receive_at=raw.get("last_receive_at"),
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
-            last_error=ReceiveFailure._from_error(error, raw["last_error_at"]) if error is not None else None,
+            last_error=failure("last_error"),
+            payload_failures=int(raw.get("payload_failures", 0)),
+            payload_failing_since=raw.get("payload_failing_since"),
+            last_payload_error=failure("last_payload_error"),
             sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
             sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
-            last_sns_certificate_error=(
-                ReceiveFailure._from_error(certificate_error, raw["last_sns_certificate_error_at"])
-                if certificate_error is not None
-                else None
-            ),
+            last_sns_certificate_error=failure("last_sns_certificate_error"),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -1774,7 +1793,6 @@ class Consumer:
         try:
             if self.delete_offloaded_payloads and _is_missing_payload(failure):
                 return self._counted(await self._payload_gone(delivery))
-            self._stats.decode_failures += 1
             return self._counted(await self._undecodable(delivery, failure))
         finally:
             del failure  # its traceback refers to this frame: no cycle that holds the delivery
@@ -2249,13 +2267,18 @@ class Consumer:
             )
 
     async def _apply_action(
-        self, message: Message[Any], action: FailureAction, reason: str, error: BaseException | None
+        self,
+        message: Message[Any],
+        action: FailureAction,
+        reason: str,
+        error: BaseException | None,
+        delay: float | None = None,
     ) -> None:
         if message.settled:
             return
         message._begin("retried")
         try:
-            await self._settler_of(message).perform(message, action, reason, error)
+            await self._settler_of(message).perform(message, action, reason, error, delay)
         except (LeaseError, ShutdownError) as settle_error:
             self._emit(
                 EventKind.MESSAGE_ACK_FAILED,
@@ -2311,6 +2334,17 @@ class Consumer:
             )
 
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
+        message = self._undecoded_message(delivery)
+        if delivery.unasked:
+            await self._postpone(message, max(_UNASKED_DELAY, _UNFETCHED_BACKOFF.delay(delivery.receive_count)))
+            return None if message._settlement_failed else message.outcome
+        if delivery.unfetched and not self.retry_policy.exhausted(message.attempt):
+            # Reported by the engine, once a minute. Whatever the retry strategy: a copy waits for 15 minutes at most,
+            # and not at all on a FIFO queue.
+            delay = _UNFETCHED_BACKOFF.delay(message.attempt)
+            await self._apply_action(message, "retry", "not fetched", error, delay)
+            return None if message._settlement_failed else message.outcome
+        self._stats.decode_failures += 1
         retryable = bool(getattr(error, "retryable", False))
         self._emit(
             EventKind.MESSAGE_DECODE_FAILED,
@@ -2320,8 +2354,12 @@ class Consumer:
             receive_count=delivery.receive_count,
             retryable=retryable,
         )
-        message = self._undecoded_message(delivery)
-        if retryable and not self.retry_policy.exhausted(message.attempt):
+        if delivery.unfetched:
+            # Not dropped: nobody has read it.
+            action = self.dead_letter_policy.on_exhausted
+            action = "dead_letter" if action == "discard" else action
+            await self._apply_action(message, action, "maximum attempts exceeded", error)
+        elif retryable and not self.retry_policy.exhausted(message.attempt):
             await self._apply_action(message, "retry", "transient decode failure", error)
         else:
             await self._apply_action(message, self.dead_letter_policy.on_decode_error, "decode failed", error)

@@ -308,8 +308,7 @@ they unwrap one:
   is dead-lettered like any message that cannot be decoded. Consumers need outbound HTTPS to the
   SNS endpoint, once per signing certificate: when the certificate cannot be fetched (a private
   subnet without a NAT gateway or an SNS interface VPC endpoint, a timeout, an error of the
-  endpoint), the message is released to be received again later, without counting as a decode
-  failure, with an `sns.certificate_unavailable` event and in `consumer.health()` (see
+  endpoint), the message goes back to its queue for a while, with an `sns.certificate_unavailable` event and in `consumer.health()` (see
   [deployment → network access](deployment.md#network-access)).
 
 So `message.topic_arn` and `m.topic()` of an unwrapped notification of a standard topic name the topic

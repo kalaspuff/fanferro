@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 import fanferro
+import fanferro.consumer
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import consume_until, memory_client, wait_for
 from tests.helpers import OrderCreated
@@ -135,7 +136,10 @@ async def test_a_redrive_leaves_messages_it_could_not_send(broker: fanferro.Memo
         assert (await dlq.redrive(to=source, wait_time=0)).moved == 1
 
 
-async def test_claim_check_uploads_and_downloads_fail_like_s3(broker: fanferro.MemoryBroker, name: Any) -> None:
+async def test_claim_check_uploads_and_downloads_fail_like_s3(
+    broker: fanferro.MemoryBroker, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(fanferro.consumer, "_UNFETCHED_BACKOFF", fanferro.Backoff.constant(0))
     bucket = name("payloads")
     payloads = fanferro.LargePayloads(bucket, always=True, create_bucket=True)
     async with memory_client(broker=broker, large_payloads=payloads) as client:
@@ -147,7 +151,7 @@ async def test_claim_check_uploads_and_downloads_fail_like_s3(broker: fanferro.M
         await queue.send(OrderCreated(order_id=1))
         assert len(broker.object_keys(bucket)) == 1
 
-        consumer = client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(0)))
+        consumer = client.consumer(queue, wait_time=1)
         attempts: list[int] = []
 
         @consumer.route(OrderCreated)

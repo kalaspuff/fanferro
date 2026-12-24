@@ -22,6 +22,7 @@ available as `fanferro events`.
 | `publish.failed` | error | Publishing a message failed after retries. |
 | `publish.retried` | warning | Failed batch entries are being retried. |
 | `payload.offloaded` | debug | A large payload was stored externally and replaced by a pointer. |
+| `payload.unavailable` | warning | The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute. |
 | `payload.fetched` | debug | An offloaded payload was downloaded. |
 | `payload.deleted` | debug | An offloaded payload object was deleted after processing. |
 | `consumer.starting` | info | A consumer is starting. |
@@ -56,7 +57,7 @@ available as `fanferro events`.
 | `lease.lapsed` | warning | The visibility ran out before the message was settled; the message may be processed twice. |
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
 | `sns.subscription_confirmed` | info | An SNS subscription confirmation was confirmed automatically. |
-| `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message is released and retried. Reported at most once a minute while it lasts. |
+| `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message goes back to the queue for a while. Reported at most once a minute. |
 | `outbox.record_abandoned` | error | An outbox relay gave up a record that was refused for what it is; the store keeps it, but it is not published. |
 | `outbox.destination_refused` | error | A destination refuses every message of an outbox relay (a missing permission, topic or key): its records wait. Reported once, until it is recovered. |
 | `outbox.destination_recovered` | info | A destination that refused every message of an outbox relay accepts them again, or no record waits for it any more (`reason`). |

@@ -16,6 +16,7 @@ from typing import Any, get_args
 import pytest
 
 import fanferro
+import fanferro.consumer
 from fanferro.testing import wait_for
 from tests.conftest import emulator_client
 from tests.fault_proxy import Fault, FaultProxy, Kind
@@ -374,3 +375,46 @@ async def test_a_payload_fetched_by_url_survives_a_fault(
     async with asyncio.TaskGroup() as group:
         for kind in kinds:
             group.create_task(fetch_through(kind))
+
+
+@pytest.mark.parametrize("suffix", ["", ".fifo"])
+async def test_messages_whose_silent_source_is_not_asked_pay_no_attempt(
+    proxy: FaultProxy, name: Any, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """A silent S3 holds up no message that needs nothing of it, and those that do outlast it with one attempt."""
+    monkeypatch.setattr(fanferro.consumer, "_UNASKED_DELAY", 1)
+    monkeypatch.setattr(fanferro.consumer, "_UNFETCHED_BACKOFF", fanferro.Backoff.constant(1))
+    dead = fanferro.DeadLetterQueue(name("dlq") + suffix, max_receive_count=50)
+    retry = fanferro.AwsRetry(max_attempts=1)
+    settings: dict[str, Any] = {
+        "large_payloads": offload(),
+        "aws_retry": retry,
+        # What fails sooner is no silence.
+        "timeouts": fanferro.Timeouts(connect=1, read=5.5),
+    }
+    async with connect(proxy, **settings) as client:
+        queue = client.queue(name("silent") + suffix, dead_letter=dead)
+        for n in range(3):
+            await queue.send({"n": n, "text": "x" * 300_000}, group_id=f"{n}" if suffix else None)
+        proxy.fail("s3:GetObject", Fault("hang"))
+        handled: list[tuple[int, int]] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append((message.body["n"], message.attempt))
+
+        # The first three have used up one of their two attempts, the others none.
+        consumer = client.consumer(queue, handle, retry=fanferro.RetryPolicy(max_attempts=2))
+        async with consumer:
+            await wait_for(lambda: consumer.health().payload_failures >= 3, timeout=20)
+            for n in range(3, 13):
+                await queue.send({"n": n, "text": "x" * 300_000}, group_id=f"{n}" if suffix else None)
+            await queue.send({"n": 100}, group_id="100" if suffix else None)
+            asked = len(proxy.of("s3:GetObject"))
+            await wait_for(lambda: handled == [(100, 1)], timeout=5)
+            await wait_for(lambda: consumer.health().payload_failures >= 25, timeout=10)
+            assert len(proxy.of("s3:GetObject")) == asked, "S3 is left alone"
+            proxy.heal()
+            await wait_for(lambda: len(handled) == 14, timeout=30)
+        late = dict(handled)
+        assert [late[n] for n in range(3, 13)] == [1] * 10
+        assert consumer.stats().engine.messages_dead_lettered == 0

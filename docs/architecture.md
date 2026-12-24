@@ -104,7 +104,9 @@ These are relied upon across layers; tests cover each of them.
    one in-flight permit per requested message before calling `ReceiveMessage`. A settlement exchanges the message's permit for one of `max_settling`
    settling permits (default: four times the in-flight limit, at least 20) when it starts, so
    receiving continues during the settlement's round trip and the settlement backlog is bounded
-   too.
+   too. A payload or an SNS certificate that cannot be fetched holds its message's permit for up to a minute, so a source that is
+   silent is not asked by every message (`transport/silence.rs`,
+   [ADR 0028](adr/0028-what-cannot-be-fetched-goes-back-for-an-hour.md)).
 3. **Leases are protected until settled.** Heartbeats extend visibility (batched by ten) while a
    message is buffered, processing or waiting for a settling permit, and while a settlement that
    deletes it is in flight (an ack, a dead-letter forward or a requeue, through the send of the

@@ -57,6 +57,24 @@ During 0.x only the latest minor release receives fixes.
   bounded where fanferro keeps them: a `fanferro.attempt` counts as 0 to 1,000,000,000 attempts,
   cached decoders are capped per content type, and idempotency keys of ids longer than 200 characters
   are their SHA-256.
+* **What a message can cost**: a message is at most 1 MiB, but one that points to a payload in S3
+  makes the consumer hold up to `PayloadFetch.max_bytes` (64 MiB), before it is decoded, and by
+  default a URL may name any bucket's object, a sender's own too. A consumer holds up to 30 messages
+  by default, which is 2 GB: `concurrency`, `prefetch`, and ten more while a second receive loop
+  runs. Where senders are not trusted, lower `max_bytes` to what your messages need, and set
+  `allowed_url_hosts` to the hosts of your own buckets, such as
+  `my-bucket.s3.eu-west-1.amazonaws.com`: a wildcard, or a host that serves every bucket
+  (`s3.eu-west-1.amazonaws.com`), lets senders name theirs.
+* **Numbers that collide**: integers, `Decimal` and `UUID` values, and tuples of them, can be chosen to
+  collide in Python's hash tables. In a body of 1 MiB they take ten seconds or more to go into a
+  `set[int]` or to become the keys of a `dict[int, ...]`, whatever the codec, and four times as long
+  for twice the size. The event loop stands still meanwhile. From senders you do not trust, take a
+  `list[int]` or text keys, which do not have the problem.
+* **Message ids** are the sender's to choose, and so is the default key of the idempotency
+  middleware, the queue's name and the message's id: whoever can send to a queue and guesses the id
+  of somebody else's message can have it skipped as a duplicate. Where senders do not trust each
+  other, give each a queue. A `key=` that takes `message.sqs_message_id` is safe too, as SQS chooses
+  that id, but it does not recognize a message that its publisher sent twice.
 * **SNS signatures**: consumers unwrap the SNS notifications of standard topics and handle
   subscription confirmations only when SNS signed them (`Client(verify_sns_signatures=True)`, the
   default): the signing certificate is fetched only over HTTPS from the SNS endpoint of the topic's
