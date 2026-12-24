@@ -144,10 +144,10 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     with_attempt: dict[str, AttributeInput] = {**almost, "fanferro.attempt": 3}
     assert await _postponed("orders", with_attempt) == [("requeue", {"attempt": 2, "delay": 7.0})]
     # No room for fanferro.attempt, or a FIFO queue (a copy would go behind the group): the
-    # message is handed back.
+    # message is handed back, for longer with each receive, since SQS counts them (this is the third).
     full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
-    assert await _postponed("orders", full) == [("nack", {"delay": 7.0})]
-    assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 7.0})]
+    assert await _postponed("orders", full) == [("nack", {"delay": 28.0})]
+    assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
 
 
 @pytest.mark.parametrize("error", [ValueError, fanferro.Reject])

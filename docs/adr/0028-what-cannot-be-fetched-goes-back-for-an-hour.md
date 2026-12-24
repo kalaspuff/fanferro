@@ -25,6 +25,11 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   details. `"discard"` counts as `"dead_letter"` here: nobody has read the message.
 * `payload.unavailable` and `sns.certificate_unavailable` tell of it once a minute at most, and `consumer.health()` has
   the figures. Payloads do not make a consumer unready: whoever may send to its queue can name an object that S3 denies.
+* The same goes for what else a message needs before its handler runs: an idempotency store that fails to claim it (which
+  used up the attempts in 12 seconds), and a codec that cannot reach its schema registry (dead-lettered at once), which says so with a
+  network error or `retryable = True`. These go back as a copy with `strategy="requeue"`, as the queue's `maxReceiveCount`
+  may then be lower than `max_attempts`. Messages that wait are in flight, of which SQS allows 120,000 per queue: past that
+  the rest stay in the queue until some return.
 * A source (a bucket, the host of a URL, the SNS endpoint) that gave no answer three times in a row, after five
   seconds or more each, is asked once in 15 seconds. The messages that need it meanwhile go back for five minutes, as those whose claim another
   worker holds do: on standard queues as a copy, so that this is neither an attempt nor a receive. With that, all
