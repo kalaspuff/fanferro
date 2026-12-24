@@ -1029,18 +1029,21 @@ def _quiet_relay(
     return OutboxRelay(client, store, **options), store, claims
 
 
+@pytest.mark.parametrize("failing", [0, 1])  # a record that keeps failing, whatever the network does
 @pytest.mark.parametrize("backlog", [20, 1000, 1500])
 def test_what_waits_goes_out_soon_after_an_outage_however_much_it_is(
-    backlog: int, monkeypatch: pytest.MonkeyPatch
+    backlog: int, failing: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     time = _Clock()
-    relay, store, _claims = _quiet_relay(time, monkeypatch, time.now + 20, *["dead"] * backlog)
+    names = [*["bad"] * failing, *["dead"] * backlog]
+    relay, store, _claims = _quiet_relay(time, monkeypatch, time.now + 20, *names, max_attempts=None)
 
     async def first() -> float:
         started = time.now
         task = asyncio.create_task(relay.run())
-        while not store.published:  # noqa: ASYNC110 - the clock is the loop's own
+        while not store.published:
             await asyncio.sleep(0.05)
+            assert time.now < 2000
         took = time.now - started
         relay.stop()
         await task
@@ -1063,3 +1066,41 @@ def test_a_record_that_keeps_failing_does_not_keep_the_store_busy(monkeypatch: p
 
     time.run(some_minutes())
     assert len([claim for claim in claims if 1200 <= claim < 1400]) <= 20  # one every 10 s, not every second
+
+
+def test_a_store_that_fails_while_the_relay_looks_further_is_left_alone_for_a_while(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Else a short fault of the store is as many failed rounds in no time, and max_store_failures ends the relay.
+    time = _Clock()
+    relay, store, claims = _quiet_relay(time, monkeypatch, math.inf, *["dead"] * 1500, max_store_failures=4)
+
+    async def release(records: Sequence[OutboxRecord]) -> None:
+        raise ConnectionError("the database is down")
+
+    monkeypatch.setattr(store, "release", release)
+    with pytest.raises(ConnectionError):
+        time.run(relay.run())
+    assert claims[-1] - claims[1] >= 2
+
+
+def test_a_store_that_cannot_release_claims_is_not_emptied_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # What the relay looks past stays claimed until the lease ends, for other relays too. It looks all the same.
+    time = _Clock()
+    relay, store, claims = _quiet_relay(time, monkeypatch, math.inf, *["dead"] * 300, "alive")
+
+    names = ("lease", "claim_batch", "mark_published", "mark_failed", "mark_abandoned")
+    without: Any = SimpleNamespace(**{name: getattr(store, name) for name in names})
+    relay.store = without
+
+    async def until_the_last_is_out() -> None:
+        task = asyncio.create_task(relay.run())
+        while not store.published:
+            await asyncio.sleep(0.05)
+            assert time.now < 2000
+        relay.stop()
+        await task
+
+    time.run(until_the_last_is_out())
+    assert time.now - 1000 < 30 + 6  # one round without an answer
+    assert min(after - before for before, after in itertools.pairwise(claims[1:-1])) > 0.9

@@ -380,8 +380,8 @@ class _Round:
                     waiting.setdefault(destination, []).append(record)
                 if group is not None:
                     blocked.add(group)
-            elif group is None or group not in blocked:
-                others = True
+            elif (group is None or group not in blocked) and record.id not in self.relay._failures:
+                others = True  # not one that was refused for what it is: it may be for ever
         due = {
             name
             for name in waiting
@@ -639,17 +639,18 @@ class _Round:
                 self._waiting.add(record.id)
                 if group is not None:
                     groups.add(group)
-        relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
-        left = {record.id for record in self.records} - published
-        others = not left <= self._waiting
+        before, relay._waiting = relay._waiting, min(len(self._waiting), _MAX_LOOKED_PAST)
+        others = {record.id for record in self.records} - published - self._waiting - relay._failures.keys()
         relay._due = 0.0
         relay._further = 0
         if not self._unseen():
             waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
             relay._due = min(
-                (relay._troubles[name].due(relay._accepted, others=others) for name in waiting_for), default=0.0
+                (relay._troubles[name].due(relay._accepted, others=bool(others)) for name in waiting_for), default=0.0
             )
-        elif len(self._waiting) == len(self.records):  # each claim is larger, so there are few until all is seen
+        elif not others and relay._waiting > before and hasattr(relay.store, "release"):
+            # Each claim holds more that waits, so there are few until all is seen. Not with a store that cannot
+            # release them: what is looked past stays claimed until the lease ends.
             relay._further = relay._waiting
 
     def _unseen(self) -> bool:
@@ -1184,7 +1185,7 @@ class OutboxRelay:
         self._waiting = 0
         """Records of such destinations in the last round: the next one claims as many more."""
         self._further = 0
-        """How many more it claims at once, as the last claim held nothing else and more may be behind it."""
+        """How many more it claims, at once: the last claim left nothing of others, and more may be behind it."""
         self._due = 0.0
         """When to try the first of the destinations that these wait for (monotonic), unless more is to be looked at."""
         self._unmarked: list[str] = []
@@ -1653,7 +1654,7 @@ class OutboxRelay:
                     self._give_up(self._store_error)
                 if count == 0 or self._unmarked:  # marked again soon: the claims run out
                     rest = pause if self._unmarked else max(pause, self._idle())
-                    if self._further and not self._unmarked and not failing:
+                    if self._further and not self._unmarked and not failing and self._store_error is None:
                         rest = 0.0  # what works may be behind what waits
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._stopped.wait(), timeout=rest)

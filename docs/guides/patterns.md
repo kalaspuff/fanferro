@@ -285,13 +285,13 @@ each round that fails, up to 10 seconds. Rows that were published but could not 
 `poll_interval`; if that fails too, they are published again when their lease ends, not before. So a row may be
 marked published more than once.
 
-**A relay that ends leaves no claims behind.** Stopped, it finishes its round. Cancelled, as `asyncio.run` does
-with every task that is left, it marks what it published and releases the rest. A store may not know whether a
-claim that was cancelled as it committed went through: then up to a batch of rows, and their FIFO groups, wait
-for the lease to end. The PostgreSQL store above has that gap for the moment of its commit; `SqliteOutbox`
-waits for its transaction and releases them. A store without the optional `release(records)` gets `mark_failed`
-for them instead, which counts an attempt, and the claims of rows that wait for a destination in trouble run out
-with their lease.
+**A relay that ends leaves no claims behind.** Stopped, it finishes its round. Cancelled, as `asyncio.run` does with
+every task that is left, it marks what it published and releases the rest. A store may not know whether a claim that
+was cancelled as it committed went through: then up to a batch of rows, and their FIFO groups, wait for the lease to
+end. The PostgreSQL store above has that gap for the moment of its commit; `SqliteOutbox` waits for its transaction
+and releases them. A store without the optional `release(records)` gets `mark_failed` for them instead, which counts
+an attempt, and the claims of rows that wait for a destination in trouble run out with their lease: these rows may go
+out that much later, and the relay looks past them more slowly, a batch further every `poll_interval`.
 
 ### Watching a relay
 
