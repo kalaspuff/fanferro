@@ -628,7 +628,8 @@ async def test_a_shorter_handler_timeout_still_ends_a_handler_first() -> None:
     await client.close()
 
 
-async def test_a_record_cancelled_as_its_batch_ends_is_the_last_of_its_group_in_the_invocation() -> None:
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_record_cancelled_as_its_batch_ends_is_the_last_of_its_group_in_the_invocation(fails: bool) -> None:
     client = memory_client()
     queue = client.queue("orders.fifo")
     router = fanferro.Router()
@@ -640,6 +641,8 @@ async def test_a_record_cancelled_as_its_batch_ends_is_the_last_of_its_group_in_
         for task in asyncio.all_tasks():
             if getattr(task.get_coro(), "__name__", "") == "_run_records":
                 asyncio.get_running_loop().call_soon(task.cancel)
+        if fails:
+            raise ValueError("card declined")
 
     handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, strict_ordering=False)
     async with client:
@@ -647,9 +650,10 @@ async def test_a_record_cancelled_as_its_batch_ends_is_the_last_of_its_group_in_
             await queue.send({"n": n}, group_id="a")
         event = await fanferro.testing.receive_sqs_event(queue)
         response = await handler.handle(event, _Context(remaining=30))
+        assert (await queue.approximate_count()).visible == 2, "the others are handed back"
     assert handled == ["1"]
     assert [failure["itemIdentifier"] for failure in response["batchItemFailures"]] == [
-        record["messageId"] for record in event["Records"][1:]
+        record["messageId"] for record in event["Records"][0 if fails else 1 :]
     ]
 
 

@@ -1220,9 +1220,7 @@ class Consumer:
                 outcome = await self._run(delivery, counted=counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._forget_handed_back(delivery)
-                if _cancelled():
-                    break  # as in _GroupSequencer
-                if outcome not in ("acked", "discarded", "dead_lettered"):
+                if _cancelled() or outcome not in ("acked", "discarded", "dead_lettered"):
                     later, records = records, []
                     await asyncio.gather(*map(self._hand_back, later))
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
