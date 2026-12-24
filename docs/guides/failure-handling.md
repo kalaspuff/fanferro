@@ -47,7 +47,9 @@ has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `Dea
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes). On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
-give up messages that no handler has run. Without a dead-letter queue, a message that is given up stays in its queue
+give up messages that no handler has run. On a standard queue that can still happen to a message that waits in the same
+process behind the crashing one each time (`concurrency=1`, and more receives allowed than the table's crashes):
+`prefetch=0` avoids it, as the consumer then receives only what it can handle at once. Without a dead-letter queue, a message that is given up stays in its queue
 (`on_missing_queue`) but is not run any more.
 
 A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
