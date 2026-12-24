@@ -260,3 +260,64 @@ async def test_consumers_sharing_a_name_all_count_in_client_health() -> None:
         assert not health.ready(), "a consumer that is not running must not hide behind one that is"
         await first.stop()
         await third.stop()
+
+
+async def test_a_consumer_that_was_replaced_leaves_the_client_healthy(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def handler(_: object) -> None: ...
+
+    async def fail() -> None:
+        raise RuntimeError("no start")
+
+    async with memory_client:
+        queue = memory_client.queue("health-replaced")
+        failed = memory_client.consumer(queue, handler)
+        monkeypatch.setattr(failed, "_start", fail)
+        with pytest.raises(RuntimeError, match="no start"):
+            await failed.start()
+        assert not memory_client.health().healthy()
+        for _ in range(3):  # each starts once the one before it has stopped
+            consumer = memory_client.consumer(queue, handler, wait_time=1)
+            async with consumer:
+                await wait_for(lambda: memory_client.health().ready())
+                assert memory_client.health().healthy()
+                assert memory_client.consumers == [consumer]
+        assert not memory_client.health().ready()  # none has taken the place of the last
+
+
+async def test_a_consumer_replaced_before_it_stops_leaves_the_client_ready(memory_client: fanferro.Client) -> None:
+    async def handler(_: object) -> None: ...
+
+    async with memory_client:
+        queue = memory_client.queue("health-handover")
+        old, new, other = (
+            memory_client.consumer(queue, handler, name=name, wait_time=1) for name in ("worker", "worker", "other")
+        )
+        await asyncio.gather(old.start(), new.start(), other.start())
+        await old.stop()
+        await wait_for(lambda: memory_client.health().ready())
+        assert memory_client.consumers == [new, other]
+        await old.start()  # it may come back
+        assert memory_client.consumers == [new, other, old]
+        await other.stop()
+        assert not memory_client.health().ready()  # none of its name runs
+        await asyncio.gather(new.stop(), old.stop())
+        assert set(memory_client.consumers) == {new, other, old}  # they stopped together: none replaced another
+
+
+async def test_run_starts_no_consumer_beside_its_successor(memory_client: fanferro.Client) -> None:
+    async def handler(_: object) -> None: ...
+
+    async with memory_client:
+        queue = memory_client.queue("health-run")
+        pair: list[fanferro.Consumer] = []
+        for number in range(4):
+            if number < 3:
+                pair = [memory_client.consumer(queue, handler, wait_time=1) for _ in range(2)]
+            run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+            await wait_for(lambda: memory_client.health().ready())
+            assert set(memory_client.consumers) == set(pair)
+            memory_client.stop()
+            await asyncio.wait_for(run, 10)
+            assert set(memory_client.consumers) == set(pair)

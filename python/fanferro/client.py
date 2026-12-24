@@ -1238,7 +1238,10 @@ class Client:
 
     @property
     def consumers(self) -> list[Consumer]:
-        """Consumers created by this client."""
+        """Consumers created by this client.
+
+        One that stopped is replaced by the next that runs for its queue under its name.
+        """
         return list(self._consumers)
 
     @property
@@ -1268,11 +1271,27 @@ class Client:
 
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
+        if consumer not in self._consumers:  # one that was replaced runs again
+            self._consumers.append(consumer)
+        self._leave_out_replaced()
         self._telemetry.watch_consumer(consumer)
 
     def _unregister_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.discard(consumer)
+        self._leave_out_replaced(consumer)
         self._telemetry.consumer_stopped(consumer)
+
+    def _leave_out_replaced(self, ended: Consumer | None = None) -> None:
+        """Lists no consumer that stopped (or is ``ended``) while another does its work.
+
+        Not one of several that stop together, as in :meth:`close`: all of them may run again.
+        """
+        going_on = {_work(other) for other in self._running_consumers if other.state != "stopping"}
+        self._consumers = [
+            consumer
+            for consumer in self._consumers
+            if not (consumer is ended or consumer.state == "stopped") or _work(consumer) not in going_on
+        ]
 
     @inspect.markcoroutinefunction
     def run(self, *targets: Consumer | OutboxRelay, install_signal_handlers: bool = True) -> Coroutine[Any, Any, None]:
@@ -1360,7 +1379,7 @@ class Client:
         from fanferro.consumer import Consumer
         from fanferro.outbox import OutboxRelay
 
-        chosen = list(dict.fromkeys(targets)) or [*self._consumers, *_current(self.relays)]
+        chosen = list(dict.fromkeys(targets)) or [*_unreplaced(self._consumers), *_current(self.relays)]
         if not chosen:
             raise ConfigurationError(
                 "no consumers or outbox relays to run: create one with client.consumer(...) or"
@@ -1626,6 +1645,17 @@ async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one
                 relay._hurry(task)
             await asyncio.wait(tasks)
             raise
+
+
+def _work(consumer: Consumer) -> tuple[str, str]:
+    """What a consumer that replaces another has in common with it."""
+    return consumer.name, consumer.queue.name
+
+
+def _unreplaced(consumers: Sequence[Consumer]) -> list[Consumer]:
+    """Those to run: none that stopped and has a successor, which has yet to start."""
+    new = {_work(consumer) for consumer in consumers if consumer.state == "created"}
+    return [consumer for consumer in consumers if consumer.state != "stopped" or _work(consumer) not in new]
 
 
 def _place(relay: OutboxRelay) -> tuple[object, ...]:

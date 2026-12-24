@@ -129,7 +129,8 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
   of a `SqliteOutbox`, 120 s).
 
 **Ready** means that every consumer of the client is running, not paused, and receives, and that every
-outbox relay is running and publishes. A client
+outbox relay is running and publishes. One that stopped does not count once another runs in its
+place: a consumer of the same queue and name, a relay of the same store and name. A client
 without consumers and relays is ready once it is connected and provisioned. `/readyz` turns to 503
 
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
