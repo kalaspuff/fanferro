@@ -471,7 +471,8 @@ async def test_idempotent_consumer(client_factory: ClientFactory, name: Any) -> 
     processed: list[str] = []
     duplicates: list[fanferro.Event] = []
     client.on("message.duplicate", duplicates.append)
-    consumer = client.consumer(queue, wait_time=1, middleware=[idempotent()])
+    # One at a time: a copy handled beside the first may find the key claimed, and comes back a minute later.
+    consumer = client.consumer(queue, wait_time=1, concurrency=1, middleware=[idempotent()])
 
     @consumer.route(OrderCreated)
     async def handle(message: fanferro.Message[OrderCreated]) -> None:

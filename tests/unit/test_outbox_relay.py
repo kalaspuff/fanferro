@@ -9,6 +9,7 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -428,6 +429,113 @@ def test_a_client_closed_in_another_event_loop_does_not_wait_for_a_relay() -> No
         tasks[0].cancel()
         first.run_until_complete(asyncio.wait(tasks))
         first.close()
+
+
+async def test_a_store_that_cannot_give_a_record_up_is_warned_about_once(
+    memory_client: fanferro.Client, caplog: pytest.LogCaptureFixture
+) -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.inner = InMemoryOutbox()
+            self.claim_batch = self.inner.claim_batch
+            self.mark_published = self.inner.mark_published
+            self.mark_failed = self.inner.mark_failed
+
+    store = Store()
+    queue = memory_client.queue("outbox-forever")
+    assert memory_client.broker is not None
+    async with memory_client:
+        record = store.inner.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, cast(Any, store), max_attempts=2)
+        caplog.set_level("WARNING", logger="fanferro")
+        with memory_client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            for warnings in (0, 1, 1, 1):
+                assert await relay.run_once() == 0
+                texts = [r.getMessage() for r in caplog.records if "has no mark_abandoned()" in r.getMessage()]
+                assert len(texts) == warnings
+        assert record in texts[0]
+        assert await relay.run_once() == 1, "it was tried all along"
+
+
+async def test_a_record_given_up_is_not_released(memory_client: fanferro.Client) -> None:
+    released: list[str] = []
+
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            released.extend(record.id for record in records)
+            await super().release(records)
+
+    store = Store()
+    queue = memory_client.queue("outbox-given-up")
+    assert memory_client.broker is not None
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, max_attempts=1)
+        with memory_client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            await relay.run_once()
+        assert (len(store.abandoned), released) == (1, [])
+
+
+async def test_a_second_cancellation_ends_a_round_whose_claims_cannot_be_released(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Store(InMemoryOutbox):
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            releasing.set()
+            await answered.wait()
+
+    releasing, answered, sending = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hang(*_: object) -> None:
+        sending.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(memory_client, "publish_prepared", hang)
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", hang)
+    store = Store()
+    async with memory_client:
+        store.add(await memory_client.queue("outbox-cut-off").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store)
+        task = asyncio.create_task(relay.run())
+        await asyncio.wait_for(sending.wait(), 5)
+        task.cancel()
+        await asyncio.wait_for(releasing.wait(), 5)
+        await _turns()
+        assert not task.done()
+        task.cancel()
+        await _turns()
+        ended = task.cancelled()
+        answered.set()
+        await asyncio.wait([task, *relay._settling])
+        assert ended, "a second cancellation does not wait"
+
+
+async def test_a_relay_cancelled_as_it_marks_again_waits_for_the_store(memory_client: fanferro.Client) -> None:
+    class Store(InMemoryOutbox):
+        marks = 0
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            self.marks += 1
+            if self.marks == 1:
+                raise ConnectionError("the database restarts")
+            marking.set()
+            await go_on.wait()
+            await super().mark_published(ids)
+
+    marking, go_on = asyncio.Event(), asyncio.Event()
+    store = Store()
+    async with memory_client:
+        record = store.add(await memory_client.queue("outbox-again").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store, poll_interval=0.01)
+        task = asyncio.create_task(relay.run())
+        await asyncio.wait_for(marking.wait(), 5)
+        task.cancel()
+        await _turns()
+        assert not task.done(), "the store still marks"
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    assert (store.published, store.marks) == ([record], 2)
 
 
 @pytest.mark.parametrize("cancels", [1, 2])

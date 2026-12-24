@@ -8,11 +8,12 @@ import dataclasses
 import gc
 import json
 import pickle
+import re
 import sqlite3
 import threading
 import time
 import types
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +34,21 @@ async def check(store: InMemoryOutbox, *, lease: float = LEASE, relays: int = 3)
     await check_outbox_store(lambda: store, store.add, lease=lease, relays=relays)
 
 
-async def broken(store: InMemoryOutbox, *, lease: float = LEASE) -> OutboxContractError:
-    with pytest.raises(OutboxContractError) as failure:
-        await check(store, lease=lease)
+async def broken(new_store: Callable[[], InMemoryOutbox], *, lease: float = LEASE) -> OutboxContractError:
+    return await breaks(lambda: check(new_store(), lease=lease))
+
+
+async def breaks(checked: Callable[[], Coroutine[Any, Any, None]]) -> OutboxContractError:
+    """The error of a check that fails, which begins with a new store each time."""
+    for again in (True, True, True, False):
+        with pytest.raises((OutboxContractError, fanferro.ConfigurationError)) as failure:
+            await checked()
+        if isinstance(failure.value, OutboxContractError):
+            break
+        # The machine was busy for half a lease: the check says so, rather than blame the store.
+        assert again
+        assert "the check is inconclusive" in str(failure.value)
+    assert isinstance(failure.value, OutboxContractError)
     text = str(failure.value)
     assert text.startswith(f'the outbox store breaks the rule "{failure.value.rule}": ')
     assert "\nThe rule: " in text
@@ -80,7 +93,7 @@ class _NoGroupRule(InMemoryOutbox):
 
 
 async def test_no_group_rule() -> None:
-    error = await broken(_NoGroupRule(lease=LEASE))
+    error = await broken(lambda: _NoGroupRule(lease=LEASE))
     assert error.rule == "one relay per FIFO group"
     assert "relay 2 claimed a-2, a-3 while relay 1 held a-1 of the same group" in str(error)
     assert "a second relay would send its later records before the earlier ones" in str(error)
@@ -104,7 +117,7 @@ class _RacyGroupRule(InMemoryOutbox):
 
 
 async def test_a_group_rule_with_a_race_shows_with_several_relays() -> None:
-    error = await broken(_RacyGroupRule(lease=LEASE))
+    error = await broken(lambda: _RacyGroupRule(lease=LEASE))
     assert error.rule == "one relay per FIFO group"
 
 
@@ -120,13 +133,13 @@ async def test_claims_that_race_are_told_from_claims_that_hold_nothing() -> None
             self._claimed.update((key, until) for key, until in claims.items() if key in self._pending)
             return records
 
-    error = await broken(Racy(lease=LEASE))
+    error = await broken(lambda: Racy(lease=LEASE))
     assert error.rule == "exclusive claims"
     assert "ran at the same time: let the store take claims one at a time, under a lock" in str(error)
 
 
 async def test_a_lease_that_never_ends() -> None:
-    error = await broken(InMemoryOutbox(lease=3600))
+    error = await broken(lambda: InMemoryOutbox(lease=3600))
     assert error.rule == "claims end"
     assert "relay 1 died with c-2, standard-10 claimed" in str(error)
     assert "though the lease is 0.5 s" in str(error)
@@ -142,9 +155,10 @@ async def test_records_lost_when_a_relay_dies_mid_batch() -> None:
                     self._pending.pop(key, None)
             return await super().claim_batch(limit)
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "claims end"
-    assert "relay 2 claimed c-3, but not c-2 before it, which a relay had claimed that died" in str(error)
+    # Which one it notices first depends on how busy the machine is.
+    assert re.search(r"relay \d claimed .+, but not .+ before it, which a relay had claimed that died", str(error))
 
 
 async def test_a_lost_release() -> None:
@@ -152,7 +166,7 @@ async def test_a_lost_release() -> None:
         async def release(self, records: Sequence[OutboxRecord]) -> None:
             pass
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "releases are not attempts"
     assert "returned nothing, not a-2, a-3" in str(error)
 
@@ -163,7 +177,7 @@ async def test_a_release_that_counts_an_attempt() -> None:
             for record in records:
                 await self.mark_failed(record, RuntimeError())
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "releases are not attempts"
     assert "a-2 has 2 attempts, not 1" in str(error)
 
@@ -174,7 +188,7 @@ async def test_published_twice() -> None:
             for identifier in ids:
                 self._claimed.pop(identifier, None)  # and forgets to mark them
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "published for good"
     assert "relay 1 claimed order-1 after it was marked published" in str(error)
 
@@ -185,7 +199,7 @@ async def test_marking_twice_raises_or_loses_the_other_ids() -> None:
             for identifier in ids:
                 del self._pending[identifier]
 
-    error = await broken(Raises(lease=LEASE))
+    error = await broken(lambda: Raises(lease=LEASE))
     assert error.rule == "marking twice is harmless"
     assert "mark_published() with an id marked before raised KeyError" in str(error)
     assert isinstance(error.__cause__, KeyError)
@@ -198,7 +212,7 @@ async def test_marking_twice_raises_or_loses_the_other_ids() -> None:
                 for identifier in ids:
                     self._claimed.pop(identifier, None)
 
-    error = await broken(Skips(lease=LEASE))
+    error = await broken(lambda: Skips(lease=LEASE))
     assert error.rule == "marking twice is harmless"
     assert "relay 1 claimed standard-4 after it was marked published" in str(error)
 
@@ -212,7 +226,7 @@ async def test_the_order_within_a_group() -> None:
             finally:
                 self._pending = dict(reversed(self._pending.items()))
 
-    error = await broken(NewestFirst(lease=LEASE))
+    error = await broken(lambda: NewestFirst(lease=LEASE))
     assert error.rule == "oldest first"
     assert "relay 1 claimed order-12, order-11," in str(error)
     assert "whose pending records were, in order, order-1, order-2," in str(error)
@@ -224,7 +238,7 @@ async def test_the_order_within_a_group() -> None:
             records = await super().claim_batch(limit)
             return records if len(records) > 2 else records[::-1]
 
-    error = await broken(Unordered(lease=LEASE))
+    error = await broken(lambda: Unordered(lease=LEASE))
     assert error.rule == "oldest first"
     assert "claim_batch(2) returned standard-2, standard-1, not standard-1, standard-2" in str(error)
 
@@ -235,7 +249,7 @@ async def test_the_order_within_a_group() -> None:
             records = await super().claim_batch(limit)
             return sorted(records, key=lambda record: str(int(record.id)))
 
-    error = await broken(NumbersAsText(lease=LEASE))
+    error = await broken(lambda: NumbersAsText(lease=LEASE))
     assert error.rule == "oldest first"
     assert "relay 1 claimed order-1, order-10, order-11, order-12, order-2," in str(error)
     assert "as a number" in str(error)
@@ -247,7 +261,7 @@ async def test_the_order_within_a_group() -> None:
             await super().mark_failed(record, error)
             self._pending[record.id] = self._pending.pop(record.id)
 
-    error = await broken(FailedLast(lease=LEASE))
+    error = await broken(lambda: FailedLast(lease=LEASE))
     assert error.rule == "oldest first"
     assert "relay 2 claimed a-3, a-2 of a FIFO group" in str(error)
 
@@ -257,7 +271,7 @@ async def test_a_limit_that_is_ignored_or_applied_before_the_group_rule() -> Non
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
             return await super().claim_batch(1000)
 
-    error = await broken(Ignores(lease=LEASE))
+    error = await broken(lambda: Ignores(lease=LEASE))
     assert (error.rule, "claim_batch(2) returned 3 records" in str(error)) == ("oldest first", True)
 
     class LimitFirst(InMemoryOutbox):
@@ -274,7 +288,7 @@ async def test_a_limit_that_is_ignored_or_applied_before_the_group_rule() -> Non
             finally:
                 self._pending |= behind
 
-    error = await broken(LimitFirst(lease=LEASE))
+    error = await broken(lambda: LimitFirst(lease=LEASE))
     assert error.rule == "a busy group holds up no other"
     assert "returned nothing, not b-1, standard-5" in str(error)
 
@@ -288,7 +302,7 @@ async def test_claims_that_hold_nothing() -> None:
             self._claimed.clear()
             return records
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "exclusive claims"
     assert "relay 2 claimed standard-1 while relay 1 held it.\n" in str(error)
 
@@ -300,7 +314,7 @@ async def test_failed_attempts() -> None:
             await super().mark_failed(record, error)
             self._claimed[record.id] = until
 
-    error = await broken(Keeps(lease=LEASE))
+    error = await broken(lambda: Keeps(lease=LEASE))
     assert error.rule == "failed attempts are released and counted"
     assert "returned nothing, not a-2, a-3" in str(error)
 
@@ -308,7 +322,7 @@ async def test_failed_attempts() -> None:
         async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
             await self.release([record])
 
-    error = await broken(Counts(lease=LEASE))
+    error = await broken(lambda: Counts(lease=LEASE))
     assert error.rule == "failed attempts are released and counted"
     assert "a-2 has 0 attempts, not 1" in str(error)
 
@@ -318,7 +332,7 @@ async def test_a_record_lost_when_its_attempt_fails() -> None:
         async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
             await self.mark_abandoned(record, error)
 
-    error = await broken(GivesUp(lease=LEASE))
+    error = await broken(lambda: GivesUp(lease=LEASE))
     assert error.rule == "failed attempts are released and counted"
     assert "relay 2 claimed a-3, but not a-2 before it, which was marked failed" in str(error)
 
@@ -336,7 +350,7 @@ async def test_a_cap_on_the_attempts(most: int) -> None:
             finally:
                 self._pending |= capped
 
-    error = await broken(Capped(lease=LEASE))
+    error = await broken(lambda: Capped(lease=LEASE))
     assert error.rule == "failed attempts are released and counted"
     assert f"returned nothing, not e-1 (it was marked failed {most} times)" in str(error)
 
@@ -348,7 +362,7 @@ async def test_a_release_of_every_claim() -> None:
         async def release(self, records: Sequence[OutboxRecord]) -> None:
             self._claimed.clear()
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "exclusive claims"
     assert "relay 2 claimed e-1 while relay 1 held it (relay 2 had released f-1, and must release nothing" in str(error)
 
@@ -357,7 +371,8 @@ async def test_claims_that_do_not_hold_for_their_own_relay() -> None:
     class Relay:
         """Hands a relay its own claims again, as ``WHERE claimed_by = $me OR claimed_until < now()`` does."""
 
-        def __init__(self) -> None:
+        def __init__(self, shared: InMemoryOutbox) -> None:
+            self.shared = shared
             self.mine: set[str] = set()
             self.mark_published = shared.mark_published
             self.mark_failed = shared.mark_failed
@@ -365,16 +380,18 @@ async def test_claims_that_do_not_hold_for_their_own_relay() -> None:
 
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
             for identifier in self.mine:
-                shared._claimed.pop(identifier, None)
-            records = await shared.claim_batch(limit)
+                self.shared._claimed.pop(identifier, None)
+            records = await self.shared.claim_batch(limit)
             self.mine = {record.id for record in records}
             return records
 
-    shared = InMemoryOutbox(lease=LEASE)
-    with pytest.raises(OutboxContractError) as failure:
-        await check_outbox_store(Relay, shared.add, lease=LEASE)
-    assert failure.value.rule == "exclusive claims"
-    assert "relay 1 claimed standard-1 while relay 1 held it" in str(failure.value)
+    async def checked() -> None:
+        shared = InMemoryOutbox(lease=LEASE)
+        await check_outbox_store(lambda: Relay(shared), shared.add, lease=LEASE)
+
+    error = await breaks(checked)
+    assert error.rule == "exclusive claims"
+    assert "relay 1 claimed standard-1 while relay 1 held it" in str(error)
 
 
 class _Reading(InMemoryOutbox):
@@ -437,7 +454,7 @@ async def test_a_store_that_keeps_the_claim_of_an_unreadable_record_keeps_the_co
     ],
 )
 async def test_unreadable_records(unreadable: str, what: str) -> None:
-    error = await broken(_Reading(unreadable))
+    error = await broken(lambda: _Reading(unreadable))
     assert error.rule == "an unreadable record stops no other"
     assert what in str(error)
 
@@ -447,7 +464,7 @@ async def test_records_given_up() -> None:
         async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
             await self.mark_failed(record, error)
 
-    error = await broken(Retries(lease=LEASE))
+    error = await broken(lambda: Retries(lease=LEASE))
     assert error.rule == "given up for good"
     assert "relay 1 claimed a-2 after it was marked given up" in str(error)
 
@@ -462,7 +479,7 @@ async def test_records_given_up() -> None:
                 return []
             return await super().claim_batch(limit)
 
-    error = await broken(Holds(lease=LEASE))
+    error = await broken(lambda: Holds(lease=LEASE))
     assert error.rule == "given up for good"
     assert "returned nothing, not a-3" in str(error)
 
@@ -473,7 +490,7 @@ async def test_messages_that_change() -> None:
             records = await super().claim_batch(limit)
             return [dataclasses.replace(r, message=dataclasses.replace(r.message, delay=None)) for r in records]
 
-    error = await broken(Store(lease=LEASE))
+    error = await broken(lambda: Store(lease=LEASE))
     assert error.rule == "messages come back unchanged"
 
 
@@ -492,7 +509,7 @@ async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None
             self.calls -= 1
             await super().mark_published(ids)
 
-    error = await broken(Locked(lease=LEASE))
+    error = await broken(lambda: Locked(lease=LEASE))
     assert error.rule == "calls succeed"
     assert "raised OperationalError: database is locked" in str(error)
     assert isinstance(error.__cause__, sqlite3.OperationalError)
@@ -516,7 +533,7 @@ async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None
                 self.waiting = False
             raise ConnectionError("the server is gone")
 
-    error = await broken(Collapses(lease=LEASE))
+    error = await broken(lambda: Collapses(lease=LEASE))
     assert "raised OperationalError: disk I/O error" in str(error)
     assert isinstance(error.__cause__, sqlite3.OperationalError), "the error that broke the rule, not the last one"
 
@@ -527,7 +544,7 @@ async def test_calls_that_raise_or_hang(monkeypatch: pytest.MonkeyPatch) -> None
             return await super().claim_batch(limit)
 
     monkeypatch.setattr("fanferro._outbox_contract._CALL_TIMEOUT", 0.3)
-    error = await broken(Waits(lease=LEASE))
+    error = await broken(lambda: Waits(lease=LEASE))
     assert error.rule == "calls succeed"
     assert "claim_batch() did not return within" in str(error)
 
