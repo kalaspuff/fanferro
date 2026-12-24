@@ -89,17 +89,23 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
         CreateTopicOutput: |it| text(it.topic_arn()) => "the topic's ARN",
         SubscribeOutput: |it| text(it.subscription_arn()) => "the subscription's ARN",
         GetTopicAttributesOutput: |it| it.attributes().is_none_or(|all| all.is_empty()) => "the topic's attributes",
-        PutObjectOutput: |it| text(it.e_tag()) => "the object's ETag",
+        // Web servers have ETags too, but S3 says nothing else.
+        PutObjectOutput: |it| text(it.e_tag()) || is_page(response) => "the object's ETag",
         GetObjectOutput: |it| text(it.e_tag()) => "the object's ETag",
         GetCallerIdentityOutput: |it| text(it.account()) => "the account",
-        // Without a body, and other stores than AWS's give no request id: whether it is theirs cannot be told.
-        HeadBucketOutput: |_it| false => "",
-        CreateBucketOutput: |_it| false => "",
-        DeleteObjectOutput: |_it| false => "",
+        // Without a body, and other stores than AWS's give no request id: only of a page it is certain that it is
+        // not theirs.
+        HeadBucketOutput: |_it| is_page(response) => "a request id",
+        CreateBucketOutput: |_it| is_page(response) => "a request id",
+        DeleteObjectOutput: |_it| is_page(response) => "a request id",
     }
     // Of the others some say nothing (`{}` for a queue without messages, or for one whose attributes were set),
     // but always for which request.
-    (!has_request_id(response) && is_blank_or_page(response)).then_some("a request id")
+    (!has_request_id(response) && (is_blank(response) || is_page(response))).then_some("a request id")
+}
+
+fn is_blank(response: &Response) -> bool {
+    response.body().bytes().is_some_and(<[u8]>::is_empty)
 }
 
 /// Whether AWS says for which request an answer is.
@@ -107,16 +113,21 @@ pub(super) fn has_request_id(response: &Response) -> bool {
     ["x-amzn-requestid", "x-amz-request-id"].iter().any(|name| response.headers().contains_key(*name))
 }
 
-fn is_blank_or_page(response: &Response) -> bool {
-    let body = response.body().bytes().unwrap_or(b"?").trim_ascii();
+fn is_page(response: &Response) -> bool {
+    let body = response.body().bytes().unwrap_or_default().trim_ascii_start();
     let starts = |tag: &[u8]| body.get(..tag.len()).is_some_and(|start| start.eq_ignore_ascii_case(tag));
-    body.is_empty() || starts(b"<html") || starts(b"<!doctype")
+    starts(b"<html") || starts(b"<!doctype")
 }
 
 /// Whether an error is no word of AWS's about the call: a status of success with something that the SDK cannot
-/// read, or `408`, with which load balancers end a request that came too slowly.
-pub(super) fn is_foreign(code: Option<&str>, status: Option<u16>) -> bool {
-    code.is_none() && status.is_some_and(|status| status == 408 || (200..300).contains(&status))
+/// read, `408`, with which load balancers end a request that came too slowly, or a redirection to a page.
+pub(super) fn is_foreign(code: Option<&str>, response: &Response) -> bool {
+    code.is_none()
+        && match response.status().as_u16() {
+            200..300 | 408 => true,
+            300..400 => !has_request_id(response),
+            _ => false,
+        }
 }
 
 impl Intercept for Answers {
@@ -156,7 +167,7 @@ impl ClassifyRetry for Answers {
             let code = error_chain(error)
                 .find_map(|error| error.downcast_ref::<ErrorMetadata>())
                 .and_then(ProvideErrorMetadata::code);
-            is_foreign(code, Some(status))
+            is_foreign(code, response)
         } else {
             // It lacks something, or the SDK could not read it.
             !error.is_timeout_error() && !error.is_connector_error() && (200..300).contains(&status)
@@ -276,6 +287,11 @@ pub(super) mod tests {
                 "CreateQueue",
                 async { sqs.create_queue("q", &Default::default(), &Default::default()).await.map(drop) }.boxed(),
             ),
+            (
+                "CreateTopic",
+                async { sns.create_topic("t", &Default::default(), &Default::default()).await.map(drop) }.boxed(),
+            ),
+            ("Subscribe", async { sns.subscribe(arn, "sqs", arn, &Default::default()).await.map(drop) }.boxed()),
             ("GetQueueAttributes", async { sqs.get_queue_attributes(url).await.map(drop) }.boxed()),
             (
                 "SetQueueAttributes",
@@ -334,6 +350,36 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_page_is_not_taken_for_success() {
         assert_none_counts("200 OK", "<html><body>Please log in</body></html>").await;
+    }
+
+    #[tokio::test]
+    async fn a_page_is_no_answer_of_a_store() {
+        // Web servers have ETags too.
+        let (endpoint, _) = answering("200 OK\r\netag: \"1\"", "<!DOCTYPE html><html>").await;
+        let page = connect(endpoint).await.objects;
+        // Stores other than S3 may answer without a body or a request id.
+        let (endpoint, _) = answering("200 OK\r\netag: \"1\"", "").await;
+        let store = connect(endpoint).await.objects;
+        for (objects, stored) in [(page, false), (store, true)] {
+            for result in [
+                objects.put_object("b", "k", Bytes::new(), &PutOptions::default(), None).await,
+                objects.create_bucket("b").await,
+                objects.delete_object("b", "k", None).await,
+            ] {
+                assert_eq!(result.is_ok(), stored, "{result:?}");
+                assert!(result.err().is_none_or(|error| error.is_retryable()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirection_to_a_portal_is_tried_again_and_one_of_aws_is_not() {
+        for (headers, attempts) in [("", 3), ("\r\nx-amz-request-id: 1", 1)] {
+            let (endpoint, requests) = answering(&format!("302 Found\r\nlocation: /login{headers}"), "").await;
+            let error = connect(endpoint).await.sqs.get_queue_url("q", None).await.unwrap_err();
+            assert_eq!(error.is_retryable(), attempts > 1, "{error}");
+            assert_eq!(requests.load(Ordering::SeqCst), attempts, "{headers}");
+        }
     }
 
     #[tokio::test]
