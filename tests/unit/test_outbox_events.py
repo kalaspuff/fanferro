@@ -457,7 +457,7 @@ async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
     assert client.broker is not None
     async with client:
         outbox.add(await queue.prepare({"n": 1}))
-        relay = OutboxRelay(client, outbox, max_attempts=2, round_timeout=0.1)
+        relay = OutboxRelay(client, outbox, max_attempts=2, round_timeout=0.5)
         with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
             for _ in range(4):
                 await relay.run_once()

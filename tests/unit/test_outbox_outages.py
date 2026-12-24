@@ -815,71 +815,6 @@ async def test_records_caught_in_an_outage_go_out_as_it_ends(
         assert most <= 2 * 8  # those that were caught go one by one, eight at a time, beside the newer ones
 
 
-@pytest.mark.parametrize(
-    "slow",
-    [
-        ["silent-1"],
-        ["silent-1", "silent-2", "silent-3"],  # taking turns, they would hold up every round
-        ["silent-1.fifo", "silent-2"],
-        ["busy"],  # a slow record of a destination that works
-        ["busy.fifo"],
-        ["busy", "busy.fifo", "silent-1"],
-    ],
-)
-@pytest.mark.parametrize("denied", [False, True])  # refused before: then tried with one record from the start
-async def test_what_gives_no_answer_leaves_the_others_most_of_the_time(
-    slow: list[str], denied: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Else each round would last round_timeout and send one batch of the others.
-    outbox = InMemoryOutbox()
-    assert memory_client.broker is not None
-
-    async def add(name: str, n: int, group: str) -> str:
-        queue = memory_client.queue(f"outbox-{name}")
-        return outbox.add(await queue.prepare({"n": n}, group_id=group if name.endswith(".fifo") else None))
-
-    async with memory_client:
-        hangs: list[float] = []  # when each round that hangs began to
-        now = asyncio.get_running_loop().time
-
-        async def answer(messages: Sequence[fanferro.PreparedMessage]) -> None:
-            if any(json.loads(message.wire.body)["n"] == -1 for message in messages):
-                if not hangs or now() - hangs[-1] > 0.3:
-                    hangs.append(now())
-                await asyncio.sleep(3600)
-
-        publish, publish_batch = memory_client.publish_prepared, memory_client.publish_prepared_batch
-
-        async def one(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
-            await answer([message])
-            return await publish(message)
-
-        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
-            await answer(messages)
-            return await publish_batch(messages)
-
-        relay = OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.01)
-        never = {await add(slow[0], -1, "slow")}
-        if denied:
-            with memory_client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
-                await relay.run_once()
-        monkeypatch.setattr(memory_client, "publish_prepared", one)
-        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
-        async with _running(relay):
-            started = now()
-            for name in slow[1:]:
-                await asyncio.sleep(0.15)  # not in step
-                never.add(await add(name, -1, "slow"))
-            while now() - started < 6:
-                for n in range(20):
-                    await add("busy", n, "")
-                    await add("busy.fifo", n, f"g{n % 4}")
-                await asyncio.sleep(0.05)
-            await wait_for(lambda: {record.id for record in outbox.pending} == never, timeout=5)
-        # A round that hangs lasts 0.4 s, and 0.8 s go to the others before the next: 5 in 6 s, and those at first.
-        assert len(hangs) <= 5 + len(slow) + 1
-
-
 class _Clock(selectors.SelectSelector):
     """The time of an event loop that never waits: it is as late as what the loop waits for.
 
@@ -910,6 +845,87 @@ class _Clock(selectors.SelectSelector):
 
         with asyncio.Runner(loop_factory=loop) as runner:
             return runner.run(coroutine)
+
+
+@pytest.mark.parametrize(
+    "slow",
+    [
+        ["silent-1"],
+        ["silent-1", "silent-2", "silent-3"],  # taking turns, they would hold up every round
+        ["silent-1.fifo", "silent-2"],
+        ["busy"],  # a slow record of a destination that works
+        ["busy.fifo"],
+        ["busy", "busy.fifo", "silent-1"],
+    ],
+)
+@pytest.mark.parametrize("denied", [False, True])  # refused before: then tried with one record from the start
+def test_what_gives_no_answer_leaves_the_others_most_of_the_time(
+    slow: list[str], denied: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Else each round would last round_timeout and send one batch of the others.
+    async def prepare() -> dict[str, fanferro.PreparedMessage]:
+        async with memory_client() as client:
+            return {
+                name: await client.queue(name).prepare({}, group_id="slow" if name.endswith(".fifo") else None)
+                for name in {"busy", "busy.fifo", *slow}
+            }
+
+    prepared = asyncio.run(prepare())
+    time = _Clock()
+    monkeypatch.setattr(outbox_module, "time", SimpleNamespace(monotonic=time.monotonic))
+
+    async def relay_all() -> list[float]:
+        """When each round that hangs began to."""
+        outbox, hangs = InMemoryOutbox(), []
+        numbers = itertools.count()
+        never: set[str] = set()
+        refused = False
+
+        def add(name: str, group: str | None = None) -> str:
+            message = replace(prepared[name], message_id=str(next(numbers)))
+            outbox.add(replace(message, group_id=group) if group and message.group_id else message)
+            return message.message_id
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if refused:
+                raise fanferro.AccessDeniedError("denied")
+            if any(message.message_id in never for message in messages):
+                if not hangs or time.now - hangs[-1] > 0.3:
+                    hangs.append(time.now)
+                await asyncio.sleep(3600)
+            await asyncio.sleep(0.001)
+            return fanferro.BatchPublishResult(tuple(fanferro.PublishResult(m.message_id, "", "") for m in messages))
+
+        async def one(message: fanferro.PreparedMessage) -> Any:
+            return (await batch([message])).results[0]
+
+        client: Any = SimpleNamespace(publish_prepared=one, publish_prepared_batch=batch)
+        relay = OutboxRelay(client, outbox, round_timeout=0.4, poll_interval=0.01)
+        never.add(add(slow[0]))
+        if denied:
+            refused = True
+            await relay.run_once()
+            refused = False
+        started = time.now
+        task = asyncio.create_task(relay.run())
+        for name in slow[1:]:
+            await asyncio.sleep(0.15)  # not in step
+            never.add(add(name))
+        while time.now - started < 6:
+            for n in range(20):
+                add("busy")
+                add("busy.fifo", f"g{n % 4}")
+            await asyncio.sleep(0.05)
+        ended = time.now
+        while {record.message.message_id for record in outbox.pending} != never:
+            await asyncio.sleep(0.05)
+            assert time.now - ended < 5
+        relay.stop()
+        await task
+        return hangs
+
+    # A round that hangs lasts 0.4 s, and 0.8 s go to the others before the next: 5 in 6 s, and those at first.
+    assert 0 < len(time.run(relay_all())) <= 5 + len(slow) + 1
 
 
 @pytest.mark.parametrize("backlog", [200, 500])
