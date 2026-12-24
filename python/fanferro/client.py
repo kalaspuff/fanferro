@@ -378,7 +378,8 @@ class Client:
         self.region = region
         self.endpoint_url: str | None = endpoint_url
         # Checked on the way, and kept for repr(): the URL itself may hold a password.
-        self._shown_endpoint = None if endpoint_url is None else _core.endpoint_without_secrets(endpoint_url)
+        shown = None if endpoint_url is None or broker is not None else _core.endpoint_without_secrets(endpoint_url)
+        self._shown_endpoint = shown
         self.profile = profile
         self.credentials = credentials
         self.account_id = account_id
