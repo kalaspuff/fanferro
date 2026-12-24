@@ -116,7 +116,7 @@ async def test_a_stop_cancelled_while_the_consumer_starts_still_stops_it(
     await start
     assert consumer.state == "stopping"
     assert consumer._drain_deadline is not None
-    assert 0 < consumer._drain_deadline - asyncio.get_running_loop().time() <= 7
+    assert 0 < consumer._drain_deadline - time.monotonic() <= 7
     assert not consumer._aborting
     await asyncio.wait_for(consumer.stop(), 5)
     assert consumer.state == "stopped"
@@ -160,6 +160,76 @@ async def test_a_second_request_before_the_first_is_seen_skips_the_drain(
     consumer.request_stop()
     await asyncio.wait_for(task, 10)
     assert consumer.state == "stopped"
+
+
+async def test_the_most_urgent_of_the_stops_cancelled_during_a_start_counts(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    consumer = memory_client.consumer("stops-urgent", _ignore, wait_time=1)
+    ready = _slow_start(consumer, monkeypatch)
+    start = asyncio.create_task(consumer.start())
+    await wait_for(lambda: consumer.state == "starting")
+    for calling in (consumer.stop(drain_timeout=0, abort_receives=True), consumer.stop(abort_receives=False)):
+        stop = asyncio.create_task(calling)
+        await _turns(2)
+        stop.cancel()
+        await asyncio.wait([stop])
+    ready.set()
+    await start
+    assert consumer._drain_deadline is not None
+    assert consumer._drain_deadline <= time.monotonic()
+    assert consumer._aborting
+    await asyncio.wait_for(consumer.stop(), 5)
+
+
+async def test_run_until_idle_is_not_ended_by_a_request_before_it(memory_client: fanferro.Client) -> None:
+    # request_stop() says nothing to a consumer that start() started: it goes on, and did nothing here.
+    queue, handled = memory_client.queue("stops-earlier"), []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.id)
+
+    consumer = memory_client.consumer(queue, handler, wait_time=1)
+    async with memory_client:
+        await consumer.start()
+        consumer.request_stop()
+        consumer.request_stop()
+        await queue.send_batch([{"n": n} for n in range(5)])
+        await asyncio.wait_for(consumer.run_until_idle(), 20)
+    assert len(handled) == 5
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("prefetched", [False, True])
+async def test_a_group_ends_with_the_run_of_its_handler(
+    prefetched: bool, restart: bool, memory_client: fanferro.Client
+) -> None:
+    # A handler that ignored its cancellation, and ended after the stop, went on with the group's next message: that
+    # one was back in the queue by then.
+    queue, handled, let_go = memory_client.queue("stops-group.fifo"), [], asyncio.Event()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.json()["n"])
+        await message.ack()
+        while not let_go.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await let_go.wait()
+
+    policy = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.05, release_prefetched=prefetched)
+    consumer = memory_client.consumer(queue, handler, wait_time=1, shutdown=policy)
+    async with memory_client:
+        await queue.send_batch([fanferro.OutgoingMessage(body={"n": n}, group_id="g") for n in range(2)])
+        await consumer.start()
+        await wait_for(lambda: bool(handled) and not consumer.stats().engine.buffered)
+        await consumer.stop()
+        [stuck] = consumer._tasks
+        if restart:
+            consumer.pause()
+            await consumer.start()
+        let_go.set()
+        await asyncio.wait([stuck], timeout=5)
+        assert handled == [0]
+        assert (await queue.approximate_count()).visible == 1
 
 
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
@@ -482,17 +552,19 @@ async def test_a_drain_reports_who_it_waits_for_at_its_interval(memory_client: f
     async def handler(message: fanferro.Message[Any]) -> None:
         handling.append(message.id)
         await asyncio.sleep(message.json()["takes"])
+        if not message.json()["takes"]:  # until the drain has reported twice
+            await wait_for(lambda: len(waited) >= 2)
 
     policy = fanferro.ShutdownPolicy(drain_timeout=20, progress_interval=0.4)
     consumer = memory_client.consumer(queue, handler, wait_time=1, shutdown=policy)
     async with memory_client:
-        await queue.send_batch([{"takes": takes} for takes in (0.1, 0.2, 0.3, 1.5)])
+        await queue.send_batch([{"takes": takes} for takes in (0.1, 0.2, 0.3, 0)])
         await consumer.start()
         await wait_for(lambda: len(handling) == 4)
         await consumer.stop()
         await memory_client.events.flush()
     times = [0.0, *(seconds for _, seconds in waited)]
-    assert len(times) >= 2
+    assert len(times) >= 3
     assert all(later - earlier >= 0.39 for earlier, later in itertools.pairwise(times)), times
     assert waited[-1][0] == 1
     assert times[-1] < 10
@@ -604,6 +676,35 @@ async def test_an_event_hook_can_close_the_client(memory_client: fanferro.Client
         async with consumer:
             pass
         await asyncio.wait_for(closed.wait(), 3)
+
+
+async def test_event_hooks_that_close_the_client_do_not_wait_for_each_other(memory_client: fanferro.Client) -> None:
+    queue, closed = memory_client.queue("stops-hooks"), []
+    consumer = memory_client.consumer(queue, _ignore, wait_time=1)
+
+    @memory_client.on("message.processed")
+    async def close(event: fanferro.Event) -> None:
+        await memory_client.close()
+        closed.append(event)
+
+    await queue.send_batch([{"n": n} for n in range(3)])
+    await consumer.start()
+    await wait_for(lambda: len(closed) == 3, timeout=4)
+
+
+async def test_closing_the_client_reaches_the_run_of_a_consumer_that_was_replaced(
+    memory_client: fanferro.Client,
+) -> None:
+    first = memory_client.consumer("stops-replaced", _ignore, wait_time=1)
+    async with memory_client:
+        await first.start()
+        await first.stop()
+        run = asyncio.create_task(first.run(install_signal_handlers=False))
+        memory_client.consumer("stops-replaced", _ignore, wait_time=1)
+        assert first not in memory_client.consumers
+        await memory_client.close()
+        await asyncio.wait_for(run, 5)
+        assert first.state == "stopped"
 
 
 async def test_a_client_closed_within_its_block_is_closed_by_the_next_one_too(memory_client: fanferro.Client) -> None:

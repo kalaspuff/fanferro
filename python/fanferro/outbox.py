@@ -1708,7 +1708,8 @@ class OutboxRelay:
                 f"outbox relay {self.name!r} is already {self._state}: client.run() runs the relays of its client,"
                 " so don't run them in a task of your own as well"
             )
-        for consumer in getattr(self.client, "_running_consumers", ()):  # a stand-in for the client may lack it
+        running = getattr(self.client, "_running_consumers", None)
+        for consumer in running if isinstance(running, set) else ():  # a stand-in for the client may lack it
             if consumer._within_handler():
                 raise RuntimeError(
                     f"outbox relay {self.name!r} was run by a handler of consumer {consumer.name!r}: relays stop after"

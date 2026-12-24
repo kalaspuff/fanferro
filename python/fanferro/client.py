@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overloa
 
 from fanferro import _core
 from fanferro._core import CoreClient, MemoryBroker
-from fanferro._utils import Duration, LoopLocal, maybe_await, seconds
+from fanferro._utils import Duration, LoopLocal, PendingRun, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
 from fanferro.envelopes import Envelope, Raw, as_tuple
@@ -422,6 +422,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()
+        """Calls of a consumer's ``run()`` that have not begun, also of consumers that others replaced."""
         self._replaced: set[Consumer] = set()
         """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
@@ -572,8 +574,10 @@ class Client:
             closed.set()
         for run in list(self._runs):  # one that has not begun, or still starts its consumers, starts nothing more
             run.stop()
-        for listed in (*self._consumers, *self.relays):
-            listed._stop_pending_runs()
+        for pending in list(self._pending_runs):
+            pending.stopped = True
+        for relay in self.relays:
+            relay._stop_pending_runs()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the

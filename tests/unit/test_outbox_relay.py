@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -871,3 +871,11 @@ async def test_each_time_uploads_are_refused_is_logged(caplog: pytest.LogCapture
     assert (
         sum("payloads of an outbox relay for outbox-upload-log (large payloads) again" in text for text in texts) == 2
     )
+
+
+async def test_a_relay_runs_with_a_mock_for_its_client() -> None:
+    relay = OutboxRelay(Mock(), InMemoryOutbox(), poll_interval=0.01)
+    run = asyncio.create_task(relay.run())
+    await wait_for(lambda: relay.state == "running")
+    relay.stop()
+    await asyncio.wait_for(run, 5)

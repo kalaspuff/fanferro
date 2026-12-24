@@ -121,7 +121,8 @@ class LifecycleMachine(RuleBasedStateMachine):
                 await asyncio.sleep(0.005)
                 raise RuntimeError("the handler failed")
             case "hang":
-                await asyncio.sleep(3600)
+                if not self.release.is_set():  # else what cancels it was before, and a message in its batch ignored it
+                    await asyncio.sleep(3600)
             case "ignore":
                 task = asyncio.current_task()
                 assert task is not None

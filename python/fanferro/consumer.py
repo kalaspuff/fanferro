@@ -468,6 +468,10 @@ class _GroupSequencer:
         self._consumer._waiting += 1  # the group's first message competes for a slot right away
         self._consumer._spawn(self._drain(group))
 
+    def _over(self) -> bool:
+        """Whether the consumer stopped since it made this sequencer (and maybe started again)."""
+        return self._consumer._sequencer is not self or self._consumer._state == "stopped"
+
     async def _drain(self, group: str) -> None:
         queue = self._pending[group]
         counted = True  # whether the next message is already counted as waiting for a slot
@@ -478,7 +482,10 @@ class _GroupSequencer:
                 outcome = await self._consumer._run(delivery, counted=was_counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._consumer._forget_handed_back(delivery)
-                if outcome not in ("acked", "discarded", "dead_lettered"):
+                if self._over():
+                    # The handler ignored its cancellation, and outlasted the stop: the rest went back with it.
+                    queue.clear()
+                elif outcome not in ("acked", "discarded", "dead_lettered"):
                     # The message comes back: hand back the rest of its batch, so that SQS
                     # redelivers the group in order. What arrives meanwhile is that redelivery.
                     later = list(queue)
@@ -774,7 +781,7 @@ class Consumer:
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
         self._run_by: object = None  # the latest client.run() that started it, which stops it too
         # The drain timeout and abort_receives of a stop that began while the consumer was starting.
-        self._stop_when_started: tuple[float | EllipsisType | None, bool | None] | None = None
+        self._stops_when_started: list[tuple[float | EllipsisType | None, bool | None]] = []
         self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()  # calls of run() that have not begun
         self._stops_waiting = 0  # calls of stop() that wait for the start to end
         self._stopped: asyncio.Future[None] | None = None  # resolved when the stop in progress (or the last one) ends
@@ -989,8 +996,9 @@ class Consumer:
             self._client._unregister_consumer(self)
             raise
         else:
-            if self._stop_when_started is not None:  # a stop that nobody waits for began while it started
-                self._begin_stop(*self._stop_when_started)
+            # Stops that nobody waits for began while it started: the later ones may hurry the first.
+            for number, stop in enumerate(self._stops_when_started):
+                self._hurry_stop(*stop) if number else self._begin_stop(*stop)
         finally:
             self._starting = None
             starting.set_result(None)
@@ -1003,7 +1011,7 @@ class Consumer:
         self._state = "starting"
         self._failure = None
         self._dispatched = None
-        self._stop_when_started = None
+        self._stops_when_started = []
         # From now on, not from when it runs: request_stop() reaches a run that still starts.
         self._stop_event = asyncio.Event()
         self._force_stop = False
@@ -1309,6 +1317,7 @@ class Consumer:
         # Not an async function: that would run no code before its task begins, and miss a stop until then.
         run = PendingRun()
         self._pending_runs.add(run)
+        self._client._pending_runs.add(run)
         return self._run_until_stopped(run, install_signal_handlers)
 
     async def _run_until_stopped(self, run: PendingRun, install_signal_handlers: bool) -> None:
@@ -1359,6 +1368,9 @@ class Consumer:
         timeout = seconds(timeout, "timeout")
         if self._state != "running":
             await self.start()
+        elif self._stop_event is not None and self._stop_event.is_set():
+            # A request before this call was nothing to a consumer that start() started.
+            self._stop_event, self._force_stop = asyncio.Event(), False
         deadline = time.monotonic() + timeout
         stop_event = self._stop_event
         assert stop_event is not None
@@ -1461,13 +1473,13 @@ class Consumer:
         if self._state == "running":
             self._begin_stop(drain_timeout, abort_receives)
         elif self._state == "starting":
-            self._stop_when_started = drain_timeout, abort_receives
+            self._stops_when_started.append((drain_timeout, abort_receives))
 
     def _asked_to_stop(self) -> bool:
         """Whether a stop was requested or is in progress."""
         if self._stops_waiting:  # also right after the start, before stop() goes on
             return True
-        if self._state == "starting" and self._stop_when_started is not None:
+        if self._state == "starting" and self._stops_when_started:
             return True
         return self._state == "stopping" or (
             self._state in ("starting", "running") and self._stop_event is not None and self._stop_event.is_set()

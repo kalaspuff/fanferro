@@ -387,6 +387,8 @@ class EventDispatcher:
         self._config = config or LoggingConfig()
         self._hooks: list[tuple[list[str], EventHook]] = []
         self._tasks: set[asyncio.Task[None]] = set()
+        self._flushing: set[asyncio.Task[None]] = set()
+        """Hooks that wait in :meth:`flush` themselves."""
         self.hooks_skipped: int = 0
         """Async hook calls skipped because :attr:`max_pending_hooks` were running (in total)."""
         self._unreported_skips = 0
@@ -616,15 +618,25 @@ class EventDispatcher:
         Hooks still running then are cancelled, and a warning says how many. Called by a hook (one that closes
         the client), it waits for the others.
         """
-        loop = asyncio.get_running_loop()
         caller = asyncio.current_task()
+        if caller not in self._tasks:
+            await self._flush(timeout, set())
+            return
+        self._flushing.add(caller)
+        try:
+            await self._flush(timeout, self._flushing)  # hooks that wait here do not wait for each other
+        finally:
+            self._flushing.discard(caller)
+
+    async def _flush(self, timeout: float | None, waiting: set[asyncio.Task[None]]) -> None:
+        loop = asyncio.get_running_loop()
         deadline = loop.time() + (self.flush_timeout if timeout is None else timeout)
-        while others := [task for task in self._tasks if task is not caller]:
+        while others := [task for task in self._tasks if task not in waiting]:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
             await asyncio.wait(others, timeout=remaining)
-        left = [task for task in self._tasks if not task.done() and task is not caller]
+        left = [task for task in self._tasks if not task.done() and task not in waiting]
         if left:
             self._internal_log(
                 logging.WARNING,

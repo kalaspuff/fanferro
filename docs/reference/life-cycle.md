@@ -25,6 +25,8 @@ Three rules hold for all of them:
 | `pause()`, `resume()` | it starts paused | it starts paused | receiving pauses or goes on | kept for the next start |
 
 * `request_stop()` twice before the consumer runs also cancels the handlers at once.
+* Only a `run()` counts from its call on: `start()` and `run_until_idle()` begin with their task, and a stop before that
+  says nothing to them.
 * `stop()` called by one of the consumer's own handlers begins the stop and returns at once, as the stop waits for that
   handler. So does `client.close()`.
 * `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
