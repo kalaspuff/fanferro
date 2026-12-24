@@ -1,0 +1,255 @@
+{
+  "probe_version": 1,
+  "target": "ministack",
+  "fanferro": "0.12.0",
+  "python": "3.15.0",
+  "endpoint_version": "light 1.6.4",
+  "region": "us-east-1",
+  "started": "2026-12-24T13:14:59Z",
+  "scenarios": {
+    "redrive.allow_policy_tightened": {
+      "status": "ok",
+      "doc": "A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive policy, whether SQS still moves a message there, creating the source again, a move task.",
+      "seconds": 6.4,
+      "error": null,
+      "facts": {
+        "tighten": "ok",
+        "source_keeps_policy": true,
+        "list_sources": "ok",
+        "listed_sources": 1,
+        "after.dead_lettered": true,
+        "after.received_again": false,
+        "info.after.receives": [
+          1
+        ],
+        "dead_letter_queue_count": 2,
+        "move_task.count_before": 2,
+        "move_task.start": "ok",
+        "move_task.task": {
+          "status": "COMPLETED",
+          "moved": 2,
+          "to_move": 2,
+          "failure_reason": null
+        },
+        "move_task.received": [
+          {
+            "label": "after",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id"
+            ]
+          },
+          {
+            "label": "before",
+            "attempt": 1,
+            "raw_attribute_names": [
+              "fanferro.id"
+            ]
+          }
+        ],
+        "move_task.dead_letter_queue_counts": {
+          "visible": 0,
+          "in_flight": 0,
+          "delayed": 0
+        },
+        "create_source_again": "ok",
+        "set_same_policy_again": "ok",
+        "set_other_policy_again": "ok"
+      }
+    },
+    "s3.object_keys": {
+      "status": "ok",
+      "doc": "How object keys are written in S3's events: through an EventBridge rule, and as S3's own notifications, of the same objects of one bucket.",
+      "seconds": 0.2,
+      "error": null,
+      "facts": {
+        "set_up.bucket": "ok",
+        "set_up.rule": "ok",
+        "set_up.target": "ok",
+        "set_up.notifications": "ok",
+        "info.canaries": 1,
+        "info.rounds": 1,
+        "sent": [
+          "a+b.txt",
+          "already%20encoded.txt",
+          "plain.txt",
+          "smörgås/räksmörgås.txt",
+          "with space.txt",
+          "x=1&y=(2)/z:3,4;5@6!'~*.txt"
+        ],
+        "rule": [
+          "a+b.txt",
+          "already%20encoded.txt",
+          "plain.txt",
+          "smörgås/räksmörgås.txt",
+          "with space.txt",
+          "x=1&y=(2)/z:3,4;5@6!'~*.txt"
+        ],
+        "s3": [
+          "a%2Bb.txt",
+          "already%2520encoded.txt",
+          "plain.txt",
+          "sm%C3%B6rg%C3%A5s/r%C3%A4ksm%C3%B6rg%C3%A5s.txt",
+          "with+space.txt",
+          "x%3D1%26y%3D%282%29/z%3A3%2C4%3B5%406%21%27~%2A.txt"
+        ]
+      }
+    },
+    "sns.queue_policies": {
+      "status": "ok",
+      "doc": "Which queue policies let SNS deliver for a topic of the same account, and what a subscription's dead-letter queue gets of the messages a policy, or the queue itself, refuses.",
+      "seconds": 17.9,
+      "error": null,
+      "facts": {
+        "documented.subscribe": "ok",
+        "none.subscribe": "ok",
+        "denied.subscribe": "ok",
+        "arn_equals_wildcard.subscribe": "ok",
+        "arn_like_short.subscribe": "ok",
+        "string_like_short.subscribe": "ok",
+        "source_account.subscribe": "ok",
+        "source_owner.subscribe": "ok",
+        "topic_account.subscribe": "ok",
+        "anyone.subscribe": "ok",
+        "too_long.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "documented.delivered": true,
+        "none.delivered": true,
+        "denied.delivered": true,
+        "arn_equals_wildcard.delivered": true,
+        "arn_like_short.delivered": true,
+        "string_like_short.delivered": true,
+        "source_account.delivered": true,
+        "source_owner.delivered": true,
+        "topic_account.delivered": true,
+        "anyone.delivered": true,
+        "too_long.delivered": true,
+        "none.dead_lettered": 0,
+        "info.none.dead_lettered_canaries": 0,
+        "denied.dead_lettered": 0,
+        "info.denied.dead_lettered_canaries": 0,
+        "too_long.dead_lettered": 0,
+        "info.too_long.dead_lettered_canaries": 0,
+        "malformed.no_json.queue": "ok",
+        "malformed.no_json.topic": "ok",
+        "malformed.no_statements.queue": "ok",
+        "malformed.no_statements.topic": "ok",
+        "malformed.no_principal.queue": "ok",
+        "malformed.no_principal.topic": "ok",
+        "malformed.conditions_11.queue": "ok",
+        "malformed.conditions_11.topic": "ok",
+        "malformed.statements_21.queue": "ok",
+        "malformed.statements_21.topic": "ok",
+        "queue_policy.whole": "ok",
+        "queue_policy.no_principal": "ok",
+        "queue_policy.no_resource": "ok",
+        "queue_policy.no_action": "ok",
+        "queue_policy.no_effect": "ok",
+        "topic_policy.whole": "ok",
+        "topic_policy.no_principal": "ok",
+        "topic_policy.no_resource": "ok",
+        "topic_policy.no_action": "ok",
+        "topic_policy.no_effect": "ok",
+        "topic_policy.subscribe": "ok",
+        "topic_policy.unsubscribe": "ok",
+        "topic_policy.unknown": "ok",
+        "topic_policy.all_of_sns": "ok",
+        "topic_policy.all": "ok",
+        "topic_policy.any_resource": "ok",
+        "topic_policy.same_id": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-sameid failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+              "info.request_id": true
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "sns.source_account": {
+      "status": "skipped",
+      "doc": "How a queue policy's condition on ``aws:SourceAccount`` compares with an account id written as a number, and under ARN operators, for the topic's own account.",
+      "facts": {},
+      "reason": "not applicable to ministack"
+    },
+    "sns.topic_lists": {
+      "status": "ok",
+      "doc": "How many topics one statement of a queue's policy can list, and whether 25 topics that fanferro subscribed to a queue all deliver.",
+      "seconds": 6.7,
+      "error": null,
+      "facts": {
+        "list_1.queue": "ok",
+        "list_1.returned_as_written": true,
+        "list_1.subscribe": "ok",
+        "list_11.queue": "ok",
+        "list_11.returned_as_written": true,
+        "list_11.subscribe": "ok",
+        "list_21.queue": "ok",
+        "list_21.returned_as_written": true,
+        "list_21.subscribe": "ok",
+        "list_100.queue": "ok",
+        "list_100.returned_as_written": true,
+        "list_100.subscribe": "ok",
+        "bytes_8192.queue": "ok",
+        "bytes_8193.queue": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "list_1.delivered": true,
+        "list_11.delivered": true,
+        "list_21.delivered": true,
+        "list_100.delivered": true,
+        "provisioned.topics": 25,
+        "provisioned.not_delivered": [],
+        "provisioned.statements": [
+          "fanferro-sns-topics"
+        ],
+        "removed.subscribe": "ok",
+        "removed.delivered": true,
+        "kept.delivered": true
+      }
+    },
+    "sqs.principal_arn": {
+      "status": "ok",
+      "doc": "What ``aws:PrincipalArn`` matches: queues whose policy denies sending under a condition on the account's root ARN, the caller's own ARN, and its role's or its session's, tell by refusing.",
+      "seconds": 0.4,
+      "error": null,
+      "facts": {
+        "info.caller": "root",
+        "anyone.denied": false,
+        "principal_root.denied": false,
+        "root.denied": false,
+        "root_as_text.denied": false,
+        "not_root.denied": false,
+        "caller.denied": false,
+        "any_user.denied": false,
+        "any_role.denied": false,
+        "any_session.denied": false
+      }
+    }
+  }
+}
