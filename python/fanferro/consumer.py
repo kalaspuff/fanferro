@@ -72,6 +72,7 @@ from fanferro.policies import (
     RetryPolicy,
     ShutdownPolicy,
 )
+from fanferro.provisioning import allows_source
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -1173,23 +1174,50 @@ class Consumer:
         queue = self.queue.dead_letter_queue
         if self.dead_letter_policy.queue is not None:
             queue = client.queue(self.dead_letter_policy.queue)
-        if queue is not None:
-            found = await queue.resolve()
-            return found.name, found.url  # another name than declared if a fallback took its place
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
-        if isinstance(target, str) and target.count(":") >= 5:
-            parts = target.split(":")
-            core = await client._core()
-            report = await core.ensure_queue(
-                {"name": parts[5], "owner_account_id": parts[4], "policy": {"lookup": True, "verify": False}}
-            )
-            resource = report.get("resource")
-            if resource:
-                url = resource["url"]
-                declared = (queue.name for queue in client._queues.values() if queue._url == url)
-                return next(declared, parts[5]), url
-        return None, None
+        if queue is not None:
+            found = await queue.resolve()
+            if target == found.arn:
+                self._check_redrive_target(info, found.arn, found.attributes)
+            elif self.queue.provisioning.lookup:  # what is left to SQS goes to another queue than what is forwarded
+                with contextlib.suppress(FanferroError):  # one it needs not read
+                    await self._look_up_redrive_target(info, target)
+            return found.name, found.url  # another name than declared if a fallback took its place
+        resource = await self._look_up_redrive_target(info, target)
+        if resource is None:
+            return None, None
+        url = resource["url"]
+        declared = (queue.name for queue in client._queues.values() if queue._url == url)
+        return next(declared, resource["arn"].rpartition(":")[2]), url
+
+    async def _look_up_redrive_target(self, info: Any, target: object) -> dict[str, Any] | None:
+        """The queue that the ``RedrivePolicy`` names, if it exists; warns when it is closed to the consumer's."""
+        if not isinstance(target, str) or target.count(":") < 5:
+            return None
+        parts = target.split(":")
+        core = await self._client._core()
+        report = await core.ensure_queue(
+            {"name": parts[5], "owner_account_id": parts[4], "policy": {"lookup": True, "verify": False}}
+        )
+        resource: dict[str, Any] | None = report.get("resource")
+        if resource:
+            self._check_redrive_target(info, target, resource["attributes"])
+        return resource or None
+
+    def _check_redrive_target(self, info: Any, arn: str, attributes: Mapping[str, str]) -> None:
+        """Warns when SQS does not move the queue's messages to ``arn``, which its ``RedrivePolicy`` names."""
+        allow = attributes.get("RedriveAllowPolicy")
+        if not allow or allows_source(allow, info.arn):
+            return
+        name = arn.rpartition(":")[2]
+        self._emit(
+            EventKind.CONFIG_WARNING,
+            f"the redrive_allow_policy of {name} does not allow {self.queue.name}, so SQS moves none of its messages "
+            "there: one that is left to SQS comes back until it expires, however often it was received (the consumer "
+            f"still forwards what it dead-letters itself); add {info.arn} to the sourceQueueArns of {name} (byQueue, "
+            "at most 10), or set it to allowAll",
+        )
 
     def request_stop(self) -> None:
         """Asks :meth:`run` to stop (safe to call from signal handlers).
