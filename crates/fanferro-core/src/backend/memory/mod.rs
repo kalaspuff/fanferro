@@ -260,6 +260,7 @@ fn queue_policy_refused(operation: &'static str, refusal: &access::Refusal) -> E
             operation,
             format!("{count} statements were found in the submitted policy, max allowed is {quota}"),
         ),
+        access::Refusal::Bytes { .. } => invalid("sqs", operation, "Submitted policy is over max allowed size."),
         access::Refusal::NoResource => {
             invalid_queue_attribute_because(operation, "Policy", "Missing required field Resource.")
         }
@@ -2019,11 +2020,13 @@ fn topic_policy(operation: &'static str, policy: &str, topic_arn: &str) -> Resul
         // docs/parity X7; the texts for the other rules are the broker's.
         let text = match refusal {
             access::Refusal::Malformed(_) | access::Refusal::NoResource => "Policy Error: null".to_string(),
-            access::Refusal::OtherService => format!("{prefix}Policy statement action out of service scope!"),
-            access::Refusal::Rule(reason) if reason == access::UNIQUE_IDS => format!("{prefix}{reason}"),
+            access::Refusal::Sns(reason) => format!("{prefix}{reason}"),
             access::Refusal::Rule(reason) => format!("{prefix}Policy Error: {reason}"),
             access::Refusal::Statements { count, quota } => {
                 format!("{prefix}Policy Error: {count} statements, of which {quota} are allowed")
+            }
+            access::Refusal::Bytes { count, quota } => {
+                format!("{prefix}Policy Error: {count} bytes, of which {quota} are allowed")
             }
         };
         sns_invalid(operation, format!("Invalid parameter: {text}"))

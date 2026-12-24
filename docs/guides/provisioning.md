@@ -219,6 +219,11 @@ client.topic(
 )
 ```
 
+Name each action, from
+[those AWS lists for topic policies](https://docs.aws.amazon.com/sns/latest/dg/sns-access-policy-language-api-permissions-reference.html#sns-valid-policy-actions):
+SNS refuses a policy with `*`, `sns:*` or `sns:Unsubscribe` ("Policy statement action out of service
+scope!"), and so does the in-memory broker.
+
 The queue's team declares the topic by its ARN and subscribes its queue to it; provisioning allows
 the topic in the queue's policy and subscribes, and nothing has to be confirmed:
 

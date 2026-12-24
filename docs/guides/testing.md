@@ -188,7 +188,8 @@ What each team has to set up is in
 [Provisioning → Topics and queues of two accounts](provisioning.md#topics-and-queues-of-two-accounts).
 The broker evaluates policies as IAM documents it (`Allow` and `Deny`, principals, wildcards, the
 string, ARN, date, number, `Bool` and `Null` conditions) and refuses those over SQS's and SNS's quotas
-(a queue's policy has at most 20 statements and 8,192 bytes), with these limits: it knows accounts, not
+(a queue's policy has at most 20 statements and 8,192 bytes), as well as a topic's policy that names an
+action SNS does not take there, such as `sns:*`. It has these limits: it knows accounts, not
 their users and roles, so an account may do anything with its own queues and topics, and a client is
 the role that a statement about its account means (whom it allows, in `Principal` or
 `aws:PrincipalArn`, or whom a `Deny` leaves out; an account's root ARN is the whole account in
