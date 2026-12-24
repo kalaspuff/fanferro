@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -154,11 +155,12 @@ impl Client {
     /// Verifies the signature of an SNS document when the client is configured to
     /// ([`ClientConfig::verify_sns_signatures`]). Whether the document is proven to be SNS's: `false`
     /// when signatures are not verified, and for notifications of FIFO topics, which SNS does not sign.
-    pub async fn verify_sns_signature(&self, document: &SignedDocument) -> Result<bool> {
+    /// Fails with an error that may pass when the certificate is not there by `until`.
+    pub async fn verify_sns_signature(&self, document: &SignedDocument, until: Option<Instant>) -> Result<bool> {
         if !self.inner.config.verify_sns_signatures || document.is_unsigned_fifo_notification() {
             return Ok(false);
         }
-        sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await.map(|()| true)
+        sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document, until).await.map(|()| true)
     }
 
     /// Stops the redrives and deletes in progress and waits until they, and those whose caller went

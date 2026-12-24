@@ -22,6 +22,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
+use tokio::time::Instant;
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
@@ -253,7 +254,17 @@ impl Transport {
     ///
     /// `body` is the received text; a body sent inline becomes the wire message's body without
     /// a copy (pass it as `Bytes` over the received message, see `Bytes::from_owner`).
-    pub async fn decode(&self, body: Bytes, mut attributes: MessageAttributes) -> Result<DecodedBody> {
+    pub async fn decode(&self, body: Bytes, attributes: MessageAttributes) -> Result<DecodedBody> {
+        self.decode_until(body, attributes, None).await
+    }
+
+    /// [`Self::decode`], which fails with an error that may pass when an offloaded payload is not there by `until`.
+    pub async fn decode_until(
+        &self,
+        body: Bytes,
+        mut attributes: MessageAttributes,
+        until: Option<Instant>,
+    ) -> Result<DecodedBody> {
         let pointer = if attributes.contains_key(reserved::CLAIM_CHECK) {
             attributes.remove(reserved::CLAIM_CHECK);
             Some(PayloadPointer::parse_fanferro(pointer_text(&body)?)?)
@@ -270,7 +281,7 @@ impl Transport {
         };
         if let Some(pointer) = pointer {
             let fetching = claim_check::fetch(&self.backend, &self.fetch, &pointer);
-            let data = self.silences.ask(&pointer.source(), fetching).await?;
+            let data = self.silences.ask(&pointer.source(), until, fetching).await?;
             attributes.remove(reserved::ENCODING);
             return Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) });
         }

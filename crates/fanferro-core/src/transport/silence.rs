@@ -44,14 +44,26 @@ struct Silent {
 }
 
 impl Silences {
-    /// The outcome of `fetching` from `source`, which is not begun while the source is not asked.
-    pub(crate) async fn ask<T>(&self, source: &str, fetching: impl Future<Output = Result<T>>) -> Result<T> {
-        while let Some((told, until)) = self.admit(source)? {
+    /// The outcome of `fetching` from `source`, which is not begun while the source is not asked, and given up `until`
+    /// then: that is no answer either.
+    pub(crate) async fn ask<T>(
+        &self,
+        source: &str,
+        until: Option<Instant>,
+        fetching: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        while let Some((told, hoped)) = self.admit(source)? {
             // Told since it was admitted to wait, or no answer in that time.
-            let _ = tokio::time::timeout_at(until, told).await;
+            let _ = tokio::time::timeout_at(until.map_or(hoped, |until| hoped.min(until)), told).await;
+            if until.is_some_and(|until| until <= Instant::now()) {
+                return Err(out_of_time(source));
+            }
         }
         let begun = Instant::now();
-        let result = fetching.await;
+        let result = match until {
+            Some(until) => tokio::time::timeout_at(until, fetching).await.unwrap_or_else(|_| Err(out_of_time(source))),
+            None => fetching.await,
+        };
         let mut silences = self.0.lock();
         let now = Instant::now();
         if result.as_ref().is_err_and(Error::is_retryable) && now - begun >= SILENCE {
@@ -96,6 +108,10 @@ impl Silences {
     }
 }
 
+fn out_of_time(source: &str) -> Error {
+    Error::Timeout(format!("{source} did not answer before the invocation's time ran out"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,27 +129,27 @@ mod tests {
     async fn a_silent_source_is_asked_by_one_at_a_time() {
         let silences = Silences::default();
         for _ in 0..IN_A_ROW {
-            silences.ask("bucket", silent()).await.unwrap_err();
+            silences.ask("bucket", None, silent()).await.unwrap_err();
         }
         let begun = Instant::now();
         for _ in 0..10 {
-            let error = silences.ask("bucket", silent()).await.unwrap_err();
+            let error = silences.ask("bucket", None, silent()).await.unwrap_err();
             assert!(error.is_retryable() && error.to_string().contains("3 times in a row"), "{error}");
         }
         assert_eq!(begun.elapsed(), Duration::ZERO);
-        silences.ask("another", answers()).await.unwrap();
+        silences.ask("another", None, answers()).await.unwrap();
         // One finds out that it still is, and the others do not wait for it.
         tokio::time::sleep(PAUSE).await;
         let begun = Instant::now();
         let other = async {
-            let error = silences.ask("bucket", answers()).await.unwrap_err();
+            let error = silences.ask("bucket", None, answers()).await.unwrap_err();
             assert!(error.to_string().contains("next 13 s"), "{error}");
             assert_eq!(begun.elapsed(), HOPE);
-            silences.ask("bucket", answers()).await.unwrap_err();
+            silences.ask("bucket", None, answers()).await.unwrap_err();
             assert_eq!(begun.elapsed(), HOPE);
         };
-        let (_, ()) = tokio::join!(silences.ask("bucket", silent()), other);
-        silences.ask("bucket", answers()).await.unwrap_err();
+        let (_, ()) = tokio::join!(silences.ask("bucket", None, silent()), other);
+        silences.ask("bucket", None, answers()).await.unwrap_err();
         // Its first answer ends it, also for those that came meanwhile.
         tokio::time::sleep(FORGOTTEN).await;
         let slowly = async {
@@ -142,13 +158,13 @@ mod tests {
         };
         let begun = Instant::now();
         let all = tokio::join!(
-            silences.ask("bucket", slowly),
-            silences.ask("bucket", answers()),
-            silences.ask("bucket", answers())
+            silences.ask("bucket", None, slowly),
+            silences.ask("bucket", None, answers()),
+            silences.ask("bucket", None, answers())
         );
         assert!(all.0.is_ok() && all.1.is_ok() && all.2.is_ok(), "{all:?}");
         assert_eq!(begun.elapsed(), Duration::from_millis(100));
-        silences.ask("bucket", answers()).await.unwrap();
+        silences.ask("bucket", None, answers()).await.unwrap();
         assert!(silences.0.lock().is_empty());
     }
 
@@ -157,22 +173,47 @@ mod tests {
         let silences = Silences::default();
         for _ in 0..10 {
             let refused = async { Err::<(), _>(Error::Http("GET returned HTTP 503".into())) };
-            silences.ask("bucket", refused).await.unwrap_err();
+            silences.ask("bucket", None, refused).await.unwrap_err();
             let gone = async {
                 tokio::time::sleep(Duration::from_secs(50)).await;
                 Err::<(), _>(Error::Payload("gone".into()))
             };
-            silences.ask("bucket", gone).await.unwrap_err();
+            silences.ask("bucket", None, gone).await.unwrap_err();
         }
-        silences.ask("bucket", silent()).await.unwrap_err();
-        silences.ask("bucket", silent()).await.unwrap_err();
-        silences.ask("bucket", answers()).await.unwrap();
-        silences.ask("bucket", silent()).await.unwrap_err();
-        silences.ask("bucket", answers()).await.unwrap();
+        silences.ask("bucket", None, silent()).await.unwrap_err();
+        silences.ask("bucket", None, silent()).await.unwrap_err();
+        silences.ask("bucket", None, answers()).await.unwrap();
+        silences.ask("bucket", None, silent()).await.unwrap_err();
+        silences.ask("bucket", None, answers()).await.unwrap();
         // One that nobody asks any more is forgotten.
-        silences.ask("bucket", silent()).await.unwrap_err();
+        silences.ask("bucket", None, silent()).await.unwrap_err();
         tokio::time::sleep(FORGOTTEN).await;
-        silences.ask("another", silent()).await.unwrap_err();
+        silences.ask("another", None, silent()).await.unwrap_err();
         assert_eq!(silences.0.lock().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_that_is_given_up_got_no_answer() {
+        let silences = Silences::default();
+        let begun = Instant::now();
+        let after = |seconds| Some(Instant::now() + Duration::from_secs(seconds));
+        // Too soon to tell.
+        for _ in 0..IN_A_ROW {
+            assert!(matches!(silences.ask("bucket", after(4), silent()).await, Err(Error::Timeout(_))));
+        }
+        for _ in 0..IN_A_ROW {
+            assert!(matches!(silences.ask("bucket", after(9), silent()).await, Err(Error::Timeout(_))));
+        }
+        assert_eq!(begun.elapsed(), Duration::from_secs(39));
+        assert!(matches!(silences.ask("bucket", after(9), silent()).await, Err(Error::NotAsked(_))));
+        // Nor does one wait for the answer to another for longer.
+        tokio::time::sleep(PAUSE).await;
+        let begun = Instant::now();
+        let other = async {
+            let error = silences.ask("bucket", after(1), answers()).await.unwrap_err();
+            assert!(matches!(error, Error::Timeout(_)), "{error}");
+            assert_eq!(begun.elapsed(), Duration::from_secs(1));
+        };
+        let (_, ()) = tokio::join!(silences.ask("bucket", None, silent()), other);
     }
 }

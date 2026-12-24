@@ -126,16 +126,6 @@ impl AcceptedRecord {
     }
 }
 
-/// What `fetching` brings, unless it is not there by `until`.
-async fn fetched<T>(fetching: impl Future<Output = Result<T>>, until: Option<Instant>) -> Result<T> {
-    let Some(until) = until else { return fetching.await };
-    tokio::time::timeout_at(until, fetching).await.unwrap_or_else(|_| {
-        Err(Error::Timeout(
-            "what the message needs of S3 or SNS did not arrive before the invocation's time ran out".into(),
-        ))
-    })
-}
-
 /// The outcome of unwrapping a delivery with the engine's envelopes.
 #[derive(Debug)]
 pub enum Unwrapped {
@@ -806,7 +796,7 @@ impl EngineInner {
         if let Ok(Some(document)) = &mut unwrapped {
             let url = document.signed.signing_cert_url.as_deref().unwrap_or_default();
             let own_region = is_served_in(url, self.client.region());
-            match fetched(self.client.verify_sns_signature(&document.signed), until).await {
+            match self.client.verify_sns_signature(&document.signed, until).await {
                 Ok(verified) => {
                     document.info.verified = verified;
                     if verified {
@@ -859,7 +849,7 @@ impl EngineInner {
                 };
             }
         }
-        let decoded = fetched(self.client.transport().decode(body, attributes), until).await;
+        let decoded = self.client.transport().decode_until(body, attributes, until).await;
         match &decoded {
             Ok(DecodedBody { pointer: Some(pointer), wire }) => {
                 self.health.lock().payloads.end();
