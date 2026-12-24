@@ -1259,3 +1259,70 @@ def test_a_consumer_left_running_stops_when_its_event_loop_ends(name: Any, relea
         await client.close()
 
     asyncio.run(later())
+
+
+class _GraceRecorder:
+    """Stands in for a consumer's engine and notes when the last seconds of its settlements begin."""
+
+    def __init__(self, consumer: fanferro.Consumer) -> None:
+        self._engine = consumer._engine
+        self._consumer = consumer
+        self.active: list[int] = []
+        self.at: list[float] = []
+        consumer._engine = self
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._engine, name)
+
+    def begin_grace(self) -> None:
+        self.active.append(self._consumer._active)
+        self.at.append(time.monotonic())
+        self._engine.begin_grace()
+
+
+async def test_the_last_seconds_of_settlements_begin_after_the_last_handler(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    """Also when the drain deadline passed, and the handler takes long to unwind."""
+    queue = memory_client.queue(name("unwinding"))
+    began = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.5)
+            raise
+
+    async with memory_client:
+        await queue.send({"n": 1})
+        consumer = memory_client.consumer(queue, handle, wait_time=1)
+        await consumer.start()
+        await asyncio.wait_for(began.wait(), 10)
+        recorder = _GraceRecorder(consumer)
+        stopping = time.monotonic()
+        await consumer.stop(drain_timeout=0.1)
+        assert recorder.active == [0]
+        assert recorder.at[0] - stopping > 0.55
+
+
+async def test_the_last_seconds_of_settlements_begin_after_the_last_long_poll(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    queue = memory_client.queue(name("polling"))
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        raise AssertionError("not reached")
+
+    async with memory_client:
+        consumer = memory_client.consumer(
+            queue, handle, wait_time=1, shutdown=fanferro.ShutdownPolicy(abort_receives=False)
+        )
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.receive_requests >= 1)
+        recorder = _GraceRecorder(consumer)
+        stopping = time.monotonic()
+        await consumer.stop()
+        assert recorder.active == [0]
+        assert recorder.at[0] - stopping > 0.5
