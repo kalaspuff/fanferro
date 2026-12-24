@@ -19,9 +19,12 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "THIRD-PARTY-LICENSES"
@@ -120,9 +123,10 @@ def texts_in(name: str, directory: Path) -> Iterator[str]:
     """The licence files in a crate, also those of code from others in its subdirectories."""
     for path in sorted(directory.rglob("*")):
         inside = path.relative_to(directory)
-        if _TEXT_NAME.fullmatch(path.name) and path.suffix != ".rs" and path.is_file():
-            if not _NOT_LINKED.intersection(inside.parts) and (name, inside.as_posix()) not in LEFT_OUT:
-                yield tidy(path.read_text(encoding="utf-8"))
+        if not _TEXT_NAME.fullmatch(path.name) or path.suffix == ".rs" or not path.is_file():
+            continue
+        if not _NOT_LINKED.intersection(inside.parts) and (name, inside.as_posix()) not in LEFT_OUT:
+            yield tidy(path.read_text(encoding="utf-8"))
 
 
 def notice_in_source(crate: Crate) -> str:
