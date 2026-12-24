@@ -254,6 +254,8 @@ class _Trouble:
     """What :meth:`OutboxRelay.health` calls it; empty for a slow record, which is no destination."""
     since: float
     """When it first accepted nothing (monotonic)."""
+    began: float = 0.0
+    """When that try began (monotonic)."""
     until: float = 0.0
     """When to try it again, with one record (monotonic)."""
     wait: float = 0.0
@@ -498,6 +500,7 @@ class _Round:
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
         self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)
+        self.relay._accepted_at = time.monotonic()
         self.relay._works_again(self.relay._destination(record))
 
     async def failed_attempt(self, record: OutboxRecord, error: BaseException) -> None:
@@ -588,8 +591,10 @@ class _Round:
         for destination, (name, error) in errors.items():
             if destination in working:
                 continue
-            trouble = relay._troubles.setdefault(destination, _Trouble(name, now))
+            trouble = relay._troubles.setdefault(destination, _Trouble(name, now, now - took.get(destination, 0.0)))
             trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
+            if isinstance(error, TimeoutError):  # says neither by itself
+                trouble.failure = replace(trouble.failure, category="timeout", retryable=True)
             if destination in self._refused and not trouble.refusing:
                 trouble.name, trouble.refusing = name, True
                 relay._emit(
@@ -601,8 +606,11 @@ class _Round:
             trouble.seen = now
             trouble.wait = relay._longer(trouble.wait)
             trouble.took = took.get(destination, 0.0)
-            # The others get twice the time that trying it takes.
-            trouble.until = now + max(trouble.wait, 2 * trouble.took)
+            trouble.until = now + trouble.wait
+            if relay._accepted_at >= trouble.began:
+                # Others work, and get twice the time that trying this one takes. If none does (the network is gone, or
+                # there is no other), waiting longer would only keep back what could go out again.
+                trouble.until = now + max(trouble.wait, 2 * trouble.took)
         for record in self._tried:
             if record.id in slow and (trouble := relay._troubles.get(relay._destination(record))) is not None:
                 trouble.tried[_turn(record)] = True
@@ -1046,10 +1054,11 @@ class OutboxRelay:
 
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
-    double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took; one
-    accepted record ends that. While many records wait, rounds without one to publish are up to 10 seconds
-    apart, to spare the store. A record or FIFO group that had no answer while others of its destination had
-    is treated as a destination of its own, and records whose payload S3 does not take as one for the bucket.
+    double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took if other
+    destinations have accepted records since; one accepted record ends that. While many records wait, rounds
+    without one to publish are up to 10 seconds apart, to spare the store. A record or FIFO group that had no
+    answer while others of its destination had is treated as a destination of its own, and records whose payload
+    S3 does not take as one for the bucket.
     (Rounds of :meth:`run_once` that you run yourself try every destination each time.)
 
     Args:
@@ -1142,6 +1151,8 @@ class OutboxRelay:
 
         Each stands for a destination of its own until it is answered.
         """
+        self._accepted_at = float("-inf")
+        """When a destination last accepted a record (monotonic)."""
         self._troubles: dict[str, _Trouble] = {}
         """The destinations that accepted nothing when they were last tried."""
         self._waiting = 0

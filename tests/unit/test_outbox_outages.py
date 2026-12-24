@@ -51,6 +51,32 @@ def _hang(monkeypatch: pytest.MonkeyPatch, client: fanferro.Client, *prefixes: s
     return hanging
 
 
+@pytest.mark.parametrize("others", [False, True], ids=["alone", "beside-one-that-works"])
+async def test_a_try_that_hangs_is_followed_by_a_long_pause_only_for_the_sake_of_others(
+    others: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The network was gone: what waits goes out soon after it is back, not three rounds later."""
+    outbox = InMemoryOutbox()
+    queue, other = memory_client.queue("outbox-hanging"), memory_client.queue("outbox-working")
+    async with memory_client:
+        for n in range(2):
+            outbox.add(await queue.prepare({"n": n}))
+            outbox.add(await other.prepare({"n": n}))
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.05)
+        assert await relay.run_once() == 4
+        with monkeypatch.context() as patched:
+            # Everything hangs, or this destination only.
+            _hang(patched, memory_client, "outbox-hanging" if others else "outbox-")
+            outbox.add(await queue.prepare({"n": 2}))
+            outbox.add(await other.prepare({"n": 2}))
+            assert await relay.run_once() == (1 if others else 0)
+            pauses = [trouble.until - time.monotonic() for trouble in relay._troubles.values()]
+            failures = [trouble.failure for trouble in relay._troubles.values()]
+        assert len(pauses) == (1 if others else 2)
+        assert [(f.category, f.retryable) for f in failures if f] == [("timeout", True)] * len(pauses)
+        assert all(0.6 < pause <= 0.9 if others else pause <= 0.2 for pause in pauses), pauses
+
+
 @pytest.mark.parametrize("name", ["outbox-hanging", "outbox-hanging.fifo"])
 async def test_a_round_ends_when_aws_does_not_answer(
     name: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
@@ -680,6 +706,7 @@ async def test_a_destination_that_fails_slowly_leaves_the_others_most_of_the_tim
 
         monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
         outbox.add(await dead.prepare({"n": 0}))
+        outbox.add(await works.prepare({"n": 0}))
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.7, poll_interval=0.01)
         async with _running(relay):
             await wait_for(lambda: len(tries) == 3, timeout=10)
