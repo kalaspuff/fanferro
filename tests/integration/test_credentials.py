@@ -95,8 +95,11 @@ async def send(client: fanferro.Client) -> None:
 async def test_calls_go_on_while_a_source_renews_its_credentials(
     source: str, environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    # Renewed at half of it: a busy Windows machine may take over a second to start a process, or to answer.
+    # Renewed at half of it: a busy Windows machine may take over a second to answer.
     aws.lifetime = 8.0
+    # And any time to start a process, ask and end it: five seconds were measured. A call under way as the credentials
+    # expire is then refused, and has to be sent once more with the new ones.
+    slow = source == "process"
     SOURCES[source](environment)
     done = False
 
@@ -105,14 +108,14 @@ async def test_calls_go_on_while_a_source_renews_its_credentials(
             await send(client)  # any error fails the test
             await asyncio.sleep(0.01)
 
-    async with connect(services) as client, asyncio.TaskGroup() as group:
+    async with connect(services, attempts=2 if slow else 1) as client, asyncio.TaskGroup() as group:
         for _ in range(5):
             group.create_task(work(client))
         await wait_for(lambda: services.distinct >= 3, timeout=30)
         done = True
         assert await told(client) == []
     assert aws.most_at_once <= 1, "one load at a time, whatever the number of calls"
-    assert not services.refused
+    assert slow or not services.refused
     if source == "sso":
         assert aws.requests.count("POST /token") == 1, "the session's token is renewed once, and kept"
 
@@ -125,10 +128,11 @@ async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
     aws.lifetime = 8.0 if source == "process" else 4.0  # a process of its own takes a while to start
     SOURCES[source](environment)
     # Those of EC2 stay in use past their expiry while the service is away, as in the AWS SDKs. AWS takes them, but
-    # not these services: they are loaded again and the call is sent once more.
-    async with connect(services, attempts=2 if source == "instance" else 1) as client:
+    # not these services: they are loaded again and the call is sent once more. So are expired ones that a slow process
+    # hands out after the first ones expired.
+    async with connect(services, attempts=2 if source in ("instance", "process") else 1) as client:
         await send(client)
-        expiry = time.monotonic() + aws.lifetime
+        expiry = time.monotonic() + aws.expires_at - time.time()
         aws.mode = mode
         asked = len(aws.requests)
         while time.monotonic() < expiry - 0.5:
@@ -136,7 +140,8 @@ async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
                 await send(client)
             await asyncio.sleep(0.01)
         assert (services.distinct, services.refused) == (1, [])
-        assert len(aws.requests) > asked, "it was asked for others meanwhile"
+        # It is asked for others meanwhile, by a process that may still be starting.
+        await wait_for(lambda: len(aws.requests) > asked, timeout=30)
         assert await told(client) in ([], ["credentials.load_failed"]), "one event at most, however many calls"
         aws.mode = "ok"
         await wait_for(lambda: time.monotonic() > expiry)

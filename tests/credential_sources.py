@@ -224,6 +224,7 @@ class FakeAws(Server):
     time was up when they were handed out), ``"skewed"`` (STS refuses requests as signed too long ago) or ``"proxy"``
     (something on the way says 403 in its place).
     ``token`` is the only one it takes, when set: ``rotate`` is called after each load to make the next.
+    ``expires_at`` is when the credentials that it handed out last expire.
     """
 
     def __init__(self, lifetime: float) -> None:
@@ -232,6 +233,7 @@ class FakeAws(Server):
         self.token: str | None = None
         self.rotate: Callable[[], str] | None = None
         self.loads = 0
+        self.expires_at = 0.0
         self.most_at_once = 0
         self._at_once = 0
         self._numbers = itertools.count(1)
@@ -244,7 +246,7 @@ class FakeAws(Server):
     def _credentials(self) -> tuple[str, float]:
         with self._lock:
             self.loads += 1
-            expiry = time.time() + (self.lifetime if self.mode != "expired" else -60)
+            self.expires_at = expiry = time.time() + (self.lifetime if self.mode != "expired" else -60)
             if self.rotate is not None:
                 self.token = self.rotate()
             return f"AKID{next(self._numbers)}X{int(expiry * 1000)}", expiry
