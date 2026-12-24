@@ -2547,8 +2547,11 @@ async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() 
 #[tokio::test(start_paused = true)]
 async fn an_attempt_id_is_kept_for_as_long_as_its_messages_are_in_flight() {
     let fx = fifo_fixture(ClientConfig::default()).await;
-    for (visibility, kept) in [(30, 30), (3600, 300)] {
-        let engine = fx.engine(|c| c.visibility_timeout = f64::from(visibility));
+    for (visibility, kept) in [(30, 50), (3600, 300)] {
+        let engine = fx.engine(|c| {
+            c.wait_time = 20.0;
+            c.visibility_timeout = f64::from(visibility);
+        });
         engine.stop_receiving(true).await;
         let attempt = engine.inner.receive_attempt();
         engine.inner.failed_attempts.lock().push(attempt.clone());

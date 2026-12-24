@@ -884,10 +884,10 @@ impl EngineInner {
         *self.paused.borrow()
     }
 
-    /// The attempt id for a receive of a FIFO queue: that of one that failed, while the messages it may have taken are
-    /// still in flight and SQS remembers it (5 minutes), or a new one.
+    /// The attempt id for a receive of a FIFO queue: that of one that failed, while the messages it may have taken, at
+    /// the end of its long poll even, are still in flight and SQS remembers it (5 minutes), or a new one.
     fn receive_attempt(&self) -> (String, Instant) {
-        let kept = self.settings.visibility_timeout.min(Duration::from_secs(300));
+        let kept = (self.settings.wait_time + self.settings.visibility_timeout).min(Duration::from_secs(300));
         let mut failed = self.failed_attempts.lock();
         failed.retain(|(_, since)| since.elapsed() < kept);
         failed.pop().unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), Instant::now()))
