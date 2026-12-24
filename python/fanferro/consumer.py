@@ -113,6 +113,8 @@ _UNSEEN_RECEIVES = 5
 """Receives past ``max_attempts`` after which a standard queue's message is taken for one that crashes its workers."""
 _DEADLINE_GRACE = 0.25
 """Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
+_ANSWER_ON_ITS_WAY = 0.1
+"""Seconds that ``run_until_idle()`` waits for the answer to a receive that SQS may have counted already."""
 _DECODED_TOGETHER = 0.05
 """Seconds an invocation waits for all of its records to be decoded, before it handles those that are."""
 _DELIVERY_WAIT = 0.5
@@ -1534,17 +1536,20 @@ class Consumer:
             while not stop_event.is_set():
                 now = time.monotonic()
                 self._forget_finished_tasks()
-                engine_in_flight = 0
-                if self._engine is not None:
-                    engine_in_flight = int(self._engine.stats().get("metrics", {}).get("in_flight", 0))
+                engine_in_flight = self._engine_in_flight()
                 idle = not self._tasks and engine_in_flight == 0
                 if idle and now - self._last_activity >= idle_for:
                     # Locally idle: make sure the queue has nothing visible (or pending) left either.
+                    last = self._last_activity
                     counts = await self.queue.approximate_count()
                     if (counts.total if pending else counts.visible) == 0:
-                        break
+                        if counts.in_flight:  # perhaps received by this consumer just now
+                            await asyncio.sleep(_ANSWER_ON_ITS_WAY)
+                        # What was received since the look above is not visible to SQS any more.
+                        if not self._tasks and self._engine_in_flight() == 0 and self._last_activity == last:
+                            break
                     self._last_activity = time.monotonic()
-                if now >= deadline:
+                if now >= deadline and not stop_event.is_set():
                     busy = await self._still_busy(len(self._tasks), engine_in_flight, pending)
                     raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds: {busy}")
                 if not idle:
@@ -1554,6 +1559,10 @@ class Consumer:
             await self._stop_as_requested()
         if self._failure is not None:
             raise self._failure
+
+    def _engine_in_flight(self) -> int:
+        """Messages that the engine holds, dispatched to a handler or not."""
+        return 0 if self._engine is None else int(self._engine.stats().get("metrics", {}).get("in_flight", 0))
 
     async def _stop_as_requested(self) -> None:
         """Stops the consumer, without a drain when :meth:`request_stop` was called twice."""
