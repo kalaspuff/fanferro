@@ -1,0 +1,703 @@
+{
+  "probe_version": 1,
+  "target": "memory",
+  "fanferro": "0.12.0",
+  "python": "3.15.0",
+  "endpoint_version": null,
+  "region": "us-east-1",
+  "started": "2026-12-24T13:14:58Z",
+  "scenarios": {
+    "redrive.allow_policy_tightened": {
+      "status": "skipped",
+      "doc": "A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive policy, whether SQS still moves a message there, creating the source again, a move task.",
+      "facts": {},
+      "reason": "not applicable to memory"
+    },
+    "s3.object_keys": {
+      "status": "skipped",
+      "doc": "How object keys are written in S3's events: through an EventBridge rule, and as S3's own notifications, of the same objects of one bucket.",
+      "facts": {},
+      "reason": "not applicable to memory"
+    },
+    "sns.queue_policies": {
+      "status": "ok",
+      "doc": "Which queue policies let SNS deliver for a topic of the same account, and what a subscription's dead-letter queue gets of the messages a policy, or the queue itself, refuses.",
+      "seconds": 16.3,
+      "error": null,
+      "facts": {
+        "documented.subscribe": "ok",
+        "none.subscribe": "ok",
+        "denied.subscribe": "ok",
+        "arn_equals_wildcard.subscribe": "ok",
+        "arn_like_short.subscribe": "ok",
+        "string_like_short.subscribe": "ok",
+        "source_account.subscribe": "ok",
+        "source_owner.subscribe": "ok",
+        "topic_account.subscribe": "ok",
+        "anyone.subscribe": "ok",
+        "too_long.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "documented.delivered": true,
+        "none.delivered": false,
+        "denied.delivered": false,
+        "arn_equals_wildcard.delivered": true,
+        "arn_like_short.delivered": false,
+        "string_like_short.delivered": true,
+        "source_account.delivered": true,
+        "source_owner.delivered": false,
+        "topic_account.delivered": false,
+        "anyone.delivered": true,
+        "too_long.delivered": true,
+        "none.dead_lettered": 1,
+        "info.none.dead_lettered_canaries": 1,
+        "none.dead_lettered_attributes": [
+          "fanferro.id",
+          "kind"
+        ],
+        "none.dead_lettered_wrapped": false,
+        "denied.dead_lettered": 1,
+        "info.denied.dead_lettered_canaries": 1,
+        "denied.dead_lettered_attributes": [
+          "fanferro.id",
+          "kind"
+        ],
+        "denied.dead_lettered_wrapped": true,
+        "too_long.dead_lettered": 0,
+        "info.too_long.dead_lettered_canaries": 0,
+        "malformed.no_json.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-nojson failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_json.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-nojson failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_statements.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-nostatements failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_statements.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-nostatements failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_principal.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-noprincipal failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.no_principal.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-noprincipal failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.conditions_11.queue": "ok",
+        "malformed.conditions_11.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-conditions11 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.statements_21.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-badpolicy-statements21 failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: 21 statements were found in the submitted policy, max allowed is 20",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: 21 statements were found in the submitted policy, max allowed is 20",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "21 statements were found in the submitted policy, max allowed is 20",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "malformed.statements_21.topic": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-badpolicy-statements21 failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "queue_policy.whole": "ok",
+        "queue_policy.no_principal": "ok",
+        "queue_policy.no_resource": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-queuepolicy-noresource failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy. Reason: Missing required field Resource.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "queue_policy.no_action": "ok",
+        "queue_policy.no_effect": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-queuepolicy-noeffect failed: sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidAttributeValue]: Invalid value for the parameter Policy.",
+              "kind": "invalid_request",
+              "code": "InvalidAttributeValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Invalid value for the parameter Policy.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.whole": "ok",
+        "topic_policy.no_principal": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-noprincipal failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.no_resource": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-noresource failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement must apply to a single resource!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement must apply to a single resource!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement must apply to a single resource!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.no_action": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-noaction failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement must specify an action",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement must specify an action",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement must specify an action",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.no_effect": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-noeffect failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Policy Error: null",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Policy Error: null",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.subscribe": "ok",
+        "topic_policy.unsubscribe": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-unsubscribe failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.unknown": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-unknown failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.all_of_sns": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-allofsns failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.all": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-all failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Policy statement action out of service scope!",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "topic_policy.any_resource": "ok",
+        "topic_policy.same_id": {
+          "type": "ProvisioningError",
+          "message": "provisioning topic <run>-topicpolicy-sameid failed: sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sns:CreateTopic failed (invalid_request) [InvalidParameter]: Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+              "kind": "invalid_request",
+              "code": "InvalidParameter",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sns",
+              "operation": "CreateTopic",
+              "retryable": false,
+              "aws_message": "Invalid parameter: Attributes Reason: Every policy statement must have a unique ID",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        }
+      }
+    },
+    "sns.source_account": {
+      "status": "ok",
+      "doc": "How a queue policy's condition on ``aws:SourceAccount`` compares with an account id written as a number, and under ARN operators, for the topic's own account.",
+      "seconds": 1.1,
+      "error": null,
+      "facts": {
+        "info.account_can_be_a_number": true,
+        "text.subscribe": "ok",
+        "not_text.subscribe": "ok",
+        "arn_like_any.subscribe": "ok",
+        "arn_equals.subscribe": "ok",
+        "arn_not_equals.subscribe": "ok",
+        "arn_not_equals_other.subscribe": "ok",
+        "number.subscribe": "ok",
+        "not_number.subscribe": "ok",
+        "numeric_equals.subscribe": "ok",
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "text.delivered": true,
+        "not_text.delivered": false,
+        "arn_like_any.delivered": false,
+        "arn_equals.delivered": false,
+        "arn_not_equals.delivered": false,
+        "arn_not_equals_other.delivered": false,
+        "number.delivered": true,
+        "not_number.delivered": false,
+        "numeric_equals.delivered": true
+      }
+    },
+    "sns.topic_lists": {
+      "status": "ok",
+      "doc": "How many topics one statement of a queue's policy can list, and whether 25 topics that fanferro subscribed to a queue all deliver.",
+      "seconds": 3.2,
+      "error": null,
+      "facts": {
+        "list_1.queue": "ok",
+        "list_1.returned_as_written": true,
+        "list_1.subscribe": "ok",
+        "list_11.queue": "ok",
+        "list_11.returned_as_written": true,
+        "list_11.subscribe": "ok",
+        "list_21.queue": "ok",
+        "list_21.returned_as_written": true,
+        "list_21.subscribe": "ok",
+        "list_100.queue": "ok",
+        "list_100.returned_as_written": true,
+        "list_100.subscribe": "ok",
+        "bytes_8192.queue": "ok",
+        "bytes_8193.queue": {
+          "type": "ProvisioningError",
+          "message": "provisioning queue <run>-bytes-8193 failed: sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Submitted policy is over max allowed size.",
+          "category": "fanferro",
+          "retryable": false,
+          "report": {
+            "status": "failed",
+            "actions": [],
+            "drift": [],
+            "error": {
+              "type": "AwsError",
+              "message": "sqs:CreateQueue failed (invalid_request) [InvalidParameterValue]: Submitted policy is over max allowed size.",
+              "kind": "invalid_request",
+              "code": "InvalidParameterValue",
+              "status": 400,
+              "category": "invalid_request",
+              "service": "sqs",
+              "operation": "CreateQueue",
+              "retryable": false,
+              "aws_message": "Submitted policy is over max allowed size.",
+              "info.request_id": false
+            },
+            "dead_letter": null
+          },
+          "info.request_id": false
+        },
+        "info.warm_up": {
+          "rounds": 1,
+          "seconds": "<1s",
+          "live": true
+        },
+        "list_1.delivered": true,
+        "list_11.delivered": true,
+        "list_21.delivered": true,
+        "list_100.delivered": true,
+        "provisioned.topics": 25,
+        "provisioned.not_delivered": [],
+        "provisioned.statements": [
+          "fanferro-sns-topics"
+        ],
+        "removed.subscribe": "ok",
+        "removed.delivered": false,
+        "kept.delivered": true
+      }
+    },
+    "sqs.principal_arn": {
+      "status": "skipped",
+      "doc": "What ``aws:PrincipalArn`` matches: queues whose policy denies sending under a condition on the account's root ARN, the caller's own ARN, and its role's or its session's, tell by refusing.",
+      "facts": {},
+      "reason": "not applicable to memory"
+    }
+  }
+}

@@ -33,7 +33,7 @@ uv run python scripts/probe_backends.py compare docs/parity/2026-12-22/probe-aws
 | [2026-11-01](2026-11-01/) | AWS `eu-north-1` (and four reruns of `sns.filter_policies`), LocalStack, MiniStack, memory (no AWS CLI run) | fanferro 0.7.0 with #163-#240, MiniStack 1.5.27, LocalStack pro 2026.10.4 |
 | [2026-12-22](2026-12-22/) | AWS `eu-north-1`, MiniStack, memory (these two on 2026-12-23) | AWS: fanferro's main at a5f7971 (0.10.1 up to #417), AWS CLI 2.37.6. MiniStack 1.6.4 and memory: fanferro with #428-#432 too |
 | [2026-12-23](2026-12-23/) | AWS `eu-north-1`, MiniStack, memory (the scenarios of the open questions only) | AWS: fanferro 0.11.0. Memory: fanferro with the fix for S12. MiniStack 1.6.4: fanferro 0.12.0 |
-| [2026-12-23-second](2026-12-23-second/) | AWS `eu-north-1` (six scenarios of the open questions only) | fanferro's main after 0.12.0, up to #507 |
+| [2026-12-23-second](2026-12-23-second/) | AWS `eu-north-1`, MiniStack, memory (six scenarios of the open questions only) | AWS: fanferro's main after 0.12.0, up to #507. Memory and MiniStack 1.6.4 (2026-12-24): fanferro with #559 too |
 
 The second run used fanferro with the fixes of #146-#154. Where those changed fanferro itself (the 60
 second limits as throttling, FIFO ids refused before sending, payload buckets with unknown
@@ -234,18 +234,23 @@ None of the first run's questions is still open; the findings they led to are in
 
 ## Questions for the next run
 
-These scenarios ask real AWS what no recorded run has answered. Run them with credentials of a role (as AWS
-IAM Identity Center and `aws sts assume-role` give), in an account whose id does not begin with a zero:
+These scenarios ask real AWS what no recorded run has answered:
 
 ```bash
 uv run python scripts/probe_backends.py run --target aws --region eu-north-1 --jobs 6 \
-  --only '^sqs\.principal_arn$' --only '^sns\.source_account$'
+  --only '^sns\.(subjects|queue_policies|topic_lists|source_account)$' --only '^sqs\.receive_attempts$' \
+  --only '^redrive\.allow_policy_source_removed$'
 ```
 
 | Scenario | Question |
 | --- | --- |
+| `sns.subjects` | What does SNS take as a message's `Subject`? AWS [documents](https://docs.aws.amazon.com/sns/latest/api/API_Publish.html) ASCII text without line breaks or control characters, that begins with a letter, number or punctuation mark and has less than 100 characters. fanferro sends `sns_subject` unchecked, and the memory broker takes every one |
+| `sqs.receive_attempts` | What does a FIFO receive answer whose `ReceiveRequestAttemptId` was used before, once the visibility timeout of its message passed, or the message was deleted, released or extended? fanferro repeats a receive whose answer was lost with the same id (#524) |
+| `redrive.allow_policy_source_removed` | Does SQS stop moving messages to a dead-letter queue whose `byQueue` list loses their queue, as it does under `denyAll` (Q11), and move them once it is listed again? The memory broker assumes so |
+| `sns.queue_policies` | Does a queue policy's statement without `Principal` or `Action`, which SQS accepts, allow or deny anything (X7)? Which of SNS's actions may a topic's policy name? Does SNS deliver a message longer than the queue's maximum wrapped too (M14)? |
+| `sns.topic_lists` | In what does the policy differ that SQS returns from the one written: only its text, or the order of its keys, its topics or its statements too (X7)? Provisioning takes each of these for the same policy |
+| `sns.source_account` | Does a queue policy's condition on `aws:SourceAccount` match an account id written as a number? It takes an account whose id does not begin with a zero, as the one of the sixth run does: no JSON number begins with one. Provisioning assumes that such statements may not allow the topic, and adds its own (#488) |
 | `sqs.principal_arn` | In a queue policy's condition on `aws:PrincipalArn`, does the key hold the ARN of a role rather than that of its session (X8)? Only the credentials of a role can ask, and AWS documents that it does, so it needs no run of its own |
-| `sns.source_account` | Does a queue policy's condition on `aws:SourceAccount` match an account id written as a number? The sixth run could not ask: the id of its account begins with a zero, which no JSON number does. It takes an account whose id does not. Provisioning assumes that such statements may not allow the topic, and adds its own (#488) |
 | none yet | Does SNS sign the confirmation it sends to a queue of another account for a FIFO topic (S12)? It takes two accounts. fanferro refuses one that is not signed, so `auto_confirm_subscriptions` would not confirm it |
 
 ## Emulator differences fanferro's tests must not rely on
@@ -259,7 +264,7 @@ attributes (S6), X-Ray headers through SNS, empty `Binary` values in notificatio
 queue and topic policies unless it runs with `AUTH=true`, confirmations and dead-letter queues of
 subscriptions (X1-X7), credentials (C1), the range and precision of `Number` values (M11, M12), the counts of
 SQS's own redrive (M15), the limit of messages in flight (M16), and a dead-letter queue's
-`RedriveAllowPolicy` (Q11).
+`RedriveAllowPolicy` (Q11). It also ignores `ReceiveRequestAttemptId` (seen with 1.6.4).
 A test of such behaviour runs on the in-memory broker only, with a comment naming the finding.
 
 MiniStack 1.6.4 (the version in `uv.lock`; [2026-12-22](2026-12-22/)) differs from the earlier recorded

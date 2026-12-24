@@ -2301,6 +2301,68 @@ async def redrive_allow_policy_malformed(probe: Probe) -> None:
             probe.fact(f"{key}.set_report", describe_report(changed.last_report))
 
 
+async def receive_or_dead_letter(
+    probe: Probe, queue: fanferro.Queue, dlq: fanferro.Queue, label: str
+) -> tuple[list[int], set[str]]:
+    """Receives from a queue whose ``max_receive_count`` is 1, and from its dead-letter queue, until the message
+    ``label`` is in the latter or came back five times. Returns the receive counts seen in the queue, and the
+    labels in the dead-letter queue.
+
+    SQS moves a message when it would hand it out for the second time: either the dead-letter queue has it
+    (its counts lag, so look), or the source hands it out again.
+    """
+    sqs = probe.target.boto3_client("sqs")
+    received: list[int] = []
+    dead_lettered: set[str] = set()
+
+    def receive(url: str) -> list[dict[str, Any]]:
+        return list(
+            sqs.receive_message(
+                QueueUrl=url,
+                MaxNumberOfMessages=10,
+                WaitTimeSeconds=1,
+                VisibilityTimeout=1,
+                MessageSystemAttributeNames=["ApproximateReceiveCount"],
+            ).get("Messages", [])
+        )
+
+    deadline = time.monotonic() + (90 if probe.target.real else 10)
+    while time.monotonic() < deadline and label not in dead_lettered and max(received, default=0) < 5:
+        found = await asyncio.to_thread(receive, queue.url)
+        received += [int(message["Attributes"]["ApproximateReceiveCount"]) for message in found]
+        for message in await asyncio.to_thread(receive, dlq.url):
+            dead_lettered.add(json.loads(message["Body"])["label"])
+    return received, dead_lettered
+
+
+@scenario("redrive.allow_policy_source_removed", targets=RAW_TARGETS, timeout=600)
+async def redrive_allow_policy_source_removed(probe: Probe) -> None:
+    """A source queue is taken off its dead-letter queue's ``byQueue`` list, and put on it again: whether SQS
+    moves a message there before, in between and after."""
+    client = probe.client()
+    queue = client.queue(
+        probe.name("removed"), dead_letter=fanferro.DeadLetterQueue(probe.name("removed-dlq"), max_receive_count=1)
+    )
+    await client.provision()
+    dlq = queue.dead_letter_queue
+    assert dlq is not None
+    sqs = probe.target.boto3_client("sqs")
+    other = f"{queue.arn}-other"
+    for key, sources in {"listed": [queue.arn, other], "removed": [other], "listed_again": [other, queue.arn]}.items():
+        policy = json.dumps({"redrivePermission": "byQueue", "sourceQueueArns": sources})
+        attributes = {"RedriveAllowPolicy": policy}
+        await raw_call(probe, f"{key}.set", sqs.set_queue_attributes, QueueUrl=dlq.url, Attributes=attributes)
+        if probe.target.real:
+            await asyncio.sleep(65)  # SQS takes up to a minute to apply attributes
+        if key != "listed_again":  # that is about the message that was left behind
+            await queue.send({"label": key})
+        label = "removed" if key == "listed_again" else key
+        received, dead_lettered = await receive_or_dead_letter(probe, queue, dlq, label)
+        probe.fact(f"{key}.dead_lettered", label in dead_lettered)
+        probe.fact(f"{key}.received_again", max(received, default=0) > 1)
+        probe.fact(f"info.{key}.receives", received)
+
+
 @scenario("redrive.allow_policy_tightened", targets=RAW_TARGETS, timeout=600)
 async def redrive_allow_policy_tightened(probe: Probe) -> None:
     """A dead-letter queue's policy becomes ``denyAll`` while a source uses it: the source's redrive
@@ -2325,28 +2387,7 @@ async def redrive_allow_policy_tightened(probe: Probe) -> None:
     sources = await raw_call(probe, "list_sources", sqs.list_dead_letter_source_queues, QueueUrl=dlq.url)
     probe.fact("listed_sources", len((sources or {}).get("queueUrls", [])))
     await queue.send({"label": "after"})
-    # SQS moves a message when it would hand it out for the second time (max_receive_count=1): either
-    # the dead-letter queue has it (its counts lag, so look), or the source hands it out again.
-    received: list[int] = []
-    dead_lettered: set[str] = set()
-
-    def receive(url: str) -> list[dict[str, Any]]:
-        return list(
-            sqs.receive_message(
-                QueueUrl=url,
-                MaxNumberOfMessages=10,
-                WaitTimeSeconds=1,
-                VisibilityTimeout=1,
-                MessageSystemAttributeNames=["ApproximateReceiveCount"],
-            ).get("Messages", [])
-        )
-
-    deadline = time.monotonic() + (90 if probe.target.real else 10)
-    while time.monotonic() < deadline and "after" not in dead_lettered and max(received, default=0) < 5:
-        found = await asyncio.to_thread(receive, queue.url)
-        received += [int(message["Attributes"]["ApproximateReceiveCount"]) for message in found]
-        for message in await asyncio.to_thread(receive, dlq.url):
-            dead_lettered.add(json.loads(message["Body"])["label"])
+    received, dead_lettered = await receive_or_dead_letter(probe, queue, dlq, "after")
     probe.fact("after.dead_lettered", "after" in dead_lettered)
     probe.fact("after.received_again", max(received, default=0) > 1)
     probe.fact("info.after.receives", received)
@@ -2427,23 +2468,30 @@ async def sns_queue_policies(probe: Probe) -> None:
         "source_owner": [allow_sns(sns, {"StringEquals": {"aws:SourceOwner": account}})],
         "topic_account": [allow_sns({"AWS": account})],
         "anyone": [allow_sns("*", {"ArnEquals": {"aws:SourceArn": arn}})],
-        # The control of "none" and "denied": SNS may send, but the message is longer than the queue takes.
+        # Statements that SQS accepts with a part missing: do they allow or deny anything?
+        "allow_without_principal": [{name: value for name, value in exact.items() if name != "Principal"}],
+        "allow_without_action": [{name: value for name, value in exact.items() if name != "Action"}],
+        "deny_without_principal": [exact, {"Effect": "Deny", "Action": "sqs:SendMessage", "Resource": "*"}],
+        "deny_without_action": [exact, {"Effect": "Deny", "Principal": "*", "Resource": "*"}],
+        # Longer than the queue takes from senders: SNS delivered the raw one in the sixth run.
         "too_long": [exact],
+        "too_long_wrapped": [exact],
     }
-    refused = ("none", "denied", "too_long")
+    refused = ("none", "denied")
+    wrapped = ("denied", "too_long_wrapped")
     queues: dict[str, fanferro.Queue] = {}
     dead_letters: dict[str, fanferro.Queue] = {}
     for key, statement in statements.items():
         policy = {"Version": "2012-10-17", "Statement": statement} if statement else None
-        limit = 1024 if key == "too_long" else None
+        limit = 1024 if key.startswith("too_long") else None
         attributes = QueueAttributes(policy=policy, max_message_size=limit)
         queue = client.queue(probe.name(f"policy-{key.replace('_', '-')}"), attributes=attributes)
         dlq = None
-        if key in refused:  # "denied" without raw delivery
+        if key in refused:
             allowed = QueueAttributes(policy={"Version": "2012-10-17", "Statement": [exact]})
             dlq = client.queue(probe.name(f"policy-{key.replace('_', '-')}-dlq"), attributes=allowed)
         subscription = client.subscription(
-            topic, queue, raw_message_delivery=key != "denied", dead_letter_queue=dlq, manage_queue_policy=False
+            topic, queue, raw_message_delivery=key not in wrapped, dead_letter_queue=dlq, manage_queue_policy=False
         )
         if await probe.outcome(f"{key}.subscribe", subscription.resolve()) is not None:
             queues[key] = queue
@@ -2470,6 +2518,9 @@ async def sns_queue_policies(probe: Probe) -> None:
             for message in dead[:1]:
                 probe.fact(f"{key}.dead_lettered_attributes", sorted(message.raw_attributes))
                 probe.fact(f"{key}.dead_lettered_wrapped", message.topic_arn is not None)
+
+    if "too_long" in queues:  # SQS refuses a sender's message longer than this (M9)
+        probe.fact("too_long.maximum", (await queues["too_long"].get_attributes()).get("MaximumMessageSize"))
 
     for key, policy in {
         "no_json": "allow",
@@ -2500,7 +2551,7 @@ async def sns_queue_policies(probe: Probe) -> None:
         )
 
     async def of_topic(key: str, *changes: dict[str, Any]) -> None:
-        name = probe.name(f"topicpolicy-{key.replace('_', '')}")
+        name = probe.name(f"topicpolicy-{key.replace('_', '').replace('.', '-')}")
         whole = {"Principal": {"AWS": account}, "Resource": f"arn:aws:sns:{region}:{account}:{name}"}
         statements = [{"Sid": "one", "Action": "sns:Publish"} | whole | change for change in changes]
         await probe.outcome(f"topic_policy.{key}", client.topic(name, attributes=policy_of(statements)).resolve())
@@ -2517,6 +2568,14 @@ async def sns_queue_policies(probe: Probe) -> None:
         "all": "*",
     }.items():
         await of_topic(key, {"Action": action})
+    # The 11 actions AWS documents for topic policies, other ones of SNS, and patterns.
+    documented = "AddPermission DeleteTopic GetDataProtectionPolicy GetTopicAttributes ListSubscriptionsByTopic"
+    documented += " ListTagsForResource Publish PutDataProtectionPolicy RemovePermission SetTopicAttributes Subscribe"
+    others = "ConfirmSubscription CreateTopic GetSubscriptionAttributes ListTopics Receive SetSubscriptionAttributes"
+    others += " TagResource UntagResource Get* Publish* ?ublish"
+    for action in (*documented.split(), *others.split()):
+        plain = re.sub(r"\W", lambda match: f"-{ord(match[0])}", action)
+        await of_topic(f"action.{plain}", {"Action": f"sns:{action}"})
     await of_topic("any_resource", {"Resource": "*"})
     await of_topic("same_id", {}, {"Action": "sns:Subscribe"})
 
@@ -2778,6 +2837,33 @@ def delete_rule(events: Any, name: str) -> None:
     events.delete_rule(Name=name)
 
 
+def compare_documents(written: str, returned: str) -> dict[str, bool]:
+    """In what the JSON document an API returned is the same as the one written: the text, the keys and
+    their order (but for whitespace), the order of the lists, the content whatever the order."""
+
+    def unordered(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: unordered(item) for key, item in value.items()}
+        if isinstance(value, list):
+            items = sorted((unordered(item) for item in value), key=lambda item: json.dumps(item, sort_keys=True))
+            return items[0] if len(items) == 1 else items  # one value may stand alone
+        return value
+
+    def with_pairs(text: str) -> Any:
+        return json.loads(text, object_pairs_hook=lambda pairs: ["object", *pairs])
+
+    try:
+        before, after = json.loads(written), json.loads(returned)
+    except ValueError:
+        return {"text": written == returned, "keys": False, "lists": False, "content": False}
+    return {
+        "text": written == returned,
+        "keys": with_pairs(written) == with_pairs(returned),
+        "lists": before == after,
+        "content": unordered(before) == unordered(after),
+    }
+
+
 @scenario("sns.topic_lists", timeout=600)
 async def sns_topic_lists(probe: Probe) -> None:
     """How many topics one statement of a queue's policy can list, and whether 25 topics that fanferro
@@ -2799,7 +2885,12 @@ async def sns_topic_lists(probe: Probe) -> None:
         queue = client.queue(probe.name(f"list-{count}"), attributes={"Policy": policy})
         if await probe.outcome(f"list_{count}.queue", queue.resolve()) is None:
             continue
-        probe.fact(f"list_{count}.returned_as_written", (await queue.get_attributes()).get("Policy") == policy)
+        returned = (await queue.get_attributes()).get("Policy") or ""
+        probe.fact(f"list_{count}.returned", compare_documents(policy, returned))
+        verifying = probe.client(provisioning=Provisioning.existing())
+        same = verifying.queue(queue.name, attributes={"Policy": policy})
+        await probe.outcome(f"list_{count}.verify_same", same.resolve())
+        probe.fact(f"list_{count}.drift", (describe_report(same.last_report) or {}).get("drift"))
         subscription = client.subscription(topic, queue, manage_queue_policy=False)
         if await probe.outcome(f"list_{count}.subscribe", subscription.resolve()) is not None:
             listed[count] = queue
@@ -2856,6 +2947,120 @@ async def sns_topic_lists(probe: Probe) -> None:
             await asyncio.sleep(20)
         probe.fact("removed.delivered", "removed" in collector.labels(listener))
         probe.fact("kept.delivered", "kept" in collector.labels(listener))
+
+
+SUBJECTS = {
+    "plain": "Order received",
+    "length_100": "s" * 100,
+    "length_101": "s" * 101,
+    "length_100_of_200_bytes": "\u00f6" * 100,
+    "empty": "",
+    "space_alone": " ",
+    "leading_space": " Order received",
+    "trailing_space": "Order received ",
+    "leading_punctuation": "(Order) received",
+    "line_feed": "Order\nreceived",
+    "carriage_return": "Order\rreceived",
+    "trailing_line_feed": "Order received\n",
+    "tab": "Order\treceived",
+    "null": "Order\0received",
+    "escape": "Order\x1breceived",
+    "delete": "Order\x7freceived",
+    "next_line": "Order\x85received",
+    "latin": "Best\u00e4llning mottagen",
+    "japanese": "\u6ce8\u6587",
+    "emoji": "Order \U0001f4e6 received",
+    "line_separator": "Order\u2028received",
+}
+
+
+@scenario("sns.subjects")
+async def sns_subjects(probe: Probe) -> None:
+    """What SNS takes as the ``Subject`` of a message (AWS documents ASCII text that begins with a letter, number
+    or punctuation mark, without line breaks or control characters, shorter than 100 characters), and
+    whether a wrapped notification holds it as sent."""
+    client = probe.client()
+    topic = client.topic(probe.name("subjects-topic"))
+    queue = client.queue(probe.name("subjects"))
+    client.subscription(topic, queue, raw_message_delivery=False)
+    await client.provision()
+    accepted: set[str] = set()
+    async with Collector(probe, client, [queue]) as collector:
+        await warm_up(probe, topic, collector, queue)
+        for key, subject in SUBJECTS.items():
+            if await probe.outcome(key, topic.publish({"label": key}, sns_subject=subject)) is not None:
+                accepted.add(key)
+        await collector.wait(lambda: accepted <= set(collector.labels(queue)))
+        probe.fact("not_delivered", sorted(accepted - set(collector.labels(queue))))
+        delivered = {label_of(message): message for message in collector[queue]}
+        for key in sorted(accepted & delivered.keys()):
+            delivery = delivered[key].delivery
+            sns = delivery.sns if delivery is not None else None
+            probe.fact(f"{key}.arrived_as_sent", (sns or {}).get("subject") == SUBJECTS[key])
+
+
+@scenario("sqs.receive_attempts", targets=RAW_TARGETS)
+async def sqs_receive_attempts(probe: Probe) -> None:
+    """A FIFO receive with a ``ReceiveRequestAttemptId`` that was used before: at once, after the visibility
+    timeout of its message, and after the message was deleted, released or extended. Each time, a message of another
+    group waits in the queue. fanferro repeats a receive whose answer was lost with its id (#524)."""
+    client = probe.client()
+    sqs = probe.target.boto3_client("sqs")
+
+    async def case(key: str, change: Callable[[str, dict[str, Any]], Any] | None, *, pause: float = 0) -> None:
+        queue = client.queue(probe.name(f"attempts-{key.replace('_', '-')}.fifo"))
+        await queue.send({"label": "first"}, group_id="a")
+        await queue.send({"label": "other"}, group_id="b")
+        request = {
+            "QueueUrl": queue.url,
+            "MaxNumberOfMessages": 1,
+            "VisibilityTimeout": 5,
+            "WaitTimeSeconds": 2,
+            "MessageSystemAttributeNames": ["ApproximateReceiveCount"],
+        }
+        for attempt in range(10):  # a receive may find nothing at first
+            request["ReceiveRequestAttemptId"] = f"attempt-{attempt}"
+            taken = (await asyncio.to_thread(sqs.receive_message, **request)).get("Messages", [])
+            if taken:
+                break
+        else:
+            probe.fact(f"{key}.received", False)
+            return
+        if change is not None:
+            await asyncio.to_thread(change, queue.url, taken[0])
+        await asyncio.sleep(pause)
+        response = await raw_call(probe, f"{key}.again", sqs.receive_message, **request)
+        if response is None:
+            return
+        again = response.get("Messages", [])
+        probe.fact(
+            f"{key}.again.messages",
+            [
+                {
+                    "same_message": message["MessageId"] == taken[0]["MessageId"],
+                    "same_handle": message["ReceiptHandle"] == taken[0]["ReceiptHandle"],
+                    "receive_count": message.get("Attributes", {}).get("ApproximateReceiveCount"),
+                }
+                for message in again
+            ],
+        )
+
+    def delete(url: str, message: dict[str, Any]) -> None:
+        sqs.delete_message(QueueUrl=url, ReceiptHandle=message["ReceiptHandle"])
+
+    def change_visibility(timeout: int) -> Callable[[str, dict[str, Any]], None]:
+        def change(url: str, message: dict[str, Any]) -> None:
+            sqs.change_message_visibility(
+                QueueUrl=url, ReceiptHandle=message["ReceiptHandle"], VisibilityTimeout=timeout
+            )
+
+        return change
+
+    await case("at_once", None)
+    await case("after_timeout", None, pause=8)
+    await case("after_delete", delete)
+    await case("after_release", change_visibility(0))
+    await case("after_extension", change_visibility(30))
 
 
 @scenario("sns.pending_subscription")
