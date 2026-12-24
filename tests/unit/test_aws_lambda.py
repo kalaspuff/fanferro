@@ -739,9 +739,14 @@ async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why
 
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("call", ["complete", "release"])
-async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: str, batched: bool) -> None:
+@pytest.mark.parametrize(("stores", "clean_up"), [(1, 0), (2, 0), (1, 0.6)], ids=["one", "two", "slow-clean-up"])
+async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(
+    monkeypatch: pytest.MonkeyPatch, call: str, batched: bool, stores: int, clean_up: float
+) -> None:
     # The time of the invocation ends while it is asked: a record whose handler was done came back and ran again, and
-    # one whose handler was cut off came back at once.
+    # one whose handler was cut off came back at once. So it was when a second store, or the handler's clean-up, took
+    # of the little time there is after the deadline.
+    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 1.0)  # not so little: a busy machine takes its share
     client = memory_client()
     queue = client.queue("orders")
     router = fanferro.Router()
@@ -754,8 +759,14 @@ async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: s
             await asyncio.sleep(3600)
 
     async def handle(message: fanferro.Message[Any]) -> None:
-        if call == "release":
+        if call == "complete" and not clean_up:
+            return
+        try:
             await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            await asyncio.sleep(clean_up)
+            if call == "release":
+                raise
 
     async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
         await handle(messages[0])
@@ -768,7 +779,10 @@ async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: s
         client,
         router,
         queue=queue,
-        middleware=[fanferro.idempotency.idempotent(Store())],
+        middleware=[
+            fanferro.idempotency.idempotent(Store(), key=lambda message, n=n: f"{n}:{message.id}")
+            for n in range(stores)
+        ],
         retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60)),
     )
     events: list[fanferro.Event] = []
@@ -776,8 +790,8 @@ async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: s
     async with client:
         await queue.send({"n": "1"})
         response = await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=1.5))
-    error, outcome = events
-    assert "did not answer" in str(error.exception)
+    *errors, outcome = events
+    assert ["did not answer" in str(error.exception) for error in errors] == [True] * stores
     if call == "complete":
         assert (outcome.kind, response["batchItemFailures"]) == ("message.processed", [])
     else:
