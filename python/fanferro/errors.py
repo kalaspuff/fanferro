@@ -145,11 +145,10 @@ class DecodeError(CodecError):
     message's sender likes: past 4,000 characters the middle is left out.
     """
 
-    def __init__(self, message: object = "", *args: object) -> None:
-        text = str(message)
-        if len(text) > _LONGEST_DECODE_ERROR:
-            text = f"{text[: _LONGEST_DECODE_ERROR - 1000]} ... {text[-995:]}"
-        super().__init__(text, *args)
+    def __init__(self, *args: object) -> None:
+        if args and isinstance(text := args[0], str) and len(text) > _LONGEST_DECODE_ERROR:
+            args = (f"{text[: _LONGEST_DECODE_ERROR - 1000]} ... {text[-995:]}", *args[1:])
+        super().__init__(*args)
 
 
 _LONGEST_DECODE_ERROR = 4000

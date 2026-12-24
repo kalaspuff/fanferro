@@ -49,7 +49,9 @@ During 0.x only the latest minor release receives fixes.
   to parse, numbers out of range, invalid bytes), the built-in codecs, `message.json()` and body
   matchers fail with `DecodeError`. Pydantic validates every item of a collection and keeps an error
   of about 400 bytes for each missing or wrong field, before fanferro sees any: 1 MiB of `{}` for a
-  `list[Item]` of twenty required fields takes 3 GB and three seconds. Annotate the collections of
+  `list[Item]` of twenty required fields takes 3 GB and three seconds. Each error copies the keys on
+  the way to it too, so a long key before a list of wrong items makes gigabytes of a body of 100 kB,
+  or ends the process. Annotate the collections of
   messages from other trust domains with `pydantic.FailFast()` (`Annotated[list[Item], FailFast()]`),
   which stops at the first wrong item, or use msgspec structs or dataclasses, whose codecs stop
   there anyway. Values senders choose are bounded where fanferro keeps them:

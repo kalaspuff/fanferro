@@ -86,6 +86,24 @@ def _other_codec(target: Any) -> bool:
     return msgspec is not None and issubclass(target, msgspec.Struct)
 
 
+def constructor(target: type) -> Any:
+    """What creates instances of the dataclass ``target``, for the dataclass codec.
+
+    One of pydantic's own validates its fields then: its errors become a ``DecodeError`` without values.
+    """
+    if not _is_pydantic_dataclass(target):
+        return target
+    import pydantic
+
+    def create(**fields: Any) -> Any:
+        try:
+            return target(**fields)
+        except pydantic.ValidationError as error:
+            raise DecodeError(f"validation failed for {target.__name__}: {_errors(error)}") from None
+
+    return create
+
+
 def _is_pydantic_dataclass(target: type) -> bool:
     return "__pydantic_validator__" in vars(target)
 
@@ -150,14 +168,13 @@ class PydanticCodec(SettingsEquality):
     def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
         import pydantic
 
-        name = getattr(target, "__name__", target)
-        _check_keys(data, name)
         options = _names_and_aliases()
         try:
             if isinstance(target, type) and issubclass(target, pydantic.BaseModel):
                 return target.model_validate_json(data, strict=self.strict, **options)
             return _adapter(target).validate_json(data, strict=self.strict, **options)
         except pydantic.ValidationError as error:
+            name = getattr(target, "__name__", target)
             raise DecodeError(f"validation failed for {name}: {_errors(error)}") from None
 
     def type_name(self, target: Any) -> str | None:
@@ -190,30 +207,8 @@ def _errors(error: Any) -> str:
     return listed if count <= _MOST_ERRORS_LISTED else f"{listed}; and {count - _MOST_ERRORS_LISTED} more errors"
 
 
-_MOST_ERRORS_READ = 1000
+_MOST_ERRORS_READ = 10_000
 _MOST_ERRORS_LISTED = 20
-
-
-def _check_keys(data: bytes, name: object) -> None:
-    """Refuses a document whose errors could fill the memory: each error of pydantic copies the keys on its way.
-
-    A key of 100 kB before a list of 50,000 wrong items made 5 GB of them, which ends the process.
-    """
-    most_items = data.count(b",") + 1
-    budget = max(_MOST_KEY_BYTES, 64 * len(data))
-    if most_items * len(data) <= budget:
-        return
-    # Without escaped quotes, every other quote ends a string; one with a colon after it was a key.
-    parts = data.replace(b"\\\\", b"__").replace(b'\\"', b"__").split(b'"')
-    if most_items * max(map(len, parts)) <= budget:
-        return
-    strings = zip(parts[1::2], parts[2::2], strict=False)
-    longest = max((len(string) for string, after in strings if after.lstrip()[:1] == b":"), default=0)
-    if most_items * longest > budget:
-        raise DecodeError(f"cannot validate {name}: a key of {longest} bytes, in a document of {most_items} items")
-
-
-_MOST_KEY_BYTES = 64 * 1024 * 1024
 
 
 def _message(detail: Any) -> str:

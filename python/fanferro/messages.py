@@ -235,10 +235,10 @@ _UNSET: Any = object()
 class _NotJson:
     """Why a body is no JSON."""
 
-    __slots__ = ("reason",)
+    __slots__ = ("error",)
 
-    def __init__(self, reason: str) -> None:
-        self.reason = reason
+    def __init__(self, error: ValueError) -> None:
+        self.error = error
 
 
 class Settlement:
@@ -447,9 +447,10 @@ class Message[T]:
             try:
                 self._json = loads_json(self.data)
             except ValueError as error:
-                self._json = _NotJson(str(error))
+                self._json = _NotJson(error.with_traceback(None))  # whose frames hold this message
         if isinstance(self._json, _NotJson):  # kept, since the matchers of every route may ask
-            raise DecodeError(f"message body is not valid JSON: {self._json.reason}")
+            error = self._json.error
+            raise DecodeError(f"message body is not valid JSON: {error}") from error
         return self._json
 
     @property

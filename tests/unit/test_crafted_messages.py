@@ -7,9 +7,10 @@ import dataclasses
 import datetime
 import json
 import time
-from typing import Any
+from typing import Annotated, Any
 
 import pydantic
+import pydantic.dataclasses
 import pytest
 
 import fanferro
@@ -101,13 +102,21 @@ async def test_idempotency_keys_are_bounded() -> None:
     assert ":short" in "".join(store._completed)
 
 
+type Positive = Annotated[int, pydantic.Field(gt=0)]
+
+
 class Line(pydantic.BaseModel):
     quantity: int
 
 
 class Basket(pydantic.BaseModel):
     lines: list[Line] = []
-    counts: dict[str, list[int]] = {}
+    counts: dict[str, list[Positive]] = {}
+
+
+@pydantic.dataclasses.dataclass
+class Crate:
+    counts: dict[str, list[Positive]]
 
 
 @dataclasses.dataclass
@@ -129,28 +138,18 @@ def test_errors_of_many_wrong_items_stay_short() -> None:
     some = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 100) + b"]}", Basket)
     assert some.count("Field required") == 20
     assert some.endswith("and 80 more errors")
-    many = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 5000) + b"]}", Basket)
-    assert "5000 errors" in many
+    many = _decode_error(b'{"lines": [' + b",".join([b"{}"] * 20_000) + b"]}", Basket)
+    assert "20000 errors" in many
     assert len(many) < 200
 
 
-def test_long_keys_before_many_wrong_items_are_refused_before_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Pydantic copies the keys on the way to every error: 200 kB took 1.5 GB, 1 MB ended the process.
-    def validate(*args: Any, **kwargs: Any) -> None:
-        pytest.fail("validated a document whose errors may fill the memory")
-
-    monkeypatch.setattr(Basket, "model_validate_json", validate)
-    wrong = b'": [' + b",".join([b'"x"'] * 5000) + b"]}}"
-    for key in (b"k" * 50_000, b'\\"' * 25_000, b"\\\\" * 25_000):
-        assert "a key of 50000 bytes" in _decode_error(b'{"counts": {"' + key + wrong, Basket)
-
-
-def test_large_documents_without_long_keys_are_validated() -> None:
-    # Neither a long value nor many short keys is what makes errors large.
-    long_value = {"lines": [{"quantity": 1, "note": 'say "hi" ' * 20_000}] + [{"quantity": 1}] * 20_000}
-    assert len(CodecRegistry().decode(json.dumps(long_value).encode(), Basket, "application/json").lines) == 20_001
-    many_keys = {"counts": {f"key-{index}": [index] for index in range(50_000)}}
-    assert len(CodecRegistry().decode(json.dumps(many_keys).encode(), Basket, "application/json").counts) == 50_000
+@pytest.mark.parametrize("target", [Basket, Crate])
+def test_errors_of_pydantic_show_no_values(target: Any) -> None:
+    # Those of its dataclasses, which the dataclass codec creates, escaped as they were: with values, and megabytes.
+    text = _decode_error(b'{"counts": {"a": [' + b",".join([b"-424242"] * 1000) + b"]}}", target)
+    assert text.startswith(f"validation failed for {target.__name__}: counts.a.0: Input should be")
+    assert text.endswith("and 980 more errors")
+    assert "424242" not in text
 
 
 @pytest.mark.parametrize("target", [dict[str, dict[str, Item]], Basket])
@@ -185,6 +184,7 @@ def test_a_body_that_is_no_json_is_parsed_once(monkeypatch: pytest.MonkeyPatch) 
     message = build_message(b"[1,", content_type="application/json")
     for _ in range(3):
         assert fanferro.matchers.body("a").exists()(message) is False
-        with pytest.raises(fanferro.DecodeError, match="no JSON"):
+        with pytest.raises(fanferro.DecodeError, match="no JSON") as caught:
             message.json()
+        assert isinstance(caught.value.__cause__, ValueError)
     assert len(parsed) == 1
