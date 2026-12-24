@@ -1342,8 +1342,58 @@ async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
         let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
         assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
     }
-    // Refused ones applied nothing: the message is visible, and not counted.
-    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
+}
+
+/// A client whose visibility changes are all denied.
+fn client_without_visibility_changes(broker: &MemoryBroker) -> Client {
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingVisibility::new(backend.sqs.clone()));
+    Client::with_backend(backend, ClientConfig::default()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_whose_extensions_were_refused_are_visible_and_not_counted() {
+    let (broker, plain) = client();
+    let (dlq, _) = filled(&plain, "", mixed()).await;
+    let client = client_without_visibility_changes(&broker);
+    let hold = Hold::new(&client, &dlq, Duration::from_secs(60));
+    let mut scan = Scan::new(&client, &dlq, &hold, CancellationToken::new(), Duration::from_secs(60), Duration::ZERO);
+    let messages = scan.next(BATCH).await.unwrap();
+    assert!(messages.iter().all(|message| hold.is_ours(message)));
+    let _ = tokio::time::timeout(Duration::from_secs(61), hold.keep(&CancellationToken::new())).await;
+    assert!(!messages.iter().any(|message| hold.is_ours(message)));
+    assert_eq!((hold.release().await, in_flight(&broker, &dlq)), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_another_run_may_have_moved_meanwhile_is_not_moved_again() {
+    // The first run receives them all at once and sends one every 11 s; extensions are denied, so the last ones are
+    // visible again before their turn comes, and the second run takes them.
+    for suffix in ["", ".fifo"] {
+        let (broker, plain) = client();
+        let requests = (0..8).map(|i| {
+            let mut request = typed(&format!("m{i}"), "x");
+            if !suffix.is_empty() {
+                request.group_id = Some("g".into());
+                request.deduplication_id = Some(i.to_string());
+            }
+            request
+        });
+        let (dlq, target) = filled(&plain, suffix, requests).await;
+        let client = client_without_visibility_changes(&broker);
+        let all = RedriveOptions { to: Some(target.clone()), ..options() };
+        let slow = RedriveOptions { filter: only("x"), max_per_second: Some(1.0 / 11.0), ..all.clone() };
+        let (first, second) = tokio::join!(client.redrive(&dlq, &slow), async {
+            tokio::time::sleep(Duration::from_secs(62)).await;
+            plain.redrive(&dlq, &all).await
+        });
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!((first.moved, second.moved), (6, 2), "{first:?}");
+        assert_eq!(first.not_moved.len(), 2);
+        assert!(first.not_moved[0].error.to_string().contains("became visible again"), "{first:?}");
+        assert_eq!(bodies(&broker, &target), ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"], "{suffix}");
+        assert!(bodies(&broker, &dlq).is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

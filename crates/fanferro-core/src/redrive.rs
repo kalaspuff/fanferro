@@ -1147,6 +1147,22 @@ impl<'a> Redrive<'a> {
         failed: &mut HashSet<Option<String>>,
     ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
+        let (messages, lapsed): (Vec<_>, Vec<_>) =
+            messages.into_iter().partition(|message| self.scan.hold.is_ours(message));
+        for message in lapsed {
+            if fifo {
+                self.block_group(Some(url.to_owned()), &message);
+                failed.insert(message.system.message_group_id.clone());
+            }
+            let error = Error::validation(
+                "the message became visible again before its turn came, as its visibility could not be extended, so \
+                 another run may have moved it: redrive it again, with a longer visibility_timeout if that goes on",
+            );
+            self.not_moved(message, Some(url.to_owned()), error);
+        }
+        if messages.is_empty() {
+            return None;
+        }
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
         let at = self.moved.clock.now();
         let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {

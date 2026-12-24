@@ -215,6 +215,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   error; `result.ok` is false then. Redrive them with `to=` once you know where they belong. A source that cannot
   be looked up for a reason that may pass is tried a few times, and again 30 seconds later at the earliest, if the
   redrive still goes on then: the next redrive moves the messages it lists meanwhile.
+* A message whose visibility timeout ran out before its turn came, as extending it failed until then, is listed
+  there too: another redrive of the queue can receive it again by then, and may have moved it.
 * A message that fails again while the redrive runs comes back to the dead-letter queue. The redrive
   moves each message once: it leaves such a message there and lists it in `result.not_moved`, also when
   it failed for another `reason` than the one the redrive was limited to. (Messages that say the same
