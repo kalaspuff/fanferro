@@ -169,6 +169,62 @@ def test_wheel_smoke_test_passes() -> None:
     assert " OK on " in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("expression", "accepted"),
+    [
+        ("MIT", True),
+        ("MIT/Apache-2.0", True),
+        ("GPL-3.0-only OR MIT", True),
+        ("GPL-3.0-only AND MIT", False),
+        ("ISC AND (MPL-2.0 OR Apache-2.0)", True),
+        ("(MIT OR ISC) AND MPL-2.0", False),
+        ("Apache-2.0 WITH LLVM-exception", False),
+        ("unknown", False),
+        ("MIT AND", False),
+        ("", False),
+    ],
+)
+def test_licences_of_crates_are_accepted_by_expression(expression: str, accepted: bool) -> None:
+    assert load("third_party_licenses").is_accepted(expression) is accepted
+
+
+def test_licence_texts_of_crates_are_collected_once(tmp_path: Path) -> None:
+    licenses = load("third_party_licenses")
+    files = {
+        "one/LICENSE-MIT": "Copyright A\n",
+        "one/NOTICE": "Notice of one\n",
+        "one/src/vendored/LICENSE": "Copyright B\n",
+        "one/tests/data/LICENSE": "Copyright of a test file\n",
+        "two/LICENSE": "Copyright   A",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    page = licenses.render([licenses.Crate(name, "MIT", tmp_path / name) for name in ("one", "two")])
+    assert "\none (MIT)\ntwo (MIT)\n" in page
+    assert page.count("Copyright A\n") == 1
+    assert "\none, two\n" in page
+    assert "Notice of one" in page
+    assert "Copyright B" in page
+    assert "test file" not in page
+
+
+def test_crates_without_an_accepted_licence_or_a_text_are_all_reported(tmp_path: Path) -> None:
+    licenses = load("third_party_licenses")
+    crates = [licenses.Crate("copyleft", "GPL-3.0-only", tmp_path), licenses.Crate("bare", "MIT", tmp_path)]
+    with pytest.raises(licenses.LicenceError, match=r"(?s)copyleft: .*ACCEPTED.*\nbare: .*scripts/licenses/bare"):
+        licenses.render(crates)
+
+
+def test_licence_texts_cover_the_targets_of_a_release() -> None:
+    licenses = load("third_party_licenses")
+    assert licenses.release_targets() == [
+        f"{machine}-{system}"
+        for machine in ("aarch64", "x86_64")
+        for system in ("apple-darwin", "pc-windows-msvc", "unknown-linux-gnu", "unknown-linux-musl")
+    ]
+
+
 def test_backend_probe_runs_and_compares(tmp_path: Path) -> None:
     probe = str(SCRIPTS / "probe_backends.py")
     scenarios = ["provision.queue_defaults", "provision.missing_resources", "sqs.roundtrip"]

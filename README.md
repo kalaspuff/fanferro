@@ -271,4 +271,6 @@ commits.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The wheels also contain the Rust crates that the extension links, all under permissive
+licences: their texts are in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES), which every wheel has in
+its `dist-info/licenses/` directory and the sdist at its top.
