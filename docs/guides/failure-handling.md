@@ -23,10 +23,13 @@ When a handler raises:
 The attempt number is SQS's receive count (plus the attempts of requeued copies), less the receives that this consumer
 knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
 untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
-failed. So a message that arrives with more receives than `max_attempts` is not given up on sight: its handler runs, and
-`on_exhausted` applies if that fails. Only after 20 receives (or twice `max_attempts`, if that is more) is it taken for one that
-crashes its workers, and given up without another try. A `RedrivePolicy` with a lower `maxReceiveCount`, such as the 5 of a
-standard queue's `DeadLetterQueue`, moves it earlier. A handler must therefore stand another run also with `max_attempts=1`, as
+failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
+`on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, or no dead-letter queue) is not run again by
+the process that saw it fail. Only past attempt 20 (or twice `max_attempts`, if that is more) is it taken for one that crashes its workers, and given up without
+another try. A `RedrivePolicy` with a lower `maxReceiveCount`, such as the 5 of a
+standard queue's `DeadLetterQueue`, moves it earlier. Messages whose handler could not run, since
+[S3](#when-s3-or-sns-cannot-be-reached) or the [idempotency store](#when-a-store-or-a-registry-is-out) is out, are dead-lettered
+at `max_attempts` as before, with that error. A handler must therefore stand another run also with `max_attempts=1`, as
 delivery is at least once.
 
 A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
@@ -87,7 +90,8 @@ Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetter
 While the DLQ does not answer, answers with an error of the server or throttles, the consumer keeps the message and tries the
 forward again for two minutes. After that, and at once when SQS refuses it (no permission, no such queue) or the
 consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue, without its error. If it
-has attempts left, its handler runs again. Otherwise it is forwarded as `maximum attempts exceeded`, or SQS moves it by
+has attempts left, or another process receives it, its handler runs again. Otherwise it is forwarded as `maximum attempts
+exceeded`, or SQS moves it by
 itself once it was received `max_receive_count` times, with its source but without a reason.
 The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
 where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
@@ -116,7 +120,7 @@ reached until its attempts were used up.
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
 | Payload, or certificate of an SNS signature, cannot be fetched for now | [goes back for about an hour in all](#when-s3-or-sns-cannot-be-reached), then `on_exhausted` | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
-| Received more than 20 times, or twice `max_attempts` if that is more (it crashes its workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
+| Past `max_attempts`, and its last attempt failed in this process, or past attempt 20, or twice `max_attempts` if that is more (it crashes its workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |

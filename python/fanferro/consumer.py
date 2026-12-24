@@ -6,8 +6,9 @@ handlers on the asyncio event loop:
 
 1. transport decoding (SNS unwrapping, claim-check download, base64) happens in Rust;
 2. the envelope is unwrapped (first matching envelope);
-3. messages past ``RetryPolicy.max_attempts`` get ``DeadLetterPolicy.on_exhausted`` without running
-   a handler (dead-lettered by default), except with ``"retry"``, which keeps processing them;
+3. messages past ``RetryPolicy.max_attempts`` whose last attempt failed here, or that are so far past
+   it that they must crash their workers, get ``DeadLetterPolicy.on_exhausted`` without running a
+   handler (dead-lettered by default), except with ``"retry"``, which keeps processing them;
 4. the router picks a route; the body is decoded into the route's type;
 5. middleware and the handler run (with an optional timeout) inside an OpenTelemetry span; a
    batch route's messages join a batch at the end of their middleware, and its handler runs once
@@ -321,6 +322,7 @@ class _Settler:
         consumer = self._consumer
         policy = consumer.retry_policy
         if policy.exhausted(message.attempt):
+            consumer._note_tried(message)
             consumer._emit(
                 EventKind.MESSAGE_FAILED,
                 f"retries exhausted after {message.attempt} attempts; "
@@ -734,6 +736,7 @@ class Consumer:
         # Receives of a FIFO message that were not processing attempts: handed back unprocessed
         # while an earlier message of its group was retried (by SQS message id).
         self._handed_back: dict[str, int] = {}
+        self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
@@ -1968,7 +1971,7 @@ class Consumer:
     def _used_up(self, message: Message[Any]) -> bool:
         """Whether a message that came back after its last attempt is given up without another one.
 
-        Not before many receives, which tell of a message that crashes its workers. SQS also counts those that no
+        Not before many more, which tell of a message that crashes its workers. SQS also counts receives that no
         handler saw: a FIFO message handed back behind an earlier one of its group, a prefetched one whose process
         stopped or crashed, one whose claim another worker held. Only the process that had it knows, so for any other
         the receive after the last attempt may be the first one that reaches a handler.
@@ -1976,7 +1979,14 @@ class Consumer:
         limit = self.retry_policy.max_attempts
         if limit is None or message.attempt <= limit:
             return False
-        return message.receive_count > max(FIFO_MAX_RECEIVE_COUNT, 2 * limit)
+        return message.sqs_message_id in self._tried or message.attempt > max(FIFO_MAX_RECEIVE_COUNT, 2 * limit)
+
+    def _note_tried(self, message: Message[Any]) -> None:
+        """Remembers a message whose last attempt failed here, should it stay in its queue (``"leave"``)."""
+        if message.sqs_message_id is not None:
+            self._tried[message.sqs_message_id] = None
+            if len(self._tried) > _MAX_HANDED_BACK:
+                del self._tried[next(iter(self._tried))]
 
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
@@ -2292,6 +2302,7 @@ class Consumer:
             action = self._decide(message, error)
         exhausted = action in ("retry", "requeue") and self.retry_policy.exhausted(message.attempt)
         if exhausted:
+            self._note_tried(message)
             action = self.dead_letter_policy.on_exhausted
         self._emit(
             EventKind.MESSAGE_FAILED,

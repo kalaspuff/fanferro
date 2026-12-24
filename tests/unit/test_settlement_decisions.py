@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any, Literal
 
@@ -271,3 +272,62 @@ async def test_a_handler_does_not_wait_for_a_dead_letter_queue_that_is_out() -> 
         await queue.send({"id": 1})
         with client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="orders-dlq"):
             await consume_until(consumer, lambda: len(raised) == 1, timeout=4)
+
+
+async def test_a_message_that_crashes_its_workers_is_given_up_although_a_store_postpones_it() -> None:
+    # A crash leaves the claim behind, so the next worker sends the message back as a copy, which starts at receive 1.
+    now, attempt = 0.0, 0
+    store = InMemoryIdempotencyStore(clock=lambda: now)
+    crashes = 0
+
+    async def crash(message: fanferro.Message[Any]) -> None:
+        nonlocal crashes
+        crashes += 1
+        raise GeneratorExit  # nothing is settled
+
+    for _ in range(100):
+        client = memory_client()
+        consumer = client.consumer(
+            client.queue("orders"), crash, middleware=[idempotent(store, key=lambda _: "it", lock_ttl=30)]
+        )
+        with contextlib.suppress(GeneratorExit):
+            attempt += 1
+            message = build_message({"id": 1}, attempt=attempt, receive_count=1)
+            result = await dispatch(consumer, message, dead_letter_queue=True)
+            if result.outcome == "dead_lettered":
+                break
+            [(call, options)] = result.calls
+            assert call == "requeue"
+            attempt, now = options["attempt"], now + options["delay"]
+            continue
+        await store.claim("it", lock_ttl=30)  # the middleware's clean-up did not run
+    assert crashes == 20
+
+
+@pytest.mark.parametrize("settles", ["raises", "calls retry()"])
+async def test_a_message_left_after_its_last_attempt_is_run_once_more_by_another_process_only(settles: str) -> None:
+    runs: list[tuple[str, int]] = []
+
+    def consumer(name: str) -> fanferro.Consumer:
+        async def fail(message: fanferro.Message[Any]) -> None:
+            runs.append((name, message.attempt))
+            if settles == "raises":
+                raise ValueError("again")
+            await message.retry()
+
+        client = memory_client()
+        leave = fanferro.DeadLetterPolicy(on_exhausted="leave")
+        return client.consumer(
+            client.queue("orders"), fail, retry=fanferro.RetryPolicy(max_attempts=2), dead_letter=leave
+        )
+
+    first, second = consumer("first"), consumer("second")
+    delivery = build_message({"id": 1}).delivery
+    assert delivery is not None
+    for attempt, received_by in enumerate((first, first, first, second, second, first), 1):
+        message = build_message({"id": 1}, attempt=attempt)
+        assert message.delivery is not None
+        message.delivery.sqs_message_id = delivery.sqs_message_id  # type: ignore[misc]
+        result = await dispatch(received_by, message)
+        assert result.outcome == "retried"
+    assert runs == [("first", 1), ("first", 2), ("second", 4)]
