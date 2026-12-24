@@ -68,7 +68,7 @@ class LifecycleMachine(RuleBasedStateMachine):
         """Set at the end: lets go of the handlers that ignore their cancellation."""
         self.stuck: set[asyncio.Task[Any]] = set()
         self.tasks: dict[asyncio.Task[Any], tuple[str, int]] = {}
-        """What the application has under way: what it called, and for which consumer (-1: the client, -2: the relay)."""
+        """What the application has under way: what it called, for which consumer (-1: the client, -2: the relay)."""
         self.ending: set[asyncio.Task[Any]] = set()
         self.starts = [0, 0, 0]
         self.quiet = [True, True, True]
@@ -351,8 +351,8 @@ class LifecycleMachine(RuleBasedStateMachine):
         assert [consumer.in_flight for consumer in self.consumers] == [0, 0, 0]
         left = asyncio.all_tasks() - {asyncio.current_task()}
         if left:
-            await asyncio.wait(left, timeout=0.5)
-        assert not (left := {task for task in left if not task.done()}), f"tasks left behind: {left}"
+            _done, left = await asyncio.wait(left, timeout=0.5)
+        assert not left, f"tasks left behind: {left}"
         assert self.client._pump_users == 0
         assert not self.client._running_consumers
         assert threading.active_count() <= max(self.threads, 1) + 1  # the core's threads are not Python's
