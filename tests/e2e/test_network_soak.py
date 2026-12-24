@@ -436,11 +436,13 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
             key = f"{group}/{next(numbers)}"
             await asyncio.sleep(rng.random() * 0.2)
             # As an application does it: again with the same id until it went through.
-            sent = None
-            while sent is None:
+            while True:
                 sent = await work.timed(
                     "send to fifo", queues["fifo"].send(body(key), group_id=group, deduplication_id=key)
                 )
+                if sent is not None:
+                    break
+                await asyncio.sleep(0.05)
             work.sent["fifo"].add(key)
 
         return publish
