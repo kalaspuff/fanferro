@@ -5,7 +5,8 @@ use aws_smithy_runtime_api::http::Response as HttpResponse;
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use aws_types::request_id::RequestId;
 
-use super::credentials::{Refused, load_failure};
+use super::answers::{Incomplete, has_request_id, is_foreign};
+use super::credentials::{Refused, error_chain, load_failure};
 use crate::error::{AwsError, AwsErrorKind, Error};
 
 /// Converts an SDK error into a classified [`Error::Aws`].
@@ -34,21 +35,29 @@ where
             let kind = if failure.is_timeout() { AwsErrorKind::Timeout } else { AwsErrorKind::Network };
             (kind, None, Some(describe(&err)))
         }
-        SdkError::ResponseError(_) => (AwsErrorKind::Transient, None, Some(describe(&err))),
+        SdkError::ResponseError(_) => {
+            let message = error_chain(&err).find_map(|error| error.downcast_ref::<Incomplete>()).map_or_else(
+                || format!("{} (HTTP {})", describe(&err), status.unwrap_or_default()),
+                ToString::to_string,
+            );
+            (AwsErrorKind::Transient, None, Some(message))
+        }
         SdkError::ServiceError(context) => {
             let service_error = context.err();
             let code = service_error.code().map(str::to_string);
             let mut message = service_error.message().map(str::to_string);
-            // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
             let empty = service_error.source().is_some_and(|source| source.is::<ErrorMetadata>());
-            if code.is_none() && message.is_none() && !empty {
-                // Not an answer of AWS's, such as a proxy's page: say what the SDK made of it.
-                message = Some(describe(service_error));
+            // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
+            if code.is_none() && message.is_none() {
+                message = err.raw_response().and_then(|response| foreign_answer(response, service_error, empty));
             }
             let refused = err.raw_response().and_then(|response| response.extension::<Refused>());
             let kind = match refused {
                 // Credentials that are loaded again: the next call gets others.
                 Some(Refused { passes: true }) => AwsErrorKind::Transient,
+                _ if err.raw_response().is_some_and(|response| is_foreign(code.as_deref(), response)) => {
+                    AwsErrorKind::Transient
+                }
                 _ => classify(code.as_deref(), message.as_deref(), status),
             };
             (kind, code, message)
@@ -56,6 +65,19 @@ where
         _ => (AwsErrorKind::Service, None, Some(describe(&err))),
     };
     Error::from(AwsError { service, operation, kind, code, message, request_id, status })
+}
+
+/// What to say of an answer without an error of AWS's, such as a proxy's page: its status, what it is, and what
+/// the SDK could not make of it (`unread`: nothing). `None` for AWS's own answers without a body.
+fn foreign_answer(response: &HttpResponse, error: &(dyn std::error::Error + 'static), unread: bool) -> Option<String> {
+    let status = response.status().as_u16();
+    let blank = response.body().bytes().is_none_or(<[u8]>::is_empty);
+    if blank && (has_request_id(response) || (400..500).contains(&status)) {
+        return None;
+    }
+    let kind = response.headers().get("content-type").map(|kind| format!(" ({kind})")).unwrap_or_default();
+    let cause = if unread { String::new() } else { format!(": {}", describe(error)) };
+    Some(format!("HTTP {status}{kind} without an error of AWS's, perhaps from a proxy on the way to it{cause}"))
 }
 
 /// An error and what caused it, from the outside in. The SDK's `DisplayErrorContext` adds the debug
@@ -259,7 +281,9 @@ mod tests {
                 let _ = stream.write_all(page).await;
             }
         });
-        for (address, expected) in [("127.0.0.1:9".to_string(), "refused"), (answering.to_string(), "unhandled")] {
+        for (address, expected) in
+            [("127.0.0.1:9".to_string(), "refused"), (answering.to_string(), "HTTP 502 without an error of AWS's")]
+        {
             let config = aws_sdk_sqs::Config::builder()
                 .behavior_version(BehaviorVersion::latest())
                 .region(Region::new("us-east-1"))
@@ -278,30 +302,35 @@ mod tests {
     /// S3 answers `HeadBucket` without a body: what the SDK makes of it is a struct of request ids.
     #[tokio::test]
     async fn an_empty_answer_adds_no_message() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream.read(&mut [0; 4096]).await;
-                let answer = b"HTTP/1.1 403 Forbidden\r\nx-amz-request-id: R1\r\nx-amz-id-2: I2\r\n\
-                    content-length: 0\r\nconnection: close\r\n\r\n";
-                let _ = stream.write_all(answer).await;
-            }
-        });
-        let config = aws_sdk_s3::Config::builder()
-            .behavior_version(BehaviorVersion::latest())
-            .region(Region::new("us-east-1"))
-            .endpoint_url(format!("http://{address}"))
-            .force_path_style(true)
-            .credentials_provider(aws_credential_types::Credentials::new("a", "b", None, None, "test"))
-            .retry_config(RetryConfig::disabled())
-            .build();
-        let error = aws_sdk_s3::Client::from_conf(config).head_bucket().bucket("b").send().await.unwrap_err();
-        let error = map_sdk_error("s3", "HeadBucket", error);
-        let aws = error.aws().unwrap();
-        assert_eq!((aws.kind, aws.status, aws.message.as_deref()), (AwsErrorKind::AccessDenied, Some(403), None));
-        assert_eq!(aws.request_id.as_deref(), Some("R1"));
+        // 301: the bucket is in another region.
+        for (status, kind) in [(403, AwsErrorKind::AccessDenied), (301, AwsErrorKind::Service)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let answer = format!(
+                        "HTTP/1.1 {status} Nothing\r\nx-amz-request-id: R1\r\nx-amz-id-2: I2\r\n\
+                    content-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            });
+            let config = aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .endpoint_url(format!("http://{address}"))
+                .force_path_style(true)
+                .credentials_provider(aws_credential_types::Credentials::new("a", "b", None, None, "test"))
+                .retry_config(RetryConfig::disabled())
+                .build();
+            let error = aws_sdk_s3::Client::from_conf(config).head_bucket().bucket("b").send().await.unwrap_err();
+            let error = map_sdk_error("s3", "HeadBucket", error);
+            let aws = error.aws().unwrap();
+            assert_eq!((aws.kind, aws.status, aws.message.as_deref()), (kind, Some(status), None));
+            assert_eq!(aws.request_id.as_deref(), Some("R1"));
+        }
     }
 
     #[tokio::test]

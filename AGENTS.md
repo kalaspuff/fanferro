@@ -180,6 +180,10 @@ protocol issue), fix, keep the test.
   included. CI runs one round; search longer with `FANFERRO_SOAK_ROUNDS=20
   FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py -n 4` (and
   `FANFERRO_TEST_EVENT_LOOP=uvloop`).
+* The network (`tests/e2e/test_network_faults.py`, MiniStack behind `tests/fault_proxy.py`): a proxy that
+  refuses, resets, freezes or cuts connections, answers in AWS's place, breaks batch answers, delays them or
+  has a clock of its own, per operation, before the call reached MiniStack or after it was applied. A change
+  to `backend/aws`, retries or timeouts gets its faults there; `calls` tells what arrived and when.
 * Races between threads: `tests/unit/test_threads.py` (several event loops in threads, each with a
   client of its own; what clients share) and the exit and fork tests of
   `tests/unit/test_interpreter_lifecycle.py`. CI runs three rounds; search longer with

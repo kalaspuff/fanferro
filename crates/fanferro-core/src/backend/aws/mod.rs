@@ -6,6 +6,7 @@
 //! adds its own retries on top only where the SDK cannot (partial batch failures, the
 //! receive loop, settlement).
 
+mod answers;
 mod credential_source;
 mod credentials;
 pub(crate) mod errors;
@@ -29,6 +30,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::sync::OnceCell;
 
+use answers::Answers;
 use credential_source::{Chain, ProviderHttp};
 use credentials::{Cache, Refusals};
 pub(crate) use errors::classify;
@@ -266,6 +268,8 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
             $service::config::Builder::from(&sdk_config)
                 .interceptor(refusals.clone())
                 .retry_classifier(refusals.clone())
+                .interceptor(Answers)
+                .retry_classifier(Answers)
         };
     }
     let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs).build());
@@ -348,7 +352,7 @@ impl IdentityApi for AwsIdentity {
                     .send()
                     .await
                     .map_err(|err| map_sdk_error("sts", "GetCallerIdentity", err))?;
-                output.account().map(str::to_string).ok_or_else(|| Error::config("STS returned no account id"))
+                Ok(output.account().unwrap_or_default().to_string())
             })
             .await
             .cloned()
@@ -568,7 +572,7 @@ mod tests {
             let (mut connection, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 4096];
             let _ = connection.read(&mut request).await.unwrap();
-            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nContent-Type: application/octet-stream\r\n\r\n";
+            let head = "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 1000\r\nContent-Type: application/octet-stream\r\n\r\n";
             connection.write_all(head.as_bytes()).await.unwrap();
             connection.write_all(&[b'x'; 10]).await.unwrap();
         });
@@ -602,7 +606,9 @@ mod tests {
                 let mut request = [0u8; 4096];
                 let length = connection.read(&mut request).await.unwrap();
                 let checksum = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; // of nothing
-                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nx-amz-checksum-sha256: {checksum}\r\n\r\n");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: 4\r\nx-amz-checksum-sha256: {checksum}\r\n\r\n"
+                );
                 connection.write_all(format!("{head}data").as_bytes()).await.unwrap();
                 String::from_utf8_lossy(&request[..length]).to_ascii_lowercase()
             });
