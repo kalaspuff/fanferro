@@ -2148,6 +2148,11 @@ class Consumer:
                 return
             self._active += 1
             slot = _Slot(self, semaphore)
+            # Without those whose tasks were cancelled while the batch waited for its slot.
+            entries = [(message, future) for message, future in entries if not future.done()]
+            if not entries:
+                slot.release()
+                return
             messages = [message for message, _future in entries]
             for message in messages:
                 # Settlements the handler awaits count as waits of the batch's handler call.
@@ -2183,7 +2188,7 @@ class Consumer:
             finally:
                 self._stats.handler_seconds += monotonic() - started
                 slot.release()
-            for future, outcome in zip(futures, outcomes, strict=True):
+            for (_message, future), outcome in zip(entries, outcomes, strict=True):
                 if not future.done():
                     future.set_result(outcome)
         except BaseException:

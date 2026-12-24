@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -288,3 +289,45 @@ async def test_a_message_cancelled_as_its_batch_ends_is_settled_as_the_batch_end
 
     task = asyncio.create_task(dispatch(consumer, build_message({"n": 1}), dead_letter_queue=True))
     assert (await task).outcome == ("dead_lettered" if fails else "acked")
+
+
+@pytest.mark.parametrize("cancelled", [1, 2])
+async def test_a_batch_that_waited_for_a_slot_leaves_out_the_messages_cancelled_meanwhile(cancelled: int) -> None:
+    handled: list[int] = []
+    limits: list[asyncio.Timeout] = []
+    busy, free = asyncio.Event(), asyncio.Event()
+
+    async def limited(message: fanferro.Message[Any], call_next: Any) -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(None) as limit:
+                if message.type == "item":
+                    limits.append(limit)
+                await call_next(message)
+
+    async with memory_client() as client:
+        queue = client.queue("orders")
+        consumer = client.consumer(queue, concurrency=1, middleware=[limited])
+
+        @consumer.router.route("block")
+        async def block(message: fanferro.Message[Any]) -> None:
+            busy.set()
+            await free.wait()
+
+        @consumer.router.route("item", batch=fanferro.Batch(max_size=5, max_wait=30))
+        async def handle(messages: list[fanferro.Message[Any]]) -> None:
+            handled.extend(message.json()["n"] for message in messages)
+
+        async with consumer:
+            for n in range(2):
+                await queue.send({"n": n}, type="item")
+            await wait_for(lambda: len(limits) == 2)
+            await queue.send({}, type="block")
+            await busy.wait()
+            next(iter(consumer._batchers.values())).flush()  # as its max_wait does
+            await asyncio.sleep(0)
+            for limit in limits[:cancelled]:
+                limit.reschedule(asyncio.get_running_loop().time())
+            await wait_for(lambda: consumer.stats().processed == cancelled)
+            free.set()
+            await wait_for(lambda: consumer.stats().processed == 3)
+    assert len(handled) == 2 - cancelled
