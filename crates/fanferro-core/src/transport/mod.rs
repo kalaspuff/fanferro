@@ -252,7 +252,7 @@ impl Transport {
     /// a copy (pass it as `Bytes` over the received message, see `Bytes::from_owner`).
     pub async fn decode(&self, body: Bytes, mut attributes: MessageAttributes) -> Result<DecodedBody> {
         match Self::take_pointer(&body, &mut attributes)? {
-            Some(pointer) => self.fetch(pointer, attributes).await,
+            Some(pointer) => self.fetch(pointer, attributes).await.1,
             None => {
                 let body = decode_inline(body, &mut attributes)?;
                 Ok(DecodedBody { wire: WireMessage { body, attributes }, pointer: None })
@@ -278,15 +278,16 @@ impl Transport {
         }
     }
 
-    /// The message whose payload `pointer` names.
+    /// The message whose payload `pointer` names, and which way the payload (or the error) came.
     pub(crate) async fn fetch(
         &self,
         pointer: PayloadPointer,
         mut attributes: MessageAttributes,
-    ) -> Result<DecodedBody> {
-        let data = claim_check::fetch(&self.backend, &self.fetch, &pointer).await?;
+    ) -> (claim_check::FetchPreference, Result<DecodedBody>) {
+        let (way, data) = claim_check::fetch_from(&self.backend, &self.fetch, &pointer).await;
         attributes.remove(reserved::ENCODING);
-        Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) })
+        let decoded = |data| DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) };
+        (way, data.map(decoded))
     }
 
     /// Deletes an offloaded payload object (only possible for S3 pointers). Refuses buckets

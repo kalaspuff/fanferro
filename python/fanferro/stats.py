@@ -382,7 +382,8 @@ class ConsumerHealth(_HealthSnapshot):
             none failed).
         payload_failures: Fetches of offloaded payloads that failed since one of the same bucket
             succeeded: no answer, an error of S3, denied access (not a payload that does not exist).
-            Their messages wait in the consumer, and are handled once S3 answers. The run also ends
+            Their messages wait in the consumer, and are handled once S3 answers (when access is denied, for an
+            hour at most, and the consumer stays ready). The run also ends
             when no fetch failed for 6 minutes, since no message waits for one any more (35 minutes without
             heartbeats, where messages come back after up to 30).
         payload_failing_since: When the current run of :attr:`payload_failures` started (UTC;
@@ -489,14 +490,17 @@ class ConsumerHealth(_HealthSnapshot):
                 f" {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
             )
             findings.append((text, False))
-        # A restart does not repair S3, a permission or the network, and gives back the messages that wait.
+        # A sender can name objects that are not there, which S3 may call denied: that must not keep a consumer from
+        # being ready. The event and the failures here tell of a policy that is wrong.
+        denied = self.last_payload_error is not None and self.last_payload_error.category == "access_denied"
+        # A restart does not repair S3, a key or the network, and gives back the messages that wait.
         for what, failures, since, error, advice in (
             (
                 "a payload of its messages",
-                self.payload_failures,
+                0 if denied else self.payload_failures,
                 self.payload_failing_since,
                 self.last_payload_error,
-                "it needs S3, and permission to read the objects (s3:GetObject, and kms:Decrypt for their key)",
+                "it needs S3, and the key that the objects are encrypted with",
             ),
             (
                 "the certificate of SNS signatures",

@@ -244,9 +244,9 @@ def test_consumer_health_reports_payloads_that_cannot_be_fetched() -> None:
     from datetime import UTC, datetime, timedelta
 
     failure = fanferro.ReceiveFailure(
-        error_type="fanferro.errors.AccessDeniedError",
-        category="access_denied",
-        code="AccessDenied",
+        error_type="fanferro.errors.AwsError",
+        category="kms",
+        code="KMS.DisabledException",
         message="s3:GetObject failed",
         retryable=False,
         at=datetime.now(UTC),
@@ -255,11 +255,13 @@ def test_consumer_health_reports_payloads_that_cannot_be_fetched() -> None:
     failing = _health(payload_failures=8, payload_failing_since=since, last_payload_error=failure)
     (reason,) = failing.not_ready()
     assert reason.startswith("consumer orders could not fetch a payload of its messages for 9")
-    assert "(8 failures, last: AccessDeniedError AccessDenied): it needs S3" in reason
-    assert "kms:Decrypt" in reason
-    assert failing.healthy(), "a restart repairs no permission"
+    assert "(8 failures, last: AwsError KMS.DisabledException): it needs S3" in reason
+    assert failing.healthy(), "a restart repairs no key"
     assert failing.ready(max_receive_gap=120)
     assert _health(last_payload_error=failure).ready()
+    denied = dataclasses.replace(failure, category="access_denied", code="AccessDenied")
+    refused = _health(payload_failures=8, payload_failing_since=since, last_payload_error=denied)
+    assert refused.ready(), "whoever sends to the queue can name an object that S3 says so of"
 
 
 def test_client_health_aggregates_consumers() -> None:

@@ -61,6 +61,7 @@ use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
 use crate::transport::sns_notification::{self, SnsInfo, SnsMessageKind};
+use crate::transport::sns_signature::endpoint_host;
 use crate::transport::{DecodedBody, Transport, claim_check};
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
@@ -220,6 +221,7 @@ pub(crate) struct EngineInner {
     /// How many messages wait without an in-flight permit (see [`hold`]).
     held: tokio::sync::watch::Sender<usize>,
     hand_backs: hold::HandBacks,
+    doubted: Mutex<hold::Doubted>,
     /// Where payloads and certificates come from.
     sources: Sources,
     /// Taken by copies that wait for a dead-letter queue that is out: at most half of the settling slots, so that
@@ -708,6 +710,9 @@ impl EngineInner {
                 // Also when another consumer fetched it.
                 self.sources.at_hand(&need);
             }
+            if source.is_some() && !verified.as_ref().is_err_and(Error::is_retryable) {
+                self.sources.answered(&need);
+            }
             match (verified, source) {
                 (Ok(verified), _) => document.info.verified = verified,
                 (Err(error), Some(source)) if error.is_retryable() => {
@@ -753,11 +758,20 @@ impl EngineInner {
         let transport = self.client.transport();
         let decoded = match Transport::take_pointer(&body, &mut attributes) {
             Ok(Some(pointer)) => {
-                let source = self.sources.of(&Need::payload(&pointer));
+                let settings = transport.fetch_settings();
+                let need = Need::payload(&pointer, claim_check::first_way(settings, &pointer));
+                let source = self.sources.of(&need);
                 if !may_ask && source.is_out() {
                     return Decoded::Waits(Waiting { lease, source, error: None, sns, received_at });
                 }
-                let fetched = transport.fetch(pointer, attributes).await;
+                let named = pointer.clone();
+                let (way, fetched) = transport.fetch(pointer, attributes).await;
+                // Not that of another place which the same pointer names.
+                let need = Need::payload(&named, way);
+                let source = self.sources.of(&need);
+                if !fetched.as_ref().is_err_and(Error::is_retryable) {
+                    self.sources.answered(&need);
+                }
                 match &fetched {
                     Err(error) if claim_check::is_out(error) => {
                         self.source_failed(&source, &lease, error, may_ask);
@@ -1028,7 +1042,14 @@ impl ConsumerEngine {
                 permits: Arc::new(Semaphore::new(settings.max_in_flight)),
                 held: tokio::sync::watch::Sender::new(0),
                 hand_backs: hold::HandBacks::default(),
-                sources: Sources::new(settings.heartbeat_enabled && !settings.external),
+                doubted: Mutex::default(),
+                sources: Sources::new(
+                    settings.heartbeat_enabled && !settings.external,
+                    hold::Configured {
+                        fetch: client.transport().fetch_settings().clone(),
+                        sns: endpoint_host(&client.backend().region),
+                    },
+                ),
                 settling: Arc::new(Semaphore::new(settings.max_settling)),
                 waiting_copies: Semaphore::new(if settings.fifo {
                     // Up to nine messages of its group may wait behind each, in slots of others.

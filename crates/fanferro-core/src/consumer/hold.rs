@@ -13,6 +13,10 @@
 //! * A held message gives its in-flight permit back, so that messages which need nothing of the source go on. While
 //!   [`MAX_HELD`] or more wait, nothing is received. Permits are taken one at a time, before a fetch or a handover,
 //!   and never kept while waiting: whoever has what it needs gets one.
+//! * Whoever sends to the queue writes pointers and URLs, so a message may bring about its failure itself: it names an
+//!   object that is not there, which S3 may only call denied, or a host that never was. Such messages are held for
+//!   [`DOUBTED_FOR`] at most, all of a FIFO group together, and the oldest give way once there are [`MAX_DOUBTED`] of
+//!   them: they never keep others from being received ([`EngineInner::is_doubtful`]).
 //! * It may be the message after all: when it fails again and again while the source gives others what they ask for, or
 //!   gets too old to wait, it is handed over with its error, as one that cannot be decoded.
 //! * Messages of a FIFO group that were received together are handed over one after another: each once those before
@@ -20,7 +24,7 @@
 //! * Without heartbeats (AWS Lambda, `heartbeat=False`) a message cannot be held: it goes back to SQS, for longer
 //!   each time.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,20 +32,28 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
-use tokio::sync::{Semaphore, SemaphorePermit, oneshot, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::time::Instant;
 
 use super::lease::Lease;
 use super::{Delivery, EngineInner, ReceiveFailure, Unwrapped, url_host};
-use crate::error::Error;
+use crate::error::{AwsErrorKind, Error};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
 use crate::transport::DecodedBody;
-use crate::transport::claim_check::{PayloadPointer, is_early};
+use crate::transport::claim_check::{FetchPreference, FetchSettings, PayloadPointer, first_way, is_early};
 use crate::transport::sns_notification::SnsInfo;
 
 /// How many messages wait before nothing more is received.
 pub(super) const MAX_HELD: usize = 1000;
+/// How many messages wait at most whose failure may be of their sender's making.
+const MAX_DOUBTED: usize = 1000;
+/// How long such a message is held, and holds up its FIFO group: time to mend a policy.
+const DOUBTED_FOR: Duration = Duration::from_secs(3600);
+/// Receives after which such a message is handed over with its error where it cannot be held: 40 minutes.
+const MAX_DOUBTED_RETURNS: u32 = 5;
+/// How many hosts are remembered that answered, and FIFO groups whose messages were in doubt.
+const MAX_REMEMBERED: usize = 10_000;
 /// Fetches in a row without an answer after which a source is taken to be out.
 const OUT_AFTER: u32 = 5;
 /// The pauses of a message between its own tries, and of a source that is out between those of any message.
@@ -74,16 +86,33 @@ const HELD_LEASE: f64 = 0.75;
 /// What is fetched for a message.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Need {
-    /// Its payload, from a bucket or the host of a URL.
-    Payload(String),
+    /// Its payload, from a bucket.
+    Bucket(String),
+    /// Its payload, by a URL on this host.
+    Url(String),
     /// The certificate of its SNS signature, by its URL: SNS may use a new one while the old one is at hand.
     Certificate(String),
 }
 
 impl Need {
-    pub(super) fn payload(pointer: &PayloadPointer) -> Self {
-        let bucket = pointer.bucket.clone().filter(|_| pointer.key.is_some());
-        Self::Payload(bucket.or_else(|| pointer.url.as_deref().and_then(url_host)).unwrap_or_default())
+    pub(super) fn payload(pointer: &PayloadPointer, way: FetchPreference) -> Self {
+        match way {
+            FetchPreference::S3 => Self::Bucket(pointer.bucket.clone().unwrap_or_default()),
+            FetchPreference::Url => Self::Url(pointer.url.as_deref().and_then(url_host).unwrap_or_default()),
+        }
+    }
+
+    fn is_payload(&self) -> bool {
+        !matches!(self, Self::Certificate(_))
+    }
+
+    /// Where it is, whatever it is called there.
+    fn host(&self) -> Option<String> {
+        match self {
+            Self::Bucket(name) => Some(name.clone()),
+            Self::Url(host) => Some(host.clone()),
+            Self::Certificate(url) => url_host(url),
+        }
     }
 }
 
@@ -201,12 +230,55 @@ pub(super) struct SourceHealth {
 pub(super) struct Sources {
     known: Mutex<HashMap<Need, Arc<Source>>>,
     run_timeout: Duration,
+    /// Buckets and hosts that messages name and that answered once, so they exist.
+    answered: Mutex<HashSet<String>>,
+    /// Those that the application names, which need no such proof.
+    configured: Configured,
+}
+
+/// The places that the application's settings name rather than a message.
+#[derive(Debug)]
+pub(super) struct Configured {
+    pub fetch: FetchSettings,
+    /// The host of the SNS endpoint of the client's region.
+    pub sns: String,
+}
+
+impl Configured {
+    fn names(&self, need: &Need) -> bool {
+        match need {
+            Need::Bucket(bucket) => {
+                self.fetch.own_buckets.contains(bucket) || self.fetch.allowed_buckets.contains(bucket)
+            }
+            Need::Url(_) => false,
+            Need::Certificate(url) => url_host(url).is_some_and(|host| host == self.sns),
+        }
+    }
 }
 
 impl Sources {
     /// `holding`: whether messages that lack something are held, rather than returned to SQS.
-    pub(super) fn new(holding: bool) -> Self {
-        Self { known: Mutex::default(), run_timeout: if holding { RUN_TIMEOUT } else { RUN_TIMEOUT_RETURNED } }
+    pub(super) fn new(holding: bool, configured: Configured) -> Self {
+        let run_timeout = if holding { RUN_TIMEOUT } else { RUN_TIMEOUT_RETURNED };
+        Self { known: Mutex::default(), run_timeout, answered: Mutex::default(), configured }
+    }
+
+    /// Notes that a place answered, whatever it said.
+    pub(super) fn answered(&self, need: &Need) {
+        if self.configured.names(need) {
+            return;
+        }
+        let mut answered = self.answered.lock();
+        if answered.len() < MAX_REMEMBERED
+            && let Some(host) = need.host()
+        {
+            answered.insert(host);
+        }
+    }
+
+    /// Whether a place exists for all that is known: its silence is an outage, and not the invention of a sender.
+    fn exists(&self, need: &Need) -> bool {
+        self.configured.names(need) || need.host().is_some_and(|host| self.answered.lock().contains(&host))
     }
 
     /// Notes that something from `need` was at hand without asking, if asking for it had failed before.
@@ -238,11 +310,14 @@ impl Sources {
     pub(super) fn health(&self, payloads: bool) -> SourceHealth {
         let mut health = SourceHealth::default();
         for (need, source) in &*self.known.lock() {
-            if payloads != matches!(need, Need::Payload(_)) {
+            if payloads != need.is_payload() {
                 continue;
             }
             let state = source.state.lock();
-            if source.failing(&state) {
+            // Whoever sends to the queue could keep the consumer from being ready otherwise, with a place that never
+            // was or a URL that is refused. (Python leaves denied access to objects out of that by its category.)
+            let refused = matches!(need, Need::Url(_)) && state.silent == 0;
+            if source.failing(&state) && self.exists(need) && !refused {
                 health.failures = health.failures.saturating_add(state.failures);
                 health.failing_since = [health.failing_since, state.failing_since].into_iter().flatten().min();
             }
@@ -305,28 +380,108 @@ impl Waiting {
     }
 }
 
-/// How many messages wait, for as long as it lives.
+/// The places of the messages of a chain among those that wait, for as long as it lives.
 struct Places<'a> {
-    held: &'a watch::Sender<usize>,
+    inner: &'a EngineInner,
     count: usize,
+    /// While the first message is in doubt, they don't count as held: what it does when others need its place.
+    doubted: Option<(u64, oneshot::Receiver<()>)>,
 }
 
 impl<'a> Places<'a> {
-    fn new(held: &'a watch::Sender<usize>, count: usize) -> Self {
-        held.send_modify(|held| *held += count);
-        Self { held, count }
+    fn new(inner: &'a EngineInner, count: usize) -> Self {
+        inner.held.send_modify(|held| *held += count);
+        Self { inner, count, doubted: None }
     }
 
     /// One message waits no more.
     fn leave(&mut self) {
+        self.doubt(false);
         self.count -= 1;
-        self.held.send_modify(|held| *held -= 1);
+        self.inner.held.send_modify(|held| *held -= 1);
+    }
+
+    fn doubt(&mut self, doubtful: bool) {
+        if doubtful && self.doubted.is_none() {
+            self.doubted = Some(self.inner.doubted.lock().enter(self.count));
+            self.inner.held.send_modify(|held| *held -= self.count);
+        } else if !doubtful && let Some((id, _)) = self.doubted.take() {
+            self.inner.doubted.lock().leave(id);
+            self.inner.held.send_modify(|held| *held += self.count);
+        }
+    }
+
+    /// Waits until the message is to give way, which only one in doubt ever is.
+    async fn give_way(&mut self) {
+        match &mut self.doubted {
+            Some((_, others)) => drop(others.await),
+            None => std::future::pending().await,
+        }
     }
 }
 
 impl Drop for Places<'_> {
     fn drop(&mut self) {
-        self.held.send_modify(|held| *held -= self.count);
+        self.doubt(false);
+        self.inner.held.send_modify(|held| *held -= self.count);
+    }
+}
+
+/// The messages in doubt that wait (see [`EngineInner::is_doubtful`]).
+#[derive(Debug, Default)]
+pub(super) struct Doubted {
+    /// By age, with how many wait behind each, itself included.
+    waiting: BTreeMap<u64, (usize, oneshot::Sender<()>)>,
+    entered: u64,
+    count: usize,
+    /// FIFO groups: when the first of their messages was in doubt, and when the last.
+    groups: HashMap<String, (Instant, Instant)>,
+}
+
+impl Doubted {
+    /// Notes one that waits with `count` messages, for which the oldest may have to give way.
+    fn enter(&mut self, count: usize) -> (u64, oneshot::Receiver<()>) {
+        let (sender, receiver) = oneshot::channel();
+        self.entered += 1;
+        self.waiting.insert(self.entered, (count, sender));
+        self.count += count;
+        while self.count > MAX_DOUBTED
+            && let Some((_, (count, oldest))) = self.waiting.pop_first()
+        {
+            self.count -= count;
+            let _ = oldest.send(());
+        }
+        (self.entered, receiver)
+    }
+
+    fn leave(&mut self, id: u64) {
+        if let Some((count, _)) = self.waiting.remove(&id) {
+            self.count -= count;
+        }
+    }
+
+    /// Since when a group is held up by messages in doubt, now that one more is: together they have no more time than
+    /// one.
+    fn group(&mut self, group: &str) -> Instant {
+        let now = Instant::now();
+        if self.groups.len() >= MAX_REMEMBERED {
+            self.groups.retain(|_, (_, last)| last.elapsed() < DOUBTED_FOR);
+        }
+        if self.groups.len() >= MAX_REMEMBERED {
+            self.groups.clear();
+        }
+        let (since, last) = self.groups.entry(group.to_string()).or_insert((now, now));
+        if last.elapsed() >= DOUBTED_FOR {
+            *since = now;
+        }
+        *last = now;
+        *since
+    }
+
+    fn trust(&mut self, group: Option<&str>) {
+        if let Some(group) = group {
+            self.groups.remove(group);
+        }
     }
 }
 
@@ -387,11 +542,11 @@ impl EngineInner {
     pub(super) fn source_failed(&self, source: &Source, lease: &Lease, error: &Error, had_turn: bool) {
         let Some(failures) = source.failed(error, had_turn) else { return };
         let (kind, text, name, from) = match &source.need {
-            Need::Payload(from) => (
+            Need::Bucket(from) | Need::Url(from) => (
                 EventKind::PayloadUnavailable,
                 format!(
                     "cannot fetch the payloads of messages from {from}, so the messages wait and are tried again until \
-                     they can be: check that S3 answers, and that the consumer may read the objects (s3:GetObject, \
+                     they can be (for an hour at most while access is denied): check that S3 answers, and that the consumer may read the objects (s3:GetObject, \
                      kms:Decrypt for their key, and s3:ListBucket on the bucket, without which S3 denies access to an \
                      object that does not exist)"
                 ),
@@ -420,7 +575,7 @@ impl EngineInner {
                 .field("sqs_message_id", &lease.message().message_id)
                 .field(name, from)
                 .field("failures", failures)
-                .field("waiting", *self.held.borrow())
+                .field("waiting", *self.held.borrow() + self.doubted.lock().count)
                 .error(error)
         });
     }
@@ -475,7 +630,8 @@ impl EngineInner {
                 received_at,
                 ..
             }) => {
-                let source = self.sources.of(&Need::payload(&pointer));
+                let way = first_way(self.client.transport().fetch_settings(), &pointer);
+                let source = self.sources.of(&Need::payload(&pointer, way));
                 Decoded::Waits(Waiting { lease, source, error: None, sns, received_at })
             }
             decoded => decoded,
@@ -497,7 +653,7 @@ impl EngineInner {
     }
 
     async fn hand_over_chain(self: &Arc<Self>, chain: &mut Chain) {
-        let mut places = Places::new(&self.held, chain.rest.len());
+        let mut places = Places::new(self, chain.rest.len());
         for lease in chain.rest.iter().filter_map(Decoded::lease) {
             lease.set_permit(None);
         }
@@ -514,12 +670,13 @@ impl EngineInner {
                         biased;
                         // The one before could not be received again while this one is held.
                         () = chain.before.gone_back() => None,
-                        obtained = self.obtain(waiting) => obtained,
+                        obtained = self.obtain(waiting, &mut places) => obtained,
                     };
                     let Some(delivery) = obtained else {
                         self.hand_backs.note(&message_id);
                         return;
                     };
+                    places.doubt(false);
                     delivery
                 }
             };
@@ -584,7 +741,31 @@ impl EngineInner {
     /// Whether a message that cannot be held was returned as often as is useful, on a queue whose redrive policy did
     /// not take it before.
     fn returned_enough(&self, waiting: &Waiting) -> bool {
-        waiting.lease.message().system.approximate_receive_count >= MAX_RETURNS || self.age_left(waiting).is_zero()
+        let doubtful = self.is_doubtful(waiting);
+        let most = if doubtful { MAX_DOUBTED_RETURNS } else { MAX_RETURNS };
+        waiting.lease.message().system.approximate_receive_count >= most
+            || self.age_left(waiting).is_zero()
+            || doubtful && self.doubted_since(&waiting.lease).is_some_and(|since| since.elapsed() >= DOUBTED_FOR)
+    }
+
+    /// Whether what a message lacks may be of its sender's making: S3 refuses it, or a place that no setting names and
+    /// that never answered does not answer. An outage of S3, or of its keys, is not.
+    fn is_doubtful(&self, waiting: &Waiting) -> bool {
+        let need = &waiting.source.need;
+        match &waiting.error {
+            Some(error) if !error.is_retryable() => {
+                let key = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::Kms);
+                !(key && matches!(need, Need::Bucket(_)))
+            }
+            Some(_) => !self.sources.exists(need),
+            None => waiting.source.is_out() && !self.sources.exists(need),
+        }
+    }
+
+    /// Since when the FIFO group of a message in doubt is held up.
+    fn doubted_since(&self, lease: &Lease) -> Option<Instant> {
+        let group = lease.message().system.message_group_id.as_ref().filter(|_| self.settings.fifo)?;
+        Some(self.doubted.lock().group(group))
     }
 
     /// Hands messages that cannot be held back to SQS, or over with their error.
@@ -599,18 +780,30 @@ impl EngineInner {
             let message = waiting.lease.message();
             self.hand_backs.note(&message.message_id);
             let receives = message.system.approximate_receive_count.max(1);
-            self.give_back(&waiting.lease, RETURNS.ceiling(receives - 1)).await;
+            let mut delay = RETURNS.ceiling(receives - 1);
+            if self.is_doubtful(&waiting)
+                && let Some(since) = self.doubted_since(&waiting.lease)
+            {
+                delay = delay.min(DOUBTED_FOR.saturating_sub(since.elapsed()));
+            }
+            self.give_back(&waiting.lease, delay).await;
         });
         futures::future::join_all(returns).await;
     }
 
     /// Waits until a message has what it needs. `None`: it went back to SQS.
-    async fn obtain(self: &Arc<Self>, mut waiting: Waiting) -> Option<Delivery> {
+    async fn obtain(self: &Arc<Self>, mut waiting: Waiting, places: &mut Places<'_>) -> Option<Delivery> {
         let too_old = Instant::now() + self.age_left(&waiting);
         let (mut failures, mut own, mut served) = (0_u32, 0_u32, None);
-        let mut own_since = None;
+        let (mut own_since, mut doubted_since) = (None, None);
         loop {
             let source = waiting.source.clone();
+            let doubtful = self.is_doubtful(&waiting);
+            places.doubt(doubtful);
+            let doubted_until = doubtful.then(|| {
+                let group = self.doubted_since(&waiting.lease);
+                *doubted_since.get_or_insert_with(|| group.unwrap_or_else(Instant::now)) + DOUBTED_FOR
+            });
             let mut pause = Duration::ZERO;
             if let Some(error) = &waiting.error {
                 let now = source.state.lock().served;
@@ -621,7 +814,7 @@ impl EngineInner {
                 }
                 served = Some(now);
                 if own >= OWN_FAILURES && own_since.is_some_and(|since| since.elapsed() >= OWN_TIME) {
-                    let error = error.clone();
+                    let error = explained(error.clone(), &source.need);
                     return Some(waiting.give_up(error));
                 }
                 pause = if error.is_retryable() { PAUSES.ceiling(failures) } else { REFUSED_PAUSES.delay(failures) };
@@ -641,16 +834,26 @@ impl EngineInner {
                     std::future::pending::<()>().await;
                 }
             };
+            let in_doubt = async {
+                let Some(until) = doubted_until else { return std::future::pending().await };
+                tokio::time::sleep_until(until).await;
+                // It was refused, but by now nobody gets an answer: it waits for that like the others.
+                while source.is_out() && self.sources.exists(&source.need) {
+                    tokio::time::sleep(PAUSES.max).await;
+                }
+            };
             let next = async {
                 tokio::select! {
                     biased;
+                    () = in_doubt => None,
                     next = next => next,
                     () = too_old => None,
+                    () = places.give_way() => None,
                 }
             };
             let Some((turn, permit)) = self.while_held(&waiting.lease, next).await? else {
                 let error = waiting.error.take().or_else(|| source.last_error())?;
-                return Some(waiting.give_up(error));
+                return Some(waiting.give_up(if doubtful { explained(error, &source.need) } else { error }));
             };
             waiting.lease.set_permit(permit);
             let decoded = tokio::select! {
@@ -661,7 +864,13 @@ impl EngineInner {
             };
             drop(turn);
             match decoded {
-                Decoded::Ready(delivery) => return Some(delivery),
+                Decoded::Ready(delivery) => {
+                    // Whoever denied it changed that. (A URL may become valid by its sender's doing.)
+                    if delivery.decoded.is_ok() && doubted_since.is_some() && matches!(source.need, Need::Bucket(_)) {
+                        self.doubted.lock().trust(delivery.lease.message().system.message_group_id.as_deref());
+                    }
+                    return Some(delivery);
+                }
                 Decoded::Settled => return None,
                 Decoded::Waits(again) => {
                     again.lease.set_permit(None);
@@ -721,6 +930,22 @@ impl EngineInner {
     /// Hands a message back to SQS that cannot be held (any longer). A stop does not wait for the answer.
     async fn give_back(&self, lease: &Lease, delay: Duration) {
         let _ = self.receive_token.run_until_cancelled(lease.nack(delay)).await;
+    }
+}
+
+/// The error of a message that waited in vain for a permission, with what may be behind it.
+fn explained(error: Error, need: &Need) -> Error {
+    match (error, need) {
+        (Error::Aws(mut aws), Need::Bucket(bucket)) if aws.kind == AwsErrorKind::AccessDenied => {
+            let said = aws.message.take().unwrap_or_default();
+            aws.message = Some(format!(
+                "{said} (the message waited for it: either the object is gone, or a policy denies the consumer \
+                 s3:GetObject on it, or kms:Decrypt on its key; with s3:ListBucket on the bucket {bucket} S3 tells the \
+                 two apart)"
+            ));
+            Error::Aws(aws)
+        }
+        (error, _) => error,
     }
 }
 

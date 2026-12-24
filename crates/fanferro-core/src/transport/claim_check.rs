@@ -509,6 +509,26 @@ pub async fn offload(
 
 /// Downloads the payload a pointer refers to, verifying size and checksum.
 pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &PayloadPointer) -> Result<Bytes> {
+    fetch_from(backend, settings, pointer).await.1
+}
+
+/// How a pointer's payload is asked for first.
+pub(crate) fn first_way(settings: &FetchSettings, pointer: &PayloadPointer) -> FetchPreference {
+    let by_s3 = pointer.key.is_some()
+        && pointer.bucket.as_deref().is_some_and(|bucket| check_bucket_allowed(bucket, settings, "read").is_ok());
+    if by_s3 && (settings.prefer == FetchPreference::S3 || pointer.url.is_none()) {
+        FetchPreference::S3
+    } else {
+        FetchPreference::Url
+    }
+}
+
+/// [`fetch`], and which way the result came.
+pub(crate) async fn fetch_from(
+    backend: &Backend,
+    settings: &FetchSettings,
+    pointer: &PayloadPointer,
+) -> (FetchPreference, Result<Bytes>) {
     let has_s3 = pointer.bucket.is_some() && pointer.key.is_some();
     let order = match settings.prefer {
         FetchPreference::S3 => [FetchPreference::S3, FetchPreference::Url],
@@ -529,7 +549,7 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
                 Some(url) => {
                     match check_url_allowed(url, settings, backend).and_then(|()| check_url_pointer(pointer)) {
                         Ok(()) => match backend.http.get(url, settings.max_bytes).await {
-                            Ok(data) => return verify(pointer, data, settings.verify_checksum).await,
+                            Ok(data) => return (method, verify(pointer, data, settings.verify_checksum).await),
                             Err(err) => Err(err),
                         },
                         Err(err) => Err(err),
@@ -540,22 +560,25 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             FetchPreference::S3 => continue,
         };
         match result {
-            Ok(data) => return Ok(data),
+            Ok(data) => return (method, Ok(data)),
             // The payload is there, but not what the pointer says: its URL refers to the same object.
-            Err(err @ Error::PayloadIntegrity(_)) => return Err(err),
-            Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => missing_object = Some(err),
+            Err(err @ Error::PayloadIntegrity(_)) => return (method, Err(err)),
+            Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => {
+                missing_object = Some((method, err))
+            }
             // One that may pass is not hidden by the other way's, such as a URL that expired.
-            Err(err) if last_error.as_ref().is_some_and(is_out) => drop(err),
+            Err(err) if last_error.as_ref().is_some_and(|(_, err)| is_out(err)) => drop(err),
             // Who reads by URL may have no access to the bucket: that says nothing.
             Err(err) if last_error.is_some() && !err.is_retryable() && method == FetchPreference::S3 => drop(err),
-            Err(err) => last_error = Some(err),
+            Err(err) => last_error = Some((method, err)),
         }
     }
     // A pointer's URL refers to the same object: when S3 says it no longer exists, that is the
     // error to report (consumers act on it), not the URL's answer.
-    Err(missing_object
-        .or(last_error)
-        .unwrap_or_else(|| Error::Payload("claim check pointer has neither bucket/key nor url".into())))
+    let (method, error) = missing_object.or(last_error).unwrap_or_else(|| {
+        (settings.prefer, Error::Payload("claim check pointer has neither bucket/key nor url".into()))
+    });
+    (method, Err(error))
 }
 
 /// The payload object, compared with S3's checksum only when `verify` does not compare it with the

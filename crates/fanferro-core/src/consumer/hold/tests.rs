@@ -19,7 +19,7 @@ use crate::events::FieldValue;
 use crate::publish::{Destination, OutgoingMessage};
 use crate::transport::OffloadSettings;
 use crate::transport::claim_check::{EncryptionSettings, FetchPreference, NOT_YET_VALID, PointerFormat, ReferenceMode};
-use crate::types::{MessageAttributes, WireMessage};
+use crate::types::{AttributeValue, MessageAttributes, WireMessage, reserved};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -148,7 +148,9 @@ async fn an_outage_of_s3_costs_no_message() {
         }
         let fault = fx.fail(code);
         let engine = fx.engine(|_| {});
-        assert!(work(&engine, HOUR * 3).await.is_empty(), "{code}");
+        // A sender could bring about that S3 denies access to an object: such messages wait no longer than an hour.
+        let minutes = if code == "AccessDenied" { 50 } else { 180 };
+        assert!(work(&engine, Duration::from_secs(minutes * 60)).await.is_empty(), "{code}");
         assert_eq!((fx.left(), fx.dead()), (50, 0), "{code}");
         let calls = fx.broker.fault_state(fault).unwrap().calls;
         if code == "ServiceUnavailable" {
@@ -161,7 +163,8 @@ async fn an_outage_of_s3_costs_no_message() {
         assert!(health.payload_failing_since.is_some() && health.last_payload_error.is_some(), "{code}");
         assert_eq!(engine.stats().metrics["decode_failures"], 0, "{code}");
         let events = fx.client.events().drain(1000);
-        assert!((150..=181).contains(&events.len()), "{code}: once a minute, not {}", events.len());
+        let told = u64::try_from(events.len()).unwrap();
+        assert!((minutes * 5 / 6..=minutes + 1).contains(&told), "{code}: once a minute, not {told}");
         assert_eq!(events[9].fields.get("waiting"), Some(&FieldValue::Int(50)), "{:?}", events[9]);
 
         fx.broker.clear_fault(fault);
@@ -201,7 +204,7 @@ async fn no_more_is_received_than_can_wait() {
     for n in 0..MAX_HELD + 100 {
         fx.send(&format!("large{n}"), true, "").await;
     }
-    let fault = fx.fail("AccessDenied");
+    let fault = fx.fail("ServiceUnavailable");
     let engine = fx.engine(|_| {});
     assert!(work(&engine, HOUR).await.is_empty());
     let leases = engine.stats().leases;
@@ -233,7 +236,7 @@ async fn a_payload_that_nobody_may_read_is_told_from_an_outage() {
         engine
     };
     // Nothing tells yet: it is the only one.
-    assert!(work(&engine, HOUR).await.is_empty());
+    assert!(work(&engine, HOUR / 2).await.is_empty());
     let mut late = Vec::new();
     let mut failed = Vec::new();
     for n in 0..45 {
@@ -265,7 +268,7 @@ async fn a_payload_that_is_gone_is_told_at_once() {
 async fn a_message_does_not_wait_until_sqs_deletes_it() {
     let fx = fx(false).await;
     fx.send("large", true, "").await;
-    fx.fail("AccessDenied");
+    fx.fail("ServiceUnavailable");
     let engine = fx.engine(|config| config.message_retention = 4.0 * 3600.0);
     let handled = work(&engine, HOUR * 4).await;
     assert_eq!(handled.len(), 1);
@@ -363,7 +366,7 @@ async fn whatever_fails_nothing_is_lost() {
         let mut order = BTreeMap::<String, Vec<u32>>::new();
         let mut engine = fx.engine(|config| config.max_in_flight = [2, 20][usize::from(seed % 4 > 1)]);
         let mut fault = None;
-        let mut restarts = 0;
+        let (mut restarts, mut denied, mut denied_for) = (0, false, 0);
         for step in 0..60_u32 {
             for n in 0..rng.random_range(0..30_u32) {
                 let group = format!("g{}", rng.random_range(0..5));
@@ -371,13 +374,17 @@ async fn whatever_fails_nothing_is_lost() {
                 fx.send(&name, rng.random_bool(0.5), &group).await;
                 sent.entry(group).or_default().push(name);
             }
-            if rng.random_bool(0.3) {
+            // Once, as messages to which access is denied for an hour are handed over with the error.
+            if rng.random_bool(0.3) || denied_for > 2400 {
+                denied_for = 0;
                 if let Some(fault) = fault.take() {
                     fx.broker.clear_fault(fault);
                 }
                 if rng.random_bool(0.7) {
                     let codes = ["ServiceUnavailable", "SlowDown", "AccessDenied", "KMS.DisabledException"];
                     let code = codes[rng.random_range(0..codes.len())];
+                    let code = if denied && code == "AccessDenied" { "SlowDown" } else { code };
+                    denied |= code == "AccessDenied";
                     let times = rng.random_bool(0.3).then(|| rng.random_range(1..30));
                     fault = Some(fx.broker.fail(Fault { times, ..Fault::new("s3:GetObject", code) }).unwrap());
                 }
@@ -392,6 +399,7 @@ async fn whatever_fails_nothing_is_lost() {
                 fx.broker.clear_faults();
             }
             let time = if step == 59 { 120 } else { rng.random_range(1..600) };
+            denied_for += time;
             for (name, ..) in work(&engine, Duration::from_secs(time)).await {
                 assert!(!name.starts_with("failed"), "seed {seed}: {name}");
                 let (group, number) = name.split_once('/').unwrap();
@@ -564,7 +572,7 @@ async fn a_permission_that_comes_back_bit_by_bit_costs_no_message() {
     }
     let forbids = fx.forbid_payloads();
     let engine = fx.engine(|_| {});
-    assert!(work(&engine, HOUR).await.is_empty());
+    assert!(work(&engine, HOUR / 2).await.is_empty());
     forbids.deny_only(0.8);
     let mut handled = work(&engine, Duration::from_secs(180)).await;
     forbids.deny_only(0.0);
@@ -1034,5 +1042,176 @@ async fn a_stop_does_not_wait_for_an_application_that_takes_no_messages() {
     });
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(tokio::time::timeout(Duration::from_secs(30), engine.stop_receiving(true)).await.is_ok());
+    engine.close(true).await;
+}
+
+/// A pointer to an object that is not there, which S3 calls denied where the consumer may not list the bucket.
+fn no_such_object(n: usize) -> String {
+    pointer(&format!("p/none{n}"), None)
+}
+
+fn pointer(key: &str, url: Option<String>) -> String {
+    let (bucket, key, sha256) = (Some("payloads".into()), Some(key.into()), Some("0".repeat(64)));
+    PayloadPointer { bucket, key, url, size: Some(10), sha256, format: PointerFormat::Fanferro }.to_body().unwrap()
+}
+
+/// Whoever may send to the queue, and what they can bring about.
+struct Sender<'a>(&'a Fx);
+
+impl Sender<'_> {
+    async fn send(&self, body: &str, id: &str, group: &str) {
+        let mut attributes = MessageAttributes::new();
+        attributes.insert(reserved::CLAIM_CHECK.into(), AttributeValue::string("v1"));
+        let request = SendRequest {
+            body: body.into(),
+            attributes,
+            group_id: self.0.fifo.then(|| group.to_string()),
+            deduplication_id: self.0.fifo.then(|| id.to_string()),
+            ..SendRequest::default()
+        };
+        self.0.client.backend().sqs.send_message(&self.0.url, request).await.unwrap();
+    }
+}
+
+/// Denies what does not exist, as S3 does without `s3:ListBucket`, and answers no host but its own.
+#[derive(Debug)]
+struct Strict(Arc<dyn crate::backend::HttpFetch>);
+
+#[async_trait::async_trait]
+impl crate::backend::HttpFetch for Strict {
+    async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+        if url.starts_with("https://") {
+            return Err(Error::Http("dns error: no such host".into()));
+        }
+        self.0.get(url, max_bytes).await
+    }
+}
+
+async fn strict(fifo: bool) -> Fx {
+    let mut fx = fx(fifo).await;
+    let mut backend = fx.client.backend().clone();
+    backend.objects = Arc::new(Forbids::missing(backend.objects.clone()));
+    backend.http = Arc::new(Strict(backend.http.clone()));
+    let mut config = fx.client.config().clone();
+    config.fetch.allowed_url_hosts = vec!["*.example.com".into()];
+    fx.client = Client::with_backend(backend, config).unwrap();
+    fx
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sender_does_not_stop_the_queue() {
+    let fx = strict(false).await;
+    let sender = Sender(&fx);
+    let engine = fx.engine(|_| {});
+    for n in 0..3000 {
+        let body = if n % 2 == 0 {
+            no_such_object(n)
+        } else {
+            // A host that nobody ever heard of, for which the bucket is to get the blame.
+            pointer("", Some(format!("https://h{}.example.com/x", n % 300)))
+        };
+        sender.send(&body, &n.to_string(), "").await;
+    }
+    let mut failed = 0;
+    for n in 0..70 {
+        fx.send(&format!("large{n}"), true, "").await;
+        fx.send(&format!("small{n}"), false, "").await;
+        let handled = work(&engine, Duration::from_secs(60)).await;
+        for kind in ["large", "small"] {
+            let one = handled.iter().find(|(name, ..)| *name == format!("{kind}{n}"));
+            assert!(one.is_some_and(|(_, receives, _)| *receives == 1), "minute {n}: {kind}");
+            if n > 2 {
+                assert!(one.unwrap().2 < Duration::from_secs(5), "minute {n}: {one:?}");
+            }
+        }
+        failed += handled.iter().filter(|(name, ..)| name.starts_with("failed")).count();
+        assert!(engine.stats().leases <= MAX_DOUBTED + 60, "{}", engine.stats().leases);
+    }
+    assert_eq!((failed, fx.left()), (3000, 0));
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sender_holds_up_a_group_for_an_hour() {
+    for (fifo, count) in [(false, 1), (true, 1), (true, 200)] {
+        let fx = strict(fifo).await;
+        for n in 0..count {
+            Sender(&fx).send(&no_such_object(n), &n.to_string(), "a").await;
+        }
+        fx.send("good", false, "a").await;
+        let engine = fx.engine(|_| {});
+        let handled = work(&engine, HOUR + Duration::from_secs(300)).await;
+        let good = handled.iter().find(|(name, ..)| name == "good").unwrap();
+        assert!(if fifo { good.2 < HOUR + Duration::from_secs(240) } else { good.2 < HOUR / 60 }, "{count}: {good:?}");
+        let failed: Vec<_> = handled.iter().filter(|(name, ..)| name.contains("s3:ListBucket on the bucket")).collect();
+        assert_eq!(failed.len(), count, "{handled:?}");
+        assert!(failed[0].2 >= HOUR && failed[0].2 < HOUR + Duration::from_secs(60), "{:?}", failed[0]);
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_lambda_a_sender_holds_up_a_group_for_an_hour() {
+    let fx = strict(true).await;
+    for n in 0..20 {
+        Sender(&fx).send(&no_such_object(n), &n.to_string(), "a").await;
+    }
+    fx.send("good", false, "a").await;
+    let mut config = ConsumerConfig::new(fx.url.clone());
+    (config.external, config.fifo, config.heartbeat.enabled) = (true, true, false);
+    let engine = ConsumerEngine::new(&fx.client, config).unwrap();
+    engine.start().unwrap();
+    let began = Instant::now();
+    'polls: loop {
+        for delivery in engine.accept_records(fx.receive().await).await.unwrap() {
+            let good = delivery.decoded.is_ok();
+            // As Lambda does with what the function reports as done.
+            let handle = delivery.lease.message().receipt_handle.clone();
+            fx.client.backend().sqs.delete_message_batch(&fx.url, vec![handle]).await.unwrap();
+            delivery.lease.ack().await.unwrap();
+            if good {
+                break 'polls;
+            }
+        }
+        assert!(began.elapsed() < HOUR * 5 / 4, "{} left", fx.left());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_was_refused_outlasts_an_outage_that_follows() {
+    let fx = fx(false).await;
+    let engine = fx.engine(|_| {});
+    for n in 0..10 {
+        fx.send(&format!("large{n}"), true, "").await;
+    }
+    for (code, time) in [("AccessDenied", HOUR / 2), ("ServiceUnavailable", HOUR * 3)] {
+        let fault = fx.fail(code);
+        let handled = work(&engine, time).await;
+        assert!(handled.is_empty(), "{code}: {handled:?}");
+        fx.broker.clear_fault(fault);
+    }
+    let handled = work(&engine, HOUR / 60).await;
+    assert_eq!(handled.iter().filter(|(name, ..)| name.starts_with("large")).count(), 10, "{handled:?}");
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_answered_once_is_held_for_as_long_as_it_is_out() {
+    let mut fx = fx(false).await;
+    let mut config = fx.client.config().clone();
+    let offload = config.offload.as_mut().unwrap();
+    (offload.reference, offload.presign_ttl) = (ReferenceMode::Url, 6.0 * 86400.0);
+    fx.client = Client::with_backend(fx.client.backend().clone(), config).unwrap();
+    let engine = fx.engine(|_| {});
+    fx.send("first", true, "").await;
+    assert_eq!(work(&engine, Duration::from_secs(5)).await.len(), 1);
+    let fault = fx.fail("ServiceUnavailable");
+    fx.send("second", true, "").await;
+    assert!(work(&engine, HOUR * 5).await.is_empty());
+    assert!(engine.receive_health().payload_failures > 100);
+    fx.broker.clear_fault(fault);
+    assert_eq!(work(&engine, Duration::from_secs(40)).await[0].0, "second");
     engine.close(true).await;
 }

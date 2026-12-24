@@ -529,7 +529,7 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
   `sqs:GetQueueAttributes`), the function's role needs `sqs:GetQueueUrl` (queue resolution, unless
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
   backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue`),
-  `s3:GetObject` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
+  `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
   `kms:GenerateDataKey` for those it sends to).
 * Test functions with `fanferro.testing.invoke_sqs_handler(handler, queue)`, which receives a
   batch, invokes the handler and deletes what it did not report, like the event source mapping

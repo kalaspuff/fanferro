@@ -29,7 +29,7 @@ use rustls_pki_types::{CertificateDer, alg_id};
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
-use crate::types::arn::{Arn, dns_suffix};
+use crate::types::arn::{Arn, dns_suffix, partition_for_region};
 
 /// The largest signing certificate fetched (SNS's are about 2 KiB).
 const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
@@ -240,6 +240,11 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
         return invalid("not the URL of a certificate");
     }
     Ok(())
+}
+
+/// The host of the SNS endpoint of `region`.
+pub(crate) fn endpoint_host(region: &str) -> String {
+    format!("sns.{region}.{}", dns_suffix(partition_for_region(region)))
 }
 
 /// Whether the certificate at `url` need not be fetched any more.

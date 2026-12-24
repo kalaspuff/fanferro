@@ -13,7 +13,7 @@ use super::{
     Backend, BatchEntryError, BatchResult, ObjectStoreApi, PublishOutput, PublishRequest, PutOptions, ReceiveRequest,
     ReceivedMessage, SendOutput, SendRequest, SnsApi, SqsApi, StringMap, SubscriptionInfo, VisibilityChange,
 };
-use crate::error::{AwsError, AwsErrorKind, Error, Result};
+use crate::error::{AwsError, AwsErrorKind, Result};
 
 /// Lets every topic send to a queue, as provisioning a subscription lets its topic.
 pub(crate) async fn allow_topics(backend: &Backend, queue_url: &str) {
@@ -111,12 +111,18 @@ pub(crate) struct Forbids {
     /// The part of the requests that are denied, of 1,000.
     denied: AtomicUsize,
     requests: AtomicUsize,
+    /// Whether it says so of an object that does not exist too, as S3 does without `s3:ListBucket`.
+    unlisted: bool,
 }
 
 impl Forbids {
+    pub(crate) fn missing(inner: Arc<dyn ObjectStoreApi>) -> Self {
+        Self { unlisted: true, ..Self::new(inner, []) }
+    }
+
     pub(crate) fn new(inner: Arc<dyn ObjectStoreApi>, keys: impl IntoIterator<Item = String>) -> Self {
         let keys = parking_lot::Mutex::new(keys.into_iter().collect());
-        Self { inner, keys, denied: AtomicUsize::new(1000), requests: AtomicUsize::new(0) }
+        Self { inner, keys, denied: AtomicUsize::new(1000), requests: AtomicUsize::new(0), unlisted: false }
     }
 
     pub(crate) fn allow(&self, key: &str) {
@@ -156,18 +162,21 @@ impl ObjectStoreApi for Forbids {
         owner: Option<&str>,
         verify: bool,
     ) -> Result<Bytes> {
+        let refused = |kind, code: &str, status| {
+            Err(AwsError::new("s3", "GetObject", kind, "Access Denied").with_code(code).with_status(status).into())
+        };
         if self.denies(key) {
-            return Err(Error::Aws(Box::new(AwsError {
-                service: "s3",
-                operation: "GetObject",
-                kind: AwsErrorKind::AccessDenied,
-                code: Some("AccessDenied".into()),
-                message: Some("Access Denied".into()),
-                status: Some(403),
-                request_id: None,
-            })));
+            return refused(AwsErrorKind::AccessDenied, "AccessDenied", 403);
         }
-        self.inner.get_object(bucket, key, max_bytes, owner, verify).await
+        if self.unlisted && key.is_empty() {
+            return refused(AwsErrorKind::InvalidRequest, "InvalidRequest", 400);
+        }
+        match self.inner.get_object(bucket, key, max_bytes, owner, verify).await {
+            Err(error) if self.unlisted && error.is_not_found() => {
+                refused(AwsErrorKind::AccessDenied, "AccessDenied", 403)
+            }
+            result => result,
+        }
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
         self.inner.delete_object(bucket, key, owner).await
