@@ -422,6 +422,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._replaced: set[Consumer] = set()
+        """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
         """The calls of :meth:`run` that have not returned. The coroutine of each holds it: one that nobody awaits
         takes it along."""
@@ -1233,12 +1235,23 @@ class Client:
             if handler is not None:
                 router.add(handler, fallback=True)
         consumer = Consumer(self, queue_handle, router, **options)
+        for other in list(self._consumers):
+            # A new one for the work of one that ended takes its place. Those that were made side by side don't: each
+            # counts, whichever stops first.
+            if (other.name, other.queue) == (consumer.name, consumer.queue):
+                if other.state == "stopped":
+                    self._forget(other)
+                elif other._asked_to_stop():
+                    self._replaced.add(other)
         self._consumers.append(consumer)
         return consumer
 
     @property
     def consumers(self) -> list[Consumer]:
-        """Consumers created by this client."""
+        """Consumers created by this client.
+
+        One that stopped leaves when another is created for its queue under its name.
+        """
         return list(self._consumers)
 
     @property
@@ -1262,16 +1275,21 @@ class Client:
         self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
-        """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
+        """Lists a consumer no more: one that was replaced, or that only a helper used (``fanferro.testing.drain``)."""
         if consumer in self._consumers:
             self._consumers.remove(consumer)
 
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
+        if consumer not in self._consumers:  # one that was replaced runs again
+            self._consumers.append(consumer)
         self._telemetry.watch_consumer(consumer)
 
     def _unregister_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.discard(consumer)
+        if consumer in self._replaced:
+            self._replaced.discard(consumer)
+            self._forget(consumer)
         self._telemetry.consumer_stopped(consumer)
 
     @inspect.markcoroutinefunction

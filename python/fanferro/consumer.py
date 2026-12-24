@@ -741,6 +741,7 @@ class Consumer:
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
         self._run_by: object = None  # the latest client.run() that started it, which stops it too
         self._stop_when_started = False  # a stop began while the consumer was starting
+        self._stops_waiting = 0  # calls of stop() that wait for the start to end
         self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
         self._drain_deadline: float | None = None  # when the stop in progress stops waiting for handlers
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
@@ -1341,7 +1342,11 @@ class Consumer:
         if not isinstance(drain_timeout, EllipsisType):
             drain_timeout = optional_seconds(drain_timeout, "drain_timeout")
         if self._state == "starting" and self._starting is not None:
-            await asyncio.shield(self._starting)
+            self._stops_waiting += 1
+            try:
+                await asyncio.shield(self._starting)
+            finally:
+                self._stops_waiting -= 1
         if self._state == "running":
             self._begin_stop(drain_timeout, abort_receives)
         elif self._state == "stopping":
@@ -1366,6 +1371,8 @@ class Consumer:
 
     def _asked_to_stop(self) -> bool:
         """Whether a stop was requested or is in progress."""
+        if self._stops_waiting:  # also right after the start, before stop() goes on
+            return True
         if self._state == "starting":  # the event is an earlier run's
             return self._stop_when_started
         return self._state == "stopping" or (
