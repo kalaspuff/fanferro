@@ -482,4 +482,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE: repos/${{ github.repository }}/releases/${{ needs.github-release.outputs.id }}
-        run: gh api --method PATCH "$RELEASE" -F draft=false -f make_latest=legacy --jq .html_url
+        # With the tag: GitHub takes it off a draft that is edited without one.
+        run: gh api --method PATCH "$RELEASE" -f tag_name="$TAG" -F draft=false -f make_latest=legacy --jq .html_url
