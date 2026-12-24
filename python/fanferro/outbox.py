@@ -1109,8 +1109,9 @@ class OutboxRelay:
         """Whether :meth:`run` ended with an error."""
         self._stopped = asyncio.Event()
         self._one_more = False
-        self._hurried = False
         """Whether to run a last round once :meth:`stop` was called."""
+        self._hurried = False
+        """Whether :meth:`run` was cut off: no further round follows."""
         self._state: RelayState = "created"
         self._waiting_since: float | None = None
         """Since when the relay has waited for an answer (monotonic; ``None`` while it pauses)."""
