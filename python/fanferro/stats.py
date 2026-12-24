@@ -501,7 +501,7 @@ class ConsumerHealth(_HealthSnapshot):
     def _backing_off(self, receive_limit: float) -> bool:
         """Whether receives still fail with an error that may pass, rather than hang.
 
-        The latest failure must be recent: a consumer waits up to 30 s between failed receives, so
+        The latest failure must be recent: a receive may take 35 s to fail and the next one start 10 s later, so
         a limit below the default does not shorten that.
         """
         error = self.last_error

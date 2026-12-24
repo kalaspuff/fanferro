@@ -34,4 +34,5 @@ it to probes that kill the container. It was false for every consumer that had r
 * A worker that SQS throttles for hours stays up and shows as not ready. Alert on readiness, or on
   the `receive.failed` event, not on restarts.
 * A network that accepts connections and never answers looks like a stuck consumer until the first
-  receive times out; such a worker may be restarted.
+  receive times out: 35 s for a wait time of 20 s, which is why receive loops have a receive tried only
+  once then, not five times as the AWS SDK would (three minutes).

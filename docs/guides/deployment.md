@@ -246,7 +246,7 @@ dead-lettered or deleted).
 
 ### Consumers that give up
 
-By default a consumer whose receives fail keeps retrying (with backoff up to 30 s), since a queue
+By default a consumer whose receives fail keeps retrying (with backoff up to 10 s), since a queue
 may be recreated or a permission granted, and a probe decides when to restart. To have the process
 end instead, set `max_receive_failures`: after that many failed receives in a row, the last of which
 is not retryable (the queue does not exist, access is denied; throttling and network errors are

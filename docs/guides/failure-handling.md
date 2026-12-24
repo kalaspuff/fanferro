@@ -294,7 +294,10 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   entries of one SNS refuses as invalid are sent one by one. With
   `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
   received messages and of messages sent to standard queues are verified.
-* The receive loop backs off on errors (1 s → 30 s) and recovers by itself (`receive.failed`).
+* The receive loops back off on errors (1 s → 10 s) and recover by themselves, within seconds of an outage's
+  end. A long poll that got no answer fails 15 s after its wait time, so that health checks tell an outage from a
+  consumer that is stuck. `receive.failed` is emitted when receives start to fail and once a minute while the
+  same error goes on (`receive_errors` counts them all), and so is `lease.extension_failed`.
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched and retried; failures emit

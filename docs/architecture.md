@@ -117,7 +117,7 @@ These are relied upon across layers; tests cover each of them.
    next to its tick, so a slow or stuck call does not delay the extension of other leases. Failed
    extensions that retrying soon cannot fix (throttling, access denied, a deleted queue) back off
    per lease from 1 s up to the heartbeat interval, reported in one `lease.extension_failed` event
-   per tick. A lease whose visibility ran out while it was held (`visible_until` passed when the
+   per tick, and per minute while the same error goes on (`consumer/reports.rs`; receives too). A lease whose visibility ran out while it was held (`visible_until` passed when the
    heartbeat loop looks at it, or when its settlement starts) is reported once, as
    `lease.lapsed` and `leases_lapsed`, and still extended: a standard queue keeps accepting the
    old receipt handle after another consumer received the message, so only the time tells.
