@@ -155,6 +155,13 @@ impl PyConsumerEngine {
         Ok(())
     }
 
+    /// From now on settlements have the last seconds that a closing engine waits for them (no handler runs any more,
+    /// and none will).
+    fn begin_grace(&self) -> PyResult<()> {
+        self.engine()?.begin_grace();
+        Ok(())
+    }
+
     /// Closes the engine (awaitable); releases unsettled messages when requested.
     fn close<'py>(&self, py: Python<'py>, release_unsettled: bool) -> PyResult<Bound<'py, PyAny>> {
         let engine = self.engine()?;
