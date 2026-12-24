@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import enum
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
@@ -78,9 +78,18 @@ if TYPE_CHECKING:
 __all__ = ["Queue", "Subscription", "Topic"]
 
 
-def _most_bytes(name: str, value: AttributeValue) -> int:
-    """The most that an attribute counts toward the size of its message, however the transport encodes it."""
-    return len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
+def _with_headers(payload: Payload, headers: Mapping[str, HeaderValue]) -> Payload:
+    return Payload(
+        payload.data,
+        content_type=payload.content_type,
+        message_type=payload.message_type,
+        id=payload.id,
+        time=payload.time,
+        source=payload.source,
+        subject=payload.subject,
+        data_schema=payload.data_schema,
+        headers=headers,
+    )
 
 
 class _Unset(enum.Enum):
@@ -96,6 +105,7 @@ _UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
 _MAX_MESSAGE_SIZE = {"queue": 1024 * 1024, "topic": 256 * 1024}
 """The size limit of a destination whose own is not known, as the core has it."""
+_NO_NAMES: frozenset[str] = frozenset()
 _DESTINATION_ENVELOPES = (TomodachiJSONEnvelope, TomodachiProtobufEnvelope, MetadataProtobufEnvelope)
 """Envelopes whose layout depends on the destination (``wrap_for(payload, kind, name)``)."""
 
@@ -347,11 +357,11 @@ class _Destination(_Resource):
         # AWS services send their notifications without trace context (and without attributes):
         # those sent as they do (tests that put S3 or EventBridge events on a queue) carry none, so
         # their consumer's span does not join the sender's trace.
-        own_headers = frozenset(message.headers)
+        own_headers = frozenset(message.headers) if message.headers else _NO_NAMES
         trace_attributes = (
             None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
         )
-        trace_headers = message.headers.keys() - own_headers
+        trace_headers = message.headers.keys() - own_headers if len(message.headers) > len(own_headers) else _NO_NAMES
         codec = message.codec if message.codec is not None else self._codec
         if isinstance(codec, str):
             codec = client.codecs.by_name(codec)
@@ -363,25 +373,19 @@ class _Destination(_Resource):
         headers, data_schema = message.headers, message.data_schema
         if isinstance(envelope, MetadataProtobufEnvelope):
             headers, data_schema = _outgoing_metadata(envelope, message.body, content_type, headers, data_schema)
-
-        def wrap(headers: Mapping[str, HeaderValue]) -> WireMessage:
-            payload = Payload(
-                encoded.data,
-                content_type=content_type,
-                message_type=message_type,
-                id=message.id,
-                time=message.time,
-                source=message.source or client.source,
-                subject=message.subject,
-                data_schema=data_schema,
-                headers=headers,
-            )
-            if isinstance(envelope, _DESTINATION_ENVELOPES):
-                # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
-                return envelope.wrap_for(payload, self.kind, self.name.removeprefix(client.topic_prefix))
-            return envelope.wrap(payload)
-
-        wire = wrap(headers)
+        payload = Payload(
+            encoded.data,
+            content_type=content_type,
+            message_type=message_type,
+            id=message.id,
+            time=message.time,
+            source=message.source or client.source,
+            subject=message.subject,
+            data_schema=data_schema,
+            headers=headers,
+        )
+        wire = self._wrap(payload, envelope)
+        attributes: dict[str, AttributeValue] | None = None
         if message.attributes or trace_attributes:
             attributes = dict(wire.attributes)
             for name, value in message.attributes.items():
@@ -392,14 +396,16 @@ class _Destination(_Resource):
                 self._add_trace_attributes(attributes, trace_attributes, wire.body, message)
             wire = wire.replace(attributes=attributes)
         if trace_attributes or trace_headers:
-
-            def without_headers() -> WireMessage:
-                return wrap({name: value for name, value in headers.items() if name not in trace_headers})
-
-            wire = self._fit_trace(
-                wire, trace_attributes or {}, message, sorted(trace_headers, reverse=True), without_headers
-            )
+            if attributes is None:
+                attributes = dict(wire.attributes)
+            wire = self._fit_trace(wire, attributes, trace_attributes or {}, trace_headers, message, payload, envelope)
         return wire, message_type
+
+    def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
+        if isinstance(envelope, _DESTINATION_ENVELOPES):
+            # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
+            return envelope.wrap_for(payload, self.kind, self.name.removeprefix(self._client.topic_prefix))
+        return envelope.wrap(payload)
 
     def _add_trace_attributes(
         self,
@@ -432,10 +438,12 @@ class _Destination(_Resource):
     def _fit_trace(
         self,
         wire: WireMessage,
+        attributes: dict[str, AttributeValue],
         trace: dict[str, str],
+        headers: Collection[str],
         message: OutgoingMessage,
-        headers: list[str],
-        without_headers: Callable[[], WireMessage],
+        payload: Payload,
+        envelope: Envelope,
     ) -> WireMessage:
         """Takes the trace context out again as far as it takes the message over the destination's size limit.
 
@@ -455,16 +463,19 @@ class _Destination(_Resource):
                 body = 4096
             else:  # it may be too large to be offloaded, which the trace may make it
                 near = min(limit, payloads.threshold)
-        attributes = dict(wire.attributes)
-        if body + sum(_most_bytes(name, value) for name, value in attributes.items()) <= near:
+        for name, value in attributes.items():
+            body += len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
+        if body <= near:
             return wire
         added = [key for key in trace if key in attributes and key not in message.attributes]
         dropped: list[str] = []
         fitting = wire
         while not self._fits(core, info, fitting, message):
             if headers:
-                dropped, headers = headers, []
-                fitting = without_headers().replace(attributes=attributes)
+                dropped = sorted(headers, reverse=True)
+                kept = {name: value for name, value in payload.headers.items() if name not in headers}
+                fitting = self._wrap(_with_headers(payload, kept), envelope).replace(attributes=attributes)
+                headers = _NO_NAMES
             elif added:
                 dropped.append(added.pop())
                 del attributes[dropped[-1]]
