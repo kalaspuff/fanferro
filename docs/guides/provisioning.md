@@ -319,8 +319,7 @@ fanferro consumer still forwards what it gives up on, since it sends the message
 is left to SQS no longer gets there: `DeadLetterPolicy(on_exhausted="leave")` and the other `"leave"` actions, the
 messages of `on_exhausted="retry"`, and consumers that don't use fanferro. Assume the same of a `byQueue`
 list that a source queue is taken off (a run on AWS showed it for `denyAll`; the in-memory broker does it for
-both). So take a queue off the policy only once it no longer names the dead-letter queue. When the policy
-allows the queue again, SQS moves its messages again.
+both). So take a queue off the policy only once it no longer names the dead-letter queue.
 
 Provisioning creates a dead-letter queue before its queue, so `byQueue` may name a source queue that
 does not exist yet (attributes given to a `DeadLetterQueue` replace its
