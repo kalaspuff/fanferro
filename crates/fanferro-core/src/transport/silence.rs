@@ -61,7 +61,12 @@ impl Silences {
         }
         let begun = Instant::now();
         let result = match until {
-            Some(until) => tokio::time::timeout_at(until, fetching).await.unwrap_or_else(|_| Err(out_of_time(source))),
+            Some(until) => match tokio::time::timeout_at(until, fetching).await {
+                Ok(result) => result,
+                // Too soon to tell.
+                Err(_) if begun.elapsed() < SILENCE => return Err(out_of_time(source)),
+                Err(_) => Err(out_of_time(source)),
+            },
             None => fetching.await,
         };
         let mut silences = self.0.lock();
@@ -205,6 +210,11 @@ mod tests {
             assert!(matches!(silences.ask("bucket", after(9), silent()).await, Err(Error::Timeout(_))));
         }
         assert_eq!(begun.elapsed(), Duration::from_secs(39));
+        assert!(matches!(silences.ask("bucket", after(9), silent()).await, Err(Error::NotAsked(_))));
+        // One that asks with little time left does not make it forgotten.
+        tokio::time::sleep(PAUSE).await;
+        assert!(matches!(silences.ask("bucket", after(1), silent()).await, Err(Error::Timeout(_))));
+        tokio::time::sleep(HOPE).await;
         assert!(matches!(silences.ask("bucket", after(9), silent()).await, Err(Error::NotAsked(_))));
         // Nor does one wait for the answer to another for longer.
         tokio::time::sleep(PAUSE).await;
