@@ -128,6 +128,26 @@ proptest! {
     }
 
     #[test]
+    fn payloads_of_any_time_wrap_again_without_panicking(
+        year in prop_oneof![Just("0000"), Just("0001"), Just("9999"), Just("2026")],
+        day in prop_oneof![Just("01-01"), Just("12-31")],
+        time in prop_oneof![Just("00:00:00"), Just("23:59:59.999999999"), Just("23:59:60")],
+        offset in "Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9]",
+    ) {
+        let time = format!("{year}-{day}T{time}{offset}");
+        for document in [
+            serde_json::json!({"specversion": "1.0", "id": "1", "source": "s", "type": "t", "time": time, "data": 1}),
+            serde_json::json!({"id": "1", "detail-type": "t", "source": "s", "time": time, "detail": {}}),
+        ] {
+            let wire = WireMessage { body: Bytes::from(document.to_string()), attributes: Default::default() };
+            let payload = EnvelopeSet::default_set().unwrap(&wire).unwrap().0;
+            for envelope in every_envelope() {
+                let _ = envelope.wrap(&payload);
+            }
+        }
+    }
+
+    #[test]
     fn cloudevents_json_round_trip(payload in any_payload()) {
         let envelope = CloudEventsJson::default();
         let wire = envelope.wrap(&payload).unwrap();
