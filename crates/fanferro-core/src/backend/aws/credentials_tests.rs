@@ -268,17 +268,15 @@ async fn short_lived_credentials_are_tried_several_times_before_they_expire() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_source_that_is_back_shortly_before_the_expiry_is_asked_in_time() {
-    for left in [40, 20, 10] {
-        let (cache, source) = cache(Does::Gives(60 * MINUTE, SECOND));
-        assert_eq!(call(&cache).await.0, ok(1));
-        source.does(Does::Fails);
-        let (_, during) = use_for(&cache, 60 * MINUTE - left * SECOND).await;
-        source.does(Does::Gives(60 * MINUTE, SECOND));
-        let (keys, after) = use_for(&cache, MINUTE).await;
-        assert_eq!((during, after), Default::default(), "{left} s before");
-        assert_eq!(keys, [ok(1), ok(2)], "{left} s before");
-    }
+async fn a_source_that_is_down_is_asked_more_often_shortly_before_the_expiry() {
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Fails);
+    use_for(&cache, 59 * MINUTE).await;
+    source.loads();
+    use_for(&cache, 50 * SECOND).await;
+    let loads = source.loads();
+    assert!((4..12).contains(&loads), "{loads}");
 }
 
 #[tokio::test(start_paused = true)]
