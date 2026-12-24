@@ -458,7 +458,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
-    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect};
+    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, connect_for_test};
 
     /// A server that answers every request with a server error, and counts them.
     async fn failing_server() -> (String, Arc<AtomicUsize>) {
@@ -524,7 +524,7 @@ mod tests {
             },
             ..AwsConfig::default()
         };
-        let backend = connect(&config).await.unwrap();
+        let backend = connect_for_test(&config).await.unwrap();
         let queue_url = format!("{endpoint}/000000000000/work");
         // Other calls are retried.
         backend.sqs.get_queue_attributes(&queue_url).await.unwrap_err();

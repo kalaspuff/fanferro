@@ -112,6 +112,17 @@ pub struct AwsError {
     pub status: Option<u16>,
 }
 
+/// Codes with which AWS refuses the credentials themselves, and may accept others. The
+/// request was not looked at.
+pub(crate) const CREDENTIAL_REFUSALS: [&str; 6] = [
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "InvalidClientTokenId",
+    "UnrecognizedClientException",
+    "InvalidAccessKeyId",
+    "InvalidToken",
+];
+
 impl AwsError {
     /// Creates an error with the given classification and message.
     pub fn new(service: &'static str, operation: &'static str, kind: AwsErrorKind, message: impl Into<String>) -> Self {

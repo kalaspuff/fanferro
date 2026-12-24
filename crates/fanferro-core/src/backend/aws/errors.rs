@@ -1,11 +1,11 @@
 //! Mapping AWS SDK errors to [`AwsError`] with a retry-relevant classification.
 
-use aws_credential_types::provider::error::CredentialsError;
 use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::Response as HttpResponse;
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 use aws_types::request_id::RequestId;
 
+use super::credentials::{Refused, load_failure};
 use crate::error::{AwsError, AwsErrorKind, Error};
 
 /// Converts an SDK error into a classified [`Error::Aws`].
@@ -15,15 +15,23 @@ where
 {
     let request_id = err.request_id().map(str::to_string);
     let status = err.raw_response().map(|response| response.status().as_u16());
+    if let Some(failure) = load_failure(&err) {
+        let message = Some(failure.to_string());
+        return Error::from(AwsError {
+            service,
+            operation,
+            kind: failure.kind,
+            code: None,
+            message,
+            request_id,
+            status,
+        });
+    }
     let (kind, code, message) = match &err {
         SdkError::ConstructionFailure(_) => (AwsErrorKind::InvalidRequest, None, Some(describe(&err))),
         SdkError::TimeoutError(_) => (AwsErrorKind::Timeout, None, Some(describe(&err))),
         SdkError::DispatchFailure(failure) => {
-            let kind = if failure.is_timeout() {
-                AwsErrorKind::Timeout
-            } else {
-                credentials_failure(&err).unwrap_or(AwsErrorKind::Network)
-            };
+            let kind = if failure.is_timeout() { AwsErrorKind::Timeout } else { AwsErrorKind::Network };
             (kind, None, Some(describe(&err)))
         }
         SdkError::ResponseError(_) => (AwsErrorKind::Transient, None, Some(describe(&err))),
@@ -37,7 +45,13 @@ where
                 // Not an answer of AWS's, such as a proxy's page: say what the SDK made of it.
                 message = Some(describe(service_error));
             }
-            (classify(code.as_deref(), message.as_deref(), status), code, message)
+            let refused = err.raw_response().and_then(|response| response.extension::<Refused>());
+            let kind = match refused {
+                // Credentials that are loaded again: the next call gets others.
+                Some(Refused { passes: true }) => AwsErrorKind::Transient,
+                _ => classify(code.as_deref(), message.as_deref(), status),
+            };
+            (kind, code, message)
         }
         _ => (AwsErrorKind::Service, None, Some(describe(&err))),
     };
@@ -45,15 +59,11 @@ where
 }
 
 /// An error and what caused it, from the outside in. The SDK's `DisplayErrorContext` adds the debug
-/// output of every struct in between, hundreds of characters that say the same again. A failure to
-/// load credentials starts there: the layers around it are those of a request that was never sent.
+/// output of every struct in between, hundreds of characters that say the same again.
 pub(super) fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     let mut parts = Vec::new();
     let mut source = Some(error);
     while let Some(error) = source {
-        if error.is::<CredentialsError>() {
-            parts.clear();
-        }
         let part = error.to_string();
         if parts.last() != Some(&part) {
             parts.push(part);
@@ -61,27 +71,6 @@ pub(super) fn describe(error: &(dyn std::error::Error + 'static)) -> String {
         source = error.source();
     }
     parts.join(": ")
-}
-
-/// How a call failed because no credentials could be loaded. The SDK resolves them before it sends
-/// the request and reports a failure as a dispatch failure, like a connection error; without
-/// credentials, or with an invalid configuration, retrying cannot help.
-fn credentials_failure(error: &(dyn std::error::Error + 'static)) -> Option<AwsErrorKind> {
-    let mut source = Some(error);
-    while let Some(error) = source {
-        if let Some(credentials) = error.downcast_ref::<CredentialsError>() {
-            return match credentials {
-                CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) => {
-                    Some(AwsErrorKind::AccessDenied)
-                }
-                CredentialsError::ProviderTimedOut(_) => Some(AwsErrorKind::Timeout),
-                // The provider could not reach its source (IMDS, STS, SSO), or failed unexpectedly.
-                _ => None,
-            };
-        }
-        source = error.source();
-    }
-    None
 }
 
 /// Classifies a service error code (and message/status as fallbacks).
@@ -108,7 +97,6 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "SignatureDoesNotMatch"
         | "ExpiredToken"
         | "ExpiredTokenException"
-        | "RequestExpired"
         | "InvalidSecurity"
         | "MissingAuthenticationToken"
         | "IncompleteSignature"
@@ -136,6 +124,9 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "QueueDeletedRecently"
         | "PurgeQueueInProgress" => AwsErrorKind::Throttling,
         "RequestTimeout" | "RequestTimeoutException" => AwsErrorKind::Timeout,
+        // Signed too long ago: the process was frozen, or its clock is wrong. The next request is signed
+        // anew, by the time that the SDK learns from AWS's answers.
+        "RequestExpired" | "RequestTimeTooSkewed" => AwsErrorKind::Transient,
         "InternalError"
         | "InternalFailure"
         | "ServiceUnavailable"
@@ -182,64 +173,80 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use aws_config::BehaviorVersion;
     use aws_config::retry::RetryConfig;
-    use aws_credential_types::provider::{ProvideCredentials, future};
+    use aws_credential_types::Credentials;
     use aws_types::region::Region;
 
+    use super::super::credential_source::Exchange;
+    use super::super::credentials::{Cache, LoadFailure, Refusals, Source};
     use super::*;
+    use crate::events::EventBus;
 
-    /// A credentials provider that fails like the default chain without credentials.
+    /// A source without credentials, and how long it takes to say so.
     #[derive(Debug)]
-    struct FailingCredentials(fn() -> CredentialsError);
+    struct Failing(LoadFailure, Duration);
 
-    impl ProvideCredentials for FailingCredentials {
-        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
-        where
-            Self: 'a,
-        {
-            future::ProvideCredentials::ready(Err((self.0)()))
+    #[async_trait::async_trait]
+    impl Source for Failing {
+        async fn load(&self, _: &Exchange, _: bool) -> Result<Credentials, LoadFailure> {
+            tokio::time::sleep(self.1).await;
+            Err(self.0.clone())
         }
     }
 
-    async fn call_with(credentials: FailingCredentials) -> Error {
+    fn failing(failure: LoadFailure, after: Duration) -> Cache {
+        Cache::new(Failing(failure, after), Arc::new(EventBus::new(8)))
+    }
+
+    /// The error of a call whose source fails `after` a while, and how long it tried.
+    async fn call_with(failure: LoadFailure, after: Duration, attempts: u32) -> (Error, Duration) {
+        let credentials = failing(failure, after);
         let config = aws_sdk_sqs::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .endpoint_url("http://127.0.0.1:9") // never reached: the request is not signed
-            .credentials_provider(credentials)
-            .retry_config(RetryConfig::disabled())
+            .credentials_provider(Credentials::new("", "", None, None, "chain"))
+            .identity_cache(credentials.clone())
+            .retry_classifier(Refusals(Some(credentials.clone())))
+            .interceptor(Refusals(Some(credentials)))
+            .retry_config(RetryConfig::standard().with_max_attempts(attempts))
             .build();
+        let started = tokio::time::Instant::now();
         let error = aws_sdk_sqs::Client::from_conf(config).get_queue_url().queue_name("q").send().await.unwrap_err();
-        map_sdk_error("sqs", "GetQueueUrl", error)
+        (map_sdk_error("sqs", "GetQueueUrl", error), started.elapsed())
     }
 
-    #[tokio::test]
-    async fn missing_credentials_are_access_denied() {
-        let error = call_with(FailingCredentials(|| CredentialsError::not_loaded("no credentials"))).await;
-        assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
-        assert!(!error.is_retryable());
-        let error = call_with(FailingCredentials(|| CredentialsError::invalid_configuration("bad profile"))).await;
-        assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
-        let error =
-            call_with(FailingCredentials(|| CredentialsError::provider_timed_out(Duration::from_secs(5)))).await;
-        assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::Timeout), "{error:?}");
-        assert!(error.is_retryable());
-        // A provider that could not reach its source (IMDS, STS) may succeed when retried.
-        let error = call_with(FailingCredentials(|| CredentialsError::provider_error("connection refused"))).await;
-        assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::Network), "{error:?}");
+    #[tokio::test(start_paused = true)]
+    async fn a_call_without_credentials_says_whether_retrying_helps() {
+        for (failure, retries) in [
+            (LoadFailure::lasting("run `aws sso login`"), false),
+            (LoadFailure::passing("the container credentials endpoint answered 500"), true),
+            // It took half a minute already.
+            (LoadFailure::timed_out("AWS STS did not answer in time"), false),
+        ] {
+            let (error, took) = call_with(failure.clone(), Duration::ZERO, 3).await;
+            let aws = error.aws().unwrap();
+            assert_eq!((aws.kind, aws.status), (failure.kind, None), "{error:?}");
+            assert_eq!(aws.message.as_deref(), Some(&*format!("cannot load AWS credentials: {}", failure.message)));
+            assert_eq!(!took.is_zero(), retries, "{error}: {took:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_does_not_wait_for_ever_for_a_source_that_fails_slowly() {
+        let failure = LoadFailure::passing("the container credentials endpoint answered 500");
+        let (_, took) = call_with(failure, Duration::from_secs(12), 10).await;
+        assert!((24..30).contains(&took.as_secs()), "{took:?}");
     }
 
     /// Messages reach people through logs and `str(error)`: they held the debug output of the SDK's structs.
     #[tokio::test]
     async fn messages_say_what_went_wrong_without_dumps() {
         let message = |error: &Error| error.aws().and_then(|aws| aws.message.clone()).unwrap_or_default();
-
-        let error =
-            call_with(FailingCredentials(|| CredentialsError::not_loaded("no credentials found in chain"))).await;
-        assert_eq!(message(&error), "the credential provider was not enabled: no credentials found in chain");
 
         // An address that refuses connections, and a server whose answer is not one of AWS's.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -308,7 +315,8 @@ mod tests {
             .region(Region::new("us-east-1"))
             .endpoint_url("http://127.0.0.1:9")
             .force_path_style(true)
-            .credentials_provider(FailingCredentials(|| CredentialsError::not_loaded("no credentials")))
+            .credentials_provider(Credentials::new("", "", None, None, "chain"))
+            .identity_cache(failing(LoadFailure::lasting("no credentials"), Duration::ZERO))
             .retry_config(RetryConfig::disabled())
             .build();
         let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));
@@ -334,8 +342,8 @@ mod tests {
         assert_eq!(classify(Some("KMS.NotFoundException"), None, Some(400)), AwsErrorKind::NotFound);
         assert_eq!(classify(Some("KMS.ThrottlingException"), None, None), AwsErrorKind::Throttling);
         assert_eq!(classify(Some("AuthorizationError"), None, Some(403)), AwsErrorKind::AccessDenied);
-        // A clock that is wrong: nothing about the message, although AWS answers 400.
-        assert_eq!(classify(Some("RequestExpired"), None, Some(400)), AwsErrorKind::AccessDenied);
+        // A clock that was wrong: nothing about the message, although AWS answers 400.
+        assert_eq!(classify(Some("RequestExpired"), None, Some(400)), AwsErrorKind::Transient);
         assert_eq!(classify(Some("ReceiptHandleIsInvalid"), None, None), AwsErrorKind::ReceiptHandleInvalid);
         assert_eq!(
             classify(

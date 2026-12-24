@@ -107,21 +107,31 @@ impl std::fmt::Debug for Client {
     }
 }
 
+fn event_bus(config: &ClientConfig) -> Result<Arc<EventBus>> {
+    if config.event_capacity > MAX_EVENT_CAPACITY {
+        return Err(Error::config(format!(
+            "event_buffer must be at most {MAX_EVENT_CAPACITY}, got {}",
+            config.event_capacity
+        )));
+    }
+    Ok(Arc::new(EventBus::new(config.event_capacity)))
+}
+
 impl Client {
     /// Connects to AWS (or an AWS-compatible endpoint).
     pub async fn connect(aws_config: &AwsConfig, config: ClientConfig) -> Result<Self> {
-        let backend = aws::connect(aws_config).await?;
-        Self::with_backend(backend, config)
+        let events = event_bus(&config)?;
+        let backend = aws::connect(aws_config, &events).await?;
+        Self::with_events(backend, config, events)
     }
 
     /// Creates a client over an existing backend (e.g. the in-memory broker).
     pub fn with_backend(backend: Backend, config: ClientConfig) -> Result<Self> {
-        if config.event_capacity > MAX_EVENT_CAPACITY {
-            return Err(Error::config(format!(
-                "event_buffer must be at most {MAX_EVENT_CAPACITY}, got {}",
-                config.event_capacity
-            )));
-        }
+        let events = event_bus(&config)?;
+        Self::with_events(backend, config, events)
+    }
+
+    fn with_events(backend: Backend, config: ClientConfig, events: Arc<EventBus>) -> Result<Self> {
         let transport = Transport::new(backend.clone(), config.offload.clone(), config.fetch.clone())?;
         config.publish_retry.backoff()?;
         let background = TaskTracker::new();
@@ -130,7 +140,7 @@ impl Client {
             inner: Arc::new(ClientInner {
                 backend,
                 transport,
-                events: Arc::new(EventBus::new(config.event_capacity)),
+                events,
                 metrics: Arc::new(ClientMetrics::default()),
                 config,
                 sns_certificates: CertificateCache::default(),
