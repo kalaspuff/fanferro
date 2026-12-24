@@ -176,7 +176,7 @@ async fn a_queue_someone_else_subscribes_receives_nothing_until_its_owner_confir
         signing_cert_url: text("SigningCertURL"),
         ..SignedDocument::default()
     };
-    sns_signature::verify(&shared.own, &CertificateCache::default(), &signed).await.unwrap();
+    sns_signature::verify(&shared.own, &CertificateCache::default(), &signed, None).await.unwrap();
 
     let error = shared.partner.sns.unsubscribe(&subscription).await.unwrap_err();
     assert!(code_and_message(&error).1.contains("pending confirmation"), "{error}");

@@ -142,8 +142,8 @@ with the default of 5 attempts that makes about 27 minutes in all, so raise `max
   seconds or more.
 * In AWS Lambda a fetch ends with the time of the invocation (`timeout_margin` before the function times out), and its
   message goes back as above. The other records of the batch do not wait for it, but on a FIFO queue those behind it in its
-  group go back too. The function returns only then, so while S3 is silent an invocation with such a record takes all of its
-  time.
+  group go back too. The function returns only then, so such an invocation takes all of its time, until S3 is known to be silent
+  (three fetches in a row without an answer for 5 seconds or more, in one execution environment).
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that

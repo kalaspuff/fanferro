@@ -2949,7 +2949,18 @@ async fn a_record_whose_payload_does_not_come_in_time_is_unfetched_and_holds_up_
     assert!(late.decoded.as_ref().unwrap_err().to_string().contains("before the invocation's time ran out"));
     assert_eq!(engine.receive_health().payloads.failures, 1);
     assert_eq!(fx.client.events().drain(10).len(), 1, "payload.unavailable");
-    late.lease.nack(Duration::from_secs(10)).await.unwrap();
+    late.lease.nack(Duration::ZERO).await.unwrap();
+
+    // After the third invocation S3 is known to be silent: the next one does not wait for it.
+    let mut waited = Vec::new();
+    for _ in 0..3 {
+        let begun = Instant::now();
+        let record = engine.accept_records(lambda_records(&fx).await).unwrap().pop().unwrap();
+        let delivery = record.decode(Some(begun + Duration::from_secs(9))).await.unwrap();
+        waited.push((delivery.unasked(), begun.elapsed().as_secs()));
+        delivery.lease.nack(Duration::ZERO).await.unwrap();
+    }
+    assert_eq!(waited, [(false, 9), (false, 9), (true, 0)]);
     engine.close(true).await;
 }
 
