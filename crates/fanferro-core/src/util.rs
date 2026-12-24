@@ -2,7 +2,16 @@
 
 use std::time::Duration;
 
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
+
 use crate::error::{Error, Result};
+
+/// The RFC 3339 time a received message says, unless it is past the year 9999 in UTC
+/// (`9999-12-31T23:59:59-01:00`): converting such a time to UTC panics.
+pub(crate) fn received_time(text: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(text, &Rfc3339).ok().filter(|time| time.checked_to_offset(UtcOffset::UTC).is_some())
+}
 
 /// Converts a non-negative, finite number of seconds into a [`Duration`].
 pub fn duration_from_secs(secs: f64, what: &str) -> Result<Duration> {
