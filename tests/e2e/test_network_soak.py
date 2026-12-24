@@ -394,9 +394,12 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
             return
         keys = [key, *(str(next(numbers)) for _ in range(rng.randrange(12)))]
         target, many = rng.choice([("standard", queues["standard"].send_batch), ("topic", topic.publish_batch)])
-        result = await work.timed(f"batch to {target}", many([body(key) for key in keys]))
+        # Without raising, so that what was sent of a batch that failed in part is looked for too.
+        result = await work.timed(f"batch to {target}", many([body(key) for key in keys], raise_on_failure=False))
         if result is not None:
             work.sent[target].update(set(keys) - {keys[failure.index] for failure in result.failed})
+            if result.failed:
+                work.failures[f"batch to {target}, {'in part' if result.successful else 'whole'}"] += 1
             for failure in result.failed:
                 if not in_order(failure.error):
                     work.wrong.append(f"batch to {target}: {failure.error!r}")
