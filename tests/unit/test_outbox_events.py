@@ -166,8 +166,8 @@ async def test_a_failing_destination_is_reported_once_a_minute(monkeypatch: pyte
     async with client:
         for name in ("events-down", "events-denied", "events-down.fifo"):
             for n in range(3):
-                group = {"group_id": str(n)} if name.endswith(".fifo") else {}
-                outbox.add(await client.queue(name).prepare({"n": n}, **group))
+                group = str(n) if name.endswith(".fifo") else None
+                outbox.add(await client.queue(name).prepare({"n": n}, group_id=group))
         relay = OutboxRelay(client, outbox, max_attempts=None)
         with (
             client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="events-down"),
