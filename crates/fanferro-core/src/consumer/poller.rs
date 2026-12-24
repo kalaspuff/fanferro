@@ -23,8 +23,8 @@ const EXTRA_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long a consumer of a FIFO queue receives one message at a time after one that holds up others came back. It
-/// outlasts a retry's delay by default (5 minutes at most) and an idempotency claim, so that a message that keeps coming
-/// back keeps it so. Retries further apart cost those behind it a receive each: a few, for which the consumer is not
+/// outlasts a retry's delay by default (5 minutes at most), so that a message that keeps coming back keeps it so.
+/// Retries further apart cost those behind it a receive each: a few, for which the consumer is not
 /// slowed for hours.
 pub(super) const ONE_BY_ONE: std::time::Duration = std::time::Duration::from_secs(900);
 

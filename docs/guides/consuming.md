@@ -271,11 +271,12 @@ received again, which SQS counts, but it was not a processing attempt: the consu
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
 `maxReceiveCount` counts them, and so does another consumer process that receives the group next.
 So a consumer that receives a message for the third time or more together with others of its group asks for one message
-at a time from then on, until 15 minutes after the last time one came back like that: SQS then hands out nothing behind the
-failing message, whose retries no longer add receives to the others (retries more than 15 minutes apart still add one each: a
-consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
+at a time from then on, until for 15 minutes no message (of any group) came for the third time or more: SQS then hands out
+nothing behind the failing message, whose retries no longer add receives to the others (retries 15 minutes or more apart
+still add one each: a consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
 message, of any group. That limits a consumer whose handlers are quick: at the defaults and 10 ms a receive to about 300
-messages a second instead of 2,000. One with a higher `concurrency` has more receive loops (`max_pollers`) and loses less.
+messages a second instead of 2,000. One with a higher `concurrency` has more receive loops (`max_pollers`) and loses less, up to
+the 300 receive calls a second that SQS allows a FIFO queue without high throughput, from all its consumers.
 
 The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
 so have fewer attempts than `max_attempts`, but
