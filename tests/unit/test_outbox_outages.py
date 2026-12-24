@@ -7,6 +7,7 @@ import contextlib
 import itertools
 import json
 import logging
+import math
 import random
 import selectors
 import time
@@ -19,6 +20,7 @@ import pytest
 
 import fanferro
 from fanferro import outbox as outbox_module
+from fanferro.messages import BatchFailure
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import drain, memory_client, wait_for
 
@@ -981,5 +983,83 @@ def test_a_backlog_without_an_answer_is_looked_past_before_it_is_tried_again(
         # A dead group needs a second one, which tells it from its queue.
         most = 1 if dead == "a-queue" else 2
         assert tries <= most, seed
-        if defaults:  # and a look of a batch each second, from the start after each try
-            assert took <= most * (30 + (backlog + 120) / 50 + 2), seed
+        if defaults:  # the relay looks further at once, and tries a group that works a second later
+            assert took <= most * 30 + 3, seed
+
+
+class _Quiet:
+    """A client whose queue "dead" gives no answer until ``back``, and whose queue "bad" refuses every message."""
+
+    def __init__(self, time: _Clock, back: float) -> None:
+        self.time, self.back = time, back
+
+    async def publish_prepared_batch(self, messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        name = messages[0].destination_name
+        if name == "dead" and self.time.now < self.back:
+            await asyncio.sleep(3600)
+        await asyncio.sleep(0.001)
+        if name == "bad":
+            error = fanferro.ConfigurationError("never")
+            return fanferro.BatchPublishResult(tuple(BatchFailure(n, m, error) for n, m in enumerate(messages)))
+        return fanferro.BatchPublishResult(tuple(fanferro.PublishResult(m.message_id, "", name) for m in messages))
+
+
+def _quiet_relay(
+    time: _Clock, monkeypatch: pytest.MonkeyPatch, back: float, *names: str, **options: Any
+) -> tuple[OutboxRelay, InMemoryOutbox, list[float]]:
+    """A relay on ``time`` with a record for each of the queues ``names``, and when it claims."""
+
+    async def prepare() -> dict[str, fanferro.PreparedMessage]:
+        async with memory_client() as client:
+            return {name: await client.queue(name).prepare({}) for name in set(names)}
+
+    prepared = asyncio.run(prepare())
+    store, claims = InMemoryOutbox(), list[float]()
+    for n, name in enumerate(names):
+        store.add(replace(prepared[name], message_id=str(n)))
+    claim = store.claim_batch
+
+    async def timed(limit: int) -> Sequence[OutboxRecord]:
+        claims.append(time.now)
+        return await claim(limit)
+
+    monkeypatch.setattr(store, "claim_batch", timed)
+    monkeypatch.setattr(outbox_module, "time", SimpleNamespace(monotonic=time.monotonic))
+    client: Any = _Quiet(time, back)
+    return OutboxRelay(client, store, **options), store, claims
+
+
+@pytest.mark.parametrize("backlog", [20, 1000, 1500])
+def test_what_waits_goes_out_soon_after_an_outage_however_much_it_is(
+    backlog: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    time = _Clock()
+    relay, store, _claims = _quiet_relay(time, monkeypatch, time.now + 20, *["dead"] * backlog)
+
+    async def first() -> float:
+        started = time.now
+        task = asyncio.create_task(relay.run())
+        while not store.published:  # noqa: ASYNC110 - the clock is the loop's own
+            await asyncio.sleep(0.05)
+        took = time.now - started
+        relay.stop()
+        await task
+        return took
+
+    assert time.run(first()) < 30 + 3  # the round that hangs, and the first pause of a second, or two of them
+
+
+def test_a_record_that_keeps_failing_does_not_keep_the_store_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # It leaves the destination without an answer its long pauses, and the store has to be spared for as long.
+    time = _Clock()
+    names = ["bad", *["dead"] * 500]
+    relay, _store, claims = _quiet_relay(time, monkeypatch, math.inf, *names, max_attempts=None)
+
+    async def some_minutes() -> None:
+        task = asyncio.create_task(relay.run())
+        await asyncio.sleep(400)
+        relay.stop()
+        await task
+
+    time.run(some_minutes())
+    assert len([claim for claim in claims if 1200 <= claim < 1400]) <= 20  # one every 10 s, not every second

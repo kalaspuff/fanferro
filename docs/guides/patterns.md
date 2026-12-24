@@ -266,19 +266,19 @@ of a FIFO group then goes out after later ones of its group.
 
 **A destination in trouble holds up no other.** One that accepted nothing when it was last tried is in trouble,
 whatever the reason: it refuses every message, AWS throttles or fails, or there was no answer. Its rows then wait, and
-the relay looks past up to 1,000 of them for those of other destinations. It is tried again with one row, after pauses
-that double from `poll_interval` to 10 seconds. Once another destination has accepted a row after the last try, they
-last at least twice as long as the last try took, so that tries that hang leave the larger part of the time to the
-others. So they do while the relay still looks past the rows that wait, a batch further every `poll_interval`, or has
-found rows of others. A row for a destination that had none for a while may still wait for such a try to end, one
-`round_timeout` at most. One row that is accepted ends the trouble. So what waits goes out at most 10 seconds after
-the trouble ends, plus one `round_timeout` if a try without an answer is under way then. With other destinations that
-work, it is twice the time the last try took if that is longer (three `round_timeout`s in all if there was no answer),
-and one `round_timeout` later when another destination gives no answer then. While many rows wait and none can go out,
-rounds are further apart, at most 10 seconds, to spare the database; new rows for a destination that works may wait
-that long too. A row (or FIFO group) that gets no answer while others of its destination do is treated as a
-destination of its own from then on, and rows whose large payload S3 does not take as one for the bucket (while S3
-gives no answer, each new one holds up one round first).
+the relay looks past up to 1,000 of them for those of other destinations, twice as far with each claim and at once. It
+is tried again with one row, after pauses that double from `poll_interval` to 10 seconds. Once another destination has
+accepted a row after the last try, they last at least twice as long as the last try took, so that tries that hang
+leave the larger part of the time to the others. So they do while there are rows of others to publish. A row for a
+destination that had none for a while may still wait for such a try to end, one `round_timeout` at most. One row that
+is accepted ends the trouble. So what waits goes out at most 10 seconds after the trouble ends, plus one
+`round_timeout` if a try without an answer is under way then. With other destinations that work, it is twice the time
+the last try took if that is longer (three `round_timeout`s in all if there was no answer), and one `round_timeout`
+later when another destination gives no answer then. While many rows wait and none can go out, rounds are further
+apart, at most 10 seconds, to spare the database; new rows for a destination that works may wait that long too. A row
+(or FIFO group) that gets no answer while others of its destination do is treated as a destination of its own from
+then on, and rows whose large payload S3 does not take as one for the bucket (while S3 gives no answer, each new one
+holds up one round first).
 
 **An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after
 each round that fails, up to 10 seconds. Rows that were published but could not be marked are marked again after

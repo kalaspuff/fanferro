@@ -326,7 +326,7 @@ class _Round:
     def __init__(self, relay: OutboxRelay, records: list[OutboxRecord]) -> None:
         self.relay = relay
         self.records = records
-        self._limit = relay.batch_size + relay._waiting
+        self._limit = relay._claims()
         """How many records the round claimed at most."""
         self.published: list[str] = []
         """Ids of the records published this round."""
@@ -640,12 +640,17 @@ class _Round:
                 if group is not None:
                     groups.add(group)
         relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
+        left = {record.id for record in self.records} - published
+        others = not left <= self._waiting
         relay._due = 0.0
-        if not self._unseen():  # else the next round looks further, at once
+        relay._further = 0
+        if not self._unseen():
             waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
             relay._due = min(
-                (relay._troubles[name].due(relay._accepted, others=False) for name in waiting_for), default=0.0
+                (relay._troubles[name].due(relay._accepted, others=others) for name in waiting_for), default=0.0
             )
+        elif len(self._waiting) == len(self.records):  # each claim is larger, so there are few until all is seen
+            relay._further = relay._waiting
 
     def _unseen(self) -> bool:
         """Whether records of others may be behind those that wait: the claim came back full, and can look further."""
@@ -1178,6 +1183,8 @@ class OutboxRelay:
         """The destinations that accepted nothing when they were last tried."""
         self._waiting = 0
         """Records of such destinations in the last round: the next one claims as many more."""
+        self._further = 0
+        """How many more it claims at once, as the last claim held nothing else and more may be behind it."""
         self._due = 0.0
         """When to try the first of the destinations that these wait for (monotonic), unless more is to be looked at."""
         self._unmarked: list[str] = []
@@ -1345,7 +1352,7 @@ class OutboxRelay:
         self._calling = "claim_batch"
         try:
             async with clock:
-                records = list(await self.store.claim_batch(self.batch_size + self._waiting))
+                records = list(await self.store.claim_batch(self._claims()))
         except TimeoutError as error:
             if not clock.expired():
                 raise
@@ -1354,7 +1361,7 @@ class OutboxRelay:
             ) from error
         self._progressed()
         if not records:
-            self._waiting = 0
+            self._waiting = self._further = 0
             self._forget_troubles()
             if not self._troubles:  # else another relay may hold the records that could not be published
                 self._oldest_pending = None
@@ -1455,6 +1462,10 @@ class OutboxRelay:
     def _named(self, record: OutboxRecord) -> str:
         """The name to report ``record``'s destination by."""
         return record.message.destination_name + (" (large payloads)" if record.id in self._uploads_refused else "")
+
+    def _claims(self) -> int:
+        """How many records the next round claims at most: a batch on top of those it looks past."""
+        return self.batch_size + min(self._waiting + self._further, _MAX_LOOKED_PAST)
 
     def _idle(self) -> float:
         """How long to leave the store alone when records of destinations in trouble wait, until one is due.
@@ -1642,6 +1653,8 @@ class OutboxRelay:
                     self._give_up(self._store_error)
                 if count == 0 or self._unmarked:  # marked again soon: the claims run out
                     rest = pause if self._unmarked else max(pause, self._idle())
+                    if self._further and not self._unmarked and not failing:
+                        rest = 0.0  # what works may be behind what waits
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._stopped.wait(), timeout=rest)
                 if failing:
