@@ -528,6 +528,8 @@ class _GroupSequencer:
     async def _hand_back(self) -> None:
         """Hands back what waited behind a cancelled message, so that SQS redelivers its group in order."""
         try:
+            if self._consumer._stopping:
+                return  # as its policy says
             left, self._left = self._left, []
             for delivery in left:
                 self._consumer._note_handed_back(delivery)
@@ -1909,6 +1911,17 @@ class Consumer:
         with contextlib.suppress(FanferroError):
             await delivery.release()
 
+    async def _release_unless_stopping(self, delivery: Delivery) -> None:
+        """Releases a message whose task was cancelled, unless a stop has begun that leaves the unfinished.
+
+        As a task of its own: an application that cancels all its tasks may cancel the message's before the run's.
+        """
+        try:
+            if not self._stopping:
+                await self._release_quietly(delivery)
+        finally:
+            self._task_ended()
+
     async def _run(self, delivery: Delivery, *, counted: bool = False, task: bool = False) -> Outcome | None:
         """Processes one delivery; ``task``: this call is the message's whole task (see :meth:`_spawn`)."""
         try:
@@ -2070,10 +2083,13 @@ class Consumer:
             except asyncio.CancelledError:
                 if message._settlements is not None:
                     self._abandon_settlements(message)
-                if not message.settled and self.shutdown_policy.release_unfinished:
-                    with contextlib.suppress(Exception):
-                        message.outcome = "released"
-                        await delivery.release()
+                if not message.settled:
+                    if self.shutdown_policy.release_unfinished:
+                        with contextlib.suppress(Exception):
+                            message.outcome = "released"
+                            await delivery.release()
+                    elif not self._stopping:
+                        self._spawn(self._release_unless_stopping(delivery))
                 raise
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 # The process is ending, or the coroutine is being closed (it must not await then):

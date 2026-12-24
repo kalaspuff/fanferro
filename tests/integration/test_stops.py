@@ -263,7 +263,10 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(
         assert (await queue.approximate_count()).visible == visible + (release_unfinished and not swallows)
 
 
-async def test_a_group_goes_on_after_a_handler_that_cancels_itself(memory_client: fanferro.Client) -> None:
+@pytest.mark.parametrize("release_unfinished", [True, False])
+async def test_a_group_goes_on_after_a_handler_that_cancels_itself(
+    release_unfinished: bool, memory_client: fanferro.Client
+) -> None:
     queue, handled = memory_client.queue("stops-itself.fifo"), []
 
     async def handler(message: fanferro.Message[Any]) -> None:
@@ -274,13 +277,42 @@ async def test_a_group_goes_on_after_a_handler_that_cancels_itself(memory_client
             task.cancel()
             await asyncio.sleep(0)
 
-    consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60)
+    policy = fanferro.ShutdownPolicy(release_unfinished=release_unfinished)  # which says nothing before a stop
+    consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60, shutdown=policy)
     async with memory_client:
         await queue.send_batch([fanferro.OutgoingMessage(body={"n": n}, group_id="g") for n in range(3)])
         await consumer.start()
         await wait_for(lambda: len(handled) == 4, timeout=10)
         await consumer.stop()
     assert handled == [0, 0, 1, 2]
+
+
+@pytest.mark.parametrize("runs", ["consumer", "client"])
+@pytest.mark.parametrize("handler_first", [True, False])
+async def test_an_application_that_cancels_every_task_leaves_unfinished_messages(
+    handler_first: bool, runs: str, memory_client: fanferro.Client
+) -> None:
+    queue, handling = memory_client.queue("stops-all-left.fifo"), asyncio.Event()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handling.set()
+        await asyncio.sleep(60)
+
+    policy = fanferro.ShutdownPolicy(release_unfinished=False, release_prefetched=False)
+    consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60, shutdown=policy)
+    async with memory_client:
+        await queue.send_batch([fanferro.OutgoingMessage(body={"n": n}, group_id="g") for n in range(3)])
+        run = asyncio.create_task(
+            (consumer if runs == "consumer" else memory_client).run(install_signal_handlers=False)
+        )
+        await asyncio.wait_for(handling.wait(), 5)
+        others = asyncio.all_tasks() - {asyncio.current_task(), run}
+        for task in [*others, run] if handler_first else [run, *others]:
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(run, 5)
+        await wait_for(lambda: consumer.state == "stopped")
+        assert _visible(memory_client, queue) == 0
 
 
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
