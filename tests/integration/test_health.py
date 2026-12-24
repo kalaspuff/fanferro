@@ -324,8 +324,8 @@ async def test_a_consumer_replaced_as_soon_as_it_was_asked_to_stop_leaves_too(
         old = memory_client.consumer(queue, _ignore, wait_time=1)
         ending = asyncio.create_task(old.run(install_signal_handlers=False))
         await wait_for(lambda: old.state == ("starting" if starting else "running"), interval=0)
+        stopping = asyncio.create_task(old.stop()) if starting else None
         if starting:
-            stopping = asyncio.create_task(old.stop())
             await asyncio.sleep(0)
         else:
             old.request_stop()
@@ -333,7 +333,7 @@ async def test_a_consumer_replaced_as_soon_as_it_was_asked_to_stop_leaves_too(
         new = memory_client.consumer(queue, _ignore, wait_time=1)
         async with new:
             await asyncio.wait_for(ending, 10)
-            if starting:
+            if stopping is not None:
                 await stopping
             assert memory_client.consumers == [new]
             await wait_for(lambda: memory_client.health().ready())
