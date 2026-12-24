@@ -382,6 +382,52 @@ Use `Provisioning.assume()` (or `existing()` with read permissions) in productio
 manage infrastructure with IaC; reserve `ensure()` for development, tests and services that own
 their queues. See [Provisioning → IAM permissions](provisioning.md#iam-permissions).
 
+## Upgrading fanferro
+
+During a rolling deployment two versions of fanferro work side by side, and after a rollback the old
+one finds what the new one wrote. A version reads every format that earlier ones wrote: messages,
+dead letters, idempotency keys and outbox rows. Before each release every version since 0.10.1 is
+run against the new one, both ways. First do what "Before you upgrade" of each version in between
+says in the [changelog](https://github.com/kalaspuff/fanferro/blob/main/CHANGELOG.md): from 0.10,
+consumers need a route to SNS and the names of other services' payload buckets, and a PostgreSQL
+outbox store copied from the guide needs its table changed.
+
+An old version may not read what a newer one writes. So upgrade in this order, and roll back in the
+reverse one:
+
+1. **consumers** and Lambda functions, with whoever redrives or peeks at dead-letter queues;
+2. **outbox relays**, which send what applications stored;
+3. **publishers**, and applications that `prepare()` messages.
+
+What a consumer cannot read goes to its dead-letter queue with `message.decode_failed` (unless
+`on_decode_error` says otherwise), and `redrive()` brings it back once the consumer is upgraded. A
+row that a relay cannot read stays in the table, with an error in the log; a relay of 0.11 sends
+none of the others either until it is upgraded.
+
+| From | What needs the order |
+| --- | --- |
+| 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
+| 0.10 | Dataclass fields of type `timedelta` are ISO 8601 durations since 0.11.0, which 0.10 refuses ([message formats](message-formats.md#codecs)). Relays of 0.10 take ten attributes in a message, nine beside an offloaded payload: they give up a row with more, which stays in the table. Consumers of 0.10 dead-letter a message of ten attributes or more without the reason, and `redrive()` does not know where it came from: pass it the queue. |
+
+While both versions run:
+
+* An outage of S3, the SNS endpoint, an idempotency store or a schema registry uses up a message's
+  attempts sooner. Later versions [try again for about an
+  hour](failure-handling.md#when-s3-or-sns-cannot-be-reached). Consumers before 0.13 give up at once
+  or within seconds, and after some minutes where the certificate of an SNS notification is
+  missing; each receive of either version counts. `redrive()` brings back what they dead-lettered,
+  but with `on_exhausted="discard"` or `on_decode_error="discard"` they delete such messages: use
+  `"dead_letter"` until all are upgraded.
+* A version before 0.13 that deletes a subscription leaves the topic's permission in a queue policy
+  that a later one wrote. It allows more than it needs to, never less; `prune_topic_permissions()`
+  of the later version removes it.
+* 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
+  later versions, so a message with such an id may be processed once by each.
+
+Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
+messages over the size limit has to give `large_payloads=` to that client too, not to the relay's
+alone.
+
 ## Several environments in one AWS account
 
 When environments share an account (a dev environment per developer, several dev stacks,
