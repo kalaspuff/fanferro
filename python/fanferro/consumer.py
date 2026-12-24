@@ -1771,10 +1771,13 @@ class Consumer:
             return await self._process_message(message, slot, started)
         # Out of the except block: an error of an event hook would carry the panic along as its context.
         slot.release()
-        if self.delete_offloaded_payloads and _is_missing_payload(failure):
-            return self._counted(await self._payload_gone(delivery))
-        self._stats.decode_failures += 1
-        return self._counted(await self._undecodable(delivery, failure))
+        try:
+            if self.delete_offloaded_payloads and _is_missing_payload(failure):
+                return self._counted(await self._payload_gone(delivery))
+            self._stats.decode_failures += 1
+            return self._counted(await self._undecodable(delivery, failure))
+        finally:
+            del failure  # its traceback refers to this frame: no cycle that holds the delivery
 
     def _counted(self, outcome: Outcome | None) -> Outcome | None:
         """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""

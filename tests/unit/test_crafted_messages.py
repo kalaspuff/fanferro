@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
+import gc
 import json
+import logging
 import time
-from typing import Annotated, Any
+import weakref
+from typing import Annotated, Any, ClassVar
 
 import pydantic
 import pydantic.dataclasses
@@ -326,3 +329,36 @@ async def test_messages_whose_decoding_panics_are_dead_lettered(caplog: pytest.L
     assert "hidden" not in f"{dead.dead_letter_info} {caplog.text}"
     assert "cannot decode message" in caplog.text
     assert "a broken hook" in caplog.text
+
+
+class _RefusalError(Exception):
+    raised: ClassVar[list[weakref.ref[_RefusalError]]] = []
+
+    def __init__(self) -> None:
+        self.raised.append(weakref.ref(self))
+
+
+class _Refusing(_Panicking):
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        raise _RefusalError
+
+
+async def test_what_cannot_be_decoded_is_freed_without_the_garbage_collector() -> None:
+    # The error refers to the frame that held the delivery, with up to 1 MiB of body.
+    client = memory_client(envelope=_Panicking(), accept_envelopes=[_Refusing()])
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+
+    async def handle(message: fanferro.Message[bytes]) -> None:
+        raise AssertionError(message)
+
+    logging.disable()  # pytest keeps the records, with their errors
+    gc.disable()
+    try:
+        async with client:
+            await queue.send(b"one")
+            async with asyncio.timeout(5):
+                await client.consumer(queue, handle, wait_time=1).run_until_idle(pending=True)
+            assert [error() for error in _RefusalError.raised] == [None]
+    finally:
+        gc.enable()
+        logging.disable(logging.NOTSET)
