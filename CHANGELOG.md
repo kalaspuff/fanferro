@@ -83,7 +83,7 @@ Calls, consumers and shutdowns that hung or gave up:
 - **client:** `repr(client)`, `queue.url` and the errors of the AWS SDK no longer show the password or the query of an `endpoint_url` (#547)
 - **client:** A consumer that stopped and was replaced by a new one no longer keeps its client from being ready, and is not started again by `client.run()` (#565)
 - **consumer:** One crafted SNS notification no longer makes a consumer unready (#558)
-- **consumer:** On FIFO queues, a message whose worker crashed no longer reaches the dead-letter queue before the crashed worker's idempotency claim ends: its postponements double with each receive, up to 15 minutes (#552)
+- **consumer:** On FIFO queues, a message whose worker crashed no longer reaches the dead-letter queue before the crashed worker's idempotency claim ends: its postponements double with each receive, up to 15 minutes. Where several processes read the queue, it can still use up its attempts without a second try, as in 0.12.0 (#552)
 - **outbox:** What waited during an outage goes out within seconds of its end, also behind a large backlog (#530, #534)
 - **outbox:** `SqliteOutbox` leaves no rows claimed when a program ends (#493), and a relay notices that a destination has recovered behind records that are refused for themselves (#492)
 - **aws:** Payload URLs and SNS certificates are fetched again after a fault, for 15 seconds without data rather than 5 minutes (#529)
