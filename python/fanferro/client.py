@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import inspect
 import itertools
-import json
 import os
 import random
 import re
@@ -40,6 +39,7 @@ from fanferro.provisioning import (
     QueueAttributes,
     QueueInfo,
     TopicAttributes,
+    allows_source,
     attributes_to_aws,
 )
 from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
@@ -422,6 +422,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._replaced: set[Consumer] = set()
+        """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
         """The calls of :meth:`run` that have not returned. The coroutine of each holds it: one that nobody awaits
         takes it along."""
@@ -1198,7 +1200,7 @@ class Client:
         name = queue_url.rpartition("/")[2] if queue_url else report.name
         arn = f"{dead_letter.resource.arn.rpartition(':')[0]}:{name}"
         declared = next((d.expected for d in dead_letter.drift if d.attribute == "RedriveAllowPolicy"), None)
-        if declared is not None and _allows_source(declared, arn):
+        if declared is not None and allows_source(declared, arn):
             return (
                 f"{description}; the redrive_allow_policy of {dead_letter.name} differs from its spec, which allows "
                 "this queue: enable Provisioning(update=True) to apply it"
@@ -1233,12 +1235,23 @@ class Client:
             if handler is not None:
                 router.add(handler, fallback=True)
         consumer = Consumer(self, queue_handle, router, **options)
+        for other in list(self._consumers):
+            # A new one for the work of one that ended takes its place. Those that were made side by side don't: each
+            # counts, whichever stops first.
+            if (other.name, other.queue) == (consumer.name, consumer.queue):
+                if other.state == "stopped":
+                    self._forget(other)
+                elif other._asked_to_stop():
+                    self._replaced.add(other)
         self._consumers.append(consumer)
         return consumer
 
     @property
     def consumers(self) -> list[Consumer]:
-        """Consumers created by this client."""
+        """Consumers created by this client.
+
+        One that stopped leaves when another is created for its queue under its name.
+        """
         return list(self._consumers)
 
     @property
@@ -1262,16 +1275,21 @@ class Client:
         self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
-        """Removes a stopped consumer that only a helper used (``fanferro.testing.drain``)."""
+        """Lists a consumer no more: one that was replaced, or that only a helper used (``fanferro.testing.drain``)."""
         if consumer in self._consumers:
             self._consumers.remove(consumer)
 
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
+        if consumer not in self._consumers:  # one that was replaced runs again
+            self._consumers.append(consumer)
         self._telemetry.watch_consumer(consumer)
 
     def _unregister_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.discard(consumer)
+        if consumer in self._replaced:
+            self._replaced.discard(consumer)
+            self._forget(consumer)
         self._telemetry.consumer_stopped(consumer)
 
     @inspect.markcoroutinefunction
@@ -1696,14 +1714,3 @@ def _sharing_queues(subscriptions: list[Subscription]) -> list[list[Subscription
         group_of.update(dict.fromkeys(queues, key))
     order = {id(subscription): index for index, subscription in enumerate(subscriptions)}
     return [sorted(group, key=lambda s: order[id(s)]) for group in groups.values()]
-
-
-def _allows_source(redrive_allow_policy: str, arn: str) -> bool:
-    """Whether a ``RedriveAllowPolicy`` lets the queue ``arn`` use the queue as its dead-letter queue."""
-    try:
-        policy = json.loads(redrive_allow_policy)
-    except ValueError:
-        return False
-    if not isinstance(policy, dict):
-        return False
-    return policy.get("redrivePermission") == "allowAll" or arn in (policy.get("sourceQueueArns") or ())

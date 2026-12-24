@@ -108,6 +108,17 @@ class QueueInfo:
         return policy if isinstance(policy, dict) else None
 
 
+def allows_source(redrive_allow_policy: str, arn: str) -> bool:
+    """Whether a ``RedriveAllowPolicy`` lets the queue ``arn`` use the queue as its dead-letter queue."""
+    try:
+        policy = json.loads(redrive_allow_policy)
+    except ValueError:
+        return False
+    if not isinstance(policy, dict):
+        return False
+    return policy.get("redrivePermission") == "allowAll" or arn in (policy.get("sourceQueueArns") or ())
+
+
 @dataclass(frozen=True, slots=True)
 class TopicInfo:
     """A resolved topic."""
