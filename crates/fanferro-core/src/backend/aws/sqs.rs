@@ -533,8 +533,7 @@ fn receive_timeouts(configured: Option<&TimeoutConfig>, wait: Duration) -> Timeo
         let default = configured.read_timeout().map(|read| read + Duration::from_secs_f64(ARRIVAL));
         configured.operation_attempt_timeout().filter(|attempt| Some(*attempt) != default)
     });
-    let mut timeouts =
-        TimeoutConfig::builder().read_timeout(read).operation_attempt_timeout(at_least(wished, attempt));
+    let mut timeouts = TimeoutConfig::builder().read_timeout(read).operation_attempt_timeout(at_least(wished, attempt));
     if let Some(operation) = configured.and_then(TimeoutConfig::operation_timeout) {
         timeouts = timeouts.operation_timeout(operation.max(attempt));
     }
@@ -695,8 +694,9 @@ mod tests {
         let mut context = InterceptorContext::new(Input::erase(()));
         context.set_output_or_error(Err(OrchestratorError::timeout("16 s".into())));
         let [none, short, long] = [None, Some(17), Some(60)].map(|operation: Option<u64>| {
-            let timeouts = TimeoutConfig::builder().read_timeout(seconds(16));
-            Repeats::new(false, seconds(1), &timeouts.set_operation_timeout(operation.map(seconds)).build())
+            let mut timeouts = TimeoutConfig::builder().read_timeout(seconds(16));
+            timeouts.set_operation_timeout(operation.map(seconds));
+            Repeats::new(false, seconds(1), &timeouts.build())
         });
         for (elapsed, tight) in [(11, RetryAction::NoActionIndicated), (5, RetryAction::RetryForbidden)] {
             tokio::time::advance(seconds(elapsed)).await;
