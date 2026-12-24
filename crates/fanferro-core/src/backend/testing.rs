@@ -1321,6 +1321,8 @@ pub(crate) struct ChaosRates {
     pub(crate) lost_answer: f64,
     /// `SendMessage` (requeues and dead-letter forwards) is throttled.
     pub(crate) send_error: f64,
+    /// How long `GetQueueUrl` takes.
+    pub(crate) lookup_time: Duration,
 }
 
 impl ChaosRates {
@@ -1333,6 +1335,7 @@ impl ChaosRates {
         entry_error: 0.0,
         lost_answer: 0.0,
         send_error: 0.0,
+        lookup_time: Duration::ZERO,
     };
 }
 
@@ -1553,6 +1556,8 @@ impl SqsApi for ChaosSqs {
         Ok(self.merge(&failed, results))
     }
     async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
+        let time = self.rates.lock().lookup_time;
+        tokio::time::sleep(time).await;
         self.inner.get_queue_url(name, owner_account_id).await
     }
     async fn get_queue_attributes(&self, queue_url: &str) -> Result<StringMap> {
