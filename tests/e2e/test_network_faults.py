@@ -266,3 +266,29 @@ async def test_stopping_in_an_outage_waits_once_for_everything(
             finish.set()
             took = dict(zip(queues, await asyncio.gather(*stops), strict=True))
             assert max(took.values()) < 15, took
+
+
+@pytest.mark.parametrize(
+    "timeouts",
+    [TIMEOUTS, fanferro.Timeouts(connect=1, read=None, attempt=1.2)],
+    ids=["read-timeout", "attempt-timeout"],
+)
+async def test_idle_connections_that_died_cost_one_timeout(
+    timeouts: fanferro.Timeouts, proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """The network was away for a moment in which nobody called, and forgot the connections: a NAT gateway that failed
+    over, a service that moved."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    async with connect(proxy, timeouts=timeouts) as client:
+        sending = client.queue(queue.name)
+        await asyncio.gather(*[sending.send({"n": n}) for n in range(20)])
+        assert proxy.connections >= 5
+        with proxy.outage("blackhole"):
+            await asyncio.sleep(0.1)
+        arrived = len(proxy.calls)
+        await sending.send({"n": 20})
+        # The first attempt went to a dead connection, which the proxy doesn't list.
+        assert len(proxy.calls) == arrived + 1
+        # The others are given up with it.
+        await wait_for(lambda: not proxy.silenced(), timeout=10)

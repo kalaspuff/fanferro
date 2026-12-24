@@ -172,7 +172,7 @@ impl ProviderHttp {
 
 /// The SDK's default HTTPS client (hyper 1.x, rustls with aws-lc), with the given proxies. It is
 /// built with its first request.
-fn http_client(proxy: fn() -> ProxyConfig) -> SharedHttpClient {
+pub(super) fn http_client(proxy: fn() -> ProxyConfig) -> SharedHttpClient {
     aws_smithy_http_client::Builder::new().build_with_connector_fn(move |settings, components| {
         let mut connector =
             aws_smithy_http_client::Connector::builder().tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc));

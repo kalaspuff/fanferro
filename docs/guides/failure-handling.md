@@ -288,6 +288,8 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below).
   In an outage a quota for each client and service keeps the retries to about four per second, so that they add
   little to the load of a service that fails; within seconds of its end calls are retried again.
+* After a call that got no answer the client opens new connections: those that lay idle are likely as dead (a NAT
+  gateway that failed over, a service that moved to other addresses), and each would cost a call its timeout.
 * An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
   `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
   retried, and the error (`kind="transient"`) says what came instead.
@@ -298,7 +300,8 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   received messages and of messages sent to standard queues are verified.
 * The receive loops back off on errors (1 s → 10 s) and recover by themselves. A long poll that
   gets no answer is given up 15 s after its wait time, so that health checks tell an outage from a consumer that
-  is stuck. `receive.failed` and `lease.extension_failed` are emitted at most once a minute for the same error;
+  is stuck; the receives after it wait for a second only until one succeeds, so that consumers are back within
+  seconds of the network. `receive.failed` and `lease.extension_failed` are emitted at most once a minute for the same error;
   the metrics (`receive_errors`, `lease_extension_failures`) count every failure.
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
