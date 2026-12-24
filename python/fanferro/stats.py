@@ -241,7 +241,8 @@ class ConsumerStats(_Snapshot):
         processed: Messages whose handler returned (or that were settled by an action).
         failed: Handler calls that raised, those that raised :class:`~fanferro.Retry`,
             :class:`~fanferro.Requeue` or :class:`~fanferro.Reject` included (not
-            :class:`~fanferro.Discard`, which counts as ``discarded``).
+            :class:`~fanferro.Discard`, which counts as ``discarded``), and messages whose handler could
+            not run, since the idempotency store or what their codec asks was out.
         retried: Messages settled to be processed again: retried after a backoff (by the handler,
             an exception or a failure action) or requeued as a new copy. Settlements that failed
             are not counted (the message comes back when its visibility timeout runs out).
@@ -249,7 +250,8 @@ class ConsumerStats(_Snapshot):
             ``message.discard()`` and the ``"discard"`` failure actions.
         duplicates: Messages skipped as duplicates by the idempotency store.
         unroutable: Messages no route matched.
-        decode_failures: Messages whose envelope, transport or codec could not decode them.
+        decode_failures: Messages whose envelope, transport or codec could not decode them (not those whose
+            codec could not reach what it asks, which count as ``failed``).
         handler_seconds: Total time spent in handlers, in seconds.
         engine: The receive engine's counters and gauges.
     """

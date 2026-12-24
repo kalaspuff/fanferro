@@ -58,6 +58,13 @@ client = fanferro.Client(codecs=fanferro.CodecRegistry([AvroCodec(), *fanferro.c
 
 Per message or destination: `publish(obj, codec="json")`, `client.topic("x", codec=MyCodec())`.
 
+An error of `decode()` means that the body is no good, and the message goes to the dead-letter queue. A codec that
+needs something else to decode, such as a schema registry, says that this is out with a `ConnectionError`, a
+`TimeoutError`, a `socket.gaierror` or an error with `retryable = True`, also as what led to its error, as with the
+errors of urllib, requests and httpx: the message then
+[goes back to its queue for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). `decode()` runs on the event
+loop, so cache what you fetch, or load it before the consumer starts.
+
 Plain data is read and written with Python's `json`. Another library can do it, such as msgspec:
 `JsonCodec(dumps=msgspec.json.encode, loads=msgspec.json.decode)`. A parser reads what senders wrote, so
 use one that is safe with untrusted data. Don't use orjson: it has
