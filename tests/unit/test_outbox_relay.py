@@ -340,6 +340,33 @@ async def test_a_store_that_closes_the_client_does_not_wait_for_itself(
         await asyncio.wait_for(memory_client._closing, 5)
 
 
+async def test_a_task_that_a_store_started_waits_for_the_relay_as_it_closes_the_client(
+    memory_client: fanferro.Client,
+) -> None:
+    # An application that shuts down as its database goes: it closes that once the relay marked what it published.
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if not closing:
+                closing.append(asyncio.create_task(close()))
+            return await super().claim_batch(limit)
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            await _turns()
+            await super().mark_published(ids)
+
+    async def close() -> list[str]:
+        await memory_client.close()
+        return [relay.state, *store.published]
+
+    closing: list[asyncio.Task[list[str]]] = []
+    store = Store()
+    async with memory_client:
+        record = store.add(await memory_client.queue("outbox-shutdown").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, store)
+        await asyncio.wait_for(relay.run(), 5)
+        assert await asyncio.wait_for(closing[0], 5) == ["stopped", record]
+
+
 async def test_a_hook_that_closes_the_client_waits_for_the_relay(memory_client: fanferro.Client) -> None:
     class Store(InMemoryOutbox):
         async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:

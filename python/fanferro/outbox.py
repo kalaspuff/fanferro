@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, PendingRun, optional_seconds, seconds
 from fanferro.errors import ConfigurationError, ShutdownError
-from fanferro.events import EventKind, failure_is_due, running_relay
+from fanferro.events import EventKind, failure_is_due
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 from fanferro.stats import RelayFailure, RelayHealth
 
@@ -307,8 +307,8 @@ class _Trouble:
         return self.until + max(0.0, 2 * self.took - self.wait)
 
 
-async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
-    """Runs coroutines at once, raising the first error as it is.
+async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyncio.Future[Any]]) -> None:
+    """Runs coroutines at once, raising the first error as it is. Their tasks are ``known`` while they run.
 
     When one raises, the others are cancelled and waited for first. ``KeyboardInterrupt`` is
     raised here too, rather than handed to the event loop as a task would.
@@ -328,6 +328,9 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
         return None
 
     tasks.extend(asyncio.ensure_future(guarded(coroutine)) for coroutine in coroutines)
+    known.update(tasks)
+    for task in tasks:
+        task.add_done_callback(known.discard)
     try:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
@@ -473,7 +476,7 @@ class _Round:
         ]
         work.extend(in_turn(limit(group[0], _MAX_CONCURRENT_GROUPS), group) for group in groups.values())
         try:
-            await _together(work)
+            await _together(work, self.relay._working)
         finally:  # before the store marks what was published, which may take long
             now = time.monotonic()
             self._took.update({identifier: now - sent for identifier, sent in self._sending.items()})
@@ -499,7 +502,7 @@ class _Round:
                     self._unrecorded.append((self._answered(record), result.error))
 
         batches = [records[start : start + _BATCH] for start in range(0, len(records), _BATCH)]
-        await _together([publish(batch) for batch in batches])
+        await _together([publish(batch) for batch in batches], self.relay._working)
         await self.mark_published()
         await self._record_failures()
 
@@ -1235,6 +1238,8 @@ class OutboxRelay:
         self._unmarked: list[str] = []
         """Ids of records published in the last round that the store failed to mark."""
         self._settling: set[asyncio.Task[None]] = set()
+        self._working: set[asyncio.Future[Any]] = set()
+        """The tasks of the round in progress, but for the one that settles it."""
         self._register()
 
     def _register(self) -> None:
@@ -1731,7 +1736,6 @@ class OutboxRelay:
 
     async def _run(self) -> None:
         self._task = asyncio.current_task()
-        running_relay.set(self)
         for trouble in self._troubles.values():  # no round has looked since the relay stopped
             trouble.missing = trouble.seen
         pause = self.poll_interval
@@ -1771,7 +1775,6 @@ class OutboxRelay:
                 if all(task.done() for task in self._settling):
                     await self._mark_again(cancelled=cancelled)
             finally:
-                running_relay.set(None)
                 self._end(self._ended)
 
     def _end(self, ended: asyncio.Future[None] | None) -> None:
@@ -1794,6 +1797,11 @@ class OutboxRelay:
             consecutive_failures=self._store_failures,
         )
         raise error
+
+    def _within_round(self) -> bool:
+        """Whether the running task is one of the relay's: a call of its store is what runs."""
+        task = asyncio.current_task()
+        return task is not None and (task is self._task or task in self._settling or task in self._working)
 
     async def _wait_ended(self) -> None:
         """Waits until :meth:`run` has ended, unless it belongs to another event loop."""
