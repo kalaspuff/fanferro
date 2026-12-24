@@ -21,6 +21,7 @@ from fanferro.config import AwsRetry, Credentials, Timeouts
 from fanferro.envelopes import Envelope, Raw, as_tuple
 from fanferro.errors import (
     ConfigurationError,
+    ConsumerStateError,
     FanferroError,
     ProvisioningError,
     ResourceUnavailableError,
@@ -1250,9 +1251,33 @@ class Client:
     def consumers(self) -> list[Consumer]:
         """Consumers created by this client.
 
-        One that stopped leaves when another is created for its queue under its name.
+        One that stopped leaves when another is created for its queue under its name, or with :meth:`remove`.
         """
         return list(self._consumers)
+
+    def remove(self, consumer: Consumer) -> None:
+        """Forgets a consumer that is not to run again: a stopped one counts as work that is not done.
+
+        It leaves :attr:`consumers`, :meth:`health` and so the probes of :mod:`fanferro.health`, :meth:`metrics` and
+        what :meth:`run` without arguments runs::
+
+            await consumer.stop()
+            client.remove(consumer)
+
+        So does one that failed, which the client is not live with, and one that never ran. Starting it again makes it
+        count again. Removing one that was removed before does nothing.
+
+        Raises:
+            ConsumerStateError: It has not stopped; stop it first.
+            ConfigurationError: It is a consumer of another client.
+        """
+        if consumer._client is not self:
+            raise ConfigurationError(f"consumer {consumer.name!r} belongs to another client; remove it from that one")
+        if consumer.state not in ("created", "stopped"):
+            raise ConsumerStateError(
+                f"consumer {consumer.name!r} is {consumer.state}; stop it before you remove it: await consumer.stop()"
+            )
+        self._forget(consumer)
 
     @property
     def relays(self) -> list[OutboxRelay]:
@@ -1275,13 +1300,13 @@ class Client:
         self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
-        """Lists a consumer no more: one that was replaced, or that only a helper used (``fanferro.testing.drain``)."""
+        """Lists a consumer no more: replaced, removed, or used by a helper only (``fanferro.testing.drain``)."""
         if consumer in self._consumers:
             self._consumers.remove(consumer)
 
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
-        if consumer not in self._consumers:  # one that was replaced runs again
+        if consumer not in self._consumers:  # one that was replaced or removed runs again
             self._consumers.append(consumer)
         self._telemetry.watch_consumer(consumer)
 

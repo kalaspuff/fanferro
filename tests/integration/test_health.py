@@ -284,6 +284,74 @@ async def test_a_consumer_that_was_replaced_leaves_the_client_healthy(
         assert not memory_client.health().ready()  # none has taken the place of the last
 
 
+async def test_a_consumer_that_was_removed_counts_no_more(memory_client: fanferro.Client) -> None:
+    began, end = asyncio.Event(), asyncio.Event()
+
+    async def slow(_: object) -> None:
+        began.set()
+        await end.wait()
+
+    async with memory_client:
+        stays = memory_client.consumer("stays", _ignore, wait_time=1)
+        goes = memory_client.consumer("goes", slow, wait_time=1)
+        async with stays:
+            await goes.start()
+            await wait_for(lambda: memory_client.health().ready())
+            with pytest.raises(fanferro.ConsumerStateError, match=r"is running; stop it .*await consumer\.stop\(\)"):
+                memory_client.remove(goes)
+            await goes.queue.send({"n": 1})
+            await began.wait()
+            stopping = asyncio.create_task(goes.stop())
+            await wait_for(lambda: goes.state == "stopping")
+            with pytest.raises(fanferro.ConsumerStateError, match="is stopping"):
+                memory_client.remove(goes)
+            end.set()
+            await stopping
+            assert not memory_client.health().ready()  # it may be about to start again
+            memory_client.remove(goes)
+            memory_client.remove(goes)
+            assert memory_client.consumers == [stays]
+            assert memory_client.health().ready()
+            assert list(memory_client.health().consumers) == list(memory_client.metrics().consumers) == ["stays"]
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: memory_client.health().ready())
+        assert (stays.state, goes.state) == ("running", "stopped")
+        await goes.start()  # it counts again
+        assert memory_client.consumers == [stays, goes]
+        await goes.stop()
+        assert not memory_client.health().ready()
+        memory_client.stop()
+        await run
+
+
+async def test_a_consumer_that_failed_or_never_ran_can_be_removed(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail() -> None:
+        raise RuntimeError("no start")
+
+    async with memory_client:
+        never = memory_client.consumer("never", _ignore)
+        failed = memory_client.consumer("failed", _ignore)
+        monkeypatch.setattr(failed, "_start", fail)
+        with pytest.raises(RuntimeError, match="no start"):
+            await failed.start()
+        assert not memory_client.health().healthy()
+        memory_client.remove(failed)
+        assert memory_client.health().healthy()
+        assert not memory_client.health().ready()
+        memory_client.remove(never)
+        assert memory_client.health().ready()
+        with pytest.raises(fanferro.ConfigurationError, match="no consumers"):
+            await memory_client.run()
+
+
+async def test_a_consumer_of_another_client_cannot_be_removed(memory_client: fanferro.Client) -> None:
+    consumer = testing.memory_client().consumer("orders", _ignore)
+    with pytest.raises(fanferro.ConfigurationError, match="'orders' belongs to another client"):
+        memory_client.remove(consumer)
+
+
 async def test_a_consumer_replaced_while_it_stops_leaves_once_it_has(memory_client: fanferro.Client) -> None:
     began, end = asyncio.Event(), asyncio.Event()
 
