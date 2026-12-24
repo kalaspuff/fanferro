@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LoopLocal",
+    "as_encodable",
     "by_identity",
     "check_choice",
     "encodable",
@@ -42,6 +43,11 @@ def encodable(text: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+def as_encodable(text: str) -> str:
+    """``text`` with its lone surrogates, such as those of a file name that is not UTF-8, written as escapes."""
+    return text if encodable(text) else text.encode("utf-8", "backslashreplace").decode()
 
 
 def substitute(hint: Any, types_by_parameter: Mapping[Any, Any]) -> Any:

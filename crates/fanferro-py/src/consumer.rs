@@ -497,16 +497,24 @@ impl PyDelivery {
         self.settle(py, move |delivery| async move { delivery.lease.extend(timeout).await })
     }
 
-    /// Forwards the message to the dead-letter queue, then deletes it (awaitable).
-    #[pyo3(signature = (reason, details=None))]
+    /// Forwards the message to the dead-letter queue, then deletes it (awaitable). A `patient` one is tried again
+    /// for two minutes while the queue is out.
+    #[pyo3(signature = (reason, details=None, *, patient=true))]
     fn dead_letter<'py>(
         &self,
         py: Python<'py>,
         reason: String,
         details: Option<StringMap>,
+        patient: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let StringMap(details) = details.unwrap_or_default();
-        self.settle(py, move |delivery| async move { delivery.lease.dead_letter(&reason, &details).await })
+        self.settle(py, move |delivery| async move {
+            if patient {
+                delivery.lease.dead_letter(&reason, &details).await
+            } else {
+                delivery.lease.dead_letter_at_once(&reason, &details).await
+            }
+        })
     }
 
     /// Re-enqueues a copy with `fanferro.attempt=attempt`, then deletes the original (awaitable).
