@@ -361,9 +361,7 @@ impl Lease {
             self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
-        if let Err(command) = queue.push(command)
-            && let Some(reply) = command.reply
-        {
+        if let Err(Some(reply)) = queue.push(command) {
             reply.send(Err(Error::Shutdown("the consumer is closed".into())));
         }
     }

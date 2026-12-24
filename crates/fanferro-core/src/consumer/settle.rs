@@ -104,12 +104,12 @@ pub(crate) struct SettleQueue {
 }
 
 impl SettleQueue {
-    /// Queues a settlement (hands it back when the consumer is closed).
-    pub(crate) fn push(&self, command: SettleCommand) -> std::result::Result<(), SettleCommand> {
+    /// Queues a settlement (hands back where its outcome goes when the consumer is closed).
+    pub(crate) fn push(&self, command: SettleCommand) -> std::result::Result<(), Option<Reply>> {
         let wake = {
             let mut pending = self.pending.lock();
             if pending.closed {
-                return Err(command);
+                return Err(command.reply);
             }
             let first = pending.is_empty();
             let hurry = command.urgent || command.awaited || command.waiting_handlers.is_some();
