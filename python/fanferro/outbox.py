@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, optional_seconds, seconds
-from fanferro.errors import ConfigurationError
+from fanferro.errors import ConfigurationError, ShutdownError
 from fanferro.events import EventKind, failure_is_due
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 from fanferro.stats import RelayFailure, RelayHealth
@@ -241,6 +241,20 @@ class _NotAttempted(Exception):  # noqa: N818 - not an error of the record itsel
     """Passed to ``mark_failed`` for a record the round did not attempt (stores without ``release``)."""
 
     retryable = True
+
+
+def _refuses_any(error: BaseException) -> bool:
+    """Whether the destination, its bucket or the relay's client would fail any message this way."""
+    if getattr(error, "kind", None) in _REFUSED_BY_DESTINATION:
+        return True
+    if getattr(error, "retryable", False):
+        return False
+    if isinstance(error, (ShutdownError, ConfigurationError)):  # a client from before a fork, or without a region
+        return True
+    if getattr(error, "service", None) in ("s3", "sts"):  # what they are asked holds nothing of the message
+        return True
+    # What SNS says to the ARN of a topic in another region (docs/parity S3).
+    return getattr(error, "kind", None) == "invalid_request" and "TopicArn" in str(error)
 
 
 def _may_pass(error: BaseException) -> bool:
@@ -533,7 +547,7 @@ class _Round:
         """Tells the store (an error of the store is logged: the round goes on)."""
         self._answered(record)
         self.failed.append((record, error))
-        refused = getattr(error, "kind", None) in _REFUSED_BY_DESTINATION
+        refused = _refuses_any(error)
         # Only records with a large payload need its bucket: the others of the destination go out.
         # (An upload asks STS for the account that owns the bucket; nothing else here does.)
         upload = getattr(error, "service", None) in ("s3", "sts")
@@ -1096,7 +1110,8 @@ class OutboxRelay:
     Nothing else counts, and such records are retried until they are published: errors that may pass
     (throttling, timeouts, network errors), rounds spent behind an earlier record of a FIFO group,
     and errors that would refuse any message (a missing permission, expired credentials, a KMS key, a
-    topic or queue that does not exist). A destination with an error of that last sort is reported once,
+    topic or queue that does not exist or is in another region, whatever S3 refuses, a client that was
+    created before a ``fork()`` or has no region). A destination with an error of that last sort is reported once,
     as an ``outbox.destination_refused`` event and in the log. :meth:`health` tells which destinations refuse, and
     when the oldest record that waits was prepared.
 
@@ -1307,7 +1322,7 @@ class OutboxRelay:
         now = time.monotonic()
         about = (str(getattr(error, name, None)) for name in ("service", "category", "code"))
         name = (_address(message), type(error).__name__, *about)
-        if not _may_pass(error) and getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION:
+        if not _may_pass(error) and not _refuses_any(error):
             name = (*name, message.message_id)
         reported = self._publish_reported
         while reported and now - reported[oldest := next(iter(reported))] >= _REPORTED_EVERY:
@@ -1566,8 +1581,7 @@ class OutboxRelay:
         """Records a failed attempt, or gives the record up (see :class:`OutboxRelay`): whether the store did."""
         failures = self._failures
         count = 0
-        its_own_fault = getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION
-        if its_own_fault and not getattr(error, "retryable", False):
+        if not getattr(error, "retryable", False) and not _refuses_any(error):
             count = failures.pop(record.id, 0) + 1
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:

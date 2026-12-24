@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+import os
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -417,6 +419,90 @@ async def test_a_mistake_that_refuses_every_message_gives_no_record_up(
         (True, False),
         (False, True),
     ], "one error when it starts, and a line when it ends"
+
+
+@pytest.mark.parametrize(
+    ("operation", "code", "message", "status"),
+    [
+        # What S3 answers for the bucket or the credentials, which other kinds than "access_denied" cover.
+        ("s3:PutObject", "InvalidToken", "The provided token is malformed or otherwise invalid.", 400),
+        ("s3:PutObject", "PermanentRedirect", "The bucket must be addressed using the specified endpoint.", 400),
+        ("s3:PutObject", "AuthorizationHeaderMalformed", "the region 'us-east-1' is wrong", 400),
+        # SNS, for a topic of another region than the client's (docs/parity S3).
+        ("sns:Publish", "InvalidParameter", "Invalid parameter: TopicArn", 400),
+    ],
+)
+async def test_what_has_nothing_to_do_with_a_record_gives_none_up(
+    operation: str, code: str, message: str, status: int
+) -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker, large_payloads=fanferro.LargePayloads("payloads", threshold=1_000))
+    topic = client.topic("elsewhere")
+    outbox = InMemoryOutbox()
+    async with client:
+        ids = [outbox.add(await topic.prepare({"n": n, "text": "x" * 2_000})) for n in range(4)]
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        refusals: list[str] = []
+        client.on("outbox.*", lambda event: refusals.append(event.kind))
+        with broker.fail(operation, code=code, message=message, status=status):
+            for _ in range(6):
+                assert await relay.run_once() == 0
+            assert (len(outbox.pending), outbox.abandoned) == (4, [])
+            assert len(relay.health().refusing) == 1
+        while outbox.pending:
+            assert await relay.run_once() > 0
+        assert sorted(outbox.published) == sorted(ids)
+    assert refusals == ["outbox.destination_refused", "outbox.destination_recovered"]
+
+
+async def test_a_record_that_sns_refuses_for_itself_is_still_given_up() -> None:
+    broker = fanferro.MemoryBroker()
+    client = make_client(broker=broker)
+    topic = client.topic("events")
+    outbox = InMemoryOutbox()
+    async with client:
+        outbox.add(await topic.prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        with broker.fail("sns:Publish", code="InvalidParameter", message="Invalid parameter: Message too long"):
+            for _ in range(3):
+                await relay.run_once()
+    assert (outbox.pending, len(outbox.abandoned)) == ([], 1)
+
+
+async def test_a_client_without_a_region_gives_no_record_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    memory = make_client()
+    outbox = InMemoryOutbox()
+    async with memory:
+        for n in range(3):
+            outbox.add(await memory.queue("orders").prepare({"n": n}))
+    client = fanferro.Client(credentials=fanferro.Credentials("key", "secret"))
+    relay = OutboxRelay(client, outbox, max_attempts=2)
+    for _ in range(4):
+        assert await relay.run_once() == 0
+    assert (len(outbox.pending), outbox.abandoned) == (3, [])
+    assert "no AWS region configured" in str(relay.health().refusing)
+
+
+async def test_a_relay_of_a_client_from_before_a_fork_gives_no_record_up() -> None:
+    client = make_client()
+    outbox = InMemoryOutbox()
+    async with client:
+        for n in range(3):
+            outbox.add(await client.queue("orders").prepare({"n": n}))
+        relay = OutboxRelay(client, outbox, max_attempts=2)
+        with pytest.MonkeyPatch.context() as patch:
+            refused = fanferro.ShutdownError("this fanferro client was created before fork()")
+            patch.setattr(client, "publish_prepared_batch", AsyncMock(side_effect=refused))
+            for _ in range(4):
+                assert await relay.run_once() == 0
+        assert (len(outbox.pending), outbox.abandoned) == (3, [])
+        assert "before fork()" in str(relay.health().refusing)
+        while outbox.pending:
+            assert await relay.run_once() > 0
 
 
 async def test_a_refusing_destination_is_tried_with_one_record_and_looked_past(monkeypatch: pytest.MonkeyPatch) -> None:
