@@ -379,11 +379,16 @@ class ConsumerHealth(_HealthSnapshot):
         consecutive_receive_failures: Receives that failed since the last one that succeeded.
         last_error: The latest failed receive, also after later receives succeeded (``None`` if
             none failed).
-        sns_certificate_failures: Messages released because the certificate of their SNS signature
-            could not be fetched (a network failure, a timeout, an error of the SNS endpoint: see
-            :class:`~fanferro.Client` ``verify_sns_signatures``) since a signature was last checked.
-            The run also ends when no fetch failed for 6 minutes, longer than a released message
-            takes to come back (the messages were dead-lettered or deleted, and no other came).
+        payload_failures: Payloads in S3 that could not be fetched for a reason that may pass (no answer, an error of
+            S3 or KMS, denied access), and whose messages went back to the queue, since a payload was last fetched.
+            The run also ends when none failed for 6 minutes.
+        payload_failing_since: When the current run of :attr:`payload_failures` started (UTC; ``None`` while there is
+            none).
+        last_payload_error: The latest failed fetch of a payload, also after later ones succeeded (``None`` if none
+            failed).
+        sns_certificate_failures: Likewise the certificates of SNS signatures that could not be fetched (a network
+            failure, a timeout, an error of the SNS endpoint: see :class:`~fanferro.Client`
+            ``verify_sns_signatures``) since a signature was last checked.
         sns_certificate_failing_since: When the current run of :attr:`sns_certificate_failures`
             started (UTC; ``None`` while there is none).
         last_sns_certificate_error: The latest failed fetch of an SNS signing certificate, also after
@@ -406,6 +411,9 @@ class ConsumerHealth(_HealthSnapshot):
     receive_gap: float
     consecutive_receive_failures: int
     last_error: ReceiveFailure | None
+    payload_failures: int = 0
+    payload_failing_since: datetime.datetime | None = None
+    last_payload_error: ReceiveFailure | None = None
     sns_certificate_failures: int = 0
     sns_certificate_failing_since: datetime.datetime | None = None
     last_sns_certificate_error: ReceiveFailure | None = None
@@ -484,7 +492,7 @@ class ConsumerHealth(_HealthSnapshot):
                 error = self.last_sns_certificate_error
                 text = (
                     f"consumer {self.name} has not fetched the certificate of SNS signatures for {failing:.0f} s"
-                    f" ({self.sns_certificate_failures} messages released"
+                    f" ({self.sns_certificate_failures} messages went back to the queue"
                     f"{self._failure_text(error, ', ')}): it needs outbound HTTPS to the"
                     " SNS endpoint (a NAT gateway or an SNS interface VPC endpoint), or verify_sns_signatures=False"
                     " when only your topics may send to the queue"

@@ -60,6 +60,7 @@ use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
 use crate::transport::DecodedBody;
+use crate::transport::claim_check::may_pass;
 use crate::transport::sns_notification::{self, SnsInfo, SnsMessageKind};
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
@@ -88,6 +89,14 @@ pub struct Delivery {
     pub unwrapped: Unwrapped,
     /// When the message was received.
     pub received_at: OffsetDateTime,
+}
+
+impl Delivery {
+    /// Whether something that the message needs could not be fetched for a reason that may pass: its payload, or the
+    /// certificate of its SNS signature. It is to be tried again rather than failed as undecodable.
+    pub fn unfetched(&self) -> bool {
+        self.decoded.as_ref().is_err_and(may_pass)
+    }
 }
 
 /// The outcome of unwrapping a delivery with the engine's envelopes.
@@ -285,15 +294,52 @@ pub struct ReceiveHealth {
     pub consecutive_failures: u32,
     /// The latest failed receive (also after later receives succeeded).
     pub last_error: Option<ReceiveFailure>,
-    /// Messages released because the certificate of their SNS signature could not be fetched
-    /// (a network failure, a timeout, an error of the SNS endpoint) since a signature was last
-    /// checked; the run also ends when no fetch failed for 6 minutes (longer than a released
-    /// message takes to come back).
-    pub sns_certificate_failures: u32,
-    /// When the current run of [`Self::sns_certificate_failures`] started.
-    pub sns_certificate_failing_since: Option<OffsetDateTime>,
-    /// The latest failed fetch of an SNS signing certificate (also after later ones succeeded).
-    pub last_sns_certificate_error: Option<ReceiveFailure>,
+    /// Fetches of offloaded payloads that failed for a reason that may pass (see [`Delivery::unfetched`]).
+    pub payloads: FetchHealth,
+    /// Likewise the certificates of SNS signatures.
+    pub sns_certificates: FetchHealth,
+}
+
+/// How fetching what messages need goes: a payload from S3, the certificate of an SNS signature.
+#[derive(Clone, Debug, Default)]
+pub struct FetchHealth {
+    /// Fetches that failed since one succeeded. The run also ends when none failed for 6 minutes.
+    pub failures: u32,
+    /// When the current run of [`Self::failures`] started.
+    pub failing_since: Option<OffsetDateTime>,
+    /// The latest failed fetch (also after later ones succeeded).
+    pub last_error: Option<ReceiveFailure>,
+    /// When a fetch last failed, and when the run was last reported with an event.
+    failed_at: Option<Instant>,
+    reported_at: Option<Instant>,
+}
+
+impl FetchHealth {
+    /// Ends a run of failures, since a fetch succeeded or none failed for long.
+    fn end(&mut self) {
+        (self.failures, self.failing_since, self.reported_at) = (0, None, None);
+    }
+
+    /// Records a failure. Returns how many there are, if that is to be reported.
+    fn failed(&mut self, error: &Error) -> Option<u32> {
+        self.expire();
+        let at = OffsetDateTime::now_utc();
+        self.failures = self.failures.saturating_add(1);
+        self.failing_since.get_or_insert(at);
+        self.last_error = Some(ReceiveFailure { error: error.clone(), at });
+        self.failed_at = Some(Instant::now());
+        if self.reported_at.is_some_and(|at| at.elapsed() < FETCH_REPORT_INTERVAL) {
+            return None;
+        }
+        self.reported_at = Some(Instant::now());
+        Some(self.failures)
+    }
+
+    fn expire(&mut self) {
+        if self.failed_at.is_some_and(|at| at.elapsed() > FETCH_RUN_TIMEOUT) {
+            self.end();
+        }
+    }
 }
 
 /// A failed receive (see [`ReceiveHealth::last_error`]).
@@ -319,45 +365,21 @@ struct HealthState {
     last_error: Option<ReceiveFailure>,
     /// Failed receives reported with an event.
     reports: Reports,
-    sns_certificates: CertificateHealth,
+    payloads: FetchHealth,
+    sns_certificates: FetchHealth,
 }
 
-/// How fetching the certificates of SNS signatures goes (see [`ReceiveHealth`]).
-#[derive(Debug, Default)]
-struct CertificateHealth {
-    consecutive_failures: u32,
-    failing_since: Option<OffsetDateTime>,
-    last_error: Option<ReceiveFailure>,
-    /// When the current run of failures was last reported with an event.
-    reported_at: Option<Instant>,
-    /// When a fetch last failed.
-    failed_at: Option<Instant>,
-}
-
-impl CertificateHealth {
-    /// Whether a run of failures is going on: a fetch failed within the time a released message
-    /// takes to come back. A run also ends without a message that verifies, when the messages it
-    /// released were dead-lettered or deleted and none came since.
-    fn failing(&self) -> bool {
-        self.consecutive_failures > 0 && self.failed_at.is_some_and(|at| at.elapsed() <= SNS_CERTIFICATE_RUN_TIMEOUT)
-    }
-}
-
-/// The delay before a message whose SNS signing certificate could not be fetched is received
-/// again, doubled with each receive up to [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
-const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
-const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
 /// few seconds with retries; without an answer, a delete and all its retries would hold up the shutdown for minutes,
 /// longer than orchestrators wait before they kill a process. After it each call left gets two seconds more
 /// (`settle::LAST_CALL`), and what is not settled then is received again: about 10 s
 /// in all, and 14 s at most (a copy, the delete of its original and the release of other messages, one after another).
 const SETTLE_GRACE: Duration = Duration::from_secs(8);
-/// How often a run of SNS certificate failures is reported with an event.
-const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
-/// How long after the last failed fetch a run of SNS certificate failures ends without a message
-/// that verifies: a message it released comes back within [`SNS_CERTIFICATE_MAX_RETRY_DELAY`].
-const SNS_CERTIFICATE_RUN_TIMEOUT: Duration = Duration::from_secs(360);
+/// How often fetches that fail are reported with an event.
+const FETCH_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// How long after the last failed fetch a run of them ends without one that succeeds: the message may have been
+/// dead-lettered or deleted, and a consumer is not ready while certificates fail (one crafted message is enough).
+const FETCH_RUN_TIMEOUT: Duration = Duration::from_secs(360);
 
 /// The host of a URL, for events.
 fn url_host(url: &str) -> Option<String> {
@@ -375,7 +397,8 @@ impl HealthState {
             consecutive_failures: 0,
             last_error: None,
             reports: Reports::default(),
-            sns_certificates: CertificateHealth::default(),
+            payloads: FetchHealth::default(),
+            sns_certificates: FetchHealth::default(),
         }
     }
 
@@ -706,13 +729,19 @@ impl EngineInner {
                 Ok(verified) => {
                     document.info.verified = verified;
                     if verified {
-                        self.sns_certificate_fetched();
+                        self.health.lock().sns_certificates.end();
                     }
                 }
                 Err(error) if error.is_retryable() => {
                     let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
-                    self.sns_certificate_unavailable(lease, &host, error).await;
-                    return None;
+                    self.certificate_unavailable(&message, &host, &error);
+                    return Some(Delivery {
+                        lease,
+                        sns: None,
+                        decoded: Err(error),
+                        unwrapped: Unwrapped::NotAttempted,
+                        received_at,
+                    });
                 }
                 Err(error) => unwrapped = Err(error),
             }
@@ -753,6 +782,7 @@ impl EngineInner {
         let decoded = self.client.transport().decode(body, attributes).await;
         match &decoded {
             Ok(DecodedBody { pointer: Some(pointer), wire }) => {
+                self.health.lock().payloads.end();
                 self.metrics.payloads_fetched.inc();
                 self.client.events().emit(EventKind::PayloadFetched, || {
                     Event::new(EventKind::PayloadFetched, "offloaded payload fetched")
@@ -764,6 +794,7 @@ impl EngineInner {
                 });
             }
             Ok(_) => {}
+            Err(error) if may_pass(error) => self.payload_unavailable(&message, error),
             Err(_) => self.metrics.decode_failures.inc(),
         }
         let unwrapped = match (&self.envelopes, &decoded) {
@@ -779,69 +810,45 @@ impl EngineInner {
         Some(Delivery { lease, sns, decoded, unwrapped, received_at })
     }
 
-    /// Records that the signature of an SNS message could be checked (its certificate was
-    /// fetched, or cached): ends a run of certificate failures.
-    fn sns_certificate_fetched(&self) {
-        let mut health = self.health.lock();
-        if health.sns_certificates.consecutive_failures > 0 {
-            health.sns_certificates.consecutive_failures = 0;
-            health.sns_certificates.failing_since = None;
-            health.sns_certificates.reported_at = None;
-        }
+    /// Records that the certificate of an SNS signature cannot be fetched for now, and reports it once a minute. A
+    /// consumer without a route to the SNS endpoint (a private subnet without a NAT gateway or an SNS endpoint) cannot
+    /// check signatures, which is no fault of the message.
+    fn certificate_unavailable(&self, message: &ReceivedMessage, host: &str, error: &Error) {
+        let Some(failures) = self.health.lock().sns_certificates.failed(error) else { return };
+        self.client.events().emit(EventKind::SnsCertificateUnavailable, || {
+            Event::new(
+                EventKind::SnsCertificateUnavailable,
+                format!(
+                    "cannot fetch the certificate SNS signs messages with from {host}, so the messages go back to the \
+                     queue for a while: the consumer verifies the signatures of SNS notifications and needs outbound \
+                     HTTPS to the SNS endpoint (give a private subnet a NAT gateway or an SNS interface VPC \
+                     endpoint), or set verify_sns_signatures=False when only your topics may send to the queue (its \
+                     queue policy)"
+                ),
+            )
+            .field("queue", self.settings.queue_name())
+            .field("sqs_message_id", &message.message_id)
+            .field("host", host)
+            .field("messages", failures)
+            .error(error)
+        });
     }
 
-    /// Releases a message whose SNS signing certificate cannot be fetched for now (a network
-    /// failure, a timeout, an error of the SNS endpoint), to be retried with a backoff: a consumer
-    /// without a route to the SNS endpoint (a private subnet without a NAT gateway or an SNS
-    /// endpoint) cannot check signatures, which is no fault of the message.
-    async fn sns_certificate_unavailable(&self, lease: Lease, host: &str, error: Error) {
-        let now = OffsetDateTime::now_utc();
-        let (failures, report) = {
-            let mut health = self.health.lock();
-            let state = &mut health.sns_certificates;
-            if !state.failing() {
-                // A new run of failures.
-                state.consecutive_failures = 0;
-                state.failing_since = None;
-                state.reported_at = None;
-            }
-            state.failed_at = Some(Instant::now());
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-            state.failing_since.get_or_insert(now);
-            state.last_error = Some(ReceiveFailure { error: error.clone(), at: now });
-            let report = state.reported_at.is_none_or(|at| at.elapsed() >= SNS_CERTIFICATE_REPORT_INTERVAL);
-            if report {
-                state.reported_at = Some(Instant::now());
-            }
-            (state.consecutive_failures, report)
-        };
-        let message = lease.message();
-        let receive_count = message.system.approximate_receive_count.max(1);
-        let delay = SNS_CERTIFICATE_RETRY_DELAY
-            .saturating_mul(1 << (receive_count - 1).min(4))
-            .min(SNS_CERTIFICATE_MAX_RETRY_DELAY);
-        if report {
-            self.client.events().emit(EventKind::SnsCertificateUnavailable, || {
-                Event::new(
-                    EventKind::SnsCertificateUnavailable,
-                    format!(
-                        "cannot fetch the certificate SNS signs messages with from {host}, so the message is released \
-                         and retried in {} s: the consumer verifies the signatures of SNS notifications and needs \
-                         outbound HTTPS to the SNS endpoint (give a private subnet a NAT gateway or an SNS interface \
-                         VPC endpoint), or set verify_sns_signatures=False when only your topics may send to the \
-                         queue (its queue policy)",
-                        delay.as_secs()
-                    ),
-                )
-                .field("queue", self.settings.queue_name())
-                .field("sqs_message_id", &message.message_id)
-                .field("host", host)
-                .field("messages", failures)
-                .field("retry_in", delay.as_secs_f64())
-                .error(&error)
-            });
-        }
-        let _ = lease.nack(delay).await;
+    /// Likewise a payload in S3.
+    fn payload_unavailable(&self, message: &ReceivedMessage, error: &Error) {
+        let Some(failures) = self.health.lock().payloads.failed(error) else { return };
+        self.client.events().emit(EventKind::PayloadUnavailable, || {
+            Event::new(
+                EventKind::PayloadUnavailable,
+                "cannot fetch the payload of a message, which goes back to the queue for a while: check that S3 \
+                 answers, and that the consumer may read the object (s3:GetObject, kms:Decrypt for its key, and \
+                 s3:ListBucket on the bucket, without which S3 denies access to an object that does not exist)",
+            )
+            .field("queue", self.settings.queue_name())
+            .field("sqs_message_id", &message.message_id)
+            .field("messages", failures)
+            .error(error)
+        });
     }
 
     async fn handle_sns_control(&self, lease: Lease, info: SnsInfo) {
@@ -1436,21 +1443,17 @@ impl ConsumerEngine {
     /// How receiving goes: when a receive last succeeded, for how long none has, the failures
     /// since and the latest one. Readiness and liveness probes build on it.
     pub fn receive_health(&self) -> ReceiveHealth {
-        let health = self.inner.health.lock();
-        let certificates_failing = health.sns_certificates.failing();
+        let mut health = self.inner.health.lock();
+        health.payloads.expire();
+        health.sns_certificates.expire();
         let receive_gap = if self.inner.settings.external { Duration::ZERO } else { health.gap(Instant::now()) };
         ReceiveHealth {
             last_receive_at: health.last_success,
             receive_gap,
             consecutive_failures: health.consecutive_failures,
             last_error: health.last_error.clone(),
-            sns_certificate_failures: if certificates_failing {
-                health.sns_certificates.consecutive_failures
-            } else {
-                0
-            },
-            sns_certificate_failing_since: health.sns_certificates.failing_since.filter(|_| certificates_failing),
-            last_sns_certificate_error: health.sns_certificates.last_error.clone(),
+            payloads: health.payloads.clone(),
+            sns_certificates: health.sns_certificates.clone(),
         }
     }
 

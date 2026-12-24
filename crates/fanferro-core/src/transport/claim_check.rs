@@ -630,7 +630,7 @@ pub async fn delete_object(backend: &Backend, settings: &FetchSettings, bucket: 
 
 /// Whether an error says that a payload cannot be had for now, rather than that this one cannot be had: no answer,
 /// throttling, a server error, or a refusal that is not about the object: permissions, a KMS key.
-fn may_pass(error: &Error) -> bool {
+pub(crate) fn may_pass(error: &Error) -> bool {
     match error {
         // Its content is not what S3 stored: that is an answer.
         Error::Checksum(_) => false,

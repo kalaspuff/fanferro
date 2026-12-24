@@ -60,7 +60,7 @@ from fanferro.errors import (
 from fanferro.events import EventKind
 from fanferro.messages import MAX_ATTRIBUTES, Message, Outcome
 from fanferro.middleware import ConsumeMiddleware, chain_consume
-from fanferro.policies import DeadLetterPolicy, FailureAction, Heartbeat, RateLimit, RetryPolicy, ShutdownPolicy
+from fanferro.policies import Backoff, DeadLetterPolicy, FailureAction, Heartbeat, RateLimit, RetryPolicy, ShutdownPolicy
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -83,6 +83,9 @@ type ConsumerState = Literal["created", "starting", "running", "stopping", "stop
 
 _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
+_UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
+"""How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
+and 45 minutes, about an hour in all with the default ``max_attempts``, also the default ``maxReceiveCount``, of five."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
@@ -827,8 +830,11 @@ class Consumer:
         """
         engine = self._engine
         raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
-        error = raw.get("last_error")
-        certificate_error = raw.get("last_sns_certificate_error")
+
+        def failure(name: str) -> ReceiveFailure | None:
+            error = raw.get(name)
+            return ReceiveFailure._from_error(error, raw[f"{name}_at"]) if error is not None else None
+
         dispatched = self._dispatched
         in_flight = 0
         if engine is not None:
@@ -841,14 +847,13 @@ class Consumer:
             last_receive_at=raw.get("last_receive_at"),
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
-            last_error=ReceiveFailure._from_error(error, raw["last_error_at"]) if error is not None else None,
+            last_error=failure("last_error"),
+            payload_failures=int(raw.get("payload_failures", 0)),
+            payload_failing_since=raw.get("payload_failing_since"),
+            last_payload_error=failure("last_payload_error"),
             sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
             sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
-            last_sns_certificate_error=(
-                ReceiveFailure._from_error(certificate_error, raw["last_sns_certificate_error_at"])
-                if certificate_error is not None
-                else None
-            ),
+            last_sns_certificate_error=failure("last_sns_certificate_error"),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -1758,7 +1763,6 @@ class Consumer:
             slot.release()
             if self.delete_offloaded_payloads and _is_missing_payload(error):
                 return self._counted(await self._payload_gone(delivery))
-            self._stats.decode_failures += 1
             return self._counted(await self._undecodable(delivery, error))
         return await self._process_message(message, slot, started)
 
@@ -2294,6 +2298,13 @@ class Consumer:
             )
 
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
+        message = self._undecoded_message(delivery)
+        if delivery.unfetched and not self.retry_policy.exhausted(message.attempt):
+            # Reported by the engine, once a minute.
+            delay = _UNFETCHED_BACKOFF.delay(message.attempt)
+            await self._settle_safely(message, "retry", error, delay=delay)
+            return None if message._settlement_failed else message.outcome
+        self._stats.decode_failures += 1
         retryable = bool(getattr(error, "retryable", False))
         self._emit(
             EventKind.MESSAGE_DECODE_FAILED,
@@ -2303,8 +2314,9 @@ class Consumer:
             receive_count=delivery.receive_count,
             retryable=retryable,
         )
-        message = self._undecoded_message(delivery)
-        if retryable and not self.retry_policy.exhausted(message.attempt):
+        if delivery.unfetched:
+            await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", error)
+        elif retryable and not self.retry_policy.exhausted(message.attempt):
             await self._apply_action(message, "retry", "transient decode failure", error)
         else:
             await self._apply_action(message, self.dead_letter_policy.on_decode_error, "decode failed", error)
