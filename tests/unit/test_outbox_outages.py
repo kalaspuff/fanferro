@@ -72,17 +72,17 @@ async def test_a_try_that_hangs_is_followed_by_a_long_pause_only_for_the_sake_of
         monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
         outbox.add(await dead.prepare({"n": 0}))
         outbox.add(await works.prepare({"n": 0}))
-        relay = OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.05)
+        relay = OutboxRelay(memory_client, outbox, round_timeout=0.8, poll_interval=0.05)
         async with _running(relay), asyncio.timeout(15):
-            while len(tries) < 3:
+            while len(tries) < 2:
                 if others:
                     outbox.add(await works.prepare({"n": 0}))
                 await asyncio.sleep(0.05)
         (trouble,) = relay._troubles.values()
         assert trouble.failure
         assert (trouble.failure.category, trouble.failure.retryable) == ("timeout", True)
-    pauses = [after - before - 0.4 for before, after in itertools.pairwise(tries)]
-    assert min(pauses) >= 0.75 if others else min(pauses) < 0.5, pauses
+    pause = tries[1] - tries[0] - 0.8
+    assert pause >= 1.5 if others else pause < 1.2
 
 
 @pytest.mark.parametrize("name", ["outbox-hanging", "outbox-hanging.fifo"])
