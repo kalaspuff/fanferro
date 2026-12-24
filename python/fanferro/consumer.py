@@ -685,6 +685,7 @@ class Consumer:
         self._dispatched: tuple[float, float] | None = None  # when the dispatcher last ran: monotonic, wall
         self._failure: BaseException | None = None  # why it stopped by itself: a failed start or receive
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
+        self._run_by: object = None  # the latest client.run() that started it, which stops it too
         self._stop_when_started = False  # a stop began while the consumer was starting
         self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
         self._drain_deadline: float | None = None  # when the stop in progress stops waiting for handlers
@@ -1274,6 +1275,14 @@ class Consumer:
             self._begin_stop(..., None)
         elif self._state == "starting":
             self._stop_when_started = True
+
+    def _asked_to_stop(self) -> bool:
+        """Whether a stop was requested or is in progress."""
+        if self._state == "starting":  # the event is an earlier run's
+            return self._stop_when_started
+        return self._state == "stopping" or (
+            self._state == "running" and self._stop_event is not None and self._stop_event.is_set()
+        )
 
     def _within_handler(self) -> bool:
         """Whether the running task is one of the consumer's message or batch tasks."""

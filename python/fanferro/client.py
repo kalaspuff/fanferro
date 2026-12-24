@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import itertools
 import json
 import os
@@ -47,7 +48,7 @@ from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable, Mapping, Sequence
 
     from fanferro.consumer import Consumer
     from fanferro.middleware import ConsumeMiddleware, PublishMiddleware
@@ -181,6 +182,71 @@ class _LoopSignals:
     def _signalled(self) -> None:
         for callback in list(self._callbacks):
             callback()
+
+
+class _Run:
+    """One call of :meth:`Client.run`, from the call on: how it is asked to stop, and what it has running."""
+
+    def __init__(self) -> None:
+        self.stopping = asyncio.Event()
+        self.forced = False
+        """Asked twice: nothing is waited for any more."""
+        self.consumers: list[Consumer] = []
+        """Those it is for, started or not."""
+        self._started: list[Consumer] = []
+        self.relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
+        self.waiting: list[asyncio.Task[None]] = []
+        """The stops of consumers that are not its own, awaited before its relays end."""
+        self.task: asyncio.Task[Any] | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self._asked = False
+
+    def stop(self) -> None:
+        """Ends the run gracefully, however often it is called."""
+        if not self._left_behind():
+            self.stopping.set()
+
+    def request_stop(self) -> None:
+        """Ends the run gracefully, and at once when it is called again."""
+        if self._left_behind():
+            return
+        if self._asked and not self.forced:
+            self.forced = True
+            for consumer in self.started():
+                consumer._hurry_stop(0, True)
+            for waiting in self.waiting:
+                waiting.cancel()
+            for relay, task in self.relaying.items():
+                relay._hurry(task)
+        self._asked = True
+        self.stop()
+
+    async def start(self, consumer: Consumer) -> None:
+        if consumer.state in ("created", "stopped"):  # else its start is refused, and another run may have it
+            consumer._run_by = self
+            self._started.append(consumer)
+        await consumer.start()
+
+    def started(self) -> list[Consumer]:
+        """The consumers it starts or started, without those that another run has started since."""
+        return [consumer for consumer in self._started if consumer._run_by is self]
+
+    async def stop_consumer(self, consumer: Consumer) -> None:
+        """Stops one of its consumers, hurried when the run was asked twice by the time this begins."""
+        if self.forced:
+            await consumer.stop(drain_timeout=0, abort_receives=True)
+        else:
+            await consumer.stop()
+
+    def _left_behind(self) -> bool:
+        """Whether its event loop was closed while it was pending: nothing of it runs any more."""
+        return self.loop is not None and self.loop.is_closed()
+
+    def relay_ended(self, task: asyncio.Task[None]) -> None:
+        """Ends the run with a relay that failed, or with the last one when it has no consumers."""
+        failed = not task.cancelled() and task.exception() is not None
+        if failed or not (self.consumers or [other for other in self.relaying.values() if not other.done()]):
+            self.stop()  # never like a second signal
 
 
 class Client:
@@ -353,6 +419,11 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
+        """The calls of :meth:`run` that have not returned. The coroutine of each holds it: one that nobody awaits
+        takes it along."""
+        self._begun_runs: set[_Run] = set()
+        """Those whose task has begun, and so the tasks: the event loop holds tasks weakly."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
         """Outbox relays created with this client: held weakly those that the application drives itself."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
@@ -494,10 +565,8 @@ class Client:
         self._closed = True  # not ready from now on, see health()
         for closed in self._starting:
             closed.set()
-        if self._stop_gracefully is not None and self._run_targets:
-            # run() may still be starting its consumers, and starts nothing more. Without consumers it ends with its
-            # relays, which wait below for those that the application started.
-            self._stop_gracefully()
+        for run in list(self._runs):  # one that has not begun, or still starts its consumers, starts nothing more
+            run.stop()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
@@ -1202,7 +1271,8 @@ class Client:
         self._running_consumers.discard(consumer)
         self._telemetry.consumer_stopped(consumer)
 
-    async def run(self, *targets: Consumer | OutboxRelay, install_signal_handlers: bool = True) -> None:
+    @inspect.markcoroutinefunction
+    def run(self, *targets: Consumer | OutboxRelay, install_signal_handlers: bool = True) -> Coroutine[Any, Any, None]:
         """Runs consumers and outbox relays until SIGINT/SIGTERM or :meth:`stop`, then ends them gracefully.
 
         Runs every consumer and :class:`~fanferro.outbox.OutboxRelay` created with this client unless some are
@@ -1214,7 +1284,76 @@ class Client:
 
         One that stops by itself stops the others too, and ``run()`` raises its error: a consumer whose
         receives keep failing (``max_receive_failures``) or a relay whose store does (``max_store_failures``).
+
+        A web application, whose server has the signals, runs it in a task between start and shutdown::
+
+            @contextlib.asynccontextmanager
+            async def lifespan(app: object) -> AsyncGenerator[None]:
+                async with client:
+                    running = asyncio.create_task(client.run(install_signal_handlers=False))
+                    try:
+                        yield
+                    finally:
+                        client.stop()
+                        await running
+
+        :meth:`stop` and :meth:`close` reach a run from this call on, also before its task has begun: it then
+        starts nothing. Several runs may go on side by side, each with targets of its own (consumers in one task,
+        a relay in another). They are stopped together, relays after the consumers of the other runs too, but one
+        that ends by itself ends none of the others.
         """
+        # Not an async function: that would run no code before its task begins, and miss a stop() until then.
+        run = _Run()
+        self._runs.add(run)
+        return self._run(run, targets, install_signal_handlers)
+
+    async def _run(self, run: _Run, targets: Sequence[Consumer | OutboxRelay], install_signal_handlers: bool) -> None:
+        consumers, relays = self._run_targets(targets)
+        run.loop = asyncio.get_running_loop()
+        run.task = asyncio.current_task()
+        self._begun_runs.add(run)
+        run.consumers = consumers
+        cancelled = False
+        remove_signal_handler = self._on_signals(run.request_stop) if install_signal_handlers else None
+        try:
+            for consumer in consumers:
+                if run.stopping.is_set():
+                    break
+                await run.start(consumer)
+            for relay in relays if not run.stopping.is_set() else ():
+                task = relay._start()
+                run.relaying[relay] = task
+                task.add_done_callback(run.relay_ended)
+            await run.stopping.wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            # The handlers stay installed while consumers drain: a second signal cuts it short.
+            others = False
+            try:
+                await asyncio.gather(*map(run.stop_consumer, run.started()), return_exceptions=True)
+                if not cancelled:
+                    others = await self._other_consumers_ended(run)
+            finally:
+                try:
+                    await _end_relays(run.relaying, one_more=(bool(consumers) or others) and not run.forced)
+                finally:
+                    if remove_signal_handler is not None:
+                        remove_signal_handler()
+                    self._runs.discard(run)
+                    self._begun_runs.discard(run)
+        for consumer in run.started():
+            if consumer._failure is not None:
+                raise consumer._failure
+        for task in run.relaying.values():
+            if not task.cancelled() and (error := task.exception()) is not None:
+                raise error
+
+    _run.__qualname__ = "Client.run"  # in the repr of its task and the warning about a run that nobody awaits
+
+    def _run_targets(self, targets: Sequence[Consumer | OutboxRelay]) -> tuple[list[Consumer], list[OutboxRelay]]:
+        """The consumers and relays that :meth:`run` runs, checked before anything starts."""
         from fanferro.consumer import Consumer
         from fanferro.outbox import OutboxRelay
 
@@ -1231,73 +1370,36 @@ class Client:
         relays = [target for target in chosen if isinstance(target, OutboxRelay)]
         stores = {relay.name: relay.store for relay in relays}
         for relay in relays:
-            relay._check_idle()  # before anything starts
+            relay._check_idle()
             if relay.store is not stores[relay.name]:
                 raise ConfigurationError(
                     f"several outbox relays with different stores are named {relay.name!r}: health and metrics could"
                     " not tell them apart, pass OutboxRelay(name=...)"
                 )
-        stop = asyncio.Event()
-        asked = force = False
-        started: list[Consumer] = []
-        relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
+        return consumers, relays
 
-        def request_stop() -> None:
-            nonlocal asked, force
-            if asked and not force:
-                force = True
-                for consumer in started:
-                    consumer._hurry_stop(0, True)
-                for task in relaying.values():
-                    if not task.cancelling():  # by the end of run(): once more would leave its marking behind
-                        task.cancel()
-            asked = True
-            stop.set()
+    async def _other_consumers_ended(self, run: _Run) -> bool:
+        """Waits for consumers outside ``run`` that are being stopped too, whose handlers add to the outbox.
 
-        def relay_ended(task: asyncio.Task[None]) -> None:
-            failed = not task.cancelled() and task.exception() is not None
-            if failed or not (consumers or [other for other in relaying.values() if not other.done()]):
-                stop.set()  # gracefully, never like a second signal
-
-        self._stop_request = request_stop
-        # A consumer that stops by itself stops the others gracefully, never like a second signal.
-        self._stop_gracefully = stop.set
-        self._run_targets = consumers
-        remove_signal_handler = self._on_signals(request_stop) if install_signal_handlers else None
+        Returns whether there were any. Not for those that go on, nor when ``run`` has no relay left to end or
+        was asked twice.
+        """
+        if not run.stopping.is_set() or run.forced or all(task.done() for task in run.relaying.values()):
+            return False
+        stopped = {consumer for other in self._begun_runs if other.stopping.is_set() for consumer in other.started()}
+        ending = [consumer for consumer in self._running_consumers if consumer in stopped or consumer._asked_to_stop()]
+        if not ending:
+            return False
+        # stop() of a consumer that is asked to stop joins the stop that its own run begins, whichever is first.
+        run.waiting = [asyncio.create_task(consumer.stop()) for consumer in ending]
         try:
-            for consumer in consumers:
-                await consumer.start()
-                started.append(consumer)
-            for relay in relays if not stop.is_set() else ():
-                task = relay._start()
-                relaying[relay] = task
-                task.add_done_callback(relay_ended)
-            await stop.wait()
+            await asyncio.wait(run.waiting)
         finally:
-            # The handlers stay installed while consumers drain: a second signal cuts it short.
-            try:
-                await asyncio.gather(
-                    *(
-                        consumer.stop(drain_timeout=0, abort_receives=True) if force else consumer.stop()
-                        for consumer in started
-                    ),
-                    return_exceptions=True,
-                )
-            finally:
-                try:
-                    await _end_relays(relaying, one_more=bool(consumers) and not force)
-                finally:
-                    if remove_signal_handler is not None:
-                        remove_signal_handler()
-                    self._stop_request = None
-                    self._stop_gracefully = None
-                    self._run_targets = []
-        for consumer in started:
-            if consumer._failure is not None:
-                raise consumer._failure
-        for task in relaying.values():
-            if not task.cancelled() and (error := task.exception()) is not None:
-                raise error
+            for waiting in run.waiting:  # the stops go on
+                waiting.cancel()
+                if waiting.done() and not waiting.cancelled():
+                    waiting.exception()  # whoever runs the consumer raises it
+        return True
 
     def _on_signals(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Calls ``callback`` on SIGINT and SIGTERM until the returned function is called.
@@ -1315,23 +1417,23 @@ class Client:
                 setattr(loop, _LOOP_SIGNALS, signals)
         return signals.add(callback)
 
-    _stop_request: Callable[[], None] | None = None
-    _stop_gracefully: Callable[[], None] | None = None
-    _run_targets: list[Consumer] = []  # noqa: RUF012 - replaced, never mutated
-
     def _consumer_failed(self, consumer: Consumer) -> None:
-        """A consumer stopped by itself (``max_receive_failures``): :meth:`run` stops the others.
+        """A consumer stopped by itself (``max_receive_failures``): its :meth:`run` stops the others.
 
         Gracefully, also when another consumer failed or a signal arrived before: only a second
         signal (or :meth:`stop`) skips the drain.
         """
-        if self._stop_gracefully is not None and consumer in self._run_targets:
-            self._stop_gracefully()
+        for run in list(self._runs):
+            if consumer in run.started():
+                run.stop()
 
     def stop(self) -> None:
-        """Asks :meth:`run` to shut down."""
-        if self._stop_request is not None:
-            self._stop_request()
+        """Asks every :meth:`run` called so far to shut down, also one whose task has not begun yet.
+
+        Called again, it skips the drain, like a second signal.
+        """
+        for run in list(self._runs):
+            run.request_stop()
 
     # -- outbox ----------------------------------------------------------------------------
 
@@ -1514,9 +1616,8 @@ async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one
         try:
             await asyncio.wait(tasks)
         except asyncio.CancelledError:
-            for task in tasks:
-                if not task.cancelling():  # a second time would leave the marking of the round behind
-                    task.cancel()
+            for relay, task in relaying.items():
+                relay._hurry(task)
             await asyncio.wait(tasks)
             raise
 

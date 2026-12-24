@@ -204,13 +204,14 @@ fanferro.outbox.OutboxRelay(client, outbox)
 async def lifespan(app: object) -> AsyncGenerator[None]:   # of FastAPI, Starlette, ...
     async with client:
         running = asyncio.create_task(client.run(install_signal_handlers=False))
-        await asyncio.sleep(0)   # it begins: client.stop() does nothing before
         try:
             yield
         finally:
             client.stop()
             await running
 ```
+
+`client.stop()` also ends a run whose task has not begun yet, as when the server is stopped while it starts.
 
 Its readiness must not depend on the relay, or it leaves the load balancer when a destination refuses messages that
 it could still take: answer that probe from `client.health().connected`

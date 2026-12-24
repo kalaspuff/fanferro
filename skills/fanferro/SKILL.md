@@ -90,6 +90,8 @@ it moves them but leaves requeued ones the attempts they have used.
     `fanferro.health.touch_file(client, path=...)` for ECS command health checks (`fanferro guide deployment`). `client.consumer(..., max_receive_failures=N)` makes `run()` raise once
     receives keep failing with an error that is not retryable (deleted queue, denied access).
     `client.run()` runs the client's outbox relays too, also without a consumer: no task of your own.
+    A web application runs `asyncio.create_task(client.run(install_signal_handlers=False))` in its
+    lifespan, and at shutdown calls `client.stop()` and awaits that task.
     The probes and `client.health()` include outbox relays (`relay.health().not_ready()` says why one does
     not publish); a relay or consumer that is created but not run is not ready.
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
