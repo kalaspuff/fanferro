@@ -122,9 +122,10 @@ evening and repairs in the morning, leaves nothing in the dead-letter queue.
 * `payload.unavailable` tells of it (a warning, at most once a minute for each bucket), and
   `consumer.health()` says since when, with the error; the consumer is not ready after a minute, but
   healthy, as a restart repairs nothing.
-* A payload that is gone (`NoSuchKey`) or damaged is no outage: the message is handled as one that cannot
-  be decoded, at once. So is, after five minutes or more, one that S3 refuses again and again while others get theirs
-  from the bucket, such as an object with a key of its own that the consumer may not use.
+* A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
+  is handled as one that cannot be decoded, at once. So is, after five minutes or more, one that S3 refuses
+  again and again while others get theirs from the bucket, such as an object with a key of its own that the
+  consumer may not use.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
   does not exist, which looks like an outage while no other payload can be read either.
 * A message that has been in the queue for three quarters of its retention period (3 of the default 4
