@@ -1192,11 +1192,11 @@ def test_a_relay_hurried_as_its_round_times_out_ends(monkeypatch: pytest.MonkeyP
                 await asyncio.Event().wait()
             return await super().claim_batch(limit)
 
-    def hurry() -> None:
+    def hurry(turns: int = 10) -> None:
         if task.cancelling():  # by the timeout, and has not run since
             relay._hurry(task)
-        else:
-            asyncio.get_running_loop().call_soon(hurry)
+        elif turns:
+            asyncio.get_running_loop().call_soon(hurry, turns - 1)
 
     async def answer(_: Sequence[fanferro.PreparedMessage]) -> None:
         raise AssertionError("nothing to publish")
