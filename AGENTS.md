@@ -31,6 +31,7 @@ scripts/                       check_consistency.py, check_snippets.py (the docs
                                checker), generate_reference.py, release.py, release_notes.py,
                                smoke_test.py (run against every built wheel), benchmark.py,
                                performance_page.py (measures releases and writes docs/performance.md's tables),
+                               check_upgrades.py (releases and this checkout read what each other wrote),
                                mutate_python.py (mutation testing), probe_backends.py and probe_aws_cli.sh
                                (real AWS vs MiniStack, LocalStack and memory)
 .github/workflows/             ci.yml, audit.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml,
@@ -62,6 +63,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Throughput per message (wall and CPU time) | `uv run python scripts/benchmark.py` (`--endpoint` for MiniStack) |
 | Measure a release for docs/performance.md, or compare builds | `uv run --no-project scripts/performance_page.py 0.12.0` (`--against VERSION-OR-WHEEL`, `--only NAME`) |
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
+| Old and new versions side by side, before a release | `uv run python scripts/check_upgrades.py run` (releases from PyPI on one MiniStack, about a minute); `sample VERSION` records a release's wire format in `tests/samples/wire` |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |
 | Run MiniStack manually | `uv run ministack` (port 4566) |
 | Known vulnerabilities in the locked dependencies | `make audit` (cargo-audit on `Cargo.lock`, `cargo install cargo-audit --locked` first; pip-audit on `uv.lock`). CI runs it on pull requests that change a lock file, and `audit.yml` every Monday, opening an issue when it fails |
@@ -93,7 +95,8 @@ on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
 7. **Do not add required runtime dependencies** to the Python package. Optional integrations are
    imported lazily (see codecs and telemetry).
 8. **Wire format changes are breaking changes** (envelopes, reserved attributes, pointer formats):
-   keep reading the old format, write an ADR, mention it in the changelog.
+   keep reading the old format, write an ADR, mention it in the changelog and in the deployment guide's
+   "Upgrading fanferro". `tests/unit/test_wire_samples.py` compares with recorded samples of each release.
 
 ## Change checklists
 

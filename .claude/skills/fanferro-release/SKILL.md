@@ -10,6 +10,26 @@ and the `fanferro-core` workspace dependency); the Python package reads it from 
 While 0.x, breaking changes bump the minor version (`scripts/release.py major` does that too; pass
 `1.0.0` explicitly to leave 0.x).
 
+## Before a release: old and new versions side by side
+
+```bash
+uv run python scripts/check_upgrades.py run
+```
+
+It installs the last releases from PyPI, each in an environment of its own, and lets them and this checkout read what each
+other wrote on one MiniStack (about a minute): messages, dead letters, retries, idempotency keys, outbox rows, queue
+policies. A `FAULT` between the new version and an earlier one stops the release: a new version reads all that an old
+one wrote, and an old one reads what a new one writes or refuses it loudly. What is right to be refused goes into `KNOWN` in the
+script, and with the order to deploy into the changelog's "Before you upgrade" and
+`docs/guides/deployment.md` ("Upgrading fanferro").
+
+After PyPI has the release, record what it writes for the unit tests (`tests/unit/test_wire_samples.py`) and add it to
+`RELEASES` in the script, in a pull request of its own (with the performance page's, if there is one):
+
+```bash
+uv run python scripts/check_upgrades.py sample 0.13.0
+```
+
 ## Normal flow (GitHub)
 
 1. Actions → **Prepare release** (`prepare-release.yml`) → enter the version (e.g. `0.2.0`) or
