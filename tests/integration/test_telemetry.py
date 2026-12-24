@@ -588,6 +588,73 @@ async def test_a_trace_in_the_envelope_makes_room_for_a_presigned_pointer(
     assert set(headers) == {True, False}, "left out only where it takes room"
 
 
+async def test_a_trace_in_the_envelope_stays_where_a_presigned_pointer_has_room(otel: Any, name: Any) -> None:
+    tracer_provider, _, meter_provider, _ = otel
+    inject = (Carrier.ENVELOPE,)
+    telemetry = fanferro.Telemetry(
+        tracer_provider=tracer_provider, meter_provider=meter_provider, propagation=Propagation(inject=inject)
+    )
+    async with testing.memory_client(telemetry=telemetry) as client:
+        assert client.broker is not None
+        client.broker.create_bucket("payloads")
+        warnings: list[fanferro.Event] = []
+        client.on("config.warning", warnings.append)
+        # Payloads that may be too large to be offloaded are looked at, however much room there is.
+        payloads = _presigning("payloads", threshold=9000, max_bytes=12_000)
+        queue = client.queue(name("roomy"), large_payloads=payloads, envelope=CloudEventsEnvelope())
+        token = otel_context.attach(_request_context_with_tracestate())
+        try:
+            # With the trace over the threshold of 9,000 bytes, or with five digits in its size, and not without.
+            sent = [await queue.send("x" * size, time=_NOON) for size in range(8600, 10_000, 40)]
+        finally:
+            otel_context.detach(token)
+        assert {result.offloaded is None for result in sent} == {True, False}
+        received = await testing.drain(queue)
+        assert len(received) == len(sent)
+        assert all("traceparent" in message.headers for message in received)
+        assert not [event for event in warnings if "trace context" in event.message]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_a_trace_that_the_envelope_carries_too_is_not_reported_as_left_out(
+    batch: bool, otel: Any, name: Any
+) -> None:
+    tracer_provider, _, meter_provider, _ = otel
+    telemetry = fanferro.Telemetry(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        propagation=Propagation(inject=(Carrier.MESSAGE_ATTRIBUTES, Carrier.ENVELOPE)),
+    )
+    async with testing.memory_client(telemetry=telemetry) as client:
+        assert client.broker is not None
+        client.broker.create_bucket("payloads")
+        warnings: list[fanferro.Event] = []
+        client.on("config.warning", warnings.append)
+        queue = client.queue(
+            name("twice"),
+            attributes=fanferro.QueueAttributes(max_message_size=2048),
+            large_payloads=_presigning("payloads", always=True),
+            envelope=CloudEventsEnvelope(),
+        )
+
+        async def send(filler: int) -> fanferro.PublishResult:
+            message = fanferro.OutgoingMessage("x" * 5000, id="1", time=_NOON, attributes={"filler": "x" * filler})
+            if batch:
+                return (await queue.publish_batch([message], raise_on_failure=True)).successful[0]
+            return await queue.publish(message)
+
+        token = otel_context.attach(_request_context_with_tracestate())
+        try:
+            room = 2048 - (await send(1)).size + 1
+            assert (await send(room + 40)).size < 2048
+        finally:
+            otel_context.detach(token)
+        [_, received] = await testing.drain(queue)
+        assert "traceparent" not in received.raw_attributes
+        assert "traceparent" in received.headers
+        assert not [event for event in warnings if "trace context" in event.message]
+
+
 @pytest.mark.parametrize("how", ["envelope", "envelope alone", "custom types", "not to be offloaded"])
 async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str, otel: Any, name: Any) -> None:
     # The trace context in a CloudEvents envelope counts too, as do the names of types, and what makes a message one

@@ -240,7 +240,8 @@ impl Transport {
     /// [`Transport::encode`], which leaves out the attributes named in `trace` as far as the message is too large
     /// with them, the last one first, and takes the names of those it left out from `trace`.
     ///
-    /// Decided here rather than before, as only here the length of a presigned URL is known.
+    /// Decided here rather than before, as only here the length of a presigned URL is known. A message that is over
+    /// the threshold only for its trace may so go inline although its payload was uploaded.
     pub async fn encode_traced(
         &self,
         mut wire: WireMessage,

@@ -18,7 +18,7 @@ from fanferro._core import CoreClient, MemoryBroker
 from fanferro._utils import Duration, LoopLocal, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
-from fanferro.envelopes import Envelope, Raw, as_tuple
+from fanferro.envelopes import Envelope, Raw, WireMessage, as_tuple
 from fanferro.errors import (
     ConfigurationError,
     ConsumerStateError,
@@ -1530,7 +1530,10 @@ class Client:
                 self._drain_core_events()
                 raise
         self._telemetry.record_publish(prepared.destination_name, kind, monotonic() - started, 1, None)
-        self._warn_if_trace_left_out(prepared, receipt)
+        if receipt["trace_left_out"]:
+            self._warn_of_trace_size(
+                prepared.destination, prepared.destination_name, prepared.wire, receipt, prepared.trace_header
+            )
         result = PublishResult.from_core(receipt, prepared.destination_name)
         if self.events.is_enabled(EventKind.PUBLISH_SUCCEEDED):
             self.events.emit(
@@ -1602,7 +1605,9 @@ class Client:
                 text = f"failed to publish prepared batch entry {index} to {kind} {name}"
                 self._prepared_failed(text, messages[index], receipt, kind=kind, index=index)
             else:
-                self._warn_if_trace_left_out(messages[index], receipt)
+                if receipt["trace_left_out"]:
+                    prepared = messages[index]
+                    self._warn_of_trace_size(first.destination, name, prepared.wire, receipt, prepared.trace_header)
                 results[index] = PublishResult.from_core(receipt, name)
                 succeeded += 1
         if succeeded:
@@ -1617,17 +1622,28 @@ class Client:
                     duration=round(duration, 6),
                 )
 
-    def _warn_if_trace_left_out(self, prepared: PreparedMessage, receipt: Mapping[str, Any]) -> None:
-        if left_out := receipt["trace_left_out"]:
-            kind = prepared.destination.get("kind", "queue")
-            limit = prepared.destination.get("max_message_size")
-            self._warn_of_trace_size(kind, prepared.destination_name, left_out, prepared.trace_header, limit)
-
     def _warn_of_trace_size(
-        self, kind: str, name: str, dropped: list[str], trace_header: str | None, limit: int | None
+        self,
+        destination: Mapping[str, Any],
+        name: str,
+        wire: WireMessage,
+        receipt: Mapping[str, Any],
+        trace_header: str | None,
     ) -> None:
-        size = f"it would be larger than {limit or MAX_MESSAGE_SIZE[kind]} bytes"
-        self._warn_of_trace_left_out(kind, name, dropped, trace_header, size, "the size")
+        """Reports the trace attributes that the core left out of ``wire`` (see ``PreparedMessage.trace_attributes``).
+
+        Not those whose values its envelope carries too: they reach the consumer.
+        """
+        lost = [
+            key
+            for key in receipt["trace_left_out"]
+            if key in wire.attributes and str(wire.attributes[key].value).encode() not in wire.body
+        ]
+        if lost:
+            kind = destination.get("kind", "queue")
+            limit = destination.get("max_message_size") or MAX_MESSAGE_SIZE[kind]
+            reason = f"it would be larger than {limit} bytes"
+            self._warn_of_trace_left_out(kind, name, lost, trace_header, reason, "the size")
 
     def _warn_of_trace_left_out(
         self, kind: str, name: str, dropped: list[str], trace_header: str | None, limit: str, reduce: str

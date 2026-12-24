@@ -468,17 +468,19 @@ class _Destination(_Resource):
         limit = info.max_message_size or MAX_MESSAGE_SIZE[self.kind]
         # The exact size takes the transport's encoding: asked only of messages that may come near the limit. What
         # is offloaded leaves a pointer, whose length is mostly that of the object's key.
-        body, near, payloads = 2 * len(wire.body), limit, self.large_payloads
+        body, near, payloads, pointer = 2 * len(wire.body), limit, self.large_payloads, 4096
         if payloads is not None:
-            pointer = 4096 if payloads.reference == "s3" else 4096 + _MAX_URL_LENGTH
+            if payloads.reference != "s3":
+                pointer += _MAX_URL_LENGTH
             if payloads.max_bytes is not None and body > payloads.max_bytes:
                 # It may be too large to be offloaded, which the trace may make it.
                 body, near = max(body, pointer), min(limit, payloads.threshold)
             else:
                 body = pointer
-        for name, value in attributes.items():
-            body += len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
-        if body <= near:
+        beside = sum(
+            len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64 for name, value in attributes.items()
+        )
+        if body + beside <= near:
             return wire, ()
         added = [key for key in trace if key in attributes and key not in message.attributes]
         carried = sorted(headers, key=lambda name: (name != "traceparent", name))
@@ -496,9 +498,11 @@ class _Destination(_Resource):
                 fitting = fitting.replace(attributes=attributes)
             else:
                 return wire, ()
-        presigned = offloaded and payloads is not None and payloads.reference != "s3"
-        if presigned and carried:
-            # What the envelope carries cannot be taken out once the payload is uploaded. It costs nothing there,
+        # Left out for the size as it is, or as it may be once the URL is signed.
+        reason = f"it would be larger than {limit} bytes" if dropped else f"it may be larger than {limit} bytes"
+        tight = offloaded and payloads is not None and payloads.reference != "s3" and pointer + beside > limit
+        if tight and carried:
+            # What the envelope carries cannot be taken out once the payload is uploaded. It takes no room there,
             # unless it is the reason for a pointer, or for one more digit in the size that the pointer tells.
             for name in carried:
                 del kept[name]
@@ -512,8 +516,8 @@ class _Destination(_Resource):
                 fitting = bare.replace(attributes=attributes)
         lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added and key not in carried]
         if lost:
-            self._client._warn_of_trace_size(self.kind, self.name, lost, trace_header, limit)
-        return fitting, tuple(added) if presigned else ()
+            self._client._warn_of_trace_left_out(self.kind, self.name, lost, trace_header, reason, "the size")
+        return fitting, tuple(added) if tight else ()
 
     def _is_offloaded(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool | None:
         """Whether the core offloads the payload of ``wire`` when it sends it, ``None`` if ``wire`` is too large."""
@@ -615,8 +619,8 @@ class _Destination(_Resource):
                 )
                 client._drain_core_events()
                 raise
-        if left_out := receipt["trace_left_out"]:
-            client._warn_of_trace_size(self.kind, self.name, left_out, trace_header, info.max_message_size)
+        if receipt["trace_left_out"]:
+            client._warn_of_trace_size(destination, self.name, wire, receipt, trace_header)
         result = PublishResult.from_core(receipt, self.name)
         duration = monotonic() - started
         client._telemetry.record_publish(self.name, self.kind, duration, 1, None)
@@ -675,7 +679,10 @@ class _Destination(_Resource):
                     if isinstance(receipt, BaseException):
                         results[index] = BatchFailure(index, outgoing[index], receipt)
                     else:
-                        client._warn_if_trace_left_out(prepared, receipt)
+                        if receipt["trace_left_out"]:
+                            client._warn_of_trace_size(
+                                prepared.destination, self.name, prepared.wire, receipt, prepared.trace_header
+                            )
                         results[index] = PublishResult.from_core(receipt, self.name)
         batch = BatchPublishResult(tuple(r for r in results if r is not None))
         duration = monotonic() - started
