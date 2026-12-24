@@ -240,6 +240,9 @@ pub enum Error {
     /// An HTTP request (for presigned URLs) failed.
     #[error("http error: {0}")]
     Http(String),
+    /// A request that was not made, since who would answer it has been silent for a while.
+    #[error("http error: {0}")]
+    NotAsked(String),
     /// A local timeout elapsed.
     #[error("timed out: {0}")]
     Timeout(String),
@@ -253,7 +256,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Aws(err) => err.kind.is_retryable(),
-            Self::Http(_) | Self::Timeout(_) | Self::Checksum(_) => true,
+            Self::Http(_) | Self::NotAsked(_) | Self::Timeout(_) | Self::Checksum(_) => true,
             _ => false,
         }
     }
@@ -288,7 +291,7 @@ impl Error {
             Self::Envelope(_) => "envelope",
             Self::Lease(_) => "lease",
             Self::Shutdown(_) => "shutdown",
-            Self::Http(_) => "http",
+            Self::Http(_) | Self::NotAsked(_) => "http",
             Self::Timeout(_) => "timeout",
             Self::Checksum(_) => "checksum",
         }

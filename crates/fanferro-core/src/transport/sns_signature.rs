@@ -277,7 +277,9 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
                 // A network failure, a timeout or an error of the SNS endpoint stays retryable:
                 // the consumer releases the message (see `ConsumerEngine::receive_health`) rather
                 // than failing it as undecodable.
-                if err.is_retryable() {
+                if matches!(err, Error::NotAsked(_)) {
+                    err
+                } else if err.is_retryable() {
                     Error::Http(format!("cannot fetch the signing certificate of an SNS message: {err}"))
                 } else {
                     Error::Envelope(

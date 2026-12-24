@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
@@ -21,6 +23,9 @@ const IN_A_ROW: u32 = 3;
 /// How long it is not asked then: one fetch in this time finds out whether it answers again.
 const PAUSE: Duration = Duration::from_secs(15);
 
+/// How long the others wait for the answer to that one, which takes milliseconds from a source that is well again.
+const HOPE: Duration = Duration::from_secs(2);
+
 /// How long after its last silence a source is forgotten.
 const FORGOTTEN: Duration = Duration::from_secs(600);
 
@@ -33,36 +38,61 @@ struct Silent {
     in_a_row: u32,
     last: Instant,
     next: Instant,
+    /// Until when others wait for the one that asks, and what tells them that it has the outcome.
+    hope: Option<Instant>,
+    told: Arc<Notify>,
 }
 
 impl Silences {
     /// The outcome of `fetching` from `source`, which is not begun while the source is not asked.
     pub(crate) async fn ask<T>(&self, source: &str, fetching: impl Future<Output = Result<T>>) -> Result<T> {
-        let begun = Instant::now();
-        if let Some(silent) = self.0.lock().get_mut(source).filter(|silent| silent.in_a_row >= IN_A_ROW) {
-            if begun < silent.next {
-                return Err(Error::Http(format!(
-                    "{source} did not answer {} times in a row, and is not asked for the next {:.0} s",
-                    silent.in_a_row,
-                    (silent.next - begun).as_secs_f64().ceil()
-                )));
-            }
-            silent.next = begun + PAUSE;
+        while let Some((told, until)) = self.admit(source)? {
+            // Told since it was admitted to wait, or no answer in that time.
+            let _ = tokio::time::timeout_at(until, told).await;
         }
+        let begun = Instant::now();
         let result = fetching.await;
         let mut silences = self.0.lock();
         let now = Instant::now();
-        if result.as_ref().is_err_and(Error::is_retryable) && begun.elapsed() >= SILENCE {
+        if result.as_ref().is_err_and(Error::is_retryable) && now - begun >= SILENCE {
             // Who sends a message may name many.
             silences.retain(|_, silent| now - silent.last < FORGOTTEN);
-            let silent = silences.entry(source.to_string()).or_insert(Silent { in_a_row: 0, last: now, next: now });
+            let silent = silences.entry(source.to_string()).or_insert_with(|| Silent {
+                in_a_row: 0,
+                last: now,
+                next: now,
+                hope: None,
+                told: Arc::default(),
+            });
             silent.in_a_row = silent.in_a_row.saturating_add(1);
             silent.last = now;
             silent.next = silent.next.max(now + PAUSE);
-        } else {
-            silences.remove(source);
+        } else if let Some(silent) = silences.remove(source) {
+            silent.told.notify_waiters();
         }
         result
+    }
+
+    /// Whether to ask `source` now (`None`), or what to wait for first, and until when. Fails while it is not asked.
+    fn admit(&self, source: &str) -> Result<Option<(OwnedNotified, Instant)>> {
+        let mut silences = self.0.lock();
+        let Some(silent) = silences.get_mut(source).filter(|silent| silent.in_a_row >= IN_A_ROW) else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if now >= silent.next {
+            silent.next = now + PAUSE;
+            silent.hope = Some(now + HOPE);
+            return Ok(None);
+        }
+        if let Some(until) = silent.hope.filter(|until| now < *until) {
+            return Ok(Some((silent.told.clone().notified_owned(), until)));
+        }
+        Err(Error::NotAsked(format!(
+            "{source} did not answer {} times in a row, and is not asked for the next {:.0} s",
+            silent.in_a_row,
+            (silent.next - now).as_secs_f64().ceil()
+        )))
     }
 }
 
@@ -94,12 +124,30 @@ mod tests {
         silences.ask("another", answers()).await.unwrap();
         // One finds out that it still is, and the others do not wait for it.
         tokio::time::sleep(PAUSE).await;
-        let (_, other) = tokio::join!(silences.ask("bucket", silent()), silences.ask("bucket", answers()));
-        assert!(other.unwrap_err().to_string().contains("next 15 s"));
-        assert!(silences.ask("bucket", answers()).await.is_err());
-        // Its first answer ends it.
-        tokio::time::sleep(PAUSE).await;
-        silences.ask("bucket", answers()).await.unwrap();
+        let begun = Instant::now();
+        let other = async {
+            let error = silences.ask("bucket", answers()).await.unwrap_err();
+            assert!(error.to_string().contains("next 13 s"), "{error}");
+            assert_eq!(begun.elapsed(), HOPE);
+            silences.ask("bucket", answers()).await.unwrap_err();
+            assert_eq!(begun.elapsed(), HOPE);
+        };
+        let (_, ()) = tokio::join!(silences.ask("bucket", silent()), other);
+        silences.ask("bucket", answers()).await.unwrap_err();
+        // Its first answer ends it, also for those that came meanwhile.
+        tokio::time::sleep(FORGOTTEN).await;
+        let slowly = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            answers().await
+        };
+        let begun = Instant::now();
+        let all = tokio::join!(
+            silences.ask("bucket", slowly),
+            silences.ask("bucket", answers()),
+            silences.ask("bucket", answers())
+        );
+        assert!(all.0.is_ok() && all.1.is_ok() && all.2.is_ok(), "{all:?}");
+        assert_eq!(begun.elapsed(), Duration::from_millis(100));
         silences.ask("bucket", answers()).await.unwrap();
         assert!(silences.0.lock().is_empty());
     }

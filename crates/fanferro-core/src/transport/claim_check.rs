@@ -467,7 +467,7 @@ impl PayloadPointer {
         Ok(pointer)
     }
 
-    /// Who has the payload: the bucket, and the host of the URL. A sender can name a host that never answers, which
+    /// Who has the payload: the bucket, and the host of the URL with its port. A sender can name a host that never answers, which
     /// says nothing about the bucket alone.
     pub(crate) fn source(&self) -> String {
         let host = self.url.as_deref().and_then(url_host);
@@ -657,9 +657,11 @@ pub(crate) fn may_pass(error: &Error) -> bool {
     }
 }
 
-/// The host of a URL, which says where it leads without its credentials.
+/// The host of a URL, and its port if that is not the usual one: where it leads, without its credentials.
 pub(crate) fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok()?.host_str().map(str::to_string)
+    let url = reqwest::Url::parse(url).ok()?;
+    let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+    Some(format!("{}{port}", url.host_str()?))
 }
 
 /// How likely an error is to pass on its own: a retry helps, somebody has to repair something, or it is final.

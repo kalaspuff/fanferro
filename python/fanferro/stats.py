@@ -380,7 +380,7 @@ class ConsumerHealth(_HealthSnapshot):
         last_error: The latest failed receive, also after later receives succeeded (``None`` if
             none failed).
         payload_failures: Payloads in S3 that could not be fetched for a reason that may pass (no answer, an error of
-            S3 or KMS, denied access), and whose messages went back to the queue, since a payload was last fetched.
+            S3 or KMS, denied access), since a payload was last fetched.
             The run also ends when none failed for 6 minutes.
         payload_failing_since: When the current run of :attr:`payload_failures` started (UTC; ``None`` while there is
             none).

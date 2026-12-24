@@ -409,6 +409,12 @@ impl PyDelivery {
         self.inner.unfetched()
     }
 
+    /// Whether it was not even asked for, since the source has been silent.
+    #[getter]
+    fn unasked(&self) -> bool {
+        self.inner.unasked()
+    }
+
     /// The claim-check pointer when the payload was offloaded.
     #[getter]
     fn pointer<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {

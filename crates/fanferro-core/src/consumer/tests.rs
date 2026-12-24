@@ -3137,6 +3137,21 @@ async fn messages_whose_sns_certificate_cannot_be_fetched_are_to_be_tried_again(
 }
 
 #[tokio::test(start_paused = true)]
+async fn fetches_that_fail_now_and_then_are_reported_once_a_minute() {
+    let mut health = FetchHealth::default();
+    let error = Error::Http("GET returned HTTP 503".into());
+    assert_eq!(health.failed(&error), Some(1));
+    for _ in 0..5 {
+        health.end();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(health.failed(&error), None);
+        assert_eq!(health.failures, 1);
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(health.failed(&error), Some(2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn certificate_failures_end_when_no_message_fails_for_a_while() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
