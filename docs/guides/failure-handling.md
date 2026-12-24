@@ -130,12 +130,12 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 * A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
   need it go back for five minutes or more meanwhile (`message.requeued`), which is no attempt, so that messages without a payload in S3
   find a place. On a FIFO queue SQS counts the receive.
-* Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute, and above 90 seconds for payloads with
-  `reference="both"`: a fetch that gets no answer takes some 50 seconds, 70 where it tries the URL as well, and a message
-  that becomes visible meanwhile is received again.
-* Give a Lambda function a timeout above that too. One that ends earlier, while S3 is silent, is cut off before it has handled
-  the other records of its batch, each time, until SQS moves them to the dead-letter queue.
+* Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute: a fetch that gets no answer takes
+  some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
+* With `reference="both"` such a fetch takes some 70 seconds, as it tries the URL as well: make that visibility timeout 90
+  seconds or more. Give a Lambda function a timeout above it too. One that ends earlier, while S3 is silent, is cut off
+  before it has handled the other records of its batch, each time, until SQS moves them to the dead-letter queue.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
