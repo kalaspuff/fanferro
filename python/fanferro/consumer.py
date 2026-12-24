@@ -1165,11 +1165,47 @@ class Consumer:
                 "messages may be redelivered while still being processed",
             )
 
-    def _check_dead_letter_queue(self, info: Any, arn: str, attributes: Mapping[str, str]) -> None:
-        """Warns when SQS does not move the queue's messages to the dead-letter queue its ``RedrivePolicy`` names."""
-        allow = attributes.get("RedriveAllowPolicy")
+    async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
+        """The name of the dead-letter queue, as the application calls it, and its URL."""
+        client = self._client
+        queue = self.queue.dead_letter_queue
+        if self.dead_letter_policy.queue is not None:
+            queue = client.queue(self.dead_letter_policy.queue)
         redrive = info.redrive_policy
-        if not allow or not redrive or redrive.get("deadLetterTargetArn") != arn or allows_source(allow, info.arn):
+        target = redrive.get("deadLetterTargetArn") if redrive else None
+        if queue is not None:
+            found = await queue.resolve()
+            if target == found.arn:
+                self._check_redrive_target(info, found.arn, found.attributes)
+            else:  # what is left to SQS goes to another queue than what the consumer forwards
+                with contextlib.suppress(FanferroError):  # one it needs not read
+                    await self._look_up_redrive_target(info, target)
+            return found.name, found.url  # another name than declared if a fallback took its place
+        resource = await self._look_up_redrive_target(info, target)
+        if resource is None:
+            return None, None
+        url = resource["url"]
+        declared = (queue.name for queue in client._queues.values() if queue._url == url)
+        return next(declared, resource["arn"].rpartition(":")[2]), url
+
+    async def _look_up_redrive_target(self, info: Any, target: object) -> dict[str, Any] | None:
+        """The queue that the ``RedrivePolicy`` names, if it exists; warns when it is closed to the consumer's."""
+        if not isinstance(target, str) or target.count(":") < 5:
+            return None
+        parts = target.split(":")
+        core = await self._client._core()
+        report = await core.ensure_queue(
+            {"name": parts[5], "owner_account_id": parts[4], "policy": {"lookup": True, "verify": False}}
+        )
+        resource: dict[str, Any] | None = report.get("resource")
+        if resource:
+            self._check_redrive_target(info, target, resource["attributes"])
+        return resource or None
+
+    def _check_redrive_target(self, info: Any, arn: str, attributes: Mapping[str, str]) -> None:
+        """Warns when SQS does not move the queue's messages to ``arn``, which its ``RedrivePolicy`` names."""
+        allow = attributes.get("RedriveAllowPolicy")
+        if not allow or allows_source(allow, info.arn):
             return
         name = arn.rpartition(":")[2]
         self._emit(
@@ -1179,32 +1215,6 @@ class Consumer:
             f"still forwards what it dead-letters itself); add {info.arn} to the sourceQueueArns of {name} (byQueue, "
             "at most 10), or set it to allowAll",
         )
-
-    async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
-        """The name of the dead-letter queue, as the application calls it, and its URL."""
-        client = self._client
-        queue = self.queue.dead_letter_queue
-        if self.dead_letter_policy.queue is not None:
-            queue = client.queue(self.dead_letter_policy.queue)
-        if queue is not None:
-            found = await queue.resolve()
-            self._check_dead_letter_queue(info, found.arn, found.attributes)
-            return found.name, found.url  # another name than declared if a fallback took its place
-        redrive = info.redrive_policy
-        target = redrive.get("deadLetterTargetArn") if redrive else None
-        if isinstance(target, str) and target.count(":") >= 5:
-            parts = target.split(":")
-            core = await client._core()
-            report = await core.ensure_queue(
-                {"name": parts[5], "owner_account_id": parts[4], "policy": {"lookup": True, "verify": False}}
-            )
-            resource = report.get("resource")
-            if resource:
-                url = resource["url"]
-                self._check_dead_letter_queue(info, resource["arn"], resource["attributes"])
-                declared = (queue.name for queue in client._queues.values() if queue._url == url)
-                return next(declared, parts[5]), url
-        return None, None
 
     def request_stop(self) -> None:
         """Asks :meth:`run` to stop (safe to call from signal handlers).

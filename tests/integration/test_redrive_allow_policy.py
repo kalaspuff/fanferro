@@ -171,3 +171,56 @@ async def test_a_consumer_warns_of_a_dead_letter_queue_that_is_closed_to_its_que
             [warning] = await warnings(policy, declared=declared)
             assert f"the redrive_allow_policy of {dead_letter} does not allow {source}" in warning
             assert f"add {prefix}{source} to the sourceQueueArns" in warning
+
+
+@pytest.mark.parametrize("change", ["policy", "declaration"])
+async def test_a_consumer_warns_of_the_redrive_target_although_it_forwards_elsewhere(name: Any, change: str) -> None:
+    broker = fanferro.MemoryBroker()
+    source, target, elsewhere = name("source"), name("dlq"), name("elsewhere")
+    async with fanferro.testing.memory_client(broker=broker) as other:
+        await other.queue(source, dead_letter=fanferro.DeadLetterQueue(target)).resolve()
+    async with fanferro.testing.memory_client(broker=broker) as other:
+        attributes = {"RedriveAllowPolicy": json.dumps({"redrivePermission": "denyAll"})}
+        await other.queue(target, attributes=attributes).resolve()
+
+    provisioning = fanferro.Provisioning(create=True)  # leaves the queue's RedrivePolicy as it is
+    async with fanferro.testing.memory_client(broker=broker, provisioning=provisioning) as client:
+        events: list[fanferro.Event] = []
+        client.on("config.warning", events.append)
+        policy = None
+        if change == "policy":
+            queue = client.queue(source)
+            policy = fanferro.DeadLetterPolicy(queue=elsewhere)
+        else:  # the queue names another dead-letter queue than its declaration
+            queue = client.queue(source, dead_letter=fanferro.DeadLetterQueue(elsewhere))
+
+        async def handle(message: fanferro.Message[Any]) -> None: ...
+
+        consumer = client.consumer(queue, handle, dead_letter=policy, wait_time=0)
+        await consumer.run_until_idle(idle_for=0.1)
+        said = [event.message for event in events if "redrive_allow_policy" in event.message]
+    [warning] = said
+    assert f"the redrive_allow_policy of {target} does not allow {source}" in warning
+
+
+async def test_a_redrive_target_that_cannot_be_read_keeps_no_consumer_from_starting(
+    name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with fanferro.testing.memory_client() as client:
+        looked_up: list[object] = []
+
+        async def refuse(consumer: fanferro.Consumer, info: Any, target: object) -> None:
+            looked_up.append(target)
+            raise fanferro.AwsError("sqs:GetQueueAttributes failed (access_denied)")
+
+        monkeypatch.setattr(fanferro.Consumer, "_look_up_redrive_target", refuse)
+        queue = client.queue(name("source"), dead_letter=fanferro.DeadLetterQueue(name("dlq")))
+        await queue.send({"id": 1})
+        handled: list[str] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append(message.id)
+
+        elsewhere = fanferro.DeadLetterPolicy(queue=name("elsewhere"))
+        await client.consumer(queue, handle, dead_letter=elsewhere, wait_time=0).run_until_idle(idle_for=0.1)
+        assert len(looked_up) == len(handled) == 1
