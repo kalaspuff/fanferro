@@ -1177,7 +1177,7 @@ class Consumer:
             found = await queue.resolve()
             if target == found.arn:
                 self._check_redrive_target(info, found.arn, found.attributes)
-            else:  # what is left to SQS goes to another queue than what the consumer forwards
+            elif self.queue.provisioning.lookup:  # what is left to SQS goes to another queue than what is forwarded
                 with contextlib.suppress(FanferroError):  # one it needs not read
                     await self._look_up_redrive_target(info, target)
             return found.name, found.url  # another name than declared if a fallback took its place

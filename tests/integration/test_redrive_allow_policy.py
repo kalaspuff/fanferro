@@ -224,3 +224,30 @@ async def test_a_redrive_target_that_cannot_be_read_keeps_no_consumer_from_start
         elsewhere = fanferro.DeadLetterPolicy(queue=name("elsewhere"))
         await client.consumer(queue, handle, dead_letter=elsewhere, wait_time=0).run_until_idle(idle_for=0.1)
         assert len(looked_up) == len(handled) == 1
+
+
+async def test_assumed_queues_are_not_looked_up_for_their_redrive_target(
+    name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looked_up: list[object] = []
+
+    async def note(consumer: fanferro.Consumer, info: Any, target: object) -> None:
+        looked_up.append(target)
+
+    monkeypatch.setattr(fanferro.Consumer, "_look_up_redrive_target", note)
+    broker = fanferro.MemoryBroker()
+    source, target, elsewhere = name("source"), name("dlq"), name("elsewhere")
+    async with fanferro.testing.memory_client(broker=broker) as other:
+        await other.queue(source, dead_letter=fanferro.DeadLetterQueue(target)).resolve()
+        await other.queue(elsewhere).resolve()
+
+    async def handle(message: fanferro.Message[Any]) -> None: ...
+
+    for provisioning, lookups in ((fanferro.Provisioning.assume(), 0), (fanferro.Provisioning.existing(), 1)):
+        looked_up.clear()
+        async with fanferro.testing.memory_client(broker=broker, provisioning=provisioning) as client:
+            queue = client.queue(source, dead_letter=fanferro.DeadLetterQueue(target))
+            assert (await queue.resolve()).redrive_policy is not None
+            forward = fanferro.DeadLetterPolicy(queue=elsewhere)
+            await client.consumer(queue, handle, dead_letter=forward, wait_time=0).run_until_idle(idle_for=0.1)
+        assert len(looked_up) == lookups
