@@ -227,6 +227,8 @@ class FaultProxy:
         #: that were signed more than 5 minutes off (S3: 15), as AWS does. ``None``: no clock.
         self.clock: float | None = None
         self._outage: str | None = None
+        #: The connections that an outage silenced for good.
+        self._silent: set[int] = set()
         self._counts: collections.Counter[str] = collections.Counter()
         host = urllib.parse.urlsplit(upstream)
         self._upstream = (host.hostname or "127.0.0.1", host.port or 80)
@@ -296,7 +298,9 @@ class FaultProxy:
         if kind == "refused" and self._server is not None:
             self._server.close()
             self._server = None
-        if kind != "blackhole":
+        if kind == "blackhole":
+            self._silent |= self.open.keys()
+        else:
             for writer in list(self.open.values()):
                 _reset(writer)
 
@@ -362,7 +366,7 @@ class _Connection:
         raise _GoneError
 
     async def _until_outage(self) -> None:
-        if self.proxy._outage == "blackhole":
+        if self.proxy._outage == "blackhole" or self.number in self.proxy._silent:
             await self._silent()
 
     async def serve(self) -> None:

@@ -7,6 +7,7 @@
 //! receive loop, settlement).
 
 mod answers;
+mod connections;
 mod credential_source;
 mod credentials;
 pub(crate) mod errors;
@@ -32,6 +33,7 @@ use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::sync::OnceCell;
 
 use answers::Answers;
+use connections::Connections;
 use credential_source::{Chain, ProviderHttp};
 use credentials::{Cache, Refusals};
 pub(crate) use errors::classify;
@@ -271,6 +273,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
         ($service:ident, $rate:expr) => {
             $service::config::Builder::from(&sdk_config)
                 .retry_partition(retry_partition(stringify!($service), &$rate))
+                .http_client(Connections::new())
                 .interceptor(refusals.clone())
                 .retry_classifier(refusals.clone())
                 .interceptor(Answers)
