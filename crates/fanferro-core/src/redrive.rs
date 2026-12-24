@@ -62,7 +62,7 @@ use crate::consumer::settle::may_have_applied;
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
-use crate::retry::Backoff;
+use crate::retry::{Backoff, sleep_or_cancel};
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
@@ -84,8 +84,11 @@ const COUNTS_PATIENCE: Duration = Duration::from_secs(10);
 /// How often it reads them meanwhile.
 const COUNTS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Times a delete that failed with an error that may pass is tried.
-const DELETE_ATTEMPTS: u32 = 5;
+/// Times a delete, or a lookup of a source, that failed with an error that may pass is tried.
+const ATTEMPTS: u32 = 5;
+
+/// How long a source whose lookup failed all these times is not looked up again, at the least.
+const LOOKUP_PAUSE: Duration = Duration::from_secs(30);
 
 /// Options of [`Client::peek`].
 #[derive(Clone, Debug)]
@@ -191,7 +194,7 @@ pub struct RedriveReport {
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
     /// The messages that stay in the dead-letter queue, those that came back after this run had moved
-    /// them included.
+    /// them included, and those another run may have moved meanwhile, as they could not be kept hidden.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -567,7 +570,7 @@ impl<'a> Scan<'a> {
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
     ///
-    /// Failures that may pass are tried again, [`DELETE_ATTEMPTS`] times in all: a message that was
+    /// Failures that may pass are tried again, [`ATTEMPTS`] times in all: a message that was
     /// moved is in both queues until it is deleted, and the next run would move it a second time.
     /// Deleting twice changes nothing.
     async fn delete(&self, messages: &[ReceivedMessage]) -> Vec<Result<()>> {
@@ -587,7 +590,7 @@ impl<'a> Scan<'a> {
                 Err(error) => waiting.iter().for_each(|&index| results[index] = Err(error.clone())),
             }
             waiting.retain(|&index| results[index].as_ref().is_err_and(Error::is_retryable));
-            if waiting.is_empty() || attempt >= DELETE_ATTEMPTS {
+            if waiting.is_empty() || attempt >= ATTEMPTS {
                 break;
             }
             tokio::time::sleep(backoff.delay(attempt)).await;
@@ -752,6 +755,19 @@ fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
     Some(info.get(name)?.as_str()?.to_owned())
 }
 
+/// The outcome of a source's lookup, which is not repeated for each message.
+struct Lookup {
+    result: Result<String>,
+    /// When to ask again after an error that may pass.
+    again: Option<Instant>,
+}
+
+impl Lookup {
+    fn known(&self) -> Option<Result<String>> {
+        self.again.is_none_or(|again| Instant::now() < again).then(|| self.result.clone())
+    }
+}
+
 struct Redrive<'a> {
     client: &'a Client,
     queue_url: &'a str,
@@ -759,9 +775,14 @@ struct Redrive<'a> {
     scan: Scan<'a>,
     report: RedriveReport,
     /// Queue URLs of sources, by source (or why the source cannot be used).
-    urls: HashMap<DeadLetterOrigin, std::result::Result<String, Error>>,
+    urls: HashMap<DeadLetterOrigin, Lookup>,
     /// The ARN of the dead-letter queue, once read (recorded sources are checked against it).
-    arn: Option<std::result::Result<String, Error>>,
+    arn: Option<Lookup>,
+    /// When what the latest failed lookup was for is looked up again.
+    lookup_again: Instant,
+    /// How long lookups that failed took in all. Pauses are no shorter, or many sources that fail, or slow answers,
+    /// would take up the run: the first source would be due again before the last had failed.
+    lookups_failed: Duration,
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
@@ -782,6 +803,8 @@ impl<'a> Redrive<'a> {
             report: RedriveReport::default(),
             urls: HashMap::new(),
             arn: None,
+            lookup_again: Instant::now(),
+            lookups_failed: Duration::ZERO,
             blocked_groups: HashSet::new(),
             refusing: BTreeMap::new(),
             next_send: Instant::now(),
@@ -803,6 +826,10 @@ impl<'a> Redrive<'a> {
                 wanted = wanted.min(rate.ceil() as usize).max(1);
             }
             if received.is_empty() {
+                // At a low rate, not long before their turn: they would have to be kept hidden until then.
+                let early = self.options.visibility_timeout / 2;
+                self.wait_until(self.next_send.checked_sub(early).unwrap_or(self.next_send)).await;
+                self.scan.check_cancelled()?;
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
@@ -938,8 +965,8 @@ impl<'a> Redrive<'a> {
                 "the message records no source queue (no fanferro.dead-letter attribute or DeadLetterQueueSourceArn); redrive it to a queue of your choice",
             ));
         };
-        if let Some(url) = self.urls.get(&origin) {
-            return url.clone();
+        if let Some(url) = self.urls.get(&origin).and_then(Lookup::known) {
+            return url;
         }
         let mut url = self.source_url(&origin.queue).await;
         if let Ok(source_url) = &url
@@ -947,11 +974,38 @@ impl<'a> Redrive<'a> {
         {
             url = self.check_recorded_source(&origin.queue, source_url).await.map(|()| source_url.clone());
         }
-        self.urls.insert(origin, url.clone());
+        self.urls.insert(origin, self.lookup(url.clone()));
         url
     }
 
-    async fn source_url(&self, source: &str) -> std::result::Result<String, Error> {
+    fn lookup(&self, result: Result<String>) -> Lookup {
+        let passes = result.as_ref().is_err_and(Error::is_retryable);
+        Lookup { result, again: passes.then_some(self.lookup_again) }
+    }
+
+    /// The answer to `ask`, which is asked again a few times after errors that may pass: on it depends whether any
+    /// message of a source is moved. Only once in the pause of another source, as the healthy ones wait.
+    async fn look_up<T, F: Future<Output = Result<T>>>(&mut self, ask: impl Fn() -> F) -> Result<T> {
+        let started = Instant::now();
+        let failing = self.urls.values().any(|url| url.again.is_some_and(|again| started < again));
+        let attempts = if failing { 1 } else { ATTEMPTS };
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let result = ask().await;
+            if !result.as_ref().is_err_and(Error::is_retryable) {
+                return result;
+            }
+            if attempt >= attempts || !sleep_or_cancel(backoff.delay(attempt), &self.scan.cancelled).await {
+                self.lookups_failed += started.elapsed();
+                self.lookup_again = Instant::now() + LOOKUP_PAUSE.max(self.lookups_failed);
+                return result;
+            }
+        }
+    }
+
+    async fn source_url(&mut self, source: &str) -> std::result::Result<String, Error> {
         if source.contains("://") {
             return Ok(source.to_owned());
         }
@@ -959,25 +1013,29 @@ impl<'a> Redrive<'a> {
         if arn.service != "sqs" {
             return Err(Error::validation(format!("the source {source:?} is not an SQS queue")));
         }
-        self.client.backend().sqs.get_queue_url(arn.resource_name(), Some(&arn.account)).await
+        let client = self.client;
+        let sqs = &client.backend().sqs;
+        self.look_up(|| sqs.get_queue_url(arn.resource_name(), Some(&arn.account))).await
     }
 
     /// Accepts a source recorded in `fanferro.dead-letter` only when its `RedrivePolicy` names
     /// this dead-letter queue: the attribute is the sender's to set, so it could otherwise name any
     /// queue the operator may send to.
     async fn check_recorded_source(&mut self, source: &str, source_url: &str) -> Result<()> {
-        let sqs = &self.client.backend().sqs;
-        let dead_letter_arn = match &self.arn {
-            Some(arn) => arn.clone()?,
+        let (client, queue_url) = (self.client, self.queue_url);
+        let sqs = &client.backend().sqs;
+        let dead_letter_arn = match self.arn.as_ref().and_then(Lookup::known) {
+            Some(arn) => arn?,
             None => {
-                let arn = sqs.get_queue_attributes(self.queue_url).await.and_then(|attributes| {
+                let attributes = self.look_up(|| sqs.get_queue_attributes(queue_url)).await;
+                let arn = attributes.and_then(|attributes| {
                     attributes.get("QueueArn").cloned().ok_or_else(|| Error::validation("the queue has no QueueArn"))
                 });
-                self.arn = Some(arn.clone());
+                self.arn = Some(self.lookup(arn.clone()));
                 arn?
             }
         };
-        let attributes = sqs.get_queue_attributes(source_url).await?;
+        let attributes = self.look_up(|| sqs.get_queue_attributes(source_url)).await?;
         let target = attributes
             .get("RedrivePolicy")
             .and_then(|policy| serde_json::from_str::<serde_json::Value>(policy).ok())
@@ -1093,6 +1151,22 @@ impl<'a> Redrive<'a> {
         failed: &mut HashSet<Option<String>>,
     ) -> Option<Error> {
         let fifo = url.ends_with(".fifo");
+        let (messages, lapsed): (Vec<_>, Vec<_>) =
+            messages.into_iter().partition(|message| self.scan.hold.is_ours(message));
+        for message in lapsed {
+            if fifo {
+                self.block_group(Some(url.to_owned()), &message);
+                failed.insert(message.system.message_group_id.clone());
+            }
+            let error = Error::validation(
+                "the message may have become visible again before its turn came, as extending its visibility failed, so \
+                 another run may have moved it: redrive it again",
+            );
+            self.not_moved(message, Some(url.to_owned()), error);
+        }
+        if messages.is_empty() {
+            return None;
+        }
         let entries = messages.iter().map(|message| self.request(message, fifo)).collect();
         let at = self.moved.clock.now();
         let results: Vec<Result<String>> = match self.client.backend().sqs.send_message_batch(url, entries).await {
@@ -1130,12 +1204,20 @@ impl<'a> Redrive<'a> {
     /// messages is not made up for with a burst.
     async fn throttle(&mut self, count: usize) {
         if let Some(rate) = self.options.max_per_second {
-            tokio::select! {
-                () = tokio::time::sleep_until(self.next_send) => {}
-                () = self.scan.cancelled.cancelled() => return,
+            self.wait_until(self.next_send).await;
+            if self.scan.cancelled.is_cancelled() {
+                return;
             }
             // Capped: a rate next to zero would not fit a `Duration`.
             self.next_send = Instant::now() + Duration::from_secs_f64((count as f64 / rate).min(MAX_PAUSE_SECONDS));
+        }
+    }
+
+    /// Waits until `time`, or until the run is cancelled.
+    async fn wait_until(&self, time: Instant) {
+        tokio::select! {
+            () = tokio::time::sleep_until(time) => {}
+            () = self.scan.cancelled.cancelled() => {}
         }
     }
 }

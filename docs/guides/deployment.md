@@ -131,8 +131,10 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
 **Ready** means that every consumer of the client is running, not paused, and receives, and that every
 outbox relay is running and publishes. A client without consumers and relays is ready once it is
 connected and provisioned. A consumer that stopped counts until it is started again, or until another
-is created with its queue and name once it has stopped or is stopping: that one takes its place. A
-relay that stopped counts until another of its store and name runs. `/readyz` turns to 503
+is created with its queue and name once it has stopped or is stopping: that one takes its place. One
+that is not to run again leaves with `client.remove(consumer)`: a stop alone does not tell the client
+whether a start follows. A relay that stopped counts until another of its store and name runs.
+`/readyz` turns to 503
 
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
   the server goes on answering until handlers have drained;

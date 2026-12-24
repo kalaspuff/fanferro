@@ -199,8 +199,8 @@ A receive returns at most ten messages, so one receive at a time caps a consumer
 per round trip. While receives come back full and a full batch of handler slots is free, the
 consumer starts more receive loops (up to `max_pollers`), each ending at its first receive that
 is not full; an idle queue costs `pollers` long polls per `wait_time`, as before. With 15 ms per
-call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,820 of a
-possible 2,000 messages per second, where a single receive loop reaches 390
+call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,810 of a
+possible 2,000 messages per second, where a single receive loop reaches 430
 ([Performance](../performance.md)). With the default
 `prefetch`, each extra loop leases one more batch ahead while it runs; an explicit `prefetch` is a
 strict bound, and the extra loops only use its free slots
@@ -391,6 +391,17 @@ A handler may stop its own consumer (`await consumer.stop()` or `await client.cl
 begins and the call returns at once, since the stop waits for that handler too.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
+
+A stopped consumer can be started again, so it stays with the client, which is not
+[ready](deployment.md#health-checks) meanwhile and runs it with the next `client.run()`. When the others go on
+without it, remove it once it has stopped (or failed):
+
+```python
+await consumer.stop()
+client.remove(consumer)               # out of client.consumers, health, metrics and client.run()
+```
+
+A `client.run()` in progress goes on until `client.stop()`, also when nothing is left for it to run.
 
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end
