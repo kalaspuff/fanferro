@@ -57,7 +57,7 @@ available as `fanferro events`.
 | `lease.lapsed` | warning | The visibility ran out before the message was settled; the message may be processed twice. |
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
 | `sns.subscription_confirmed` | info | An SNS subscription confirmation was confirmed automatically. |
-| `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message goes back to the queue for a while. Reported at most once a minute. |
+| `sns.certificate_unavailable` | warning | The certificate of an SNS message's signature could not be fetched (network failure, timeout, an error of the SNS endpoint); the message goes back to the queue for a while. Reported at most once a minute for the endpoint of the queue's region, and for those of others. |
 | `outbox.record_abandoned` | error | An outbox relay gave up a record that was refused for what it is; the store keeps it, but it is not published. |
 | `outbox.destination_refused` | error | A destination refuses every message of an outbox relay (a missing permission, topic or key): its records wait. Reported once, until it is recovered. |
 | `outbox.destination_recovered` | info | A destination that refused every message of an outbox relay accepts them again, or no record waits for it any more (`reason`). |

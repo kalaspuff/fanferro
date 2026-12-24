@@ -137,7 +137,8 @@ without consumers and relays is ready once it is connected and provisioned. `/re
   the server goes on answering until handlers have drained;
 * when the first receives fail, so that a rollout with a wrong queue or permission stops there;
 * when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
-  notifications with could not be fetched for that long (see [Network access](#network-access));
+  notifications with could not be fetched for that long from the SNS endpoint of the queue's own region (see
+  [Network access](#network-access));
 * while a call of an outbox relay's store fails, while a destination refuses every message of the
   relay (a missing permission or topic), and when one has accepted nothing for `max_relay_gap`. Single
   records that go nowhere do not count: watch `oldest_pending_at` for them.
@@ -242,11 +243,15 @@ json.dumps(health.as_dict())            # times as ISO 8601 strings
 `max_receive_gap`, `max_dispatch_gap` and, for relays, `max_relay_gap` are arguments of all four, and of
 `serve` and `touch_file`.
 What messages need from elsewhere has its own figures: `payload_failures`, since
-`payload_failing_since`, and `last_payload_error` for payloads in S3, and `sns_certificate_failures`,
-`sns_certificate_failing_since` and `last_sns_certificate_error` for the certificate of SNS signatures. A run of failures
-ends when a fetch succeeds, or when none failed for 6 minutes. Payloads that cannot be fetched do not make a
-consumer unready, as anybody who may send to its queue can name an object that S3 denies: alarm on the
-`payload.unavailable` event.
+`payload_failing_since`, and `last_payload_error` for payloads in S3, `sns_certificate_failures`,
+`sns_certificate_failing_since` and `last_sns_certificate_error` for the certificate of SNS signatures in the queue's own
+region, and `foreign_certificate_failures`, `foreign_certificate_failing_since` and `last_foreign_certificate_error` for those
+of other regions. A run of failures ends when a fetch succeeds, or when none failed for 6 minutes.
+
+Payloads, and the certificates of other regions, that cannot be fetched do not make a consumer unready, as anybody who may
+send to its queue can name an object that S3 denies or a region that does not exist: alarm on the
+`payload.unavailable` and `sns.certificate_unavailable` events, above all for a queue that subscribes to topics of
+another region.
 
 ### Consumers that give up
 
@@ -359,7 +364,13 @@ an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), 
 When the certificate cannot be fetched (a timeout, a refused connection, an error of the endpoint),
 the message [goes back to its queue](failure-handling.md#when-s3-or-sns-cannot-be-reached), for about an hour in all before
 it reaches the dead-letter queue; the consumer emits `sns.certificate_unavailable` (a warning, at most
-once a minute) and `consumer.health()` reports the failures.
+once a minute for the queue's region and once for all others) and `consumer.health()` reports the failures. While the endpoint of the queue's own region fails, the consumer
+is not [ready](#health-checks) either, so that a rollout into a subnet without a way out to SNS stops there. An interface VPC
+endpoint leads to its own region only: topics of other regions need a NAT gateway.
+
+A queue that gets only direct sends and raw deliveries needs no certificate. Set `sns_unwrap=False` on its consumers where SNS
+cannot be reached: else whoever may send to the queue can make them unready with one message shaped like a
+notification.
 Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
 [consuming](consuming.md#sns-subscriptions)), `Client(verify_sns_signatures=False)` turns the check
 off.
