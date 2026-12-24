@@ -212,7 +212,7 @@ class ShutdownPolicy:
     3. Still-running handlers are cancelled and get ``cancel_timeout`` seconds to unwind (a
        ``consumer.error`` event reports those still running then).
     4. Unfinished messages are released (``release_unfinished``) or left to time out. The last acks and
-       releases take milliseconds; while SQS does not answer, the stop waits for them for 10 s at most.
+       releases take milliseconds; while SQS does not answer, the stop waits about 10 s for them.
 
     The timeouts are given in seconds or as a ``timedelta`` and kept as float seconds.
     """

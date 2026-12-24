@@ -8,8 +8,8 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, SlowBatches,
-    SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, Operation,
+    SlowBatches, SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -1065,29 +1065,122 @@ async fn slow_settlement_fixture(fifo: bool, answer_late: bool) -> (Fixture, Arc
     (Fixture { broker, client, url }, slow, dlq)
 }
 
+/// Starts settling `delivery` as the Python consumer does, tracked by the engine.
+fn settle_tracked(delivery: Delivery, settlement: Settlement) {
+    delivery.lease.mark_active();
+    let settle = move |delivery: Arc<Delivery>| async move {
+        let lease = &delivery.lease;
+        match settlement {
+            Settlement::Ack => lease.ack().await,
+            Settlement::DeadLetter => lease.dead_letter("handler failed", &BTreeMap::new()).await,
+            Settlement::Requeue => lease.requeue(None, 1).await,
+            Settlement::Retry => lease.nack(Duration::from_secs(1)).await,
+        }
+    };
+    Arc::new(delivery).spawn_settlement(settle, |_| {});
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settlement {
+    Ack,
+    DeadLetter,
+    Requeue,
+    Retry,
+}
+
 #[tokio::test(start_paused = true)]
-async fn closing_does_not_wait_for_settlements_that_nobody_answers() {
-    // Each call takes 20 s, as while the network is gone. One message was handled, another one still is.
-    for answer_late in [false, true] {
-        let (fx, slow, _) = slow_settlement_fixture(false, answer_late).await;
-        fx.send("handled").await;
-        fx.send("in a handler").await;
-        let engine = fx.engine(|_| {});
-        let mut deliveries = collect(&engine, 2).await.into_iter().map(Arc::new).collect::<Vec<_>>();
-        deliveries.sort_by_key(|delivery| body(delivery));
-        deliveries[0].ack_in_background().unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let began = Instant::now();
-        engine.close(true).await;
-        let took = began.elapsed();
-        assert!((SETTLE_GRACE..SETTLE_GRACE + Duration::from_secs(1)).contains(&took), "{took:?}");
-        assert_eq!(slow.deletes.load(Ordering::SeqCst), 1);
-        // Nobody knows whether it was deleted. The other one was released, as visibility changes work.
-        let metrics = engine.stats().metrics;
-        assert_eq!((metrics["ack_failures"], metrics["messages_released"]), (1, 1), "{metrics:?}");
-        assert_eq!(metrics["in_flight"], 0, "{metrics:?}");
-        assert_eq!(fx.stored().len(), if answer_late { 1 } else { 2 });
+async fn closing_waits_briefly_for_a_slow_call_and_still_makes_those_after_it() {
+    // One message is being settled and another one is in a handler, while SQS takes long to answer one kind of call,
+    // or never does, and the others at once.
+    for settlement in [Settlement::Ack, Settlement::DeadLetter, Settlement::Requeue, Settlement::Retry] {
+        for slow in [Operation::Delete, Operation::Send, Operation::ChangeVisibility] {
+            // Within the grace, after it, and never.
+            for seconds in [3, 9, 6000] {
+                let case = format!("{settlement:?}, {slow:?} takes {seconds} s");
+                let broker = MemoryBroker::new("us-east-1", "000000000000");
+                let mut backend = broker.backend();
+                let direct = backend.sqs.clone();
+                let calls = Arc::new(SlowSettlements::new(direct.clone(), Duration::from_secs(seconds)).only(slow));
+                backend.sqs = calls.clone();
+                let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+                let url = direct.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+                let dlq = direct.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+                for body in ["being settled", "in a handler"] {
+                    let request = SendRequest { body: body.into(), ..SendRequest::default() };
+                    direct.send_message(&url, request).await.unwrap();
+                }
+                let fx = Fixture { broker, client, url };
+                let engine = fx.engine(|c| {
+                    c.visibility_timeout = 120.0;
+                    c.dead_letter_queue_url = Some(dlq.clone());
+                });
+                let mut deliveries = collect(&engine, 2).await;
+                deliveries.sort_by_key(body);
+                let _held = deliveries.pop();
+                engine.stop_receiving(true).await;
+                settle_tracked(deliveries.remove(0), settlement);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let began = Instant::now();
+                engine.close(true).await;
+                let took = began.elapsed();
+                assert!(took <= Duration::from_secs(13), "{case}: {took:?}");
+
+                let hangs = |operation| slow == operation && seconds == 6000;
+                let stored = fx.stored();
+                let bodies = |body: &str| stored.iter().filter(|message| message.body == body).count();
+                let held = stored.iter().find(|message| message.body == "in a handler").unwrap();
+                // (A release that itself takes longer than what is left of the time is not waited for.)
+                if slow != Operation::ChangeVisibility {
+                    assert!(!held.in_flight, "{case}: not released");
+                }
+                let copies = fx.broker.queue_messages(&dlq).unwrap().len();
+                let deleted = !hangs(Operation::Delete);
+                match settlement {
+                    Settlement::Ack => assert_eq!(bodies("being settled"), usize::from(!deleted), "{case}"),
+                    Settlement::Retry => assert_eq!(bodies("being settled"), 1, "{case}"),
+                    Settlement::DeadLetter | Settlement::Requeue => {
+                        let sent = !hangs(Operation::Send);
+                        let original = !(sent && deleted);
+                        let copied = if settlement == Settlement::DeadLetter { copies } else { 0 };
+                        let requeued = settlement == Settlement::Requeue && sent;
+                        assert_eq!(copied, usize::from(sent && settlement == Settlement::DeadLetter), "{case}");
+                        assert_eq!(bodies("being settled"), usize::from(original) + usize::from(requeued), "{case}");
+                    }
+                }
+                let made = calls.deletes.load(Ordering::SeqCst).max(calls.sends.load(Ordering::SeqCst));
+                assert!(made <= 1, "{case}: tried again");
+                assert_eq!(engine.stats().metrics["in_flight"], 0, "{case}");
+            }
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_extensions_that_nobody_answers() {
+    // The message is extended while it is being deleted, 7 s after the engine begins to close, and neither call is
+    // answered: an extension may take 10 s.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let slow = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(6000)).only(Operation::Delete);
+    let stuck = Arc::new(StuckVisibility::new(Arc::new(slow), usize::MAX));
+    backend.sqs = stuck.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("handled").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 120.0;
+        c.heartbeat.interval = Some(40.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    engine.stop_receiving(true).await;
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    settle_tracked(delivery, Settlement::Ack);
+    let began = Instant::now();
+    engine.close(true).await;
+    assert_eq!(stuck.started.load(Ordering::SeqCst), 1);
+    let took = began.elapsed();
+    assert!(took <= Duration::from_secs(13), "{took:?}");
 }
 
 /// A settlement that deletes the message.
@@ -2572,8 +2665,11 @@ async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() 
 #[tokio::test(start_paused = true)]
 async fn an_attempt_id_is_kept_for_as_long_as_its_messages_are_in_flight() {
     let fx = fifo_fixture(ClientConfig::default()).await;
-    for (visibility, kept) in [(30, 30), (3600, 300)] {
-        let engine = fx.engine(|c| c.visibility_timeout = f64::from(visibility));
+    for (visibility, kept) in [(30, 50), (3600, 300)] {
+        let engine = fx.engine(|c| {
+            c.wait_time = 20.0;
+            c.visibility_timeout = f64::from(visibility);
+        });
         engine.stop_receiving(true).await;
         let attempt = engine.inner.receive_attempt();
         engine.inner.failed_attempts.lock().push(attempt.clone());
