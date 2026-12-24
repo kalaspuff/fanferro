@@ -31,6 +31,7 @@ const RATES: ChaosRates = ChaosRates {
     entry_error: 0.1,
     lost_answer: 0.03,
     send_error: 0.05,
+    lookup_time: Duration::ZERO,
 };
 
 fn env_number(name: &str) -> Option<u64> {
