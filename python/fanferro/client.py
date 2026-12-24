@@ -1281,6 +1281,11 @@ class Client:
             raise TypeError(f"client.remove() takes a consumer, got {type(consumer).__name__}")
         if consumer._client is not self:
             raise ConfigurationError(f"consumer {consumer.name!r} belongs to another client; remove it from that one")
+        if consumer.state == "stopping":
+            raise ConsumerStateError(
+                f"consumer {consumer.name!r} is stopping; remove it once it has stopped (await consumer.stop() waits"
+                " for that, but not in its own handler, which the stop waits for)"
+            )
         if consumer.state not in ("created", "stopped"):
             raise ConsumerStateError(
                 f"consumer {consumer.name!r} is {consumer.state}; stop it before you remove it: await consumer.stop()"
@@ -1640,7 +1645,7 @@ class Client:
         """
         return ClientMetrics(
             client=ClientCounters._from_core(self._core_client.metrics() if self._core_client is not None else None),
-            consumers={consumer.name: consumer.stats() for consumer in self._consumers},
+            consumers={consumer.name: consumer.stats() for consumer in list(self._consumers)},
         )
 
     def health(self) -> ClientHealth:

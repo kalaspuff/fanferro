@@ -400,6 +400,8 @@ await consumer.stop()
 client.remove(consumer)               # out of client.consumers, health, metrics and client.run()
 ```
 
+A `client.run()` in progress goes on until `client.stop()`, also when nothing is left for it to run.
+
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end
 all of them, and a signal those that handle it (all without `install_signal_handlers=False`), relays after the

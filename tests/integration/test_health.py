@@ -305,7 +305,7 @@ async def test_a_consumer_that_was_removed_counts_no_more(memory_client: fanferr
             await began.wait()
             stopping = asyncio.create_task(goes.stop())
             await wait_for(lambda: goes.state == "stopping")
-            with pytest.raises(fanferro.ConsumerStateError, match="is stopping"):
+            with pytest.raises(fanferro.ConsumerStateError, match="is stopping; remove it once it has stopped"):
                 memory_client.remove(goes)
             end.set()
             await stopping
@@ -392,6 +392,24 @@ async def test_a_removed_consumer_does_not_stay_in_memory(memory_client: fanferr
         await wait_for(lambda: gc.collect() >= 0 and gone() is None)
         memory_client.stop()
         await run
+
+
+async def test_metrics_of_another_thread_miss_no_consumer_while_others_are_removed(
+    memory_client: fanferro.Client,
+) -> None:
+    # The list became shorter while it was read, and the one after was left out.
+    going = [memory_client.consumer(f"goes-{n}", _ignore) for n in range(5)]
+    stays = memory_client.consumer("stays", _ignore)
+    stats = type(stays).stats
+
+    def stats_as_others_go(consumer: fanferro.Consumer) -> Any:
+        if going and consumer is not stays:
+            memory_client.remove(going.pop(0))
+        return stats(consumer)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(stays), "stats", stats_as_others_go)
+        assert "stays" in memory_client.metrics().consumers
 
 
 async def test_only_a_consumer_of_the_client_can_be_removed(memory_client: fanferro.Client) -> None:
