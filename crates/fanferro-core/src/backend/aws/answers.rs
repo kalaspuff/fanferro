@@ -95,7 +95,8 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
         GetCallerIdentityOutput: |it| text(it.account()) => "the account",
         // Without a body, and other stores than AWS's give no request id: only of a page it is certain that it is
         // not theirs.
-        HeadBucketOutput: |_it| is_page(response) => "a request id",
+        // (`HeadBucket` never has one. A bucket that is not there is found out by the first upload.)
+        HeadBucketOutput: |_it| false => "",
         CreateBucketOutput: |_it| is_page(response) => "a request id",
         DeleteObjectOutput: |_it| is_page(response) => "a request id",
     }
@@ -105,7 +106,7 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
 }
 
 fn is_blank(response: &Response) -> bool {
-    response.body().bytes().is_some_and(<[u8]>::is_empty)
+    response.body().bytes().is_some_and(|body| body.trim_ascii().is_empty())
 }
 
 /// Whether AWS says for which request an answer is.
@@ -331,6 +332,7 @@ mod tests {
     #[tokio::test]
     async fn a_blank_answer_is_not_taken_for_success() {
         assert_none_counts("200 OK", "").await;
+        assert_none_counts("200 OK", "\r\n").await;
     }
 
     #[tokio::test]
