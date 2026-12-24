@@ -213,13 +213,15 @@ class _Slot:
     """A handler slot (one of ``concurrency``), held while decoding, middleware and the handler run.
 
     It is released before the message is settled (auto-ack, retries, dead-lettering), so the next
-    message can start while the settlement's round trip completes.
+    message can start while the settlement's round trip completes. The consumer's counters forget
+    slots whose handler outlives a stop or a Lambda invocation (see :meth:`Consumer._count_anew`).
     """
 
-    __slots__ = ("_consumer", "_semaphore", "_waits", "held")
+    __slots__ = ("_consumer", "_counts", "_semaphore", "_waits", "held")
 
     def __init__(self, consumer: Consumer, semaphore: asyncio.Semaphore) -> None:
         self._consumer = consumer
+        self._counts = consumer._counts
         self._semaphore = semaphore
         self._waits = 0
         self.held = True
@@ -229,8 +231,10 @@ class _Slot:
         if self.held:
             self.held = False
             consumer = self._consumer
-            consumer._active -= 1
             self._semaphore.release()
+            if self._counts is not consumer._counts:
+                return
+            consumer._active -= 1
             if consumer._batchers:
                 consumer._flush_if_idle()
             if consumer._stopping:
@@ -245,14 +249,14 @@ class _Slot:
         """
         consumer = self._consumer
         self._waits += 1
-        if self._waits == 1:
+        if self._waits == 1 and self._counts is consumer._counts:
             consumer._blocked += 1
         return consumer._all_waiting()
 
     def unblock(self, _settlement: object = None) -> None:
         """Ends a wait started with :meth:`block` (usable as a done callback)."""
         self._waits -= 1
-        if self._waits == 0:
+        if self._waits == 0 and self._counts is self._consumer._counts:
             self._consumer._blocked -= 1
 
 
@@ -744,6 +748,7 @@ class Consumer:
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
         self._settler = _Settler(self)
         self._stats = _Stats()
+        self._counts = object()  # what the slots that count belong to, see _count_anew()
         self._active = 0  # handlers holding a slot
         self._batched = 0  # messages of batch routes whose middleware has not ended, which hold none after their batch
         self._waiting = 0  # messages scheduled for a handler that have no slot yet
@@ -1011,11 +1016,12 @@ class Consumer:
         # Those that need nothing fetched are decoded together, and handled in the order of the event.
         await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
+        earlier = set(self._tasks)  # a batch handler of an invocation that was cut off, still ending
         for in_order in self._in_order(accepted):
             self._waiting += 1  # the first one of each is on its way, which batches wait for
             self._spawn(self._run_records(in_order))
         del accepted  # a delivery nothing else holds must be dropped when its task ends
-        tasks = set(self._tasks)
+        tasks = self._tasks - earlier
         if tasks:
             # The handlers' own deadline comes first; what is left then did not start, or ignores it.
             limit = None if self._deadline is None else self._deadline + _DEADLINE_GRACE - loop.time()
@@ -1033,7 +1039,8 @@ class Consumer:
                     task.cancel()
                 await asyncio.wait(pending)
                 self._tasks.difference_update(pending)
-                # What still runs (a batch handler that is slow to end) keeps its slot, and counts itself out.
+                # A batch handler that is slow to end may still run: the next invocation does not wait for it.
+                self._count_anew()
                 self._semaphore = asyncio.Semaphore(self.concurrency)
                 self._close_batchers()
         settled = asyncio.ensure_future(engine.wait_settlements())
@@ -1151,7 +1158,7 @@ class Consumer:
         self._stop_event = asyncio.Event()
         self._stopping = False
         self._force_stop = False
-        self._active = self._waiting = self._blocked = self._group_waits = 0
+        self._count_anew()
         # A group task cancelled before it ran (stopping) left its group behind in the last one.
         self._sequencer = _GroupSequencer(self)
         self._close_batchers()
@@ -1759,6 +1766,11 @@ class Consumer:
     def _forget_finished_tasks(self) -> None:
         """Forgets tasks that ended without :meth:`_task_ended` (cancelled before they ever ran)."""
         self._tasks.difference_update([task for task in self._tasks if task.done()])
+
+    def _count_anew(self) -> None:
+        """Counts handlers and waits from zero; those that still run no longer count, nor does their end."""
+        self._counts = object()
+        self._active = self._waiting = self._blocked = self._group_waits = 0
 
     def _all_waiting(self) -> bool:
         """Whether every handler that could request another settlement waits for one."""
