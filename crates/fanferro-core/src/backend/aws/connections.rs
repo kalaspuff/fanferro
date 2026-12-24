@@ -188,7 +188,11 @@ mod tests {
                     session_token: None,
                 }),
                 retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
-                timeouts: TimeoutSettings { read: Some(attempt.map_or(0.6, |s| s + 1.0)), attempt, ..TimeoutSettings::default() },
+                timeouts: TimeoutSettings {
+                    read: Some(attempt.map_or(0.6, |s| s + 1.0)),
+                    attempt,
+                    ..TimeoutSettings::default()
+                },
                 ..AwsConfig::default()
             };
             Self { backend: connect_for_test(&config).await.unwrap(), url, does, opened }
