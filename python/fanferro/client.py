@@ -194,6 +194,8 @@ class _Run:
         """Asked twice: nothing is waited for any more."""
         self.consumers: list[Consumer] = []
         """Those it is for, started or not."""
+        self.removed: weakref.WeakSet[Consumer] = weakref.WeakSet()
+        """Those that :meth:`Client.remove` took since the call: it does not start them."""
         self._started: list[Consumer] = []
         self.relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
         self.waiting: list[asyncio.Task[None]] = []
@@ -1265,18 +1267,26 @@ class Client:
             client.remove(consumer)
 
         So does one that failed, which the client is not live with, and one that never ran. Starting it again makes it
-        count again. Removing one that was removed before does nothing.
+        count again; a :meth:`run` that was called before does not start it. Removing one that was removed before does
+        nothing.
 
         Raises:
+            TypeError: It is no consumer.
             ConsumerStateError: It has not stopped; stop it first.
             ConfigurationError: It is a consumer of another client.
         """
+        from fanferro.consumer import Consumer
+
+        if not isinstance(consumer, Consumer):
+            raise TypeError(f"client.remove() takes a consumer, got {type(consumer).__name__}")
         if consumer._client is not self:
             raise ConfigurationError(f"consumer {consumer.name!r} belongs to another client; remove it from that one")
         if consumer.state not in ("created", "stopped"):
             raise ConsumerStateError(
                 f"consumer {consumer.name!r} is {consumer.state}; stop it before you remove it: await consumer.stop()"
             )
+        for run in list(self._runs):
+            run.removed.add(consumer)
         self._forget(consumer)
 
     @property
@@ -1365,7 +1375,8 @@ class Client:
             for consumer in consumers:
                 if run.stopping.is_set():
                     break
-                await run.start(consumer)
+                if consumer not in run.removed:
+                    await run.start(consumer)
             for relay in relays if not run.stopping.is_set() else ():
                 task = relay._start()
                 run.relaying[relay] = task

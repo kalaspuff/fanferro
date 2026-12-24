@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
+import weakref
 from typing import Any
 
 import pytest
@@ -346,10 +348,58 @@ async def test_a_consumer_that_failed_or_never_ran_can_be_removed(
             await memory_client.run()
 
 
-async def test_a_consumer_of_another_client_cannot_be_removed(memory_client: fanferro.Client) -> None:
+@pytest.mark.parametrize("begun", [False, True])
+async def test_a_run_does_not_start_a_consumer_that_was_removed_before_its_turn(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch, begun: bool
+) -> None:
+    starting, go_on = asyncio.Event(), asyncio.Event()
+    async with memory_client:
+        first, removed, last = (memory_client.consumer(name, _ignore, wait_time=1) for name in ("a", "b", "c"))
+        start = first._start
+
+        async def slow() -> None:
+            starting.set()
+            await go_on.wait()
+            await start()
+
+        monkeypatch.setattr(first, "_start", slow)
+        run = asyncio.create_task(memory_client.run(first, removed, last, install_signal_handlers=False))
+        if begun:
+            await starting.wait()
+        memory_client.remove(removed)
+        go_on.set()
+        await wait_for(lambda: last.state == "running")
+        assert (removed.state, memory_client.consumers) == ("created", [first, last])
+        memory_client.stop()
+        await run
+        run = asyncio.create_task(memory_client.run(removed, install_signal_handlers=False))  # a later one does
+        await wait_for(lambda: removed.state == "running")
+        memory_client.stop()
+        await run
+
+
+async def test_a_removed_consumer_does_not_stay_in_memory(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        stays = memory_client.consumer("stays", _ignore, wait_time=1)
+        run = asyncio.create_task(memory_client.run(stays, install_signal_handlers=False))
+        await wait_for(lambda: stays.state == "running")
+        consumer = memory_client.consumer("goes", _ignore, wait_time=1)
+        async with consumer:
+            pass
+        memory_client.remove(consumer)
+        gone = weakref.ref(consumer)
+        del consumer
+        await wait_for(lambda: gc.collect() >= 0 and gone() is None)
+        memory_client.stop()
+        await run
+
+
+async def test_only_a_consumer_of_the_client_can_be_removed(memory_client: fanferro.Client) -> None:
     consumer = testing.memory_client().consumer("orders", _ignore)
     with pytest.raises(fanferro.ConfigurationError, match="'orders' belongs to another client"):
         memory_client.remove(consumer)
+    with pytest.raises(TypeError, match="takes a consumer, got str"):
+        memory_client.remove("orders")  # type: ignore[arg-type]
 
 
 async def test_a_consumer_replaced_while_it_stops_leaves_once_it_has(memory_client: fanferro.Client) -> None:
