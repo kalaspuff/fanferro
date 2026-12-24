@@ -392,6 +392,17 @@ begins and the call returns at once, since the stop waits for that handler too.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
 
+A stopped consumer can be started again, so it stays with the client, which is not
+[ready](deployment.md#health-checks) meanwhile and runs it with the next `client.run()`. When the others go on
+without it, remove it once it has stopped (or failed):
+
+```python
+await consumer.stop()
+client.remove(consumer)               # out of client.consumers, health, metrics and client.run()
+```
+
+A `client.run()` in progress goes on until `client.stop()`, also when nothing is left for it to run.
+
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end
 all of them, and a signal those that handle it (all without `install_signal_handlers=False`), relays after the
