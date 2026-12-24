@@ -49,6 +49,8 @@ send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores wi
 * `reference="both"`: consumers try the method `PayloadFetch(prefer=...)` names first (`"s3"` by
   default, else `"url"`) and fall back to the other.
 
+A download by URL is tried up to five times, like a call to S3, and an attempt fails when nothing arrives for 10 seconds.
+
 ## Safety
 
 Whoever can send to a consumed queue, or publish to a subscribed topic, can write a pointer of
