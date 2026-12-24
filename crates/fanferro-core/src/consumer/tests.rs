@@ -2389,6 +2389,22 @@ async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stop_ends_although_nobody_took_what_the_extra_loops_received() {
+    // One message for each receive, and more of them than max_in_flight, as extra loops add slots of their own.
+    let (fx, _slow) = slow_receive_fixture(Duration::from_millis(10), 50).await;
+    let engine = fx.engine(|c| {
+        c.batch_size = 1;
+        c.max_in_flight = 11;
+        c.extra_poller_slots = 1;
+    });
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(engine.stats().metrics["in_flight"], 21);
+    tokio::time::timeout(Duration::from_secs(60), engine.stop_receiving(false)).await.expect("the stop hangs");
+    assert_eq!(engine.drain_buffered().len(), 21);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn receives_settle_back_to_one_long_poll_once_the_backlog_is_gone() {
     let (fx, slow) = slow_receive_fixture(Duration::from_millis(15), 500).await;
     let engine = fx.engine(|c| {
