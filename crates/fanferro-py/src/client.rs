@@ -62,6 +62,7 @@ fn receipt_to_py(py: Python<'_>, receipt: &Receipt) -> PyResult<Py<PyAny>> {
     dict.set_item("transport_message_id", &receipt.transport_message_id)?;
     dict.set_item("sequence_number", receipt.sequence_number.clone())?;
     dict.set_item("size", receipt.size)?;
+    dict.set_item("trace_left_out", &receipt.trace_left_out)?;
     match &receipt.offloaded {
         Some(pointer) => dict.set_item("offloaded", pointer_to_py(py, pointer)?)?,
         None => dict.set_item("offloaded", py.None())?,
@@ -625,6 +626,7 @@ impl PyCoreClient {
 /// a runtime thread, like the task's reference to its awaitable.)
 struct BodyKeeper(#[allow(dead_code)] Vec<Bytes>);
 
+#[allow(clippy::too_many_arguments)]
 fn message_from_kwargs(
     wire: &Bound<'_, PyWireMessage>,
     message_id: String,
@@ -633,6 +635,7 @@ fn message_from_kwargs(
     delay: Option<f64>,
     subject: Option<String>,
     trace_header: Option<String>,
+    trace_attributes: Vec<String>,
 ) -> PyResult<OutgoingMessage> {
     Ok(OutgoingMessage {
         wire: wire.get().inner.clone(),
@@ -642,6 +645,7 @@ fn message_from_kwargs(
         delay: seconds(delay, "delay")?,
         subject,
         trace_header,
+        trace_attributes,
     })
 }
 
@@ -671,6 +675,10 @@ fn message_from_dict<'py>(item: &Bound<'py, PyAny>) -> PyResult<OutgoingMessage>
         delay,
         text(interned!(py, "subject"))?,
         text(interned!(py, "trace_header"))?,
+        match get(interned!(py, "trace_attributes"))? {
+            Some(names) => names.extract()?,
+            None => Vec::new(),
+        },
     )
 }
 
@@ -766,15 +774,16 @@ impl PyCoreClient {
         subject: Option<String>,
         trace_header: Option<String>,
         transport: Option<&Bound<'py, PyTransport>>,
-    ) -> PyResult<()> {
+    ) -> PyResult<bool> {
         let destination = destination_from(destination)?;
-        let message = message_from_kwargs(wire, message_id, group_id, deduplication_id, delay, subject, trace_header)?;
+        let message =
+            message_from_kwargs(wire, message_id, group_id, deduplication_id, delay, subject, trace_header, vec![])?;
         let transport = transport.map(|transport| transport.get().inner.as_ref());
         self.client()?.check(transport, &destination, &message).map_err(to_py_err)
     }
 
     /// Sends/publishes one message (awaitable receipt dict).
-    #[pyo3(signature = (destination, wire, message_id, *, group_id=None, deduplication_id=None, delay=None, subject=None, trace_header=None, transport=None))]
+    #[pyo3(signature = (destination, wire, message_id, *, group_id=None, deduplication_id=None, delay=None, subject=None, trace_header=None, trace_attributes=vec![], transport=None))]
     #[allow(clippy::too_many_arguments)]
     fn publish<'py>(
         &self,
@@ -787,11 +796,21 @@ impl PyCoreClient {
         delay: Option<f64>,
         subject: Option<String>,
         trace_header: Option<String>,
+        trace_attributes: Vec<String>,
         transport: Option<&Bound<'py, PyTransport>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.client()?;
         let destination = destination_from(destination)?;
-        let message = message_from_kwargs(wire, message_id, group_id, deduplication_id, delay, subject, trace_header)?;
+        let message = message_from_kwargs(
+            wire,
+            message_id,
+            group_id,
+            deduplication_id,
+            delay,
+            subject,
+            trace_header,
+            trace_attributes,
+        )?;
         let transport = transport.map(|transport| transport.get().inner.clone());
         let body = BodyKeeper(vec![message.wire.body.clone()]);
         future_into_py(py, async move {

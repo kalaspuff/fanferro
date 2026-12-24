@@ -137,6 +137,9 @@ pub struct OutgoingMessage {
     pub subject: Option<String>,
     /// X-Ray trace header.
     pub trace_header: Option<String>,
+    /// Names of the attributes that carry trace context: left out, the last one first, as far as the message is too
+    /// large with them.
+    pub trace_attributes: Vec<String>,
 }
 
 /// The result of a successful send/publish.
@@ -152,6 +155,8 @@ pub struct Receipt {
     pub offloaded: Option<PayloadPointer>,
     /// Encoded size in bytes.
     pub size: usize,
+    /// The [`OutgoingMessage::trace_attributes`] that were left out.
+    pub trace_left_out: Vec<String>,
 }
 
 /// One batch entry's raw outcome: `(transport message id, sequence number, SQS send output)`.
@@ -171,6 +176,7 @@ struct Prepared {
     subject: Option<String>,
     trace_header: Option<String>,
     message_id: String,
+    trace_left_out: Vec<String>,
 }
 
 fn validate(destination: &Destination, message: &OutgoingMessage) -> Result<()> {
@@ -258,12 +264,14 @@ impl Client {
     ///
     /// Tells what this client would refuse, with `transport` (the client's own by default) and with what
     /// `destination` says about the resource, not what AWS would.
+    ///
+    /// Returns whether the payload will be offloaded.
     pub fn check(
         &self,
         transport: Option<&Transport>,
         destination: &Destination,
         message: &OutgoingMessage,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         validate(destination, message)?;
         let transport = transport.unwrap_or(&self.inner.transport);
         transport.check(&message.wire, &message.message_id, destination.max_message_size())
@@ -276,9 +284,20 @@ impl Client {
         message: OutgoingMessage,
     ) -> Result<Prepared> {
         validate(destination, &message)?;
-        let OutgoingMessage { wire, message_id, group_id, deduplication_id, delay, subject, trace_header } = message;
+        let OutgoingMessage {
+            wire,
+            message_id,
+            group_id,
+            deduplication_id,
+            delay,
+            subject,
+            trace_header,
+            trace_attributes,
+        } = message;
         let payload_len = wire.body.len();
-        let body = transport.encode(wire, &message_id, destination.max_message_size()).await?;
+        let mut kept = trace_attributes.clone();
+        let body = transport.encode_traced(wire, &mut kept, &message_id, destination.max_message_size()).await?;
+        let trace_left_out = trace_attributes[kept.len()..].to_vec();
         if let Some(pointer) = &body.offloaded {
             self.inner.metrics.payloads_offloaded.inc();
             self.inner.metrics.bytes_offloaded.add(payload_len as u64);
@@ -297,7 +316,7 @@ impl Client {
             (None, true) if !destination.content_based_deduplication() => Some(message_id.clone()),
             _ => None,
         };
-        Ok(Prepared { body, group_id, deduplication_id, delay, subject, trace_header, message_id })
+        Ok(Prepared { body, group_id, deduplication_id, delay, subject, trace_header, message_id, trace_left_out })
     }
 
     fn verify_send(&self, destination: &Destination, prepared: &Prepared, output: &SendOutput) -> Result<()> {
@@ -350,13 +369,15 @@ impl Client {
             sequence_number,
             offloaded: prepared.body.offloaded.clone(),
             size: prepared.body.encoded_len(),
+            trace_left_out: prepared.trace_left_out.clone(),
         }
     }
 
     /// Sends `prepared` once, moving its body and attributes into the request (no copies): for
     /// sends that are never retried.
     async fn send_owned(&self, destination: &Destination, prepared: Prepared) -> Result<Receipt> {
-        let Prepared { body, group_id, deduplication_id, delay, subject, trace_header, message_id } = prepared;
+        let Prepared { body, group_id, deduplication_id, delay, subject, trace_header, message_id, trace_left_out } =
+            prepared;
         let size = body.encoded_len();
         let (transport_message_id, sequence_number) = match destination {
             Destination::Queue { url, .. } => {
@@ -384,7 +405,14 @@ impl Client {
                 (output.message_id, output.sequence_number)
             }
         };
-        Ok(Receipt { message_id, transport_message_id, sequence_number, offloaded: body.offloaded, size })
+        Ok(Receipt {
+            message_id,
+            transport_message_id,
+            sequence_number,
+            offloaded: body.offloaded,
+            size,
+            trace_left_out,
+        })
     }
 
     async fn send_once(&self, destination: &Destination, prepared: &Prepared) -> Result<Receipt> {

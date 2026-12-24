@@ -88,8 +88,10 @@ class _Unset(enum.Enum):
 
 _UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
-_MAX_MESSAGE_SIZE = {"queue": 1024 * 1024, "topic": 256 * 1024}
+MAX_MESSAGE_SIZE = {"queue": 1024 * 1024, "topic": 256 * 1024}
 """The size limit of a destination whose own is not known, as the core has it."""
+_MAX_URL_LENGTH = 8192
+"""The longest presigned URL that a pointer is read with, as the core has it."""
 _NO_NAMES: frozenset[str] = frozenset()
 _DESTINATION_ENVELOPES = (TomodachiJSONEnvelope, TomodachiProtobufEnvelope, MetadataProtobufEnvelope)
 """Envelopes whose layout depends on the destination (``wrap_for(payload, kind, name)``)."""
@@ -220,7 +222,6 @@ class _Destination(_Resource):
         self._native_destination_cache: tuple[Mapping[str, Any], Any] | None = None
         self._pending_subscriptions: list[Subscription] = []
         """Subscriptions of this topic declared after the client provisioned, resolved before publishing."""
-        self._trace_warned: set[str] = set()  # the limits for which trace attributes were left out
 
     async def _resolve_pending_subscriptions(self) -> None:
         """Resolves subscriptions declared after the client provisioned, so the next message reaches them.
@@ -315,7 +316,7 @@ class _Destination(_Resource):
         return self._encode_now(context.message, info)
 
     def _encode_now(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
-        wire, message_type, trace_header = self._encode_wire(message)
+        wire, message_type, trace_header, trace_attributes = self._encode_wire(message)
         return PreparedMessage(
             destination=self._destination_for(info),
             destination_name=self.name,
@@ -328,10 +329,15 @@ class _Destination(_Resource):
             delay=optional_seconds(message.delay, "delay"),
             sns_subject=message.sns_subject,
             trace_header=trace_header,
+            trace_attributes=trace_attributes,
         )
 
-    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None, str | None]:
-        """Encodes and wraps ``message`` (setting its group id): its wire message, type and AWS trace header."""
+    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None, str | None, tuple[str, ...]]:
+        """Encodes and wraps ``message`` (setting its group id).
+
+        Returns its wire message, type and AWS trace header, and the attributes that the core leaves out again if
+        the message is too large with them (``PreparedMessage.trace_attributes``).
+        """
         client = self._client
         if message.group_id is None and self._group_id is not None:
             message.group_id = self._group_id(message) if callable(self._group_id) else self._group_id
@@ -388,13 +394,14 @@ class _Destination(_Resource):
             if trace_attributes:
                 self._add_trace_attributes(attributes, trace_attributes, wire.body, trace_header)
             wire = wire.replace(attributes=attributes)
+        droppable: tuple[str, ...] = ()
         if trace_attributes or trace_headers:
             if attributes is None:
                 attributes = dict(wire.attributes)
-            wire = self._fit_trace(
+            wire, droppable = self._fit_trace(
                 wire, attributes, trace_attributes or {}, trace_headers, trace_header, message, payload, envelope
             )
-        return wire, message_type, trace_header
+        return wire, message_type, trace_header, droppable
 
     def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
         if isinstance(envelope, _DESTINATION_ENVELOPES):
@@ -426,8 +433,13 @@ class _Destination(_Resource):
             free -= 1
         dropped = [key for key in trace if key not in attributes]
         if dropped and len(attributes) <= MAX_ATTRIBUTES:
-            self._warn_of_trace_left_out(
-                dropped, trace_header, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
+            self._client._warn_of_trace_left_out(
+                self.kind,
+                self.name,
+                dropped,
+                trace_header,
+                f"a message carries at most {MAX_ATTRIBUTES} attributes",
+                "the attributes",
             )
 
     def _fit_trace(
@@ -440,35 +452,40 @@ class _Destination(_Resource):
         message: OutgoingMessage,
         payload: Payload,
         envelope: Envelope,
-    ) -> WireMessage:
+    ) -> tuple[WireMessage, tuple[str, ...]]:
         """Takes the trace context out again as far as it takes the message over the destination's size limit.
 
         First the ``headers`` that it added to the envelope (attributes, where there are any, say the same), then the
         attributes, ``traceparent`` last of each. A message that is too large without them keeps them: it is refused,
         and its error tells the size.
+
+        The length of a presigned URL is known once the payload is uploaded. The attributes that may have to go for
+        it are returned, for the core to leave out then.
         """
         core, info = self._client._core_client, self._info
         if core is None or info is None:
-            return wire
-        limit = info.max_message_size or _MAX_MESSAGE_SIZE[self.kind]
+            return wire, ()
+        limit = info.max_message_size or MAX_MESSAGE_SIZE[self.kind]
         # The exact size takes the transport's encoding: asked only of messages that may come near the limit. What
         # is offloaded leaves a pointer, whose length is mostly that of the object's key.
         body, near, payloads = 2 * len(wire.body), limit, self.large_payloads
         if payloads is not None:
-            if payloads.max_bytes is None or body <= payloads.max_bytes:
-                body = 4096
-            else:  # it may be too large to be offloaded, which the trace may make it
-                near = min(limit, payloads.threshold)
+            pointer = 4096 if payloads.reference == "s3" else 4096 + _MAX_URL_LENGTH
+            if payloads.max_bytes is not None and body > payloads.max_bytes:
+                # It may be too large to be offloaded, which the trace may make it.
+                body, near = max(body, pointer), min(limit, payloads.threshold)
+            else:
+                body = pointer
         for name, value in attributes.items():
             body += len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
         if body <= near:
-            return wire
+            return wire, ()
         added = [key for key in trace if key in attributes and key not in message.attributes]
         carried = sorted(headers, key=lambda name: (name != "traceparent", name))
         kept = dict(payload.headers)
         dropped: list[str] = []
         fitting = wire
-        while not self._fits(core, info, fitting, message):
+        while (offloaded := self._is_offloaded(core, info, fitting, message)) is None:
             if carried:
                 dropped.append(carried.pop())
                 del kept[dropped[-1]]
@@ -478,16 +495,30 @@ class _Destination(_Resource):
                 del attributes[dropped[-1]]
                 fitting = fitting.replace(attributes=attributes)
             else:
-                return wire
+                return wire, ()
+        presigned = offloaded and payloads is not None and payloads.reference != "s3"
+        if presigned and carried:
+            # What the envelope carries cannot be taken out once the payload is uploaded. It costs nothing there,
+            # unless it is the reason for a pointer, or for one more digit in the size that the pointer tells.
+            for name in carried:
+                del kept[name]
+            bare = self._wrap(payload.replace(headers=kept), envelope)
+            untraced = {name: value for name, value in attributes.items() if name not in added}
+            if len(str(len(bare.body))) != len(str(len(fitting.body))) or not self._is_offloaded(
+                core, info, bare.replace(attributes=untraced), message
+            ):
+                dropped.extend(reversed(carried))
+                carried.clear()
+                fitting = bare.replace(attributes=attributes)
         lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added and key not in carried]
         if lost:
-            self._warn_of_trace_left_out(lost, trace_header, f"it would be larger than {limit} bytes", "the size")
-        return fitting
+            self._client._warn_of_trace_size(self.kind, self.name, lost, trace_header, limit)
+        return fitting, tuple(added) if presigned else ()
 
-    def _fits(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool:
-        """Whether ``wire`` is within the size limit, as the core decides it when it sends it."""
+    def _is_offloaded(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool | None:
+        """Whether the core offloads the payload of ``wire`` when it sends it, ``None`` if ``wire`` is too large."""
         try:
-            core.check(
+            return core.check(
                 self._native_destination(core, self._destination_for(info)),
                 wire,
                 message.id,
@@ -496,28 +527,9 @@ class _Destination(_Resource):
                 transport=self._transport,
             )
         except MessageTooLargeError:
-            return False
+            return None
         except FanferroError:
-            pass  # refused for something else, with or without the trace
-        return True
-
-    def _warn_of_trace_left_out(self, dropped: list[str], trace_header: str | None, limit: str, reduce: str) -> None:
-        if limit in self._trace_warned:
-            return
-        self._trace_warned.add(limit)
-        fallback = (
-            "the trace continues through the AWS trace header"
-            if trace_header is not None
-            else "the trace context is not propagated"
-        )
-        self._client.events.emit(
-            EventKind.CONFIG_WARNING,
-            f"left trace context {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
-            f"{limit} and {fallback}; "
-            f"reduce {reduce} of its messages to propagate it (reported once per destination)",
-            destination=self.name,
-            attributes=dropped,
-        )
+            return False  # refused for something else, with or without the trace
 
     async def _prepare_message(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
         if not self._client.publish_middleware:
@@ -568,9 +580,10 @@ class _Destination(_Resource):
                     wire, message_id, message_type = prepared.wire, prepared.message_id, prepared.message_type
                     group_id, deduplication_id = prepared.group_id, prepared.deduplication_id
                     delay, sns_subject, trace_header = prepared.delay, prepared.sns_subject, prepared.trace_header
+                    trace_attributes = prepared.trace_attributes
                 else:
                     # Without middleware nothing reads a PreparedMessage: pass the fields directly.
-                    wire, message_type, trace_header = self._encode_wire(message)
+                    wire, message_type, trace_header, trace_attributes = self._encode_wire(message)
                     destination = self._destination_for(info)
                     message_id, group_id, deduplication_id = message.id, message.group_id, message.deduplication_id
                     delay = optional_seconds(message.delay, "delay")  # may have been changed after creation
@@ -584,6 +597,7 @@ class _Destination(_Resource):
                     delay=delay,
                     subject=sns_subject,
                     trace_header=trace_header,
+                    trace_attributes=trace_attributes,
                     transport=transport,
                 )
             except Exception as error:
@@ -601,6 +615,8 @@ class _Destination(_Resource):
                 )
                 client._drain_core_events()
                 raise
+        if left_out := receipt["trace_left_out"]:
+            client._warn_of_trace_size(self.kind, self.name, left_out, trace_header, info.max_message_size)
         result = PublishResult.from_core(receipt, self.name)
         duration = monotonic() - started
         client._telemetry.record_publish(self.name, self.kind, duration, 1, None)
@@ -655,10 +671,11 @@ class _Destination(_Resource):
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     client._telemetry.mark_error(span, error)
                     receipts = [error] * len(entries)
-                for (index, _prepared), receipt in zip(entries, receipts, strict=True):
+                for (index, prepared), receipt in zip(entries, receipts, strict=True):
                     if isinstance(receipt, BaseException):
                         results[index] = BatchFailure(index, outgoing[index], receipt)
                     else:
+                        client._warn_if_trace_left_out(prepared, receipt)
                         results[index] = PublishResult.from_core(receipt, self.name)
         batch = BatchPublishResult(tuple(r for r in results if r is not None))
         duration = monotonic() - started

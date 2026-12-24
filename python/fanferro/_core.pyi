@@ -400,7 +400,7 @@ class CoreClient:
         subject: str | None = None,
         trace_header: str | None = None,
         transport: Transport | None = None,
-    ) -> None: ...
+    ) -> bool: ...
     def publish(
         self,
         destination: Mapping[str, Any] | Destination,
@@ -412,6 +412,7 @@ class CoreClient:
         delay: float | None = None,
         subject: str | None = None,
         trace_header: str | None = None,
+        trace_attributes: Sequence[str] = ...,
         transport: Transport | None = None,
     ) -> Awaitable[dict[str, Any]]: ...
     def publish_batch(

@@ -158,8 +158,11 @@ impl Transport {
     ///
     /// What it accepts, `encode` can still refuse for one reason: a presigned URL, whose length is known
     /// once it is signed, that does not fit into the message.
-    pub fn check(&self, wire: &WireMessage, message_id: &str, limit: usize) -> Result<()> {
-        self.plan(&wire.body, &mut wire.attributes.clone(), message_id, limit).map(|_| ())
+    ///
+    /// Returns whether the payload will be offloaded.
+    pub fn check(&self, wire: &WireMessage, message_id: &str, limit: usize) -> Result<bool> {
+        let plan = self.plan(&wire.body, &mut wire.attributes.clone(), message_id, limit)?;
+        Ok(matches!(plan, Plan::Offload(_)))
     }
 
     /// Decides how a message is sent, and refuses one that cannot be. Brings `attributes` into the form in
@@ -231,6 +234,45 @@ impl Transport {
     /// so that its body and attributes are moved, not copied, into the outgoing body (or the upload
     /// of an offloaded payload).
     pub async fn encode(&self, wire: WireMessage, message_id: &str, limit: usize) -> Result<OutgoingBody> {
+        self.encode_once(wire, message_id, limit, &mut None).await
+    }
+
+    /// [`Transport::encode`], which leaves out the attributes named in `trace` as far as the message is too large
+    /// with them, the last one first, and takes the names of those it left out from `trace`.
+    ///
+    /// Decided here rather than before, as only here the length of a presigned URL is known.
+    pub async fn encode_traced(
+        &self,
+        mut wire: WireMessage,
+        trace: &mut Vec<String>,
+        message_id: &str,
+        limit: usize,
+    ) -> Result<OutgoingBody> {
+        let mut stored = None;
+        loop {
+            let without = trace.last().map(|name| {
+                let mut without = wire.clone();
+                without.attributes.remove(name);
+                without
+            });
+            match (self.encode_once(wire, message_id, limit, &mut stored).await, without) {
+                (Err(Error::MessageTooLarge { .. }), Some(without)) => {
+                    trace.pop();
+                    wire = without;
+                }
+                (result, _) => return result,
+            }
+        }
+    }
+
+    /// Encodes `wire`; `stored` is the pointer to its payload once that is uploaded.
+    async fn encode_once(
+        &self,
+        wire: WireMessage,
+        message_id: &str,
+        limit: usize,
+        stored: &mut Option<PayloadPointer>,
+    ) -> Result<OutgoingBody> {
         let WireMessage { body, mut attributes } = wire;
         match self.plan(&body, &mut attributes, message_id, limit)? {
             Plan::Inline { base64 } => {
@@ -238,8 +280,11 @@ impl Transport {
                 Ok(OutgoingBody { body, attributes, offloaded: None })
             }
             Plan::Offload(settings) => {
-                let pointer = claim_check::offload(&self.backend, settings, message_id, body).await?;
-                let outgoing = pointed(attributes, &pointer)?;
+                let pointer = match stored {
+                    Some(pointer) => pointer,
+                    None => stored.insert(claim_check::offload(&self.backend, settings, message_id, body).await?),
+                };
+                let outgoing = pointed(attributes, pointer)?;
                 validate_attributes(&outgoing.attributes)?;
                 let size = outgoing.encoded_len();
                 if size > limit {
@@ -487,6 +532,41 @@ mod tests {
             // What the pointer takes without its URL is known.
             assert!(transport.check(&wire, "id", fits - url.len() - 20).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn trace_attributes_are_left_out_as_far_as_a_presigned_pointer_needs_the_room() {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let backend = broker.backend();
+        backend.objects.create_bucket("payloads").await.unwrap();
+        let settings = OffloadSettings { reference: ReferenceMode::Url, ..offload(2000, PointerFormat::Fanferro) };
+        let transport = Transport::new(backend, Some(settings), FetchSettings::default()).unwrap();
+        let bare = WireMessage::new(
+            Bytes::from(vec![b'x'; 100]),
+            [("note".to_string(), AttributeValue::string("n".repeat(1800)))].into_iter().collect(),
+        );
+        let mut traced = bare.clone();
+        traced.attributes.insert("traceparent".into(), AttributeValue::string("p".repeat(100)));
+        traced.attributes.insert("tracestate".into(), AttributeValue::string("s".repeat(200)));
+        let sent = |limit: usize| {
+            let (transport, traced) = (transport.clone(), traced.clone());
+            async move {
+                let mut trace = vec!["traceparent".to_string(), "tracestate".to_string()];
+                transport.encode_traced(traced, &mut trace, "id", limit).await.map(|sent| (sent, trace))
+            }
+        };
+        let (all, kept) = sent(1 << 20).await.unwrap();
+        assert_eq!(kept.len(), 2);
+        assert!(all.offloaded.is_some());
+        let most = all.encoded_len();
+        let (one, kept) = sent(most - 1).await.unwrap();
+        assert_eq!((kept, one.offloaded.is_some()), (vec!["traceparent".to_string()], true));
+        assert!(!one.attributes.contains_key("tracestate"));
+        // It is not over the threshold without its trace: it needs no pointer.
+        let (inline, kept) = sent(one.encoded_len() - 1).await.unwrap();
+        assert_eq!((inline.body, inline.attributes, kept), (bare.body, bare.attributes, vec![]));
+        let error = sent(1000).await.unwrap_err();
+        assert!(matches!(error, Error::MessageTooLarge { limit: 1000, .. }), "{error}");
     }
 
     #[tokio::test]
