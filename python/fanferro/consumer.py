@@ -899,6 +899,9 @@ class Consumer:
             sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
             sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
             last_sns_certificate_error=failure("last_sns_certificate_error"),
+            foreign_certificate_failures=int(raw.get("foreign_certificate_failures", 0)),
+            foreign_certificate_failing_since=raw.get("foreign_certificate_failing_since"),
+            last_foreign_certificate_error=failure("last_foreign_certificate_error"),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
