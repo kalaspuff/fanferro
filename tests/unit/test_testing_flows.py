@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import re
 import time
+from typing import Any
 
 import pytest
 
@@ -248,6 +249,86 @@ async def test_run_until_idle_with_pending_times_out_on_messages_held_elsewhere(
             await consumer.run_until_idle(pending=True, idle_for=0.1, timeout=0.5)
         assert consumer.state == "stopped"
     assert seen == []
+
+
+def _arrives_beside_the_count(queue: fanferro.Queue, monkeypatch: pytest.MonkeyPatch, *, noticed: bool) -> None:
+    """Has the consumer of ``queue`` receive a message between its look at itself and SQS's first count.
+
+    With ``noticed`` the consumer has it when the count returns, else the answer to its receive is still on the way.
+    """
+    count, client = queue.approximate_count, queue._client
+    calls = 0
+
+    async def approximate_count() -> fanferro.QueueCounts:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return await count()
+        received = asyncio.Event()
+        client.on("message.received", lambda _: received.set())
+        if noticed:
+            await queue.send({"n": 1})
+            await received.wait()
+            return await count()
+        asyncio.get_running_loop().call_later(0.06, lambda: sending.append(asyncio.create_task(queue.send({"n": 1}))))
+        return dataclasses.replace(await count(), in_flight=1)
+
+    sending: list[asyncio.Task[Any]] = []
+    monkeypatch.setattr(queue, "approximate_count", approximate_count)
+
+
+@pytest.mark.parametrize("noticed", [True, False])
+async def test_run_until_idle_handles_a_message_received_as_the_queue_is_counted(
+    monkeypatch: pytest.MonkeyPatch, noticed: bool
+) -> None:
+    # Not in flight when the consumer looked, not visible when SQS counted: the consumer stopped and handed it back.
+    client = memory_client()
+    queue = client.queue("orders")
+    handled: list[Any] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(0.1)  # still at it when the count returns
+        handled.append(message.json())
+
+    async with client:
+        await queue.resolve()
+        _arrives_beside_the_count(queue, monkeypatch, noticed=noticed)
+        shutdown = fanferro.ShutdownPolicy(drain_timeout=0)
+        await client.consumer(queue, handler, wait_time=1, shutdown=shutdown).run_until_idle(idle_for=0.1, timeout=10)
+        assert (handled, (await queue.approximate_count()).total) == ([{"n": 1}], 0)
+
+
+async def test_run_until_idle_ends_with_a_stop_at_its_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A message and the stop came while SQS counted, and the time was up: it raised, though it was told to stop.
+    client = memory_client()
+    queue = client.queue("orders")
+    handled = asyncio.Event()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.set()
+
+    async with client:
+        await queue.resolve()
+        consumer, count = client.consumer(queue, handler, wait_time=1), queue.approximate_count
+
+        async def approximate_count() -> fanferro.QueueCounts:
+            await queue.send({"n": 1})
+            await handled.wait()
+            consumer.request_stop()
+            return await count()
+
+        monkeypatch.setattr(queue, "approximate_count", approximate_count)
+        await consumer.run_until_idle(idle_for=0.1, timeout=0.1)
+        assert consumer.state == "stopped"
+
+
+async def test_drain_returns_a_message_received_as_the_queue_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = memory_client()
+    queue = client.queue("orders")
+    async with client:
+        await queue.resolve()
+        _arrives_beside_the_count(queue, monkeypatch, noticed=False)
+        assert [message.json() for message in await drain(queue, idle_for=0.1)] == [{"n": 1}]
 
 
 async def test_run_until_idle_times_out_naming_running_handlers() -> None:
