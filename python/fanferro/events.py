@@ -613,16 +613,18 @@ class EventDispatcher:
     async def flush(self, timeout: float | None = None) -> None:
         """Waits for running async hooks, at most ``timeout`` seconds (default :attr:`flush_timeout`).
 
-        Hooks still running then are cancelled, and a warning says how many.
+        Hooks still running then are cancelled, and a warning says how many. Called by a hook (one that closes
+        the client), it waits for the others.
         """
         loop = asyncio.get_running_loop()
+        caller = asyncio.current_task()
         deadline = loop.time() + (self.flush_timeout if timeout is None else timeout)
-        while self._tasks:
+        while others := [task for task in self._tasks if task is not caller]:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 break
-            await asyncio.wait(list(self._tasks), timeout=remaining)
-        left = [task for task in self._tasks if not task.done()]
+            await asyncio.wait(others, timeout=remaining)
+        left = [task for task in self._tasks if not task.done() and task is not caller]
         if left:
             self._internal_log(
                 logging.WARNING,

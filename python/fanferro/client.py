@@ -572,6 +572,8 @@ class Client:
             closed.set()
         for run in list(self._runs):  # one that has not begun, or still starts its consumers, starts nothing more
             run.stop()
+        for listed in (*self._consumers, *self.relays):
+            listed._stop_pending_runs()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the

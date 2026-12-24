@@ -1074,7 +1074,7 @@ class _WithholdingEngine:
 
 @pytest.mark.usefixtures("long_waits")
 async def test_buffered_fifo_messages_are_released_past_the_drain_deadline(
-    memory_client: fanferro.Client, name: Any
+    memory_client: fanferro.Client, name: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Without release_prefetched, stopping scheduled buffered deliveries even past the drain
     # deadline, and cancelled their tasks before they ran: their group stayed in the sequencer, so
@@ -1094,9 +1094,18 @@ async def test_buffered_fifo_messages_are_released_past_the_drain_deadline(
         seen.append(body)
 
     async with memory_client:
+        engines: list[_WithholdingEngine] = []
+
+        async def dispatch() -> None:
+            if not engines:  # the first run's: its dispatcher and its stop find the one that withholds
+                engines.append(_WithholdingEngine(consumer._engine, "b"))
+                consumer._engine = engines[0]
+            await dispatch_loop()
+
+        dispatch_loop = consumer._dispatch_loop
+        monkeypatch.setattr(consumer, "_dispatch_loop", dispatch)
         await consumer.start()
-        # The dispatcher has not run yet: it picks the engine up when it does.
-        engine = consumer._engine = _WithholdingEngine(consumer._engine, "b")
+        engine = engines[0]
         await queue.send({"id": "a1"}, group_id="a", deduplication_id="a1")
         await queue.send({"id": "b1"}, group_id="b", deduplication_id="b1")
         await asyncio.wait_for(blocked.wait(), 10)
