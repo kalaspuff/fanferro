@@ -97,7 +97,8 @@ declaration, or the queue's `RedrivePolicy`. Without one, `on_missing_queue` app
 (`"leave"`: retry with maximum backoff; `"retry"`; `"discard"`), with a `config.warning` event that
 says which. The message's `outcome` is then what happened (`"retried"` or `"discarded"`, and a
 discard emits `message.dropped`), and a later settlement's `LeaseError` says that `dead_letter()`
-found no dead-letter queue.
+found no dead-letter queue. `"discard"` deletes messages nobody has read, too: one whose payload or codec could not be
+reached until its attempts were used up.
 
 ## Messages that never reach a handler
 
@@ -121,6 +122,10 @@ handler does not see it, but each time counts as an attempt and as a receive, so
 (`max_attempts` and `max_receive_count` of 5) an outage or a wrong policy may last about an hour before messages reach the
 dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 
+With `RetryPolicy(strategy="requeue")` on a standard queue whose `maxReceiveCount` is lower than `max_attempts`, the messages go
+back as copies, which are no receives, so that SQS does not dead-letter them before their attempts are used up. A copy waits for 15 minutes at most:
+with the default of 5 attempts that makes about 27 minutes in all, so raise `max_attempts` to survive a longer outage.
+
 * It is the same on standard and FIFO queues (where the message's group waits behind it, as behind one whose handler
   failed), with `heartbeat=False` and in AWS Lambda. `RetryPolicy(max_attempts=...)` applies, its backoff does not.
 * Alarm on `payload.unavailable` and `sns.certificate_unavailable`: they tell of it with the first message, and then once a
@@ -128,10 +133,14 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
   `ready()`: which bucket or other region is asked is up to who sends the message.
 * A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
   need it go back for five minutes or more meanwhile (`message.requeued`), which is no attempt, so that messages without a payload in S3
-  find a place. On a FIFO queue SQS counts the receive.
+  find a place. This takes `sqs:SendMessage` on the queue: without it, on a FIFO queue, and in a Lambda function with
+  `report_batch_item_failures=False`, SQS counts the receive.
 * Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute: a fetch that gets no answer takes
   some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
+* With `reference="both"` such a fetch takes some 70 seconds, as it tries the URL as well: make that visibility timeout 90
+  seconds or more. Give a Lambda function a timeout above it too. One that ends earlier, while S3 is silent, is cut off
+  before it has handled the other records of its batch, each time, until SQS moves them to the dead-letter queue.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
@@ -174,7 +183,9 @@ claim-check pointer, which are not unwrapped or fetched), `raw_attributes` and `
 `dead_letter_info`, `source` and `requeued_attempts`. A peek is a receive: it adds one to each
 message's `ApproximateReceiveCount`, which matters only for a dead-letter queue that has a redrive
 policy of its own. On a FIFO queue, SQS hands out no further messages of a group while
-some are hidden, so a peek shows at most the first 10 messages of each group.
+some are hidden, so a peek shows at most the first 10 messages of each group. A peek that takes longer than its
+`visibility_timeout` (30 seconds) ends once it receives only messages it already has, so it may show fewer than there are: give a longer one
+for a large `limit`.
 
 `redrive(to=None, *, types=None, reason=None, limit=None, max_per_second=None, reset_attempts=True)`
 moves messages until the queue has no visible messages left or `limit` were moved:

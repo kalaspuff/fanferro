@@ -138,9 +138,10 @@ held when it was killed wait until their claims end, `SqliteOutbox(lease=60)` se
 journal_mode=WAL`, once per database) lets readers and the writer go on beside each other.
 
 A call waits up to `timeout=30` seconds for another writer. At shutdown that adds up with the round in progress
-(`round_timeout`): on a locked database, marking, releasing and marking again wait one after the other. If
-writers of yours hold the database for long, choose both so that `round_timeout` and three times `timeout` fit into
-the [grace period](deployment.md#graceful-shutdown): a relay that is killed publishes again what it had not marked.
+(`round_timeout`): on a locked database, marking, releasing and marking again wait one after the other. If writers of
+yours hold the database for long, choose both so that `round_timeout` and three times `timeout` fit into the
+[grace period](deployment.md#graceful-shutdown), or twice that where the client has consumers as well, since the relay does one more
+round after them: a relay that is killed publishes again what it had not marked.
 
 ### Running the relay
 
@@ -254,8 +255,9 @@ that AWS accepted without an answer is sent again, as after any timeout.
 
 **A row waits until it is published**, however long that takes. Throttling, timeouts, network errors, rounds
 spent behind an earlier row of its group, and errors that would refuse any message (a missing permission,
-expired credentials, a KMS key, a topic or queue that does not exist) do not count as attempts. Rows of a
-destination that is gone for good wait too: set `abandoned_at` (`abandoned = 1`) yourself.
+expired credentials, a KMS key, a topic or queue that does not exist or is in another region, whatever S3 refuses, a
+client that was created before a `fork()` or has no region) do not count as attempts. Rows of a destination that is
+gone for good wait too: set `abandoned_at` (`abandoned = 1`) yourself.
 
 **Only a row that is refused for what it is** (`prepare` refuses most of them before they are stored; one is left
 when the relay has no `large_payloads=`, a limit is lower than `prepare` knew, or an earlier version of fanferro

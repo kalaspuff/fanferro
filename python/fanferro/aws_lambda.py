@@ -263,6 +263,7 @@ class SqsEventHandler:
         consumer = self._consumers.get(arn)
         if consumer is None:
             consumer = Consumer(self._client, self._queue_of(arn), self.router, **self._options)
+            consumer._whole_batches = not self.report_batch_item_failures
             await consumer._start_records()  # a failed start is tried again by the next invocation
             self._consumers[arn] = consumer
         return consumer

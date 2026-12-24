@@ -127,7 +127,8 @@ client = fanferro.Client(
 ```
 
 Publishing to a bucket of another account fails with `AccessDeniedError` (the error names the owner
-fanferro expected), a consumer's read fails to decode (`message.decode_failed`), and provisioning
+fanferro expected), a message whose payload a consumer may not read goes back to its queue for about an hour
+(`payload.unavailable`, [more](failure-handling.md#when-s3-or-sns-cannot-be-reached)), and provisioning
 reports the bucket as failed rather than as existing. Make sure an account is yours before you name
 it: the error looks the same for a bucket that someone else registered under your bucket's name.
 Provisioning with `create_bucket=True` creates missing buckets only for the client's own account.

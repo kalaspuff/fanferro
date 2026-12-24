@@ -165,7 +165,7 @@ can answer from `client.health()` in a route of its own.
 ### Kubernetes
 
 ```yaml
-terminationGracePeriodSeconds: 45     # above drain_timeout + cancel_timeout
+terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; 120 with an outbox relay
 containers:
   - name: worker
     ports: [{name: health, containerPort: 8080}]
@@ -196,7 +196,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 ```
 
 ```json
-"stopTimeout": 45,
+"stopTimeout": 60,
 "healthCheck": {
   "command": ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/fanferro-live || echo 0) )) -lt 30"],
   "interval": 10,
@@ -207,7 +207,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 ```
 
 `stopTimeout` is the time to drain after SIGTERM (30 seconds unless set, less than the default
-`drain_timeout` + `cancel_timeout`). In an image without a shell (distroless), let Python check it, without importing fanferro:
+`drain_timeout` + `cancel_timeout`). Set 120, the most that Fargate allows, with an outbox relay ([why](#graceful-shutdown)). In an image without a shell (distroless), let Python check it, without importing fanferro:
 
 ```json
 "command": ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.stat('/tmp/fanferro-live').st_mtime >= 30)"]
@@ -562,7 +562,8 @@ The function returns `{"batchItemFailures": [...]}`, so the event source mapping
 item failures (`FunctionResponseTypes: ["ReportBatchItemFailures"]`; without it Lambda ignores the
 response and deletes every record of an invocation that returned, retried ones too). For a mapping
 without it, pass `report_batch_item_failures=False`: an invocation with failed records then raises
-`BatchItemFailuresError`, and the whole batch comes back.
+`BatchItemFailuresError`, and the whole batch comes back. Don't use `Requeue` or
+`RetryPolicy(strategy="requeue")` there: the original comes back beside its copy when another record of its batch fails.
 
 | Outcome of a record | Response | Effect |
 | --- | --- | --- |
@@ -588,7 +589,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * Besides what the event source mapping needs (`sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:GetQueueAttributes`), the function's role needs `sqs:GetQueueUrl` (queue resolution, unless
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
-  backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue`),
+  backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue` and for messages that go back
+  [untried](failure-handling.md#when-s3-or-sns-cannot-be-reached)),
   `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
   `kms:GenerateDataKey` for those it sends to).
 * Test functions with `fanferro.testing.invoke_sqs_handler(handler, queue)`, which receives a

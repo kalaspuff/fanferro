@@ -422,3 +422,23 @@ def test_python_mutants_leave_annotations_strings_and_keyword_markers_alone(tmp_
     ]
     assert "if value is None and" in found[1].source
     assert [mutant.id for mutant in mutate_python.mutants(module, [(9, 9)])] == [0, 1, 2, 3]
+
+
+def test_the_probe_says_where_a_returned_policy_differs() -> None:
+    compare = load("probe_backends").compare_documents
+    first = {"Sid": "b", "Action": ["y", "x"], "Resource": "*"}
+    second = {"Sid": "a", "Action": ["z"], "Resource": "*"}
+    written = json.dumps({"Version": "1", "Statement": [first, second]})
+    same = {"text": False, "keys": [], "lists": [], "single": [], "content": []}
+
+    assert compare(written, written) == {**same, "text": True}
+    assert compare(written, json.dumps(json.loads(written), indent=1)) == same
+    statements = [{"Resource": "*", "Sid": "a", "Action": ["z"]}, first]
+    returned = compare(written, json.dumps({"Version": "1", "Statement": statements}))
+    assert returned == {**same, "keys": ["$.Statement[]"], "lists": ["$.Statement"]}
+    statements = [{**first, "Action": ["x", "y"]}, {**second, "Action": "z"}]
+    returned = compare(written, json.dumps({"Version": "1", "Statement": statements}))
+    assert returned == {**same, "lists": ["$.Statement[].Action"], "single": ["$.Statement[].Action"]}
+    returned = compare(written, json.dumps({"Version": "2", "Statement": [first]}))
+    assert returned == {**same, "content": ["$.Statement", "$.Version"]}
+    assert compare(written, "") == {**same, "content": ["$"]}

@@ -52,6 +52,7 @@ from fanferro.envelopes import (
     unwrap_first,
 )
 from fanferro.errors import (
+    AccessDeniedError,
     BatchItemFailedError,
     ConfigurationError,
     ConsumerStateError,
@@ -103,6 +104,8 @@ idempotency store could not reach what it asks: 10 s, 80 s, 11 minutes
 and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
 _UNASKED_DELAY = 300.0
 """The least that one goes back for whose source was not even asked, since it is silent. That is no attempt."""
+_DENIED_COPIES = 600.0
+"""How long no message goes back as a copy after ``sqs:SendMessage`` on the queue was denied."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
@@ -755,9 +758,13 @@ class Consumer:
         # Receives of a FIFO message that were not processing attempts: handed back unprocessed
         # while an earlier message of its group was retried (by SQS message id).
         self._handed_back: dict[str, int] = {}
+        self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
+        self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
+        self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
         self._settler = _Settler(self)
         self._stats = _Stats()
         self._active = 0  # handlers holding a slot
+        self._batched = 0  # messages of batch routes whose middleware has not ended, which hold none after their batch
         self._waiting = 0  # messages scheduled for a handler that have no slot yet
         self._blocked = 0  # handlers waiting for a settlement they requested
         self._group_waits = 0  # settlements of sequenced messages whose group's next message waits
@@ -1168,11 +1175,12 @@ class Consumer:
     def _check_configuration(self, info: Any) -> None:
         redrive = info.redrive_policy
         max_attempts = self.retry_policy.max_attempts
-        if redrive and max_attempts is not None:
-            try:
+        redrive_count = 0
+        if redrive:
+            with contextlib.suppress(TypeError, ValueError):
                 redrive_count = int(redrive.get("maxReceiveCount", 0))
-            except (TypeError, ValueError):
-                redrive_count = 0
+        self._receives_end_first = redrive_count > 0 and (max_attempts is None or redrive_count < max_attempts)
+        if max_attempts is not None:
             if redrive_count and self.retry_policy.strategy == "visibility" and max_attempts > redrive_count:
                 self._emit(
                     EventKind.CONFIG_WARNING,
@@ -1652,10 +1660,14 @@ class Consumer:
         self._begin_grace_if_idle()
 
     def _begin_grace_if_idle(self) -> None:
-        """Lets settlements take their last seconds once a stop has no handler to wait for, and no message to come."""
+        """Lets settlements take their last seconds once a stop has no handler to wait for, and no message to come.
+
+        Nor middleware of a batch route's message, which may still decide what becomes of it after the batch.
+        """
         if (
             self._received_last
             and not self._active
+            and not self._batched
             and self.shutdown_policy.release_prefetched
             and self._engine is not None
         ):
@@ -2114,6 +2126,7 @@ class Consumer:
             call = chain_consume((*self._client.consume_middleware, *self._middleware), final)
         else:
             call = final
+        self._batched += batch
         try:
             if (self.handler_timeout is not None or self._deadline is not None) and not batch:
                 limit, exceeded = self._handler_limit()
@@ -2134,6 +2147,10 @@ class Consumer:
                 self._stats.handler_seconds += monotonic() - handler_started
             # Settling (auto-ack below, or the failure handling in `_process`) needs no slot.
             slot.release()
+            if batch:
+                self._batched -= 1
+                if self._stopping:
+                    self._begin_grace_if_idle()
         if not message.settled and self.auto_ack:
             try:
                 if (
@@ -2435,7 +2452,8 @@ class Consumer:
             return
         delivery = message.delivery
         attributes = message.raw_attributes
-        copy = not self._fifo and (len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes)
+        room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
+        copy = room and self._copies and time.monotonic() >= self._no_copies_until
         message._begin("requeued" if copy else "retried")
         try:
             if copy:
@@ -2460,12 +2478,36 @@ class Consumer:
                 exception=settle_error,
             )
         except FanferroError as settle_error:
+            # Refused credentials are access errors too, but they pass, and a receive needs them as well.
+            if copy and isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or ""):
+                self._note_handed_back(delivery)  # its next receive here is not an attempt
+                # The consumer needs no permission to send to its queue otherwise.
+                now = time.monotonic()
+                told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
+                if not told:
+                    self._emit(
+                        EventKind.CONFIG_WARNING,
+                        f"consumer {self.name} may not send to its queue (sqs:SendMessage), as it does to hand back "
+                        "messages that were not tried: for the next ten minutes they go back themselves, which "
+                        "counts towards the queue's maxReceiveCount",
+                        message=message,
+                        exception=settle_error,
+                    )
+                return
             self._emit(
                 EventKind.CONSUMER_ERROR,
                 "failed to postpone message; it will be redelivered after its visibility timeout",
                 message=message,
                 exception=settle_error,
             )
+
+    @property
+    def _copies(self) -> bool:
+        """Whether a message may go back as a copy: not to the end of its FIFO group, nor beside the original.
+
+        A Lambda function that does not report batch item failures returns the original as well if another record fails.
+        """
+        return not self._fifo and not self._whole_batches
 
     async def _apply_action(
         self,
@@ -2550,7 +2592,7 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        if action == "retry" and self.retry_policy.strategy == "requeue" and not self._fifo:
+        if action == "retry" and self.retry_policy.strategy == "requeue" and self._copies:
             await self._settle_safely(message, "requeue", error, delay=delay)  # no receive for maxReceiveCount
         else:
             await self._apply_action(message, action, "retries exhausted", error, delay)
@@ -2567,10 +2609,13 @@ class Consumer:
             await self._postpone(message, max(_UNASKED_DELAY, _UNFETCHED_BACKOFF.delay(delivery.receive_count)))
             return None if message._settlement_failed else message.outcome
         if delivery.unfetched and not self.retry_policy.exhausted(message.attempt):
-            # Reported by the engine, once a minute. Whatever the retry strategy: a copy waits for 15 minutes at most,
-            # and not at all on a FIFO queue.
+            # Reported by the engine, once a minute. A copy waits for 15 minutes at most, so it takes one only where
+            # the queue's redrive policy would move the message before its attempts are used up.
             delay = _UNFETCHED_BACKOFF.delay(message.attempt)
-            await self._apply_action(message, "retry", "not fetched", error, delay)
+            if self._receives_end_first and self.retry_policy.strategy == "requeue" and self._copies:
+                await self._settle_safely(message, "requeue", error, delay=delay)
+            else:
+                await self._apply_action(message, "retry", "not fetched", error, delay)
             return None if message._settlement_failed else message.outcome
         self._stats.decode_failures += 1
         retryable = bool(getattr(error, "retryable", False))
