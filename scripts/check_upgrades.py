@@ -560,11 +560,12 @@ async def relay_rows(setup: Setup, name: Callable[[str], str]) -> Json:
     refused = []
     async with setup.client(large_payloads=setup.payloads()) as offloading, setup.client() as client:
         for text in texts:
-            message = fanferro.PreparedMessage.from_json(text)
+            identifier = json.loads(text)["message_id"]
             try:
-                await (offloading if "offloaded" in message.message_id else client).publish_prepared(message)
+                message = fanferro.PreparedMessage.from_json(text)
+                await (offloading if "offloaded" in identifier else client).publish_prepared(message)
             except Exception as error:  # noqa: BLE001 - reported
-                refused.append(f"{message.message_id}: {type(error).__name__}: {error}")
+                refused.append(f"{identifier}: {type(error).__name__}: {error}")
     found: Json = {"refused": refused, "json": await read_all(setup, name("outbox"))}
     found["json fifo"] = (await read_all(setup, name("outbox") + ".fifo"))["order"]
     database = setup.folder / f"{name('outbox')}.db"
@@ -1008,7 +1009,8 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
 
 
 def compare_outbox(findings: Findings, writer: str, reader: str, own: Json, seen: Json) -> None:
-    findings.check(writer, reader, "outbox: every prepared message is accepted", [], seen["refused"])
+    for refusal in [[text] for text in seen["refused"]] or [[]]:  # one by one: KNOWN excuses one, not the rest
+        findings.check(writer, reader, "outbox: every prepared message is accepted", [], refusal)
     refused = [text.partition(":")[0] for text in seen["refused"]]
     sent = {case: value for case, value in own["json"]["seen"].items() if case not in refused}
     compare_reads(findings, writer, reader, "outbox", own["json"] | {"seen": sent}, seen["json"])
@@ -1061,7 +1063,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         folder.mkdir(parents=True, exist_ok=True)
         for stale in [*folder.glob("*.db*"), *folder.glob("*.ready")]:
             stale.unlink()
-        pythons = {version: environment(folder / f"env-{version}", version) for version in options.versions}
+        ordered = sorted(set(options.versions), key=lambda version: [int(part) for part in version.split(".")])
+        pythons = {version: environment(folder / f"env-{version}", version) for version in ordered}
         if options.command == "sample":
             samples = steps(pythons, "sample", folder, "")
             SAMPLES.mkdir(parents=True, exist_ok=True)
