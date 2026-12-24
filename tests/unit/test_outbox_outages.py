@@ -7,8 +7,12 @@ import contextlib
 import itertools
 import json
 import logging
+import random
+import selectors
 import time
 from collections.abc import AsyncGenerator, Coroutine, Sequence
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,7 +20,7 @@ import pytest
 import fanferro
 from fanferro import outbox as outbox_module
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
-from fanferro.testing import drain, wait_for
+from fanferro.testing import drain, memory_client, wait_for
 
 
 class _Hanging:
@@ -873,27 +877,109 @@ async def test_what_gives_no_answer_leaves_the_others_most_of_the_time(
         assert len(hangs) <= 5 + len(slow) + 1
 
 
-async def test_a_hanging_fifo_group_with_a_backlog_is_looked_past(
-    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+class _Clock(selectors.SelectSelector):
+    """The time of an event loop that never waits: it is as late as what the loop waits for.
+
+    With ``step``, it goes on in steps of that many seconds, as Python's clock does on Windows before 3.13.
+    """
+
+    def __init__(self, step: float = 0.0) -> None:
+        super().__init__()
+        self.step = step
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now // self.step * self.step if self.step else self.now
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        assert timeout is not None, "nothing left to wait for"
+        if timeout > 0:
+            self.now += max(timeout, 1e-6)
+            if self.step:
+                self.now = (self.now // self.step + 1) * self.step
+        return []
+
+    def run[T](self, coroutine: Coroutine[Any, Any, T]) -> T:
+        def loop() -> asyncio.AbstractEventLoop:
+            loop = asyncio.SelectorEventLoop(self)
+            loop.time = self.monotonic  # type: ignore[method-assign]
+            return loop
+
+        with asyncio.Runner(loop_factory=loop) as runner:
+            return runner.run(coroutine)
+
+
+@pytest.mark.parametrize("backlog", [200, 500])
+@pytest.mark.parametrize("dead", ["a-queue", "a-fifo-group"])
+@pytest.mark.parametrize("clock", ["defaults", "slow-store-and-coarse-clock"])
+def test_a_backlog_without_an_answer_is_looked_past_before_it_is_tried_again(
+    clock: str, dead: str, backlog: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    outbox = InMemoryOutbox()
-    queue = memory_client.queue("outbox-hanging-group.fifo")
-    async with memory_client:
-        for n in range(200):
-            outbox.add(await queue.prepare({"n": n}, group_id="dead"))
-        for n in range(100):
-            outbox.add(await queue.prepare({"n": n}, group_id=f"alive-{n % 10}"))
-        publish = memory_client.publish_prepared
-        hung = 0
+    """What works may be behind it. Each try holds up everything for a round, half a minute by default."""
 
-        async def answer(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
-            nonlocal hung
-            if message.group_id == "dead":
-                hung += 1
+    async def prepare() -> tuple[fanferro.PreparedMessage, fanferro.PreparedMessage]:
+        async with memory_client() as client:
+            if dead == "a-queue":
+                return await client.queue("dead").prepare({}), await client.queue("alive").prepare({})
+            queue = client.queue("both.fifo")
+            return await queue.prepare({}, group_id="dead"), await queue.prepare({}, group_id="alive")
+
+    hangs, works = asyncio.run(prepare())
+    defaults = clock == "defaults"
+
+    async def relay_all(time: _Clock, order: random.Random) -> tuple[int, float]:
+        """In how many rounds the backlog was tried, and how long it took until all others were out."""
+        store = InMemoryOutbox()
+        claim = store.claim_batch
+
+        rounds = 0
+
+        async def slow_claim(limit: int) -> Sequence[OutboxRecord]:
+            nonlocal rounds
+            rounds += 1
+            await asyncio.sleep(0.005 if defaults else 0.04)
+            return await claim(limit)
+
+        monkeypatch.setattr(store, "claim_batch", slow_claim)
+        messages = [hangs] * backlog
+        first = order.choice([0, backlog])  # among the others, or before them
+        for n in range(order.choice([20, 120])):
+            other = replace(works, group_id=f"alive-{n % 10}" if works.group_id else None)
+            messages.insert(order.randint(first, len(messages)), other)
+        for n, message in enumerate(messages):
+            store.add(replace(message, message_id=str(n)))
+        tries: set[int] = set()
+
+        async def publish(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+            if "dead" in (message.destination_name, message.group_id):
+                tries.add(rounds)
                 await asyncio.sleep(3600)
-            return await publish(message)
+            await asyncio.sleep(0.001)
+            return fanferro.PublishResult(message.message_id, message.message_id, message.destination_name)
 
-        monkeypatch.setattr(memory_client, "publish_prepared", answer)
-        async with _running(OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.01)):
-            await wait_for(lambda: len(outbox.pending) == 200, timeout=10)
-        assert hung <= 3
+        async def publish_batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            return fanferro.BatchPublishResult(tuple([await publish(message) for message in messages]))
+
+        client: Any = SimpleNamespace(publish_prepared=publish, publish_prepared_batch=publish_batch)
+        relay = OutboxRelay(client, store)
+        if not defaults:
+            relay = OutboxRelay(client, store, round_timeout=2, poll_interval=0.01)
+        started = time.now
+        task = asyncio.create_task(relay.run())
+        while len(store.pending) > backlog:
+            await asyncio.sleep(0.01)
+            assert time.now - started < 600
+        took = time.now - started
+        relay.stop()
+        await task
+        return len(tries), took
+
+    for seed in range(8):
+        time = _Clock(0.0 if defaults else 0.016)
+        monkeypatch.setattr(outbox_module, "time", SimpleNamespace(monotonic=time.monotonic))
+        tries, took = time.run(relay_all(time, random.Random(seed)))
+        # A dead group needs a second one, which tells it from its queue.
+        most = 1 if dead == "a-queue" else 2
+        assert tries <= most, seed
+        if defaults:  # and a look of a batch each second, from the start after each try
+            assert took <= most * (30 + (backlog + 120) / 50 + 2), seed

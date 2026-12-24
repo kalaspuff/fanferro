@@ -272,13 +272,14 @@ class _Trouble:
     tried: dict[str, bool] = field(default_factory=dict[str, bool])
     """Records and FIFO groups it was tried with, and whether they had no answer: they take turns."""
 
-    def due(self, accepted: int) -> float:
+    def due(self, accepted: int, *, others: bool) -> float:
         """When to try it again (monotonic), by how many records the relay has published so far.
 
-        Once others work after the last try they get twice the time that it took. If none does (the network is gone,
-        or there is no other), waiting longer would only keep back what could go out again.
+        Once others work after the last try they get twice the time that it took, and so they do while there are, or
+        may be, records for ``others`` to try first. If none works (the network is gone, or there is no other),
+        waiting longer would only keep back what could go out again.
         """
-        if accepted == self.accepted:
+        if accepted == self.accepted and not others:
             return self.until
         return self.until + max(0.0, 2 * self.took - self.wait)
 
@@ -325,6 +326,8 @@ class _Round:
     def __init__(self, relay: OutboxRelay, records: list[OutboxRecord]) -> None:
         self.relay = relay
         self.records = records
+        self._limit = relay.batch_size + relay._waiting
+        """How many records the round claimed at most."""
         self.published: list[str] = []
         """Ids of the records published this round."""
         self._marked = 0
@@ -367,6 +370,7 @@ class _Round:
         """
         now = time.monotonic()
         troubles = self.relay._troubles
+        others = self._unseen()
         waiting: dict[str, list[OutboxRecord]] = {}
         blocked: set[str] = set()  # groups with a record that waits: those behind it cannot try a destination
         for record in self.records:
@@ -376,10 +380,13 @@ class _Round:
                     waiting.setdefault(destination, []).append(record)
                 if group is not None:
                     blocked.add(group)
+            elif group is None or group not in blocked:
+                others = True
         due = {
             name
             for name in waiting
-            if troubles[name].due(self.relay._accepted) <= now or self.relay._state not in ("running", "stopping")
+            if troubles[name].due(self.relay._accepted, others=others) <= now
+            or self.relay._state not in ("running", "stopping")
         }
         slow = {name for name in waiting if troubles[name].took >= self.relay._half_a_round()}
         if due & slow:  # together: taking turns, they would hold up every round
@@ -632,12 +639,17 @@ class _Round:
                 self._waiting.add(record.id)
                 if group is not None:
                     groups.add(group)
-        limit = relay.batch_size + relay._waiting
         relay._waiting = min(len(self._waiting), _MAX_LOOKED_PAST)
-        # Records of others may be behind a claim that came back full: the next one looks further, at once.
-        all_seen = len(self.records) < limit or relay._waiting == _MAX_LOOKED_PAST
-        waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
-        relay._due = min((relay._troubles[name].due(relay._accepted) for name in waiting_for if all_seen), default=0.0)
+        relay._due = 0.0
+        if not self._unseen():  # else the next round looks further, at once
+            waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
+            relay._due = min(
+                (relay._troubles[name].due(relay._accepted, others=False) for name in waiting_for), default=0.0
+            )
+
+    def _unseen(self) -> bool:
+        """Whether records of others may be behind those that wait: the claim came back full, and can look further."""
+        return len(self.records) >= self._limit and self.relay._waiting < _MAX_LOOKED_PAST
 
     async def settle(self) -> None:
         """Marks what is published and releases the claims of the records not attempted."""
@@ -1064,10 +1076,10 @@ class OutboxRelay:
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
     double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took once another
-    destination has accepted a record after it; one accepted record ends that. While many records wait, rounds
-    without one to publish are up to 10 seconds apart, to spare the store. A record or FIFO group that had no
-    answer while others of its destination had is treated as a destination of its own, and records whose payload
-    S3 does not take as one for the bucket.
+    destination has accepted a record after it, or while records of others may wait; one accepted record ends
+    that. While many records wait, rounds without one to publish are up to 10 seconds apart, to spare the store. A
+    record or FIFO group that had no answer while others of its destination had is treated as a destination of its
+    own, and records whose payload S3 does not take as one for the bucket.
     (Rounds of :meth:`run_once` that you run yourself try every destination each time.)
 
     Args:
