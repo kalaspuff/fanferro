@@ -1071,7 +1071,15 @@ impl SnsApi for ThrottledSubscriptionLookups {
     }
 }
 
-/// SQS whose `DeleteMessageBatch` and `SendMessage` calls take `delay` each (a slow link, or the
+/// A call that settles a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Delete,
+    Send,
+    ChangeVisibility,
+}
+
+/// SQS whose `DeleteMessageBatch` and `SendMessage` calls (or `only` those of one operation) take `delay` each (a slow link, or the
 /// SDK retrying), and that counts them. By default a call reaches `inner` after the delay; with
 /// [`SlowSettlements::answering_late`] it applies at once and only its answer is late.
 #[derive(Debug)]
@@ -1079,6 +1087,7 @@ pub(crate) struct SlowSettlements {
     inner: Arc<dyn SqsApi>,
     delay: Duration,
     answer_late: bool,
+    only: Option<Operation>,
     /// `DeleteMessageBatch` calls.
     pub(crate) deletes: AtomicUsize,
     /// `SendMessage` calls.
@@ -1087,7 +1096,7 @@ pub(crate) struct SlowSettlements {
 
 impl SlowSettlements {
     pub(crate) fn new(inner: Arc<dyn SqsApi>, delay: Duration) -> Self {
-        Self { inner, delay, answer_late: false, deletes: AtomicUsize::new(0), sends: AtomicUsize::new(0) }
+        Self { inner, delay, answer_late: false, only: None, deletes: AtomicUsize::new(0), sends: AtomicUsize::new(0) }
     }
 
     /// Applies the calls at once and answers them after the delay.
@@ -1096,8 +1105,16 @@ impl SlowSettlements {
         self
     }
 
-    async fn slow<T>(&self, call: impl Future<Output = T>) -> T {
-        if self.answer_late {
+    /// Slows down the calls of `operation` alone.
+    pub(crate) fn only(mut self, operation: Operation) -> Self {
+        self.only = Some(operation);
+        self
+    }
+
+    async fn slow<T>(&self, operation: Operation, call: impl Future<Output = T>) -> T {
+        if self.only.map_or(operation == Operation::ChangeVisibility, |only| only != operation) {
+            call.await
+        } else if self.answer_late {
             let result = call.await;
             tokio::time::sleep(self.delay).await;
             result
@@ -1112,7 +1129,7 @@ impl SlowSettlements {
 impl SqsApi for SlowSettlements {
     async fn send_message(&self, queue_url: &str, request: SendRequest) -> Result<SendOutput> {
         self.sends.fetch_add(1, Ordering::SeqCst);
-        self.slow(self.inner.send_message(queue_url, request)).await
+        self.slow(Operation::Send, self.inner.send_message(queue_url, request)).await
     }
     async fn send_message_batch(&self, queue_url: &str, entries: Vec<SendRequest>) -> Result<BatchResult<SendOutput>> {
         self.inner.send_message_batch(queue_url, entries).await
@@ -1122,14 +1139,14 @@ impl SqsApi for SlowSettlements {
     }
     async fn delete_message_batch(&self, queue_url: &str, receipt_handles: Vec<String>) -> Result<BatchResult<()>> {
         self.deletes.fetch_add(1, Ordering::SeqCst);
-        self.slow(self.inner.delete_message_batch(queue_url, receipt_handles)).await
+        self.slow(Operation::Delete, self.inner.delete_message_batch(queue_url, receipt_handles)).await
     }
     async fn change_visibility_batch(
         &self,
         queue_url: &str,
         entries: Vec<VisibilityChange>,
     ) -> Result<BatchResult<()>> {
-        self.inner.change_visibility_batch(queue_url, entries).await
+        self.slow(Operation::ChangeVisibility, self.inner.change_visibility_batch(queue_url, entries)).await
     }
     async fn get_queue_url(&self, name: &str, owner_account_id: Option<&str>) -> Result<String> {
         self.inner.get_queue_url(name, owner_account_id).await

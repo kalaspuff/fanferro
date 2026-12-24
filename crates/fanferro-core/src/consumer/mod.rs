@@ -226,7 +226,7 @@ pub(crate) struct EngineInner {
     receive_token: CancellationToken,
     abort_token: CancellationToken,
     shutdown_token: CancellationToken,
-    /// Settlements are not waited for any longer (see [`SETTLE_GRACE`]).
+    /// Settlements were waited for long enough (see [`SETTLE_GRACE`]).
     give_up: CancellationToken,
     paused: watch::Sender<bool>,
     state: Mutex<EngineState>,
@@ -343,8 +343,9 @@ const SNS_CERTIFICATE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
 /// few seconds with retries; without an answer, a delete and all its retries would hold up the shutdown for minutes,
-/// longer than orchestrators wait before they kill a process. What is not settled by then is received again.
-const SETTLE_GRACE: Duration = Duration::from_secs(10);
+/// longer than orchestrators wait before they kill a process. After it each call left gets two seconds more
+/// (`settle::LAST_CALL`), and what is not settled then is received again.
+const SETTLE_GRACE: Duration = Duration::from_secs(8);
 /// How often a run of SNS certificate failures is reported with an event.
 const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failed fetch a run of SNS certificate failures ends without a message
@@ -1362,7 +1363,8 @@ impl ConsumerEngine {
             let wait = self.inner.extension_wait();
             let extensions = remaining.iter().filter_map(|(_, entry)| entry.extending.clone());
             futures::future::join_all(extensions.map(|extension| async move {
-                let _ = tokio::time::timeout(wait, extension.cancelled_owned()).await;
+                let ended = tokio::time::timeout(wait, extension.cancelled_owned());
+                let _ = self.inner.give_up.run_until_cancelled(ended).await;
             }))
             .await;
             let mut replies = Vec::new();

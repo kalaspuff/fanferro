@@ -223,7 +223,7 @@ pub(crate) struct SettleContext {
     pub linger: Duration,
     pub retry: RetrySettings,
     pub backoff: Backoff,
-    /// Cancelled when nobody waits for settlements any longer: those that are pending fail.
+    /// Cancelled when the closing engine has waited long enough: calls end soon ([`LAST_CALL`]), and none is retried.
     pub give_up: CancellationToken,
 }
 
@@ -261,26 +261,29 @@ async fn sleep_until_some(deadline: Option<Instant>) {
     }
 }
 
-/// The outcome of `work`, or `None` once the context gives up.
-async fn unless_given_up<T>(context: &SettleContext, work: impl Future<Output = T>) -> Option<T> {
+/// How long a call may still take once the settlements were given up, also one that starts later: a message whose
+/// copy was sent is still deleted, and one that waited behind them released, if SQS answers.
+const LAST_CALL: Duration = Duration::from_secs(2);
+
+/// The outcome of a call that settles a message, unless the engine gives up on it.
+pub(crate) async fn unless_given_up<T>(
+    give_up: &CancellationToken,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::select! {
         biased;
-        () = context.give_up.cancelled() => None,
-        outcome = work => Some(outcome),
+        outcome = call => outcome,
+        () = async { give_up.cancelled().await; tokio::time::sleep(LAST_CALL).await } => Err(Error::Timeout(
+            "the consumer stopped before SQS answered; if the message was not settled, it comes back when its \
+             visibility runs out"
+                .into(),
+        )),
     }
-}
-
-fn given_up() -> Error {
-    Error::Timeout(
-        "the consumer stopped before SQS answered; if the message was not settled, it comes back when its visibility \
-         runs out"
-            .into(),
-    )
 }
 
 /// Sends one batch (all deletes or all visibility changes), retrying retryable failures.
 async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
-    let SettleContext { client, queue_url, metrics, retry, backoff, .. } = context;
+    let SettleContext { client, queue_url, metrics, retry, backoff, give_up, .. } = context;
     let max_attempts = retry.max_attempts.max(1);
     let mut attempt = 0;
     while !pending.is_empty() {
@@ -293,7 +296,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
         }
         let call = if is_delete {
             let handles = pending.iter().map(|c| c.receipt_handle.clone()).collect();
-            unless_given_up(context, client.backend().sqs.delete_message_batch(queue_url, handles)).await
+            unless_given_up(give_up, client.backend().sqs.delete_message_batch(queue_url, handles)).await
         } else {
             let entries = pending
                 .iter()
@@ -305,10 +308,9 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                     },
                 })
                 .collect();
-            unless_given_up(context, client.backend().sqs.change_visibility_batch(queue_url, entries)).await
+            unless_given_up(give_up, client.backend().sqs.change_visibility_batch(queue_url, entries)).await
         };
-        let call = call.unwrap_or_else(|| Err(given_up()));
-        let last_attempt = attempt + 1 >= max_attempts || context.give_up.is_cancelled();
+        let last_attempt = attempt + 1 >= max_attempts || give_up.is_cancelled();
         match call {
             Ok(results) => {
                 let mut retry_later = Vec::new();
@@ -347,8 +349,10 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
         if pending.is_empty() {
             return;
         }
-        // Given up meanwhile, the next attempt fails at once.
-        let _ = unless_given_up(context, tokio::time::sleep(backoff.delay(attempt))).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff.delay(attempt)) => {}
+            () = give_up.cancelled() => {}
+        }
         attempt += 1;
     }
 }
