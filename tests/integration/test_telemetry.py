@@ -513,6 +513,24 @@ async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str,
     assert [carried for carried, _ in itertools.groupby(traced)] == [["traceparent", "tracestate"], ["traceparent"], []]
 
 
+async def test_a_message_that_could_not_be_encoded_keeps_no_trace(otel: Any, name: Any) -> None:
+    # Else its headers count as the application's when it is sent again: with the trace of the first try.
+    tracer_provider, _, meter_provider, _ = otel
+    telemetry = fanferro.Telemetry(
+        tracer_provider=tracer_provider,
+        meter_provider=meter_provider,
+        propagation=Propagation(inject=(Carrier.ENVELOPE,)),
+    )
+    async with testing.memory_client(telemetry=telemetry) as client:
+        queue = client.queue(name("refused"), envelope=CloudEventsEnvelope())
+        refused_by_codec = fanferro.OutgoingMessage({"n": object()}, headers={"tenant": "a"})
+        refused_later = fanferro.OutgoingMessage({"n": 1}, headers={"tenant": "a"}, attributes={"fanferro.mine": "1"})
+        for message in (refused_by_codec, refused_later):
+            with pytest.raises(fanferro.FanferroError):
+                await queue.send(message)
+            assert message.headers == {"tenant": "a"}
+
+
 async def test_link_mode_and_errors(otel: Any, name: Any) -> None:
     tracer_provider, exporter, meter_provider, _ = otel
     client = testing.memory_client(

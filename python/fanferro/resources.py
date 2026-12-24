@@ -347,6 +347,11 @@ class _Destination(_Resource):
             None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
         )
         trace_headers = message.headers.keys() - own_headers if len(message.headers) > len(own_headers) else _NO_NAMES
+        headers, data_schema = message.headers, message.data_schema
+        if trace_headers:  # of this send only, also when it fails: the application may send the message again
+            headers = dict(headers)
+            for name in trace_headers:
+                del message.headers[name]
         codec = message.codec if message.codec is not None else self._codec
         if isinstance(codec, str):
             codec = client.codecs.by_name(codec)
@@ -355,7 +360,6 @@ class _Destination(_Resource):
         if message_type is None and _structured(message.body):
             message_type = client.types.name_of(message.body)
         content_type = message.content_type or encoded.content_type
-        headers, data_schema = message.headers, message.data_schema
         if isinstance(envelope, MetadataProtobufEnvelope):
             headers, data_schema = _outgoing_metadata(envelope, message.body, content_type, headers, data_schema)
         payload = Payload(
@@ -384,8 +388,6 @@ class _Destination(_Resource):
             if attributes is None:
                 attributes = dict(wire.attributes)
             wire = self._fit_trace(wire, attributes, trace_attributes or {}, trace_headers, message, payload, envelope)
-            for name in trace_headers:  # of this send only: the application may send the message again
-                del message.headers[name]
         return wire, message_type
 
     def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
