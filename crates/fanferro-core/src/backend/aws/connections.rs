@@ -143,7 +143,173 @@ impl Drop for Unanswered {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{sleep, timeout};
+
     use super::*;
+    use crate::backend::aws::{AwsConfig, RetrySettings, StaticCredentials, TimeoutSettings, connect_for_test};
+    use crate::backend::{Backend, ReceiveRequest};
+
+    const ANSWERS: usize = 0;
+    const SILENT: usize = 1;
+    const CLOSES: usize = 2;
+
+    /// A server and a client with one attempt for each call, which is over after 600 ms without an answer.
+    struct Setup {
+        backend: Backend,
+        url: String,
+        /// What the server does with a request.
+        does: Arc<AtomicUsize>,
+        /// How many connections it was asked for.
+        opened: Arc<AtomicUsize>,
+    }
+
+    impl Setup {
+        async fn new(attempt: Option<f64>) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (does, opened) = (Arc::new(AtomicUsize::new(ANSWERS)), Arc::new(AtomicUsize::new(0)));
+            let (behaviour, counted) = (does.clone(), opened.clone());
+            tokio::spawn(async move {
+                while let Ok((connection, _)) = listener.accept().await {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(serve(BufReader::new(connection), behaviour.clone()));
+                }
+            });
+            let test = || "test".to_string();
+            let config = AwsConfig {
+                region: Some("us-east-1".into()),
+                endpoint_url: Some(url.clone()),
+                credentials: Some(StaticCredentials {
+                    access_key_id: test(),
+                    secret_access_key: test(),
+                    session_token: None,
+                }),
+                retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
+                timeouts: TimeoutSettings { read: Some(0.6), attempt, ..TimeoutSettings::default() },
+                ..AwsConfig::default()
+            };
+            Self { backend: connect_for_test(&config).await.unwrap(), url, does, opened }
+        }
+
+        async fn call(&self) -> bool {
+            self.backend.sqs.get_queue_attributes(&format!("{}/1/q", self.url)).await.is_ok()
+        }
+
+        /// Leaves two idle connections.
+        async fn warm_up(&self) {
+            self.does.store(ANSWERS, Ordering::SeqCst);
+            while self.opened.load(Ordering::SeqCst) < 2 {
+                assert_eq!(tokio::join!(self.call(), self.call()), (true, true));
+            }
+        }
+
+        /// Whether a call that is answered finds an idle connection.
+        async fn finds_one(&self) -> bool {
+            self.does.store(ANSWERS, Ordering::SeqCst);
+            let before = self.opened.load(Ordering::SeqCst);
+            assert!(self.call().await);
+            self.opened.load(Ordering::SeqCst) == before
+        }
+    }
+
+    async fn serve(mut connection: BufReader<tokio::net::TcpStream>, does: Arc<AtomicUsize>) {
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if connection.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                if line.trim_end().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            connection.read_exact(&mut vec![0; length]).await.unwrap();
+            match does.load(Ordering::SeqCst) {
+                ANSWERS => {
+                    // So that two calls at once need two connections.
+                    sleep(Duration::from_millis(50)).await;
+                    let answer =
+                        b"HTTP/1.1 200 OK\r\nx-amzn-requestid: 1\r\ncontent-type: application/x-amz-json-1.0\r\n\
+                                   content-length: 35\r\n\r\n{\"Attributes\":{\"DelaySeconds\":\"0\"}}";
+                    connection.get_mut().write_all(answer).await.unwrap();
+                }
+                SILENT => std::future::pending().await,
+                _ => return,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_silence_gives_up_the_idle_connections() {
+        let setup = Setup::new(None).await;
+        setup.warm_up().await;
+        setup.does.store(CLOSES, Ordering::SeqCst);
+        assert!(!setup.call().await);
+        assert!(setup.finds_one().await, "one that was closed says nothing of the others");
+
+        let setup = Setup::new(None).await;
+        setup.warm_up().await;
+        setup.does.store(SILENT, Ordering::SeqCst);
+        assert!(!setup.call().await);
+        assert!(!setup.finds_one().await, "the others are likely as dead");
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_midway_was_silent_if_it_waited_for_long() {
+        let millis = Duration::from_millis;
+        // An attempt of 500 ms: 400 ms are long.
+        let setup = Setup::new(Some(0.5)).await;
+        setup.warm_up().await;
+        setup.does.store(SILENT, Ordering::SeqCst);
+        timeout(millis(50), setup.call()).await.unwrap_err();
+        assert!(setup.finds_one().await, "its caller was in a hurry");
+
+        let setup = Setup::new(Some(0.5)).await;
+        setup.warm_up().await;
+        setup.does.store(SILENT, Ordering::SeqCst);
+        let poll = ReceiveRequest {
+            queue_url: format!("{}/1/q", setup.url),
+            max_messages: 10,
+            wait_time: Duration::from_secs(20),
+            visibility_timeout: None,
+            attempt_id: None,
+            repeats: true,
+        };
+        timeout(millis(450), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
+        assert!(setup.finds_one().await, "a long poll waits, however well the network does");
+
+        setup.warm_up().await;
+        setup.does.store(SILENT, Ordering::SeqCst);
+        timeout(millis(450), setup.call()).await.unwrap_err();
+        assert!(!setup.finds_one().await);
+    }
+
+    #[tokio::test]
+    async fn a_late_silence_of_the_old_connections_does_not_give_up_the_new() {
+        let setup = Setup::new(None).await;
+        setup.warm_up().await;
+        setup.does.store(SILENT, Ordering::SeqCst);
+        let late = async {
+            sleep(Duration::from_millis(300)).await;
+            setup.call().await
+        };
+        let first = async {
+            assert!(!setup.call().await);
+            assert!(!setup.finds_one().await, "a new one, idle from now on");
+        };
+        let (late, ()) = tokio::join!(late, first);
+        assert!(!late);
+        assert!(setup.finds_one().await);
+    }
 
     #[test]
     fn a_call_cut_off_by_its_timeout_counts_as_unanswered_however_short_that_is() {
