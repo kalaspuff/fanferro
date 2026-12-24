@@ -1343,8 +1343,10 @@ class Consumer:
 
     def _asked_to_stop(self) -> bool:
         """Whether a stop was requested or is in progress."""
+        if self._stops_waiting:  # also right after the start, before stop() goes on
+            return True
         if self._state == "starting":  # the event is an earlier run's
-            return self._stop_when_started or self._stops_waiting > 0
+            return self._stop_when_started
         return self._state == "stopping" or (
             self._state == "running" and self._stop_event is not None and self._stop_event.is_set()
         )

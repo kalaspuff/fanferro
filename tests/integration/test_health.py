@@ -339,6 +339,23 @@ async def test_a_consumer_replaced_as_soon_as_it_was_asked_to_stop_leaves_too(
             await wait_for(lambda: memory_client.health().ready())
 
 
+async def test_a_consumer_replaced_between_its_start_and_a_stop_that_waited_for_it_leaves_too(
+    memory_client: fanferro.Client,
+) -> None:
+    async with memory_client:
+        queue = memory_client.queue("health-started")
+        old = memory_client.consumer(queue, _ignore, wait_time=1)
+        starting = asyncio.create_task(old.start())
+        await wait_for(lambda: old.state == "starting", interval=0)
+        stopping = asyncio.create_task(old.stop())
+        await wait_for(lambda: old.state == "running", interval=0)
+        assert not stopping.done()
+        async with memory_client.consumer(queue, _ignore, wait_time=1) as new:
+            await asyncio.gather(starting, stopping)
+            assert old.state == "stopped"
+            assert memory_client.consumers == [new]
+
+
 async def test_run_starts_no_consumer_beside_its_successor(memory_client: fanferro.Client) -> None:
     async with memory_client:
         queue = memory_client.queue("health-run")
