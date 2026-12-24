@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use super::credentials::{LoadFailure, Source, error_chain};
+use crate::error::is_time_refusal;
 
 /// The limit of one request to STS or SSO, which the SDK sends up to three times: it has none of
 /// its own for a service that accepts the connection and never answers. (The requests to the
@@ -463,7 +464,9 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
             Answer::Failed(what) => return failure(format!("{service} {what}"), true),
             Answer::Status(status) => {
                 let (code, text) = answered(error).unwrap_or_default();
-                let transient = *status >= 500
+                let mistimed = is_time_refusal(Some(&code), &text.to_ascii_lowercase());
+                let transient = mistimed
+                    || *status >= 500
                     || matches!(status, 408 | 429)
                     || code.contains("Throttl")
                     || code.contains("TooManyRequests")
@@ -475,7 +478,7 @@ fn explain(error: &CredentialsError, asked: Option<&Asked>, worked: bool) -> Loa
                     if !code.is_empty() {
                         message = format!("{message} {code}");
                     }
-                    if is_quotable(&code) && !text.is_empty() {
+                    if (is_quotable(&code) || mistimed) && !text.is_empty() {
                         message = format!("{message}: {}", shortened(&text));
                     }
                     if asked.service == Service::Sso && !transient {

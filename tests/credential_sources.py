@@ -218,9 +218,9 @@ class FakeAws(Server):
     """Every service that hands out credentials.
 
     ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"denied"`` (403), ``"hang"`` (no answer until ``mode``
-    changes), ``"gone"`` (closes the connection without a word), ``"nonsense"`` or ``"expired"`` (credentials whose
-    time was up when they were handed out). ``token`` is the only one it takes, when set: ``rotate`` is called after
-    each load to make the next.
+    changes), ``"gone"`` (closes the connection without a word), ``"nonsense"``, ``"expired"`` (credentials whose
+    time was up when they were handed out) or ``"skewed"`` (STS refuses requests as signed too long ago).
+    ``token`` is the only one it takes, when set: ``rotate`` is called after each load to make the next.
     """
 
     def __init__(self, lifetime: float) -> None:
@@ -298,6 +298,12 @@ class FakeAws(Server):
                 "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>"
                 f"<Message>Not authorized to perform sts:{action}</Message></Error></ErrorResponse>"
             ).encode()
+        if self.mode == "skewed":
+            return 403, (
+                b"<ErrorResponse><Error><Type>Sender</Type><Code>SignatureDoesNotMatch</Code><Message>"
+                b"Signature expired: 20260101T000000Z is now earlier than 20260101T000500Z (20260101T002000Z - 15 min.)"
+                b"</Message></Error></ErrorResponse>"
+            )
         key, expiry = self._credentials()
         return 200, (
             f"<{action}Response><{action}Result><Credentials><AccessKeyId>{key}</AccessKeyId>"
