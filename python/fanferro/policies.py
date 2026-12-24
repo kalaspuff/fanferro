@@ -175,6 +175,7 @@ class DeadLetterPolicy:
         on_decode_error: Action for messages that cannot be decoded (bad envelope or body).
         on_unroutable: Action for messages no route matches.
         on_missing_queue: Action when dead-lettering is requested but no dead-letter queue is known.
+            ``"discard"`` also deletes messages that could not be read (a payload that is gone).
         include_error: Add the exception type and message to the ``fanferro.dead-letter`` attribute.
     """
 

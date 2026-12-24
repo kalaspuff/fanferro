@@ -165,7 +165,7 @@ can answer from `client.health()` in a route of its own.
 ### Kubernetes
 
 ```yaml
-terminationGracePeriodSeconds: 45     # above drain_timeout + cancel_timeout
+terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; 120 with an outbox relay
 containers:
   - name: worker
     ports: [{name: health, containerPort: 8080}]
@@ -196,7 +196,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 ```
 
 ```json
-"stopTimeout": 45,
+"stopTimeout": 60,
 "healthCheck": {
   "command": ["CMD-SHELL", "test $(( $(date +%s) - $(stat -c %Y /tmp/fanferro-live || echo 0) )) -lt 30"],
   "interval": 10,
@@ -207,7 +207,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 ```
 
 `stopTimeout` is the time to drain after SIGTERM (30 seconds unless set, less than the default
-`drain_timeout` + `cancel_timeout`). In an image without a shell (distroless), let Python check it, without importing fanferro:
+`drain_timeout` + `cancel_timeout`). Set 120, the most that Fargate allows, with an outbox relay ([why](#graceful-shutdown)). In an image without a shell (distroless), let Python check it, without importing fanferro:
 
 ```json
 "command": ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.stat('/tmp/fanferro-live').st_mtime >= 30)"]

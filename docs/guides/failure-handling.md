@@ -97,7 +97,8 @@ declaration, or the queue's `RedrivePolicy`. Without one, `on_missing_queue` app
 (`"leave"`: retry with maximum backoff; `"retry"`; `"discard"`), with a `config.warning` event that
 says which. The message's `outcome` is then what happened (`"retried"` or `"discarded"`, and a
 discard emits `message.dropped`), and a later settlement's `LeaseError` says that `dead_letter()`
-found no dead-letter queue.
+found no dead-letter queue. `"discard"` deletes messages nobody has read, too: one whose payload or codec could not be
+reached until its attempts were used up.
 
 ## Messages that never reach a handler
 
@@ -137,6 +138,9 @@ with the default of 5 attempts that makes about 27 minutes in all, so raise `max
 * Without heartbeats, and in AWS Lambda, keep the visibility timeout above a minute: a fetch that gets no answer takes
   some 50 seconds, and a message that becomes visible meanwhile is received again.
 * `on_exhausted="discard"` dead-letters such a message, since nobody has read it.
+* With `reference="both"` such a fetch takes some 70 seconds, as it tries the URL as well: make that visibility timeout 90
+  seconds or more. Give a Lambda function a timeout above it too. One that ends earlier, while S3 is silent, is cut off
+  before it has handled the other records of its batch, each time, until SQS moves them to the dead-letter queue.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
   fails to decode, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
