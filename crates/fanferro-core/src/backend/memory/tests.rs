@@ -520,6 +520,41 @@ async fn redrive_keeps_messages_it_cannot_move() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn redrive_stops_when_the_dead_letter_queue_no_longer_allows_the_queue() {
+    // On AWS (2026-12-23, docs/parity Q11) a message was received five times with a maxReceiveCount of 1
+    // once the policy was `denyAll`. That a `byQueue` list which lost the queue does the same is assumed.
+    let (broker, backend) = broker();
+    let sqs = &backend.sqs;
+    let dlq = sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let dlq_arn = sqs.get_queue_attributes(&dlq).await.unwrap()["QueueArn"].clone();
+    let url = sqs.create_queue("q", &redrive_policy(&dlq_arn, "1"), &StringMap::new()).await.unwrap();
+    let by_queue = |name: &str| {
+        let arn = format!("arn:aws:sqs:us-east-1:000000000000:{name}");
+        serde_json::json!({"redrivePermission": "byQueue", "sourceQueueArns": [arn]}).to_string()
+    };
+    for (closed, open) in [
+        (r#"{"redrivePermission":"denyAll"}"#.to_string(), r#"{"redrivePermission":"allowAll"}"#.to_string()),
+        (by_queue("other"), by_queue("q")),
+    ] {
+        sqs.set_queue_attributes(&dlq, &allow_policy(&closed)).await.unwrap();
+        sqs.send_message(&url, send("poison")).await.unwrap();
+        for count in 1..=5 {
+            let received = sqs.receive_messages(receive(&url, 10, Some(1))).await.unwrap();
+            assert_eq!(received.len(), 1, "{closed}");
+            assert_eq!(received[0].system.approximate_receive_count, count);
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert!(broker.queue_messages(&dlq).unwrap().is_empty(), "{closed}");
+        // Allowed again, it goes there.
+        sqs.set_queue_attributes(&dlq, &allow_policy(&open)).await.unwrap();
+        assert!(sqs.receive_messages(receive(&url, 10, Some(1))).await.unwrap().is_empty(), "{open}");
+        let moved = sqs.receive_messages(receive(&dlq, 10, None)).await.unwrap();
+        assert_eq!(moved.iter().map(|message| message.body.as_str()).collect::<Vec<_>>(), ["poison"]);
+        sqs.delete_message_batch(&dlq, vec![moved[0].receipt_handle.clone()]).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn redrive_to_a_shared_fifo_dead_letter_queue_does_not_deduplicate() {
     // Moves were sent with a deduplication id: the second of two copies with the same id, from
     // two FIFO queues sharing the dead-letter queue, was dropped as a duplicate.
@@ -1846,6 +1881,27 @@ async fn batch_totals_are_limited_per_call_on_queues_and_by_the_topic() {
     let text = "The length of all the messages put together is more than the limit.";
     assert_eq!(code_and_message(&err), ("BatchRequestTooLong".to_string(), text.to_string()));
     assert!(!err.is_retryable());
+}
+
+#[tokio::test]
+async fn sns_delivers_messages_longer_than_the_queue_takes_from_senders() {
+    // docs/parity M14: probed with a raw delivery of 2,000 bytes; a wrapped one is assumed to arrive too.
+    let (broker, backend) = broker();
+    let topic = backend.sns.create_topic("t", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let long = "x".repeat(2000);
+    for (name, raw) in [("raw", "true"), ("wrapped", "false")] {
+        let small = attributes(&[("MaximumMessageSize", "1024")]);
+        let url = backend.sqs.create_queue(name, &small, &StringMap::new()).await.unwrap();
+        allow_topics(&backend, &url).await;
+        let arn = backend.sqs.get_queue_attributes(&url).await.unwrap()["QueueArn"].clone();
+        backend.sns.subscribe(&topic, "sqs", &arn, &attributes(&[("RawMessageDelivery", raw)])).await.unwrap();
+        let error = backend.sqs.send_message(&url, send(&long)).await.unwrap_err();
+        assert!(code_and_message(&error).1.ends_with("Message must be shorter than 1024 bytes."), "{error}");
+        let request = PublishRequest { message: long.clone(), ..PublishRequest::default() };
+        backend.sns.publish(&topic, request).await.unwrap();
+        let messages = broker.queue_messages(&url).unwrap();
+        assert!(messages.len() == 1 && messages[0].body.contains(&long), "{name}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

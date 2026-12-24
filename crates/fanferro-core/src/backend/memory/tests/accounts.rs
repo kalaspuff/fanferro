@@ -233,18 +233,21 @@ async fn what_a_queue_does_not_take_goes_to_the_subscriptions_dead_letter_queue(
 
     shared.publish("delivered").await;
     assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq).len()), (1, 0));
-    // The policy refuses the topic; the queue refuses the message; SNS may not use the queue's key.
+    // The policy refuses the topic (as on AWS, docs/parity X3); SNS may not use the queue's key.
     for (change, back) in [
         (attributes(&[("Policy", "")]), from_topic(QUEUE)),
-        (attributes(&[("MaximumMessageSize", "1024")]), attributes(&[("MaximumMessageSize", "262144")])),
         (attributes(&[("KmsMasterKeyId", "alias/aws/sqs")]), attributes(&[("KmsMasterKeyId", "")])),
     ] {
         sqs.set_queue_attributes(QUEUE_URL, &change).await.unwrap();
-        let message = "m".repeat(2000);
-        shared.publish(&message).await;
-        assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq)), (0, vec![message]), "{change:?}");
+        shared.publish("refused").await;
+        assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq)), (0, vec!["refused".into()]), "{change:?}");
         sqs.set_queue_attributes(QUEUE_URL, &back).await.unwrap();
     }
+    // The queue refuses more than 100 attributes, but no message as too long.
+    let too_many = (0..101).map(|i| (format!("a{i}"), AttributeValue::string("v"))).collect();
+    let request = PublishRequest { message: "m".into(), attributes: too_many, ..PublishRequest::default() };
+    shared.partner.sns.publish(TOPIC, request).await.unwrap();
+    assert_eq!((shared.take(QUEUE_URL).len(), shared.take(&dlq).len()), (0, 0), "nor does the dead-letter queue");
     // The dead-letter queue needs the topic's permission as well: without it, the message is lost.
     sqs.set_queue_attributes(&dlq, &attributes(&[("Policy", "")])).await.unwrap();
     sqs.delete_queue(QUEUE_URL).await.unwrap();

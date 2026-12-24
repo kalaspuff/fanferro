@@ -192,9 +192,8 @@ and the subscription is confirmed. It needs no confirmation when the queue's own
 prefer that way (AWS documents
 [both](https://docs.aws.amazon.com/sns/latest/dg/sns-send-message-to-sqs-cross-account.html)).
 SNS drops messages a queue's policy refuses, without telling the publisher or the queue's owner.
-AWS documents that the subscription's dead-letter queue gets them, but in a run on AWS none had arrived
-after about 3 seconds. Set one, but don't rely on it for this: check that the queue's policy allows the
-topic. In the examples, the topic is in account
+Give the subscription a dead-letter queue, which gets them (as a run on AWS confirmed) if its own policy
+allows the topic. In the examples, the topic is in account
 `222222222222` and the queue in `111111111111`.
 
 ### The queue's team subscribes
@@ -290,7 +289,8 @@ the team that subscribed.
 `QueueAttributes`: `visibility_timeout`, `message_retention`, `delay`, `receive_wait_time`,
 `max_message_size`, `encryption` (`Kms(key_id, data_key_reuse)` or `SqsManagedEncryption()`),
 `content_based_deduplication`, `deduplication_scope`, `fifo_throughput_limit`, `policy`,
-`redrive_allow_policy`, `extra` (raw AWS names).
+`redrive_allow_policy`, `extra` (raw AWS names). `max_message_size` limits what is sent to the queue, not
+what SNS delivers there: a longer message published to a topic arrives all the same.
 `TopicAttributes`: `display_name`, `encryption`, `content_based_deduplication`, `tracing`
 (`"Active"` for X-Ray), `signature_version`, `max_message_size`, `fifo_throughput_scope`,
 `policy`, `delivery_policy`, `archive_policy`, `extra`.
@@ -306,7 +306,17 @@ setting its `RedrivePolicy`. Either is a `ProvisioningError`, from the in-memory
 A queue that names the dead-letter queue already keeps its `RedrivePolicy` when the policy becomes
 `denyAll`, so provisioning succeeds as long as nothing about that changes. Creating the queue again fails
 until the policy allows it, and so does changing its `max_receive_count` (with `update`); the error says
-which ARN to add. Whether SQS still moves the queue's messages there is not known, so allow it anyway.
+which ARN to add.
+
+**SQS no longer moves that queue's messages, though, and says so nowhere.** One received `max_receive_count` times
+stays in its queue and is received again and again, until it is deleted or its retention ends. A
+fanferro consumer still forwards what it gives up on, since it sends the message to the dead-letter queue itself. Whatever
+is left to SQS no longer gets there: `DeadLetterPolicy(on_exhausted="leave")` and the other `"leave"` actions, the
+messages of `on_exhausted="retry"`, and consumers that don't use fanferro. Assume the same of a `byQueue`
+list that a source queue is taken off (a run on AWS showed it for `denyAll`; the in-memory broker does it for
+both). So take a queue off the policy only once it no longer names the dead-letter queue. When the policy
+allows the queue again, SQS moves its messages again.
+
 Provisioning creates a dead-letter queue before its queue, so `byQueue` may name a source queue that
 does not exist yet (attributes given to a `DeadLetterQueue` replace its
 default 14-day `message_retention`):
