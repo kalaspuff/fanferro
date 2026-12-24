@@ -41,6 +41,7 @@ type Kind = Literal[
     # answers
     "cut-off",  # closed after half of the answer
     "trickle",  # one byte at a time
+    "trickle-body",  # the same, once the headers are there
     "length-too-long",  # Content-Length promises more than comes, and the connection stays open
     "length-too-short",  # Content-Length ends the answer early
     "empty",  # 200 without a body
@@ -414,6 +415,8 @@ class _Connection:
         return dt.datetime.now(dt.UTC) + dt.timedelta(seconds=self.proxy.clock or 0)
 
     def _refused_for_its_time(self, operation: str, request: _Message) -> _Message | None:
+        if self.proxy.clock is not None and "X-Amz-Expires=" in request.start:
+            return self._refused_for_its_url(operation, request)
         signed = request.header("x-amz-date")
         if self.proxy.clock is None or signed is None:
             return None
@@ -422,6 +425,19 @@ class _Connection:
         if abs(now - at) <= limit:
             return None
         return _made_up(operation, "skewed" if now > at else "skewed-ahead")
+
+    def _refused_for_its_url(self, operation: str, request: _Message) -> _Message | None:
+        """A presigned URL holds from when it was signed (as S3, give or take 15 minutes) for as long as it says."""
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.start.split(" ")[1]).query)
+        at = dt.datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%S%z")
+        if at - self._now() > dt.timedelta(minutes=15):
+            message = "Request is not yet valid"
+        elif self._now() >= at + dt.timedelta(seconds=int(query["X-Amz-Expires"][0])):
+            message = "Request has expired"
+        else:
+            return None
+        content_type, body = _aws_error(operation, "AccessDenied", message)
+        return _Message("HTTP/1.1 403 Forbidden", [("Content-Type", content_type)], body)
 
     def _refused_for_its_key(self, operation: str, request: _Message) -> _Message | None:
         key = re.search(r"Credential=AKID\d+X(\d+)/", request.header("authorization") or "")
@@ -507,9 +523,13 @@ class _Connection:
             case "freeze":
                 self.writer.write(start)
                 await self._silent()
-            case "trickle":
+            case "trickle" | "trickle-body":
                 assert fault is not None
-                for byte in start + body:
+                slowly = start + body
+                if kind == "trickle-body":
+                    self.writer.write(start)
+                    slowly = body
+                for byte in slowly:
                     self.writer.write(bytes([byte]))
                     await self.writer.drain()
                     await asyncio.sleep(fault.delay)

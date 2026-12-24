@@ -195,6 +195,7 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
             Some(403 | 401) => AwsErrorKind::AccessDenied,
             Some(429) => AwsErrorKind::Throttling,
             Some(500..=599) => AwsErrorKind::Transient,
+            Some(400) if full.starts_with("KMS.") => AwsErrorKind::Kms,
             Some(400..=499) => AwsErrorKind::InvalidRequest,
             _ => AwsErrorKind::Service,
         },
@@ -354,9 +355,8 @@ mod tests {
             .force_path_style(true)
             .credentials_provider(Credentials::new("", "", None, None, "chain"))
             .identity_cache(failing(LoadFailure::lasting("no credentials"), Duration::ZERO))
-            .retry_config(RetryConfig::disabled())
-            .build();
-        let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));
+            .retry_config(RetryConfig::disabled());
+        let store = super::super::AwsObjectStore::new(config);
         let error = store.bucket_exists("payloads", None).await.unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
     }
@@ -391,6 +391,7 @@ mod tests {
             assert_eq!(classify(Some(code), None, Some(400)), AwsErrorKind::Kms, "{code}");
         }
         // Applications catch AccessDeniedError and ResourceNotFoundError for these.
+        assert_eq!(classify(Some("KMS.UnavailableException"), None, Some(400)), AwsErrorKind::Kms);
         assert_eq!(classify(Some("KMS.AccessDeniedException"), None, Some(400)), AwsErrorKind::AccessDenied);
         assert_eq!(classify(Some("KMS.OptInRequired"), None, Some(403)), AwsErrorKind::AccessDenied);
         assert_eq!(classify(Some("KMS.NotFoundException"), None, Some(400)), AwsErrorKind::NotFound);

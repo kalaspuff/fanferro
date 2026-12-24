@@ -1,6 +1,8 @@
 //! S3 adapter used for large payloads.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_runtime::auth::PayloadSigningOverride;
@@ -10,27 +12,101 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{BucketLocationConstraint, CreateBucketConfiguration, ServerSideEncryption, StorageClass};
 use aws_smithy_runtime_api::box_error::BoxError;
 use aws_smithy_runtime_api::client::interceptors::Intercept;
-use aws_smithy_runtime_api::client::interceptors::context::BeforeTransmitInterceptorContextMut;
+use aws_smithy_runtime_api::client::interceptors::context::{
+    BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextMut,
+};
 use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_runtime_api::http::Response;
+use aws_smithy_types::DateTime;
 use aws_smithy_types::config_bag::ConfigBag;
+use aws_smithy_types::date_time::Format;
 use bytes::Bytes;
 
+use super::answers::has_request_id;
 use super::errors::{describe, map_sdk_error};
-use super::{PayloadBuffer, upload_timeouts};
+use super::{PayloadBuffer, transfer_time, upload_timeouts};
 use crate::backend::{ObjectEncryption, ObjectStoreApi, PutOptions};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
+
+/// How long a payload object may take to arrive, for a server or a network that delivers a little at a time, besides
+/// the time that its size needs.
+const DOWNLOAD: Duration = Duration::from_secs(300);
 
 /// S3 backed by the AWS SDK.
 #[derive(Clone, Debug)]
 pub struct AwsObjectStore {
     client: aws_sdk_s3::Client,
+    clock: StoreClock,
 }
 
 impl AwsObjectStore {
-    /// Wraps an SDK client.
-    pub fn new(client: aws_sdk_s3::Client) -> Self {
-        Self { client }
+    /// An SDK client with this configuration.
+    pub fn new(config: aws_sdk_s3::config::Builder) -> Self {
+        let clock = StoreClock::default();
+        Self { client: aws_sdk_s3::Client::from_conf(config.interceptor(clock.clone()).build()), clock }
     }
+}
+
+/// How far S3's clock is ahead of this host's, in seconds, by its last answer. The SDK signs calls by what it learns
+/// of it, but presigned URLs by this host's clock: with a wrong one S3 takes them for expired, or for not valid yet.
+#[derive(Clone, Debug, Default)]
+struct StoreClock(Arc<AtomicI64>);
+
+impl StoreClock {
+    /// A difference that may come from the way of the answer.
+    const SMALL: u64 = 60;
+
+    fn now(&self) -> SystemTime {
+        let (now, ahead) = (SystemTime::now(), self.0.load(Ordering::Relaxed));
+        let by = Duration::from_secs(ahead.unsigned_abs());
+        if ahead < 0 { now.checked_sub(by) } else { now.checked_add(by) }.unwrap_or(now)
+    }
+
+    fn read(&self, response: &Response, now: SystemTime) {
+        // One from a cache is as old as its time; the page of a proxy has the proxy's.
+        if response.headers().contains_key("age") || !(response.status().is_success() || has_request_id(response)) {
+            return;
+        }
+        let date = response.headers().get("date").and_then(|date| DateTime::from_str(date, Format::HttpDate).ok());
+        if let Some(date) = date {
+            let ahead = date.secs() - DateTime::from(now).secs();
+            self.0.store(if ahead.unsigned_abs() < Self::SMALL { 0 } else { ahead }, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Intercept for StoreClock {
+    fn name(&self) -> &'static str {
+        "fanferro::StoreClock"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> std::result::Result<(), BoxError> {
+        self.read(context.response(), SystemTime::now());
+        Ok(())
+    }
+}
+
+/// Reads a payload object that is `length` bytes long, or less.
+async fn read_object(mut body: ByteStream, mut buffer: PayloadBuffer, length: u64) -> Result<Bytes> {
+    // The connection broke off (or the SDK cut off a stalled transfer), or the payload arrives too slowly: like a
+    // request that failed, retrying may succeed.
+    let failed = |kind, why: String| {
+        Error::from(AwsError::new("s3", "GetObject", kind, format!("failed to read the payload object: {why}")))
+    };
+    let limit = DOWNLOAD.saturating_add(transfer_time(usize::try_from(length).unwrap_or(usize::MAX)));
+    let reading = async {
+        while let Some(chunk) = body.try_next().await.map_err(|err| failed(AwsErrorKind::Network, describe(&err)))? {
+            buffer.push(&chunk)?;
+        }
+        Ok(buffer.finish())
+    };
+    let late = |_| failed(AwsErrorKind::Timeout, format!("only a part of it arrived within {} s", limit.as_secs()));
+    tokio::time::timeout(limit, reading).await.map_err(late)?
 }
 
 impl AwsObjectStore {
@@ -171,21 +247,7 @@ impl ObjectStoreApi for AwsObjectStore {
         }
         let output = call.send().await.map_err(|err| map_sdk_error("s3", "GetObject", err))?;
         let length = output.content_length().and_then(|length| u64::try_from(length).ok());
-        let mut buffer = PayloadBuffer::new(length, max_bytes)?;
-        let mut body = output.body;
-        while let Some(chunk) = body.try_next().await.map_err(|err| {
-            // The connection broke off (or the SDK cut off a stalled transfer): like a request
-            // that failed, retrying may succeed.
-            Error::from(AwsError::new(
-                "s3",
-                "GetObject",
-                AwsErrorKind::Network,
-                format!("failed to read the payload object: {}", describe(&err)),
-            ))
-        })? {
-            buffer.push(&chunk)?;
-        }
-        Ok(buffer.finish())
+        read_object(output.body, PayloadBuffer::new(length, max_bytes)?, length.unwrap_or(max_bytes as u64)).await
     }
 
     async fn delete_object(&self, bucket: &str, key: &str, expected_owner: Option<&str>) -> Result<()> {
@@ -201,7 +263,10 @@ impl ObjectStoreApi for AwsObjectStore {
     }
 
     async fn presign_get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<String> {
-        let config = PresigningConfig::expires_in(ttl)
+        let config = PresigningConfig::builder()
+            .start_time(self.clock.now())
+            .expires_in(ttl)
+            .build()
             .map_err(|err| Error::config(format!("invalid presigned URL lifetime {ttl:?}: {err}")))?;
         let request = self
             .client
@@ -257,5 +322,54 @@ impl ObjectStoreApi for AwsObjectStore {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_smithy_types::body::SdkBody;
+    use time::macros::format_description;
+    use time::{OffsetDateTime, PrimitiveDateTime};
+
+    use super::*;
+    use crate::backend::aws::answers::tests::{answering, connect};
+
+    #[tokio::test]
+    async fn payload_urls_are_signed_by_the_clock_of_s3() {
+        for ahead in [7200, -7200] {
+            let date = DateTime::from_secs(OffsetDateTime::now_utc().unix_timestamp() + ahead);
+            let date = date.fmt(Format::HttpDate).unwrap();
+            let (endpoint, _) = answering(&format!("200 OK\r\ndate: {date}\r\netag: \"1\""), "").await;
+            let store = connect(endpoint).await.objects;
+            store.put_object("b", "k", Bytes::from_static(b"x"), &PutOptions::default(), None).await.unwrap();
+            let url = store.presign_get("b", "k", Duration::from_secs(60)).await.unwrap();
+            let (_, signed_at) = url.split_once("X-Amz-Date=").unwrap();
+            let format = format_description!("[year][month][day]T[hour][minute][second]Z");
+            let signed_at = PrimitiveDateTime::parse(&signed_at[..16], format).unwrap().assume_utc();
+            let off = (signed_at - OffsetDateTime::now_utc()).whole_seconds() - ahead;
+            assert!(off.abs() < 30, "{off} s off");
+        }
+    }
+
+    #[test]
+    fn only_an_answer_of_s3_tells_its_clock() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ahead = |status: u16, header: Option<&'static str>, by: i64| {
+            let mut response = Response::new(status.try_into().unwrap(), SdkBody::empty());
+            let date = DateTime::from_secs(1_800_000_000 + by).fmt(Format::HttpDate).unwrap();
+            response.headers_mut().insert("date", date);
+            if let Some(header) = header {
+                response.headers_mut().insert(header, "1");
+            }
+            let clock = StoreClock(Arc::new(AtomicI64::new(7)));
+            clock.read(&response, now);
+            clock.0.load(Ordering::Relaxed)
+        };
+        assert_eq!(ahead(200, None, 60), 60);
+        assert_eq!(ahead(200, None, -3600), -3600);
+        assert_eq!(ahead(403, Some("x-amz-request-id"), 3600), 3600);
+        assert_eq!(ahead(200, None, 59), 0, "small");
+        assert_eq!(ahead(403, None, 3600), 7, "a proxy's");
+        assert_eq!(ahead(200, Some("age"), 3600), 7, "from a cache");
     }
 }

@@ -13,6 +13,7 @@ use crate::backend::testing::{
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
+use crate::envelope::{Envelope, RawEnvelope};
 use crate::error::{AwsError, AwsErrorKind};
 use crate::events::EventKind;
 use crate::events::FieldValue;
@@ -21,7 +22,7 @@ use crate::transport::OffloadSettings;
 use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::transport::claim_check::{EncryptionSettings, PointerFormat, ReferenceMode};
 use crate::types::attributes::attributes_encoded_len;
-use crate::types::{AttributeValue, MessageAttributes, WireMessage};
+use crate::types::{AttributeValue, MessageAttributes, Payload, WireMessage};
 
 struct Fixture {
     broker: MemoryBroker,
@@ -3588,4 +3589,51 @@ async fn a_short_polling_consumer_at_the_in_flight_limit_backs_off_and_recovers(
         delivery.lease.ack().await.unwrap();
     }
     engine.close(true).await;
+}
+
+/// An envelope that panics for the body `panic`, and leaves the others to the next one.
+#[derive(Debug)]
+struct Panicking;
+
+impl Envelope for Panicking {
+    fn name(&self) -> &str {
+        "panicking"
+    }
+
+    fn wrap(&self, payload: &Payload) -> Result<WireMessage> {
+        RawEnvelope::default().wrap(payload)
+    }
+
+    fn unwrap(&self, wire: &WireMessage) -> Result<Option<Payload>> {
+        assert!(wire.body != "panic", "a fault in decoding");
+        Ok(None)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_while_a_message_is_decoded_costs_that_message_only() {
+    // It ended the task that decodes everything received with it: the others were released with it and came back,
+    // with one receive less each time, until SQS dead-lettered them all.
+    let fx = fixture(ClientConfig::default()).await;
+    for body in ["one", "panic", "two"] {
+        fx.send(body).await;
+    }
+    let mut config = ConsumerConfig::new(fx.url.clone());
+    config.wait_time = 1.0;
+    let envelopes = EnvelopeSet::new(vec![Arc::new(Panicking), Arc::new(RawEnvelope::default())]);
+    let engine = ConsumerEngine::with_envelopes(&fx.client, config, Some(envelopes)).unwrap();
+    engine.start().unwrap();
+    let mut seen = Vec::new();
+    for delivery in collect(&engine, 3).await {
+        assert_eq!(delivery.lease.message().system.approximate_receive_count, 1);
+        let decoded = delivery.decoded.as_ref().map(|_| ()).map_err(ToString::to_string);
+        assert!(decoded.as_ref().err().is_none_or(|error| error.contains("decoding the message panicked")));
+        seen.push((delivery.lease.message().body.clone(), decoded.is_ok()));
+        delivery.lease.ack().await.unwrap();
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, [("one".into(), true), ("panic".into(), false), ("two".into(), true)]);
+    assert_eq!(engine.stats().metrics["decode_failures"], 1);
+    engine.close(true).await;
+    assert!(fx.stored().is_empty());
 }
