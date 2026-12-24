@@ -25,8 +25,6 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
     let batch_size = usize::from(inner.settings.batch_size);
     let wait_time = if extra { inner.settings.wait_time.min(EXTRA_WAIT_TIME) } else { inner.settings.wait_time };
     let mut consecutive_failures: u32 = 0;
-    // Of a receive that failed: FIFO queues hand out what it may have taken again to its next attempt.
-    let mut attempt_id = None;
     loop {
         inner.trim_permits();
         // Waiting for a resume, free slots or the rate limiter: the engine does not want messages
@@ -65,15 +63,14 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             }
             continue;
         }
-        if inner.settings.fifo && attempt_id.is_none() {
-            attempt_id = Some(uuid::Uuid::new_v4().to_string());
-        }
+        // A FIFO queue hands out what a receive took whose answer was lost again only to the same attempt.
+        let attempt = inner.settings.fifo.then(|| inner.receive_attempt());
         let request = ReceiveRequest {
             queue_url: inner.settings.queue_url.clone(),
             max_messages: u8::try_from(requested).unwrap_or(10),
             wait_time,
             visibility_timeout: Some(inner.settings.visibility_timeout),
-            attempt_id: attempt_id.clone(),
+            attempt_id: attempt.as_ref().map(|(id, _)| id.clone()),
             repeats: true,
         };
         let Some(receiving) = inner.begin_receive() else {
@@ -106,7 +103,6 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
         match result {
             Ok(mut messages) => {
                 consecutive_failures = 0;
-                attempt_id = None;
                 inner.receive_succeeded();
                 if let Some(limiter) = &inner.rate_limiter {
                     limiter.refund(u32::try_from(requested.saturating_sub(messages.len())).unwrap_or(0));
@@ -149,6 +145,10 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             }
             Err(error) => {
                 drop(permits);
+                if error.is_retryable() {
+                    // For the next receive of any loop: an extra one ends here.
+                    inner.failed_attempts.lock().extend(attempt);
+                }
                 if let Some(limiter) = &inner.rate_limiter {
                     limiter.refund(u32::try_from(requested).unwrap_or(0));
                 }

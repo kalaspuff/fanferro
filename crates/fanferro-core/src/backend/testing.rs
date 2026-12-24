@@ -422,9 +422,9 @@ pub(crate) enum OddReceive {
     Oversized,
     /// Never waits, however long the poll was asked to.
     Hurried,
-    /// The first receive that gets messages fails: its answer is lost. A FIFO queue gives it to the next receive
+    /// Of the receives that get messages, the one after so many others fails: its answer is lost. A FIFO queue gives it to the next receive
     /// with the same attempt id.
-    LosesAnswer,
+    LosesAnswer(usize),
 }
 
 /// SQS whose receives are odd.
@@ -432,12 +432,13 @@ pub(crate) enum OddReceive {
 pub(crate) struct OddReceives {
     inner: Arc<dyn SqsApi>,
     odd: OddReceive,
+    answered: AtomicUsize,
     lost: parking_lot::Mutex<Option<(Option<String>, Vec<ReceivedMessage>)>>,
 }
 
 impl OddReceives {
     pub(crate) fn new(inner: Arc<dyn SqsApi>, odd: OddReceive) -> Self {
-        Self { inner, odd, lost: Default::default() }
+        Self { inner, odd, answered: Default::default(), lost: Default::default() }
     }
 }
 
@@ -453,16 +454,21 @@ impl SqsApi for OddReceives {
         let request = match self.odd {
             OddReceive::Oversized => ReceiveRequest { max_messages: 10, ..request },
             OddReceive::Hurried => ReceiveRequest { wait_time: Duration::ZERO, ..request },
-            OddReceive::LosesAnswer => request,
+            OddReceive::LosesAnswer(_) => request,
         };
         let attempt = request.attempt_id.clone();
         if let Some((_, messages)) = self.lost.lock().as_ref().filter(|(id, _)| id.is_some() && *id == attempt) {
             return Ok(messages.clone());
         }
         let messages = self.inner.receive_messages(request).await?;
-        let mut lost = self.lost.lock();
-        if self.odd == OddReceive::LosesAnswer && !messages.is_empty() && lost.is_none() {
-            *lost = Some((attempt, messages));
+        if self.odd != OddReceive::Oversized {
+            tokio::time::sleep(Duration::from_millis(10)).await; // a round trip, in which other loops receive
+        }
+        if let OddReceive::LosesAnswer(after) = self.odd
+            && !messages.is_empty()
+            && self.answered.fetch_add(1, Ordering::SeqCst) == after
+        {
+            *self.lost.lock() = Some((attempt, messages));
             return Err(crate::error::Error::Timeout("the answer was lost".into()));
         }
         Ok(messages)

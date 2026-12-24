@@ -17,6 +17,7 @@ use aws_smithy_types::Blob;
 use aws_smithy_types::timeout::TimeoutConfig;
 use bytes::Bytes;
 use time::OffsetDateTime;
+use tokio::time::Instant;
 
 use super::errors::map_sdk_error;
 use super::upload_timeouts;
@@ -46,14 +47,18 @@ impl AwsSqs {
 /// failure in passing, which nobody needs to hear of.
 const REPEATED_ATTEMPTS: u32 = 2;
 
-/// Has no call tried again that got no answer in time. A long poll waits for 35 s: with the SDK's five attempts, a
-/// receive loop whose network is gone would know, and say, nothing of it for three minutes.
-#[derive(Clone, Copy, Debug)]
-struct UnlessSilent;
+/// How soon a receive must have failed for the SDK to try it again by itself (see [`IfSoon`]).
+const SOON: Duration = Duration::from_secs(5);
 
-impl ClassifyRetry for UnlessSilent {
+/// Has a call tried again only if it failed soon after this moment, and not for want of an answer. A long poll waits
+/// for 35 s: with the SDK's five attempts, a receive loop whose network is gone would know, and say, nothing of it
+/// for three minutes.
+#[derive(Clone, Copy, Debug)]
+struct IfSoon(Instant);
+
+impl ClassifyRetry for IfSoon {
     fn name(&self) -> &'static str {
-        "fanferro::UnlessSilent"
+        "fanferro::IfSoon"
     }
 
     fn priority(&self) -> RetryClassifierPriority {
@@ -66,7 +71,9 @@ impl ClassifyRetry for UnlessSilent {
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
         match context.output_or_error() {
             Some(Err(error))
-                if error.is_timeout_error() || error.as_connector_error().is_some_and(ConnectorError::is_timeout) =>
+                if self.0.elapsed() > SOON
+                    || error.is_timeout_error()
+                    || error.as_connector_error().is_some_and(ConnectorError::is_timeout) =>
             {
                 RetryAction::RetryForbidden
             }
@@ -308,8 +315,9 @@ impl SqsApi for AwsSqs {
         if request.repeats {
             let retries = self.client.config().retry_config().cloned().unwrap_or_else(RetryConfig::standard);
             let attempts = retries.max_attempts().min(REPEATED_ATTEMPTS);
-            override_config =
-                override_config.retry_config(retries.with_max_attempts(attempts)).retry_classifier(UnlessSilent);
+            override_config = override_config
+                .retry_config(retries.with_max_attempts(attempts))
+                .retry_classifier(IfSoon(Instant::now()));
         }
         let output = self
             .client
@@ -634,19 +642,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_receive_that_is_repeated_anyway_is_not_tried_again_after_a_silence() {
+    #[tokio::test(start_paused = true)]
+    async fn a_receive_that_is_repeated_anyway_is_not_tried_again_after_a_silence() {
         type Failure = OrchestratorError<aws_smithy_runtime_api::client::interceptors::context::Error>;
+        let began = Instant::now();
         let classify = |error: Failure| {
             let mut context = InterceptorContext::new(Input::erase(()));
             context.set_output_or_error(Err(error));
-            UnlessSilent.classify_retry(&context)
+            IfSoon(began).classify_retry(&context)
         };
         // No answer within the time of the call, no connection within its own, and one that was reset.
         assert_eq!(classify(OrchestratorError::timeout("35 s".into())), RetryAction::RetryForbidden);
         let connecting = ConnectorError::timeout("3 s".into());
         assert_eq!(classify(OrchestratorError::connector(connecting)), RetryAction::RetryForbidden);
-        let reset = ConnectorError::io("reset".into());
-        assert_eq!(classify(OrchestratorError::connector(reset)), RetryAction::NoActionIndicated);
+        let reset = || OrchestratorError::connector(ConnectorError::io("reset".into()));
+        assert_eq!(classify(reset()), RetryAction::NoActionIndicated);
+        // Nor when it took long to fail, as with a gateway that gives up on it.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(classify(reset()), RetryAction::RetryForbidden);
     }
 }

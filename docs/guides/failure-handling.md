@@ -285,7 +285,7 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   `AwsRetry`) and has timeouts (`Timeouts`): a call whose response does not start within 10 s
   (a dead connection) fails and is retried, instead of waiting for as long as the connection
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
-  64 KiB.
+  64 KiB. The receives of a consumer are tried at most twice, since it repeats them itself (below).
 * An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
   `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
   retried, and the error (`kind="transient"`) says what came instead.
@@ -294,10 +294,10 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   entries of one SNS refuses as invalid are sent one by one. With
   `Client(verify_md5=True)` (off by default: TLS protects messages in transit), MD5 digests of
   received messages and of messages sent to standard queues are verified.
-* The receive loops back off on errors (1 s → 10 s) and recover by themselves, within seconds of an outage's
-  end. A long poll that got no answer fails 15 s after its wait time, so that health checks tell an outage from a
-  consumer that is stuck. `receive.failed` is emitted when receives start to fail and once a minute while the
-  same error goes on (`receive_errors` counts them all), and so is `lease.extension_failed`.
+* The receive loops back off on errors (1 s → 10 s) and recover by themselves. A long poll that
+  gets no answer is given up 15 s after its wait time, so that health checks tell an outage from a consumer that
+  is stuck. `receive.failed` and `lease.extension_failed` are emitted at most once a minute for the same error;
+  the metrics (`receive_errors`, `lease_extension_failures`) count every failure.
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched and retried; failures emit
