@@ -10,7 +10,7 @@ import dataclasses
 import platform
 import sys
 import sysconfig
-from importlib import resources
+from importlib import metadata, resources
 
 import fanferro
 from fanferro.testing import memory_client
@@ -53,6 +53,8 @@ async def main() -> None:
     guides = resources.files("fanferro") / "guides"
     assert "PostgreSQL" in (guides / "patterns.md").read_text(encoding="utf-8")
     assert "terminationGracePeriodSeconds" in (guides / "deployment.md").read_text(encoding="utf-8")
+    notices = metadata.distribution("fanferro").read_text("licenses/THIRD-PARTY-LICENSES") or ""
+    assert "\naws-lc-sys (" in notices, "the wheel lacks the licence texts of the Rust crates it links"
     free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     if free_threaded and sys.version_info >= (3, 13):
         assert not sys._is_gil_enabled(), "importing fanferro turned the GIL on"

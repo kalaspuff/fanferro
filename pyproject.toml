@@ -8,7 +8,7 @@ description = "Fast, robust SNS + SQS messaging for Python, powered by a Rust co
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD-PARTY-LICENSES"]
 authors = [{ name = "Carl Oscar Aaro", email = "hello@carloscar.com" }]
 keywords = ["sqs", "sns", "aws", "messaging", "queue", "pubsub", "asyncio", "rust", "cloudevents", "opentelemetry"]
 classifiers = [
