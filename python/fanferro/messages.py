@@ -249,6 +249,16 @@ def requeued_attempts(attributes: Mapping[str, AttributeValue]) -> int:
 _UNSET: Any = object()
 
 
+class _NotJson:
+    """Why ``data`` is no JSON."""
+
+    __slots__ = ("data", "error")
+
+    def __init__(self, data: bytes, error: ValueError) -> None:
+        self.data = data
+        self.error = error
+
+
 class Settlement:
     """The confirmation of a settlement that :class:`Message` started (``message.ack()``...).
 
@@ -451,12 +461,17 @@ class Message[T]:
         Raises:
             DecodeError: If the body is not valid JSON.
         """
-        if self._json is _UNSET:
+        data = self.data  # another when the payload was replaced
+        parsed = self._json
+        if parsed is _UNSET or (isinstance(parsed, _NotJson) and parsed.data is not data):
             try:
-                self._json = loads_json(self.data)
+                parsed = loads_json(data)
             except ValueError as error:
-                raise DecodeError(f"message body is not valid JSON: {error}") from error
-        return self._json
+                parsed = _NotJson(data, error.with_traceback(None))  # whose frames hold this message
+            self._json = parsed
+        if isinstance(parsed, _NotJson):  # kept, since the matchers of every route may ask
+            raise DecodeError(f"message body is not valid JSON: {parsed.error}") from parsed.error
+        return parsed
 
     @property
     def id(self) -> str:

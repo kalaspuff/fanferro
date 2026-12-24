@@ -96,6 +96,15 @@ class TestS3:
         record["s3"]["object"]["size"] = " 2048 "
         assert aws.S3Event.from_json({"Records": [record]}).records[0].object.size == 2048
 
+    @pytest.mark.parametrize("time", ["9999-12-31T23:59:59-01:00", "Mon, 1 Jan 2024 00:00:00 +999999999999999999"])
+    def test_times_out_of_range_are_decode_errors(self, time: str) -> None:
+        # The first was read, and raised OverflowError when the document was written again; the second did at once,
+        # on Python 3.12.
+        document = json.loads(S3_PUT)
+        document["Records"][0]["eventTime"] = time
+        with pytest.raises(fanferro.DecodeError, match="expected a time"):
+            aws.S3Event.from_json(document)
+
 
 class TestSes:
     def test_bounce_notification(self) -> None:

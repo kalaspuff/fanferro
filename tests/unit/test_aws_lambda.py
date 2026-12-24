@@ -131,9 +131,11 @@ async def test_recorded_records_are_unwrapped_and_routed() -> None:
     await client.close()
 
 
-async def test_times_before_year_one_read_as_none() -> None:
-    # Such times are valid in RFC 3339 but no datetime: message.time and message.topic_arn raised
-    # ValueError for messages that anyone who can send to the queue could craft.
+@pytest.mark.parametrize("time", ["0000-06-01T00:00:00Z", "9999-12-31T23:59:59-01:00"])
+async def test_times_python_cannot_hold_read_as_none(time: str) -> None:
+    # Such times are valid in RFC 3339 but no datetime in UTC, before year 1 or after year 9999: message.time and
+    # message.topic_arn raised ValueError, or PanicException, for messages that anyone who can send to the queue
+    # could craft.
     client = memory_client()
     client.queue("orders")
     seen: list[tuple[Any, ...]] = []
@@ -142,9 +144,9 @@ async def test_times_before_year_one_read_as_none() -> None:
         seen.append((message.time, message.topic_arn))
 
     sns = json.loads(SNS["body"])
-    sns["Timestamp"] = "0000-01-01T00:00:00.000Z"
+    sns["Timestamp"] = time
     cloudevent = json.loads(CLOUDEVENT["body"])
-    cloudevent["time"] = "0000-06-01T00:00:00Z"
+    cloudevent["time"] = time
     records = [
         {**SNS, "messageId": "sns-0", "body": fanferro.MemoryBroker.sign_sns_document(json.dumps(sns))},
         {**CLOUDEVENT, "messageId": "ce-0", "body": json.dumps(cloudevent)},

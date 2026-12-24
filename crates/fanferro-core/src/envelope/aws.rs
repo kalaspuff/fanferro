@@ -30,13 +30,13 @@
 use bytes::Bytes;
 use serde_json::Value;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::Envelope;
 
 pub mod eventbridge;
 use crate::error::{Error, Result};
 use crate::types::{Headers, MessageAttributes, Payload, WireMessage, reserved};
+use crate::util::received_time;
 
 /// Message type of S3 event notifications (and S3's test event).
 pub const AWS_S3_EVENT_TYPE: &str = "aws.s3.event";
@@ -73,12 +73,12 @@ fn parse_time(value: Option<&Value>) -> Option<OffsetDateTime> {
 /// An RFC 3339 timestamp, or one with an offset without a colon, as SES
 /// (`2018-10-08T14:05:45 +0000`) and CloudWatch (`2019-10-02T17:04:40.989+0000`) write them.
 pub(crate) fn parse_timestamp(text: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(text, &Rfc3339).ok().or_else(|| {
+    received_time(text).or_else(|| {
         let split = text.len().checked_sub(5)?;
         let (stamp, offset) = (text.get(..split)?.trim_end(), text.get(split..)?);
         let sign = offset.chars().next().filter(|c| matches!(c, '+' | '-'))?;
         let (hours, minutes) = (offset.get(1..3)?, offset.get(3..)?);
-        OffsetDateTime::parse(&format!("{stamp}{sign}{hours}:{minutes}"), &Rfc3339).ok()
+        received_time(&format!("{stamp}{sign}{hours}:{minutes}"))
     })
 }
 

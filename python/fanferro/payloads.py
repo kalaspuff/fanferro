@@ -7,7 +7,8 @@ them transparently (the handler never notices).
 
 The pointer can contain:
 
-* the bucket and key (``reference="s3"``): receivers need ``s3:GetObject``;
+* the bucket and key (``reference="s3"``): receivers need ``s3:GetObject``, and ``s3:ListBucket`` on the bucket, without
+  which S3 denies access to an object that no longer exists;
 * a presigned URL (``reference="url"``): receivers need no AWS permissions at all;
 * both (``reference="both"``): receivers try their preferred method first.
 

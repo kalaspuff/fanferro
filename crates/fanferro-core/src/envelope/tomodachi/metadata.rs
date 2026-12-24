@@ -35,7 +35,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bytes::Bytes;
 use prost::Message as _;
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 
 use super::{
@@ -48,6 +47,7 @@ use crate::envelope::{
 };
 use crate::error::{Error, Result};
 use crate::types::{HeaderValue, Headers, MessageAttributes, Payload, WireMessage, new_message_id};
+use crate::util::received_time;
 
 /// The header holding `metadata.correlation_id`.
 pub const CORRELATION_ID_HEADER: &str = "correlationid";
@@ -288,7 +288,7 @@ impl MetadataProtobuf {
             content_type: Some(content_type.to_string()),
             message_type,
             id: Some(metadata.uuid).filter(|id| !id.is_empty()),
-            time: OffsetDateTime::parse(&metadata.timestamp, &Rfc3339).ok(),
+            time: received_time(&metadata.timestamp),
             source: Some(metadata.origin).filter(|s| !s.is_empty()),
             subject: None,
             data_schema: Some(metadata.data_definition).filter(|d| !d.is_empty()),
