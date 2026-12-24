@@ -204,6 +204,8 @@ def _run_tests(copy: Path, tests: list[str], pytest_args: list[str], timeout: fl
         )
     except subprocess.TimeoutExpired:
         return "timeout"
+    if result.returncode == 2 and b"stopping after 1 failures" in result.stdout:
+        return "killed"  # how pytest-xdist ends a run with -x
     return {0: "survived", 1: "killed"}.get(result.returncode, f"error ({result.returncode})")
 
 

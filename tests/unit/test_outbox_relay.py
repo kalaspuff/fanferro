@@ -135,6 +135,31 @@ async def test_stores_are_told_that_records_held_back_or_not_attempted_may_be_re
         assert getattr(store.errors[not_attempted], "retryable", None) is True
 
 
+async def test_a_failure_holds_back_only_what_is_behind_it_in_its_group(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _NoRelease()
+    queue = memory_client.queue("outbox-behind.fifo")
+    publish_prepared = memory_client.publish_prepared
+
+    async def publish(prepared: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        if prepared.message_id == refused.message_id:
+            raise fanferro.ValidationError("refused")
+        return await publish_prepared(prepared)
+
+    async with memory_client:
+        messages = [await queue.prepare({"n": n}, group_id="g") for n in range(4)]
+        refused = messages[1]
+        _, failed, *behind = [store.inner.add(message) for message in messages]
+        other = store.inner.add(await queue.prepare({"n": 4}, group_id="another"))
+        monkeypatch.setattr(memory_client, "publish_prepared", publish)
+        assert await OutboxRelay(memory_client, store).run_once() == 2
+        assert [record.id for record in store.inner.pending] == [failed, *behind]
+        assert other not in store.errors
+        assert list(store.errors) == [failed, *behind]
+        assert [record.attempts for record in store.inner.pending] == [1, 1, 1]
+
+
 class _CountingStore(InMemoryOutbox):
     """Counts ``claim_batch`` calls; ``fail`` makes them raise (after yielding to the loop)."""
 
