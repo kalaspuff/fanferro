@@ -347,6 +347,15 @@ def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> Non
     assert not problems, "\n".join(problems[:5])
 
 
+@pytest.mark.parametrize(("fifo", "max_attempts", "crashes"), [(False, 3, 8), (False, 5, 10), (True, 3, 20)])
+def test_a_message_that_crashes_every_process_is_given_up(fifo: bool, max_attempts: int, crashes: int) -> None:
+    plan = Plan(fifo=fifo, max_attempts=max_attempts, max_receive_count=1000, poison=1, failing=0, messages=20)
+    report = simulate(plan)
+    assert not _problems(report)
+    assert max(report.ledger.began.values()) == crashes
+    assert report.took < 3600
+
+
 _ROUNDS = int(os.environ.get("FANFERRO_SOAK_ROUNDS", "60"))
 _FIRST = int(os.environ.get("FANFERRO_SOAK_SEED", "1"))
 _PARTS = 6
