@@ -450,10 +450,12 @@ impl PayloadPointer {
         if json.fanferro != FANFERRO_POINTER_MARKER {
             return Err(Error::Payload(format!("unsupported claim check pointer version {:?}", json.fanferro)));
         }
+        let by_name = json.bucket.is_some() && json.key.is_some();
         let pointer = Self {
             bucket: json.bucket,
             key: json.key,
-            url: json.url,
+            // One that is too long for S3 is no use beside the object's name.
+            url: json.url.filter(|url| !by_name || url.len() <= MAX_URL_LENGTH),
             size: json.size,
             sha256: json.sha256,
             format: PointerFormat::Fanferro,
@@ -566,11 +568,13 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             // The payload is there, but not what the pointer says: its URL refers to the same object.
             Err(err @ Error::PayloadIntegrity(_)) => return Err(err),
             Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => missing_object = Some(err),
-            // One that may pass is not hidden by the other way's, such as a URL that expired.
-            Err(err) if last_error.as_ref().is_some_and(may_pass) => drop(err),
-            // Who reads by URL may have no access to the bucket: that says nothing.
+            // An error that may pass is not hidden by the other way's, such as a URL that expired. Who reads by URL may
+            // have no access to the bucket, though: that says nothing.
             Err(err)
-                if last_error.is_some() && method == FetchPreference::S3 && (is_denied(&err) || !may_pass(&err)) =>
+                if last_error.as_ref().is_some_and(|last| {
+                    let by_s3 = method == FetchPreference::S3;
+                    (by_s3 && is_denied(&err)) || (hope(last), by_s3) > (hope(&err), false)
+                }) =>
             {
                 drop(err);
             }
@@ -644,6 +648,11 @@ fn may_pass(error: &Error) -> bool {
         }
         error => error.is_retryable(),
     }
+}
+
+/// How likely an error is to pass on its own: a retry helps, somebody has to repair something, or it is final.
+fn hope(error: &Error) -> u8 {
+    if error.is_retryable() { 2 } else { u8::from(may_pass(error)) }
 }
 
 fn is_denied(error: &Error) -> bool {
@@ -979,9 +988,9 @@ mod tests {
     #[test]
     fn pointers_longer_than_s3_allows_are_refused() {
         let pointer = |key: usize, url: usize| {
-            let (key, url) = (Some("k".repeat(key)), Some("u".repeat(url)));
+            let (key, url) = (Some("k".repeat(key)).filter(|key| !key.is_empty()), Some("u".repeat(url)));
             let pointer = PayloadPointer {
-                bucket: Some("b".into()),
+                bucket: key.as_ref().map(|_| "b".into()),
                 key,
                 url,
                 size: Some(1),
@@ -991,7 +1000,8 @@ mod tests {
             PayloadPointer::parse_fanferro(&pointer.to_body().unwrap())
         };
         assert!(pointer(1024, 8192).is_ok());
-        for (key, url, what) in [(1025, 1, "key"), (70_000, 1, "key"), (1, 8193, "URL")] {
+        assert_eq!(pointer(1, 8193).unwrap().url, None, "the bucket and key do");
+        for (key, url, what) in [(1025, 1, "key"), (70_000, 1, "key"), (0, 8193, "URL")] {
             let error = pointer(key, url).unwrap_err().to_string();
             assert!(error.contains(&format!("the {what} of a payload pointer")), "{error}");
         }
@@ -1130,6 +1140,17 @@ mod tests {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &expired).await.unwrap_err();
             assert!(error.to_string().contains(reported), "{code} {prefer:?}: {error}");
             assert_eq!(may_pass(&error), reported == code, "{error}");
+        }
+        // One that a retry helps comes first.
+        let unreachable = PayloadPointer { url: Some("https://b.s3.amazonaws.com/k".into()), ..expired };
+        for code in ["AccessDenied", "KMS.DisabledException"] {
+            broker.clear_faults();
+            broker.fail(Fault::new("s3:GetObject", code)).unwrap();
+            for prefer in [FetchPreference::S3, FetchPreference::Url] {
+                let settings = FetchSettings { prefer, ..fetch_settings() };
+                let error = fetch(&backend, &settings, &unreachable).await.unwrap_err();
+                assert!(matches!(error, Error::Http(_)), "{code} {prefer:?}: {error}");
+            }
         }
     }
 
