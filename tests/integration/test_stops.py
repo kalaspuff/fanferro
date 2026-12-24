@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import itertools
+import time
 from typing import Any
 
 import pytest
@@ -376,6 +378,137 @@ async def test_a_later_stop_gives_handlers_the_time_it_names(memory_client: fanf
         await asyncio.wait_for(consumer.stop(drain_timeout=2), 10)
         await asyncio.wait_for(first, 5)
     assert ended == [(True, False), (False, True)]
+
+
+async def test_what_the_last_poll_returns_is_released(memory_client: fanferro.Client) -> None:
+    # Also without release_prefetched: it came after the stop.
+    queue, handled = memory_client.queue("stops-last-poll"), []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.id)
+
+    policy = fanferro.ShutdownPolicy(abort_receives=False, release_prefetched=False)
+    consumer = memory_client.consumer(queue, handler, wait_time=20, visibility_timeout=60, shutdown=policy)
+    async with memory_client:
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.receive_requests == 1)
+        stop = asyncio.create_task(consumer.stop())
+        await asyncio.sleep(0.2)
+        await queue.send({"n": 1})
+        await asyncio.wait_for(stop, 10)
+        counts = await queue.approximate_count()
+        assert (len(handled), counts.visible, counts.in_flight) == (0, 1, 0)
+
+
+@pytest.mark.parametrize(
+    ("prefetched", "unfinished", "in_time", "left"),
+    [
+        (True, True, True, "visible"),
+        (True, False, True, "visible"),
+        (False, True, True, "handled"),
+        (False, True, False, "visible"),
+        (False, False, False, "in_flight"),
+    ],
+)
+async def test_messages_not_dispatched_when_a_stop_comes(
+    prefetched: bool,
+    unfinished: bool,
+    in_time: bool,
+    left: str,
+    memory_client: fanferro.Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue, handled = memory_client.queue("stops-buffered"), []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.id)
+
+    async def busy() -> None:
+        """A dispatcher that got nothing out of the engine yet, as when the event loop is busy."""
+
+    policy = fanferro.ShutdownPolicy(release_prefetched=prefetched, release_unfinished=unfinished)
+    consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60, shutdown=policy)
+    monkeypatch.setattr(consumer, "_dispatch_loop", busy)
+    async with memory_client:
+        await queue.send_batch([{"n": n} for n in range(6)])
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.buffered == 6)
+        await asyncio.wait_for(consumer.stop(drain_timeout=30 if in_time else 0), 10)
+        counts = await queue.approximate_count()
+    outcome = {"handled": len(handled), "visible": counts.visible, "in_flight": counts.in_flight}
+    assert outcome == {"handled": 0, "visible": 0, "in_flight": 0} | {left: 6}
+
+
+async def test_a_drain_deadline_cuts_the_last_poll_short(memory_client: fanferro.Client) -> None:
+    policy = fanferro.ShutdownPolicy(abort_receives=False, drain_timeout=0.5)
+    consumer = memory_client.consumer("stops-deadline", _ignore, wait_time=20, shutdown=policy)
+    async with memory_client:
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.receive_requests == 1)
+        began = time.monotonic()
+        await asyncio.wait_for(consumer.stop(), 10)
+        assert time.monotonic() - began >= 0.45
+
+
+async def test_a_drain_reports_who_it_waits_for_at_its_interval(memory_client: fanferro.Client) -> None:
+    queue, handling = memory_client.queue("stops-reports"), []
+    waited: list[tuple[int, float]] = []
+    memory_client.events.subscribe(
+        fanferro.EventKind.CONSUMER_DRAINING,
+        lambda event: waited.append((event.fields["in_flight"], event.fields["waited"])),
+    )
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handling.append(message.id)
+        await asyncio.sleep(message.json()["takes"])
+
+    policy = fanferro.ShutdownPolicy(drain_timeout=20, progress_interval=0.4)
+    consumer = memory_client.consumer(queue, handler, wait_time=1, shutdown=policy)
+    async with memory_client:
+        await queue.send_batch([{"takes": takes} for takes in (0.1, 0.2, 0.3, 1.5)])
+        await consumer.start()
+        await wait_for(lambda: len(handling) == 4)
+        await consumer.stop()
+        await memory_client.events.flush()
+    times = [0.0, *(seconds for _, seconds in waited)]
+    assert len(times) >= 2
+    assert all(later - earlier >= 0.39 for earlier, later in itertools.pairwise(times)), times
+    assert waited[-1][0] == 1
+    assert times[-1] < 10
+
+
+async def test_a_consumer_goes_on_after_a_failed_fetch(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queue, handled, dispatch = memory_client.queue("stops-fetch"), asyncio.Event(), fanferro.Consumer._dispatch_loop
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.set()
+
+    class Engine:
+        def __init__(self, engine: Any) -> None:
+            self.engine, self.failed = engine, False
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.engine, name)
+
+        def next_batch(self, most: int, wait: float) -> Any:
+            if not self.failed:
+                self.failed = True
+                raise fanferro.FanferroError("planted")
+            return self.engine.next_batch(most, wait)
+
+    async def failing(consumer: fanferro.Consumer) -> None:
+        consumer._engine = Engine(consumer._engine)
+        await dispatch(consumer)
+
+    monkeypatch.setattr(fanferro.Consumer, "_dispatch_loop", failing)
+    consumer = memory_client.consumer(queue, handler, wait_time=1)
+    async with memory_client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await asyncio.wait_for(handled.wait(), 10)
+        await consumer.stop()
 
 
 @pytest.mark.parametrize("when", ["before", "starting", "restart"])
