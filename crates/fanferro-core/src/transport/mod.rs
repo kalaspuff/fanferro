@@ -199,7 +199,15 @@ impl Transport {
                 return Err(Error::PayloadTooLarge { size: body.len() as u64, limit: payload_limit });
             }
             let pointer = PayloadPointer::unsigned(settings, message_id, body.len());
-            let size = pointed(attributes.clone(), &pointer)?.encoded_len();
+            let outgoing = pointed(attributes.clone(), &pointer)?;
+            // The pointer names the object, whose key holds the message id.
+            if as_sqs_safe_text(&outgoing.body).is_none() {
+                return Err(Error::validation(format!(
+                    "the payload of message {message_id:?} cannot be offloaded: its id (or the key_prefix of the large \
+                     payloads) is part of the pointer to it and contains characters that SQS/SNS do not accept"
+                )));
+            }
+            let size = outgoing.encoded_len();
             if size > limit {
                 return Err(Error::MessageTooLarge { size, limit, offloaded: true });
             }
@@ -399,6 +407,43 @@ mod tests {
             assert_eq!(transport.check(&wire, "id", fits - 1).unwrap_err().to_string(), expected);
             assert_eq!(transport.encode(wire, "id", fits - 1).await.unwrap_err().to_string(), expected);
             assert_eq!(uploads.puts.take_peak(), 0, "nothing was uploaded");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_leaves_the_length_of_a_presigned_url_to_the_upload() {
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        backend.objects.create_bucket("payloads").await.unwrap();
+        for reference in [ReferenceMode::Url, ReferenceMode::Both] {
+            let settings = OffloadSettings { reference, ..offload(100, PointerFormat::Fanferro) };
+            let transport = Transport::new(backend.clone(), Some(settings), FetchSettings::default()).unwrap();
+            let wire = WireMessage::new(Bytes::from(vec![b'x'; 5000]), MessageAttributes::new());
+            let sent = transport.encode(wire.clone(), "id", 1 << 20).await.unwrap();
+            let fits = sent.encoded_len();
+            let url = sent.offloaded.unwrap().url.unwrap();
+            // Refused too early, it would not be refused by a client that sends it.
+            transport.check(&wire, "id", fits).unwrap();
+            transport.check(&wire, "id", fits - url.len()).unwrap();
+            assert_eq!(transport.encode(wire.clone(), "id", fits).await.unwrap().encoded_len(), fits);
+            let refused = transport.encode(wire.clone(), "id", fits - 1).await.unwrap_err();
+            assert!(matches!(refused, Error::MessageTooLarge { size, offloaded: true, .. } if size == fits));
+            // What the pointer takes without its URL is known.
+            assert!(transport.check(&wire, "id", fits - url.len() - 20).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_that_sqs_does_not_take_in_a_pointer_is_refused_before_the_upload() {
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        for format in [PointerFormat::Fanferro, PointerFormat::AwsExtended] {
+            let transport =
+                Transport::new(backend.clone(), Some(offload(100, format)), FetchSettings::default()).unwrap();
+            let wire = WireMessage::new(Bytes::from(vec![b'x'; 5000]), MessageAttributes::new());
+            let checked = transport.check(&wire, "a\u{FFFE}", 1 << 20).unwrap_err();
+            assert!(matches!(&checked, Error::Validation(text) if text.contains("its id")), "{checked}");
+            // There is no bucket: an upload would have failed for that.
+            let refused = transport.encode(wire, "a\u{FFFE}", 1 << 20).await.unwrap_err();
+            assert_eq!(refused.to_string(), checked.to_string());
         }
     }
 

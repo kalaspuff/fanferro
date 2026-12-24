@@ -144,6 +144,10 @@ proptest! {
                         prop_assert!(offloads || !offloaded);
                         prop_assert_eq!(reported, limit);
                         prop_assert!(size > limit);
+                        // It is refused for a size that it has: with more room it is sent, and larger than the limit.
+                        if let Ok(wide) = transport.encode(wire.clone(), "message-1", 1 << 20).await {
+                            prop_assert!(wide.encoded_len() > limit, "{} fits into {limit}", wide.encoded_len());
+                        }
                     }
                     // What cannot be sent is refused by the check too, and for the same reason: but for a
                     // presigned URL that is too long.

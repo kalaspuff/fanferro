@@ -10,10 +10,11 @@ relay's client may differ from the one that prepares: it may have a bucket for l
 
 ## Decision
 
-* `prepare()` refuses exactly what `publish()` of the same client would refuse before it calls AWS, with the same
+* `prepare()` refuses what `publish()` of the same client would refuse before it calls AWS, with the same
   error. One function of the core (`Client::check`, `Transport::plan`) decides both, so that they cannot drift
   apart: size as sent, with base64, attributes and the pointer of an offloaded payload, `max_bytes`, attributes,
-  group and deduplication ids, delay, subject on a queue.
+  group and deduplication ids, delay, subject on a queue. Each counts the trace context it adds itself: that of the
+  span that `prepare()` runs in, not of one that `publish()` would open.
 * The rule is the client's own, not the relay's: a client without `large_payloads=` refuses what a relay with
   a bucket could have sent. Both need the same settings anyway, and a refusal is seen at once, a row given up
   is not.

@@ -200,6 +200,18 @@ async fn a_check_refuses_what_a_publish_refuses_before_the_network() {
         // It gets as far as the network, where there is no such queue or topic.
         assert!(client.publish(&destination, message).await.unwrap_err().aws().is_some());
     }
+    // A destination's own large payload settings count, rather than the client's.
+    let settings = serde_json::from_str(r#"{"bucket": "payloads"}"#).unwrap();
+    let offloading = client.transport().with_offload(Some(settings)).unwrap();
+    let large = message("m", &"x".repeat(2000));
+    let wide = Destination::Queue {
+        url: "https://sqs/none".into(),
+        fifo: false,
+        content_based_deduplication: false,
+        max_message_size: Some(1024),
+    };
+    assert!(client.check(None, &wide, &large).is_err());
+    client.check(Some(&offloading), &wide, &large).unwrap();
 }
 
 #[tokio::test]

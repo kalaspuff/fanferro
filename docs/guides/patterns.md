@@ -258,7 +258,8 @@ expired credentials, a KMS key, a topic or queue that does not exist) do not cou
 destination that is gone for good wait too: set `abandoned_at` (`abandoned = 1`) yourself.
 
 **Only a row that is refused for what it is** (`prepare` refuses most of them before they are stored; one is left
-when the relay has no `large_payloads=`, or a limit was lowered) is given up, after
+when the relay has no `large_payloads=`, a limit is lower than `prepare` knew, or an earlier version of fanferro
+stored it) is given up, after
 `OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`; its FIFO group then goes on with its next
 row. Inspect given-up rows, and reset `abandoned_at` (`abandoned = 0` in a `SqliteOutbox`) to relay them again: a row
 of a FIFO group then goes out after later ones of its group.

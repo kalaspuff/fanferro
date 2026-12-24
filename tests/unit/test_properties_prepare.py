@@ -1,4 +1,4 @@
-"""Property-based test of what ``prepare()`` refuses: exactly what ``publish()`` on the same client refuses.
+"""Property-based test of what ``prepare()`` refuses: what ``publish()`` on the same client refuses.
 
 Messages are padded to a few bytes around the size limit of their destination, for every envelope, for text and
 binary bodies and compressed ones, with attributes and headers, for standard and FIFO queues and topics, with and
@@ -35,6 +35,7 @@ OFFLOADS: dict[str, fanferro.LargePayloads | None] = {
     "none": None,
     "by size": fanferro.LargePayloads("payloads"),
     "low threshold": fanferro.LargePayloads("payloads", threshold=600, max_bytes=2000),
+    "presigned": fanferro.LargePayloads("payloads", threshold=600, reference="both"),
     "always": fanferro.LargePayloads("payloads", always=True, format="aws_extended", max_bytes=1500),
 }
 
@@ -133,7 +134,7 @@ async def _outcome(send: Any, body: Any, options: dict[str, Any]) -> tuple[Any, 
     many=st.sampled_from([0, 0, 0, 0, 97, 99, 100]),
     headers=st.dictionaries(st.from_regex(r"[a-z]{1,8}", fullmatch=True), st.text("ab", max_size=9), max_size=3),
 )
-def test_prepare_refuses_exactly_what_publish_refuses(
+def test_prepare_refuses_what_publish_refuses(
     index: int,
     envelope: fanferro.Envelope,
     codec: str | None,
@@ -181,6 +182,12 @@ def test_prepare_refuses_exactly_what_publish_refuses(
             low, high = (low, middle) if await size(middle) >= limit + off_by else (middle + 1, high)
         prepared, refused = await _outcome(destination.prepare, body(low), options)
         published, failed = await _outcome(destination.publish, body(low), options)
+        if failed is not None and refused is None:
+            # A presigned URL is as long as it is once it is signed: the one thing that prepare() cannot know here.
+            assert destination.large_payloads is OFFLOADS["presigned"]
+            assert "even with its payload offloaded" in failed[1]
+            event("refused for its presigned URL")
+            return
         assert refused == failed
         event(f"{failed[0].__name__ if failed else 'sent'}, offloaded: {bool(published and published.offloaded)}")
         if published is not None:
