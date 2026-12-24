@@ -662,6 +662,11 @@ impl EngineInner {
         }
     }
 
+    /// When the message of a lease becomes visible by itself (`None`: whoever received it knows).
+    pub(crate) fn visible_until(&self, entry: &LeaseEntry) -> Option<Instant> {
+        (!self.settings.external).then_some(entry.visible_until)
+    }
+
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it
     /// (`lease.lapsed`).
     pub(crate) fn report_lapse(&self, message: &ReceivedMessage, overdue: Duration) {
@@ -1434,12 +1439,14 @@ impl ConsumerEngine {
             for (_, entry) in remaining {
                 if matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
                     let (reply, receiver) = tokio::sync::oneshot::channel();
+                    let visible_until = self.inner.visible_until(&entry);
                     let mut command = SettleCommand::new(
                         entry.message.receipt_handle.clone(),
                         SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO)),
                         Some(Reply::Channel(reply)),
                     );
                     command.urgent = true;
+                    command.visible_until = visible_until;
                     if queue.push(command).is_ok() {
                         replies.push(receiver);
                     }

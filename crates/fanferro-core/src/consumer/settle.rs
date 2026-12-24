@@ -74,6 +74,9 @@ pub(crate) struct SettleCommand {
     /// while fewer are pending, some of them were sent already, and their completion will soon
     /// make room for handlers that settle more.
     pub waiting_handlers: Option<usize>,
+    /// When the message becomes visible by itself, if known. A retry or release that SQS did not take until then is
+    /// given up: another consumer may hold the message, and the change would make it visible for a third.
+    pub visible_until: Option<Instant>,
     /// When the command was queued (the linger counts from the oldest pending command).
     pub queued_at: Instant,
 }
@@ -87,6 +90,7 @@ impl SettleCommand {
             urgent: false,
             awaited: false,
             waiting_handlers: None,
+            visible_until: None,
             queued_at: Instant::now(),
         }
     }
@@ -356,6 +360,16 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
             () = give_up.cancelled() => {}
         }
         attempt += 1;
+        let now = Instant::now();
+        let (late, in_time): (Vec<_>, Vec<_>) = pending.into_iter().partition(|command| {
+            matches!(command.kind, SettleKind::Visibility(_)) && command.visible_until.is_some_and(|until| until <= now)
+        });
+        for command in late {
+            let text =
+                "SQS did not take the change before the visibility of the message ran out, which is visible again";
+            reply(command, Err(Error::Lease(text.into())));
+        }
+        pending = in_time;
     }
 }
 
