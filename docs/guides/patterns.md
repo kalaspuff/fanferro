@@ -138,9 +138,10 @@ held when it was killed wait until their claims end, `SqliteOutbox(lease=60)` se
 journal_mode=WAL`, once per database) lets readers and the writer go on beside each other.
 
 A call waits up to `timeout=30` seconds for another writer. At shutdown that adds up with the round in progress
-(`round_timeout`, and one more round after consumers of the same client): on a locked database, marking, releasing
-and marking again wait one after the other. If writers of yours hold the database for long, choose both so that
-`round_timeout` and three times `timeout` fit into the [grace period](deployment.md#graceful-shutdown): a relay that is killed publishes again what it had not marked.
+(`round_timeout`): on a locked database, marking, releasing and marking again wait one after the other. If writers of
+yours hold the database for long, choose both so that `round_timeout` and three times `timeout` fit into the
+[grace period](deployment.md#graceful-shutdown), or twice that where the client has consumers as well, since the relay does one more
+round after them: a relay that is killed publishes again what it had not marked.
 
 ### Running the relay
 
