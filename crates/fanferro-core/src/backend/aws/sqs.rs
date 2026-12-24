@@ -302,19 +302,8 @@ impl SqsApi for AwsSqs {
 
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
         let wait = request.wait_time.min(Duration::from_secs(20));
-        // Long polls must not be cut short by user-configured read, attempt or operation timeouts
-        // (unset fields of an override inherit the client's): a poll cut short stays open on the
-        // server, where it may still take messages that then stay invisible.
-        let budget = wait + Duration::from_secs(15);
-        let configured = self.client.config().timeout_config();
-        let at_least_budget = |timeout: Option<Duration>| timeout.map_or(budget, |timeout| timeout.max(budget));
-        let mut timeouts = TimeoutConfig::builder()
-            .read_timeout(at_least_budget(configured.and_then(TimeoutConfig::read_timeout)))
-            .operation_attempt_timeout(at_least_budget(configured.and_then(TimeoutConfig::operation_attempt_timeout)));
-        if let Some(operation) = configured.and_then(TimeoutConfig::operation_timeout) {
-            timeouts = timeouts.operation_timeout(operation.max(budget));
-        }
-        let mut override_config = aws_sdk_sqs::config::Builder::default().timeout_config(timeouts.build());
+        let timeouts = receive_timeouts(self.client.config().timeout_config(), wait);
+        let mut override_config = aws_sdk_sqs::config::Builder::default().timeout_config(timeouts);
         if request.repeats {
             let retries = self.client.config().retry_config().cloned().unwrap_or_else(RetryConfig::standard);
             let attempts = retries.max_attempts().min(REPEATED_ATTEMPTS);
@@ -504,6 +493,26 @@ impl SqsApi for AwsSqs {
     }
 }
 
+/// The timeouts of a receive that waits for messages this long.
+///
+/// Long polls must not be cut short by user-configured read, attempt or operation timeouts (unset fields of an
+/// override inherit the client's): a poll cut short stays open on the server, where it may still take messages that
+/// then stay invisible.
+fn receive_timeouts(configured: Option<&TimeoutConfig>, wait: Duration) -> TimeoutConfig {
+    let budget = wait + Duration::from_secs(15);
+    let at_least = |timeout: Option<Duration>, budget: Duration| timeout.map_or(budget, |timeout| timeout.max(budget));
+    let read = at_least(configured.and_then(TimeoutConfig::read_timeout), budget);
+    // After the read timeout, which tells a silence from a consumer that stops (see `connections`).
+    let attempt = read + Duration::from_secs(1);
+    let mut timeouts = TimeoutConfig::builder()
+        .read_timeout(read)
+        .operation_attempt_timeout(at_least(configured.and_then(TimeoutConfig::operation_attempt_timeout), attempt));
+    if let Some(operation) = configured.and_then(TimeoutConfig::operation_timeout) {
+        timeouts = timeouts.operation_timeout(operation.max(attempt));
+    }
+    timeouts.build()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -626,6 +635,27 @@ mod tests {
         assert_eq!(parsed.unix_timestamp(), 1_700_000_000);
         assert_eq!(parsed.millisecond(), 123);
         assert!(millis_to_time(Some(&"nope".to_string())).is_none());
+    }
+
+    #[test]
+    fn a_receive_without_an_answer_ends_with_the_read_timeout() {
+        let seconds = Duration::from_secs;
+        let short = TimeoutConfig::builder()
+            .read_timeout(seconds(10))
+            .operation_attempt_timeout(seconds(5))
+            .operation_timeout(seconds(5));
+        let long = TimeoutConfig::builder().read_timeout(seconds(60)).operation_attempt_timeout(seconds(90));
+        for (configured, read, attempt, operation) in [
+            (None, 35, 36, None),
+            (Some(short.build()), 35, 36, Some(36)),
+            (Some(long.build()), 60, 90, None),
+            (Some(TimeoutConfig::builder().read_timeout(seconds(60)).build()), 60, 61, None),
+        ] {
+            let timeouts = receive_timeouts(configured.as_ref(), seconds(20));
+            assert_eq!(timeouts.read_timeout(), Some(seconds(read)), "{configured:?}");
+            assert_eq!(timeouts.operation_attempt_timeout(), Some(seconds(attempt)), "{configured:?}");
+            assert_eq!(timeouts.operation_timeout(), operation.map(seconds), "{configured:?}");
+        }
     }
 
     #[tokio::test]
