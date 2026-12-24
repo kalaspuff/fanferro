@@ -60,7 +60,8 @@ Per message or destination: `publish(obj, codec="json")`, `client.topic("x", cod
 
 An error of `decode()` means that the body is no good, and the message goes to the dead-letter queue. A codec that
 needs something else to decode, such as a schema registry, says that this is out with a `ConnectionError`, a
-`TimeoutError` or an error with `retryable = True`, also as the cause (`raise ... from error`): the message then
+`TimeoutError`, a `socket.gaierror` or an error with `retryable = True`, also as what led to its error, as with the
+errors of urllib, requests and httpx: the message then
 [goes back to its queue for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). `decode()` runs on the event
 loop, so cache what you fetch, or load it before the consumer starts.
 

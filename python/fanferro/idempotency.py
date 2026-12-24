@@ -21,7 +21,7 @@ after its ``RetryPolicy.max_attempts``, about an hour by default.
 A store that fails to mark a key completed after the handler succeeded does not fail the message:
 the error is reported (``consumer.error``) and the message is acknowledged; its claim expires after
 ``lock_ttl``. One that fails to release a key is reported too, and the message goes on as its handler
-decided. Set timeouts in the store's client: some, such as redis-py, wait for ever by default.
+decided. A store that takes longer than 10 seconds has failed.
 
 For exactly-once *effects*, record the key in the same database transaction as the handler's
 writes (see ``fanferro guide patterns``); :class:`InMemoryIdempotencyStore` is for tests and
@@ -30,6 +30,7 @@ single-process workers.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -38,16 +39,19 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _Postpone, _report_error, _Unprepared
+from fanferro.consumer import Duplicate, _Postpone, _report_error
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from fanferro.messages import Message
     from fanferro.middleware import HandlerNext
 
 __all__ = ["Claim", "IdempotencyMiddleware", "IdempotencyStore", "InMemoryIdempotencyStore", "idempotent"]
+
+_STORE_TIMEOUT = 10.0
+"""How long a call of the store may take. Some clients, such as redis-py, wait for ever by default."""
 
 
 class Claim(StrEnum):
@@ -194,6 +198,18 @@ _MAX_ID_LENGTH = 200
 """Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
 
 
+async def _answer[T](call: Awaitable[T]) -> T:
+    """What the store answers, unless it takes longer than ``_STORE_TIMEOUT``."""
+    clock = asyncio.timeout(_STORE_TIMEOUT)
+    try:
+        async with clock:
+            return await call
+    except TimeoutError as error:
+        if not clock.expired():
+            raise  # the store's own
+        raise TimeoutError(f"the idempotency store did not answer within {_STORE_TIMEOUT:g} s") from error
+
+
 def _default_key(message: Message[Any]) -> str:
     message_id = message.id
     if len(message_id) > _MAX_ID_LENGTH:
@@ -215,7 +231,8 @@ class IdempotencyMiddleware:
         lock_ttl: How long an in-progress claim is held (should exceed the handler's run time).
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
-            (postponements do not count as attempts of the retry policy).
+            (postponements do not count as attempts of the retry policy). On FIFO queues, where SQS
+            counts them toward ``maxReceiveCount``, it doubles with each receive, up to 15 minutes.
 
     The durations are given in seconds or as a ``timedelta`` and kept as float seconds.
     """
@@ -239,11 +256,13 @@ class IdempotencyMiddleware:
         """Runs the handler unless the message was already processed."""
         key = self.key(message)
         try:
-            claim = Claim(await self.store.claim(key, lock_ttl=self.lock_ttl))  # a store may return strings
+            # A store may return strings.
+            claim = Claim(await _answer(self.store.claim(key, lock_ttl=self.lock_ttl)))
         except HandlerAction:
             raise  # a store that decides about the message
-        except Exception as error:
-            raise _Unprepared(f"the idempotency store failed: {error}") from error
+        except BaseException as error:
+            message._unprepared = error  # the consumer does not take it for the handler's
+            raise
         if claim == Claim.COMPLETED:
             raise Duplicate(f"message {message.id} was already processed")
         if claim == Claim.IN_PROGRESS:
@@ -259,7 +278,7 @@ class IdempotencyMiddleware:
             await self._release(message, key)
             return
         try:
-            await self.store.complete(key, ttl=self.ttl)
+            await _answer(self.store.complete(key, ttl=self.ttl))
         except Exception as error:  # noqa: BLE001 - reported; the handler's effects are done
             # Failing the message would run the handler again (or, while the claim is live,
             # postpone it until it expires): the effects are done, so the message is acked.
@@ -268,7 +287,7 @@ class IdempotencyMiddleware:
     async def _release(self, message: Message[Any], key: str) -> None:
         """Drops the claim; a store that fails must not replace what became of the message."""
         try:
-            await self.store.release(key)
+            await _answer(self.store.release(key))
         except Exception as error:  # noqa: BLE001 - reported; the claim expires after lock_ttl
             _report_error(message, f"could not release the claim on message {message.id}", error)
 

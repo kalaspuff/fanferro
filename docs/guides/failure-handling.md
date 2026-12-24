@@ -141,10 +141,11 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 An idempotency store that fails to claim a message, or a codec that cannot reach the schema registry it asks
 ([how it says so](message-formats.md)), is no fault of the message either: the message goes back for 10 seconds, 80 seconds,
 11 minutes and 45 minutes, as above, with a `message.failed` event each time. This uses up its attempts, so after about an hour by
-default `on_exhausted` applies.
+default `on_exhausted` applies (`"discard"` dead-letters it, as no handler has seen it). With
+`RetryPolicy(strategy="requeue")` a standard queue gets a copy each time, for 15 minutes at most.
 
-Set timeouts in the client of your store: some, such as redis-py, wait for ever by default, and the message holds
-its slot until `handler_timeout`. An error of the store that your own handler raises is an error of the handler, with the backoff of the
+A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
+reported (`consumer.error`), and the message goes on as its handler decided. An error of the store that your own handler raises is an error of the handler, with the backoff of the
 `RetryPolicy`.
 
 ## Poison messages and redrive

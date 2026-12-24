@@ -347,6 +347,7 @@ class Message[T]:
         "_settlements",
         "_settler",
         "_slot",
+        "_unprepared",
         "attributes",
         "delivery",
         "envelope",
@@ -392,6 +393,7 @@ class Message[T]:
         self._settlement_failed = False  # a settlement call raised (see the consumer's _Settler)
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
+        self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
         self._json: Any = _UNSET
@@ -423,6 +425,7 @@ class Message[T]:
         message._settlement_failed = False
         message._settlements = None
         message._slot = None
+        message._unprepared = None
         message._body = _UNSET
         message._data = None
         message._json = _UNSET

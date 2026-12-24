@@ -87,8 +87,9 @@ class Codec(Protocol):
         """Decodes ``data`` into an instance of ``target``.
 
         An error means that the data is no good, and the message goes to the dead-letter queue, unless it is, or was
-        raised from, a ``ConnectionError``, a ``TimeoutError`` or an error with ``retryable = True``: then something
-        that the codec asks (a schema registry) is out, and the message is tried again later.
+        raised from, a ``ConnectionError``, a ``TimeoutError``, a name that did not resolve or an error with
+        ``retryable = True``: then something that the codec asks (a schema registry) is out, and the message is
+        tried again later.
         """
         ...
 
