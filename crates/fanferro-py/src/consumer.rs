@@ -186,7 +186,7 @@ impl PyConsumerEngine {
     /// How receiving goes: `last_receive_at`, `receive_gap` (seconds), `consecutive_failures`,
     /// `last_error` (the exception) and `last_error_at`; and fetching payloads: `payload_failures`,
     /// `payload_failing_since`, `last_payload_error` and `last_payload_error_at`, and likewise the certificates of SNS
-    /// signatures (`sns_certificate_failures`...).
+    /// signatures (`sns_certificate_failures`...; `foreign_certificate_failures`... for those of other regions).
     fn receive_health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let health = self.engine()?.receive_health();
         let dict = PyDict::new(py);
@@ -199,7 +199,11 @@ impl PyConsumerEngine {
             dict.set_item(format!("{name}_at"), at.map(|at| time_to_py(py, at)).transpose()?)
         };
         set_error("last_error", health.last_error)?;
-        for (name, fetches) in [("payload", health.payloads), ("sns_certificate", health.sns_certificates)] {
+        for (name, fetches) in [
+            ("payload", health.payloads),
+            ("sns_certificate", health.sns_certificates),
+            ("foreign_certificate", health.foreign_certificates),
+        ] {
             dict.set_item(format!("{name}_failures"), fetches.failures)?;
             let since = fetches.failing_since.map(|at| time_to_py(py, at)).transpose()?;
             dict.set_item(format!("{name}_failing_since"), since)?;
