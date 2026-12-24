@@ -202,11 +202,13 @@ class _Run:
 
     def stop(self) -> None:
         """Ends the run gracefully, however often it is called."""
-        if self.loop is None or not self.loop.is_closed():  # else nothing of it runs any more
+        if not self._left_behind():
             self.stopping.set()
 
     def request_stop(self) -> None:
         """Ends the run gracefully, and at once when it is called again."""
+        if self._left_behind():
+            return
         if self._asked and not self.forced:
             self.forced = True
             for consumer in self.started:
@@ -218,6 +220,10 @@ class _Run:
                     task.cancel()
         self._asked = True
         self.stop()
+
+    def _left_behind(self) -> bool:
+        """Whether its event loop was closed while it was pending: nothing of it runs any more."""
+        return self.loop is not None and self.loop.is_closed()
 
     def relay_ended(self, task: asyncio.Task[None]) -> None:
         """Ends the run with a relay that failed, or with the last one when it has no consumers."""

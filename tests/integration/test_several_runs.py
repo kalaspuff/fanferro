@@ -335,11 +335,12 @@ async def test_a_stop_at_any_moment_ends_two_runs(turns: int, how: str, memory_c
 def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
     client = new_memory_client()
     left, consumer = _consumer(client, "runs-left"), _consumer(client, "runs-next-loop")
+    relay = OutboxRelay(client, InMemoryOutbox())
     loop = asyncio.new_event_loop()
 
     async def begin() -> asyncio.Task[None]:
-        run = asyncio.create_task(client.run(left, install_signal_handlers=False))
-        await wait_for(lambda: left.state == "running")
+        run = asyncio.create_task(client.run(left, relay, install_signal_handlers=False))
+        await wait_for(lambda: left.state == relay.state == "running")
         return run
 
     abandoned = loop.run_until_complete(begin())
@@ -349,14 +350,18 @@ def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
         run = asyncio.create_task(client.run(consumer, install_signal_handlers=False))
         await wait_for(lambda: consumer.state == "running")
         client.stop()
+        client.stop()  # hurries the run of this loop, and has nothing to cancel in the other
         await asyncio.wait_for(run, 10)
 
     asyncio.run(main())
     assert not abandoned.done()
-    abandoned._log_destroy_pending = False  # type: ignore[attr-defined]
-    coroutine = abandoned.get_coro()
-    assert coroutine is not None
-    with warnings.catch_warnings(), contextlib.suppress(RuntimeError):  # here, not in a later test: it has no loop
+    tasks = [abandoned, *(run.relaying[relay] for run in client._runs if relay in run.relaying)]
+    assert len(tasks) == 2
+    with warnings.catch_warnings():  # here, not in a later test: it has no loop
         warnings.simplefilter("ignore")
-        coroutine.close()
+        for task in tasks:
+            task._log_destroy_pending = False  # type: ignore[attr-defined]
+            if (coroutine := task.get_coro()) is not None:
+                with contextlib.suppress(RuntimeError):
+                    coroutine.close()
         gc.collect()
