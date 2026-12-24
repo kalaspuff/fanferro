@@ -22,6 +22,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::types::{HeaderValue, Headers, MessageAttributes, Payload, WireMessage, new_message_id, reserved};
+use crate::util::received_time;
 
 /// Media type of a structured-mode JSON CloudEvent.
 pub const CLOUDEVENTS_JSON_CONTENT_TYPE: &str = "application/cloudevents+json";
@@ -243,7 +244,7 @@ fn parse_map(map: BTreeMap<String, &RawValue>) -> Result<Payload> {
     let mut content_type = string_field(&map, "datacontenttype")?;
     let data_schema = string_field(&map, "dataschema")?;
     let subject = string_field(&map, "subject")?;
-    let time = string_field(&map, "time")?.and_then(|text| OffsetDateTime::parse(&text, &Rfc3339).ok());
+    let time = string_field(&map, "time")?.and_then(|text| received_time(&text));
 
     let data_base64 = string_field(&map, "data_base64")?;
     // `"data": null` is no data, except in an event that declares a JSON `datacontenttype` (and has

@@ -415,6 +415,8 @@ class _Connection:
         return dt.datetime.now(dt.UTC) + dt.timedelta(seconds=self.proxy.clock or 0)
 
     def _refused_for_its_time(self, operation: str, request: _Message) -> _Message | None:
+        if self.proxy.clock is not None and "X-Amz-Expires=" in request.start:
+            return self._refused_for_its_url(operation, request)
         signed = request.header("x-amz-date")
         if self.proxy.clock is None or signed is None:
             return None
@@ -423,6 +425,19 @@ class _Connection:
         if abs(now - at) <= limit:
             return None
         return _made_up(operation, "skewed" if now > at else "skewed-ahead")
+
+    def _refused_for_its_url(self, operation: str, request: _Message) -> _Message | None:
+        """A presigned URL holds from when it was signed (as S3, give or take 15 minutes) for as long as it says."""
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(request.start.split(" ")[1]).query)
+        at = dt.datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%S%z")
+        if at - self._now() > dt.timedelta(minutes=15):
+            message = "Request is not yet valid"
+        elif self._now() >= at + dt.timedelta(seconds=int(query["X-Amz-Expires"][0])):
+            message = "Request has expired"
+        else:
+            return None
+        content_type, body = _aws_error(operation, "AccessDenied", message)
+        return _Message("HTTP/1.1 403 Forbidden", [("Content-Type", content_type)], body)
 
     def _refused_for_its_key(self, operation: str, request: _Message) -> _Message | None:
         key = re.search(r"Credential=AKID\d+X(\d+)/", request.header("authorization") or "")

@@ -213,6 +213,9 @@ impl CertificateCache {
 /// What to do about messages of an emulator, which AWS did not sign.
 const FOR_EMULATORS: &str = "a client of an emulator, and no other, sets verify_sns_signatures=False";
 
+/// The longest URL of a certificate; SNS's have about 110 characters. SNS answers a much longer one with an empty 400.
+const MAX_URL_LENGTH: usize = 1024;
+
 /// Fails unless `url` is an HTTPS URL of a `.pem` file on the SNS endpoint of the region of
 /// `topic_arn`, without credentials, a port other than 443 or a query.
 pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
@@ -236,6 +239,7 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
         || parsed.query().is_some()
         || parsed.fragment().is_some()
         || !parsed.path().ends_with(".pem")
+        || url.len() > MAX_URL_LENGTH
     {
         return invalid("not the URL of a certificate");
     }

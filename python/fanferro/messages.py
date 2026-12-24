@@ -61,6 +61,8 @@ type Outcome = Literal["acked", "retried", "requeued", "dead_lettered", "release
 _INTERNAL_PREFIX = "fanferro."
 MAX_ATTRIBUTES = 100
 """Message attributes SQS and SNS accept per message (``MAX_ATTRIBUTES`` of the core)."""
+_MAX_REQUEUED = 1_000_000_000
+"""Most attempts ``fanferro.attempt`` counts: requeued copies carry the number in 32 bits."""
 _HIDDEN_ATTRIBUTES = frozenset({"ExtendedPayloadSize", "SQSLargePayloadSize"})
 
 
@@ -229,7 +231,32 @@ class Settler(Protocol):
         ...
 
 
+def requeued_attempts(attributes: Mapping[str, AttributeValue]) -> int:
+    """The attempts that ``fanferro.attempt`` counts, from 0 to 1,000,000,000.
+
+    Bounded, as senders can set the attribute: a negative count would keep a failing message from
+    ever running out of attempts, and one that no counter holds from being settled.
+    """
+    value = attributes.get("fanferro.attempt")
+    if value is None:
+        return 0
+    try:
+        return min(max(0, int(str(value.value))), _MAX_REQUEUED)
+    except ValueError:
+        return 0
+
+
 _UNSET: Any = object()
+
+
+class _NotJson:
+    """Why ``data`` is no JSON."""
+
+    __slots__ = ("data", "error")
+
+    def __init__(self, data: bytes, error: ValueError) -> None:
+        self.data = data
+        self.error = error
 
 
 class Settlement:
@@ -434,12 +461,17 @@ class Message[T]:
         Raises:
             DecodeError: If the body is not valid JSON.
         """
-        if self._json is _UNSET:
+        data = self.data  # another when the payload was replaced
+        parsed = self._json
+        if parsed is _UNSET or (isinstance(parsed, _NotJson) and parsed.data is not data):
             try:
-                self._json = loads_json(self.data)
+                parsed = loads_json(data)
             except ValueError as error:
-                raise DecodeError(f"message body is not valid JSON: {error}") from error
-        return self._json
+                parsed = _NotJson(data, error.with_traceback(None))  # whose frames hold this message
+            self._json = parsed
+        if isinstance(parsed, _NotJson):  # kept, since the matchers of every route may ask
+            raise DecodeError(f"message body is not valid JSON: {parsed.error}") from parsed.error
+        return parsed
 
     @property
     def id(self) -> str:
@@ -511,16 +543,7 @@ class Message[T]:
         message of its group was retried, are not attempts (they still count for SQS's
         ``maxReceiveCount``, and in another consumer process that receives the group next).
         """
-        requeued = self.raw_attributes.get("fanferro.attempt")
-        previous = 0
-        if requeued is not None:
-            try:
-                # Never below 0: senders can set the attribute, and a negative count would keep a
-                # failing message from ever running out of attempts.
-                previous = max(0, int(str(requeued.value)))
-            except ValueError:
-                previous = 0
-        return max(1, previous + self.receive_count - self._handed_back)
+        return max(1, requeued_attempts(self.raw_attributes) + self.receive_count - self._handed_back)
 
     @property
     def group_id(self) -> str | None:
