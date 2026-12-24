@@ -2353,7 +2353,8 @@ class Consumer:
                     # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
                     delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
                     limit = self.retry_policy.max_attempts
-                    if limit is not None and message.attempt + message._handed_back >= limit - 1:
+                    given_up = self.dead_letter_policy.on_exhausted != "retry"
+                    if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
                         # And an attempt for any other process, for which the next receive is the last one: it must find
                         # the claim over, or the message is given up although only the crashed worker has seen it.
                         delay = max(delay, claim)

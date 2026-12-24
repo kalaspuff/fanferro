@@ -151,6 +151,38 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
 
 
 @pytest.mark.parametrize(
+    ("max_attempts", "on_exhausted", "receive", "delay"),
+    [
+        (3, "dead_letter", 1, 30),
+        (3, "dead_letter", 2, 900),  # the next receive is the last attempt of any other process
+        (3, "dead_letter", 3, 120),  # and the one after it none: a longer wait saves nothing
+        (3, "retry", 2, 60),  # never given up
+        (1, "dead_letter", 1, 30),
+        (None, "dead_letter", 4, 240),
+    ],
+)
+async def test_a_postponed_fifo_message_waits_for_the_claim_only_where_it_helps(
+    max_attempts: int | None, on_exhausted: Literal["dead_letter", "retry"], receive: int, delay: float
+) -> None:
+    store = InMemoryIdempotencyStore()
+    await store.claim("taken", lock_ttl=900)
+    client = memory_client()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        raise AssertionError("it is claimed")
+
+    consumer = client.consumer(
+        client.queue("orders.fifo"),
+        handler,
+        middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=900, retry_delay=30)],
+        retry=fanferro.RetryPolicy(max_attempts=max_attempts),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+    )
+    result = await dispatch(consumer, build_message({"id": 1}, attempt=receive, group_id="g"))
+    assert result.calls == [("nack", {"delay": delay})]
+
+
+@pytest.mark.parametrize(
     ("max_attempts", "lock_ttl", "retry_delay"),
     [(5, 900, 30), (3, 900, 30), (5, 3600, 1), (4, 60, 600), (8, 40_000, 5)],
 )
