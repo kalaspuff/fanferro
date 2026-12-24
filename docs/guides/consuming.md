@@ -272,7 +272,8 @@ hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. 
 `maxReceiveCount` counts them, and so does another consumer process that receives the group next.
 So a consumer that receives a message for the third time or more together with others of its group asks for one message
 at a time from then on, until 15 minutes after the last time one came back like that: SQS then hands out nothing behind the
-failing message, whose retries no longer add receives to the others. Meanwhile this consumer makes a receive call for each
+failing message, whose retries no longer add receives to the others (retries more than 15 minutes apart still add one each: a
+consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
 message, of any group. That limits a consumer whose handlers are quick: at the defaults and 10 ms a receive to about 300
 messages a second instead of 2,000. One with a higher `concurrency` has more receive loops (`max_pollers`) and loses less.
 

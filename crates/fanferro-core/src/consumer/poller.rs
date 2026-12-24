@@ -22,8 +22,10 @@ const EXTRA_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 /// long poll that is sent while the network is gone would find out 35 s later that it has long been back.
 const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long a consumer of a FIFO queue receives one message at a time after one came back for the second time. As long
-/// as a retry waits by default, and an idempotency claim lasts, so that a message that keeps coming back keeps it so.
+/// How long a consumer of a FIFO queue receives one message at a time after one that holds up others came back. It
+/// outlasts a retry's delay by default (5 minutes at most) and an idempotency claim, so that a message that keeps coming
+/// back keeps it so. Retries further apart cost those behind it a receive each: a few, for which the consumer is not
+/// slowed for hours.
 pub(super) const ONE_BY_ONE: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// One receive loop. Runs until the engine's receive token is cancelled; an `extra` loop (see
