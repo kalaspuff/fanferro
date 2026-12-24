@@ -1034,6 +1034,8 @@ class Queue(_Destination):
         received, kept hidden until ``limit`` are collected or the queue has no more visible
         messages, and made visible again before this returns. Receiving counts towards
         ``ApproximateReceiveCount``: do not peek a queue whose own redrive policy would move them.
+        A peek that takes longer than ``visibility_timeout`` may return fewer than there are: it ends when
+        it receives only messages it already has.
         On a FIFO queue SQS hands out a group's later messages only once its earlier ones are
         deleted, so a peek sees at most the first ten messages of each message group.
 
