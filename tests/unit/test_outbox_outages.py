@@ -1145,3 +1145,70 @@ def test_a_store_that_cannot_release_claims_is_not_emptied_at_once(monkeypatch: 
     time.run(until_the_last_is_out())
     assert time.now - 1000 < 30 + 6  # one round without an answer
     assert min(after - before for before, after in itertools.pairwise(claims[1:-1])) > 0.9
+
+
+def test_a_round_whose_answers_are_slow_is_not_stuck(monkeypatch: pytest.MonkeyPatch) -> None:
+    # health() measures the time since the last answer, not that of the round.
+    gaps: list[float] = []
+
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            await asyncio.sleep(25)
+            gaps.append(relay.health().round_gap)
+            return await super().claim_batch(limit)
+
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            await asyncio.sleep(25)
+            gaps.append(relay.health().round_gap)
+            await super().mark_published(ids)
+
+    async def answer(_: Sequence[fanferro.PreparedMessage]) -> None:
+        await asyncio.sleep(25)
+        gaps.append(relay.health().round_gap)
+
+    async def main(client: fanferro.Client) -> int:
+        nonlocal relay
+        store = Store()
+        store.add(message)
+        relay = OutboxRelay(client, store, round_timeout=100)
+        return await relay.run_once()
+
+    relay: OutboxRelay
+    message = _prepared("slow")["slow"]
+    assert _on_a_clock(monkeypatch, answer, main, _Clock()) == 1
+    assert gaps == pytest.approx([25] * 3, abs=0.1)
+
+
+def test_a_relay_hurried_as_its_round_times_out_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The timeout swallows a cancellation that comes in the same turn of the event loop: the relay ran on.
+    claims = 0
+
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            nonlocal claims
+            claims += 1
+            if claims == 1:
+                asyncio.get_running_loop().call_later(10, hurry)
+                await asyncio.Event().wait()
+            return await super().claim_batch(limit)
+
+    def hurry() -> None:
+        if task.cancelling():  # by the timeout, and has not run since
+            relay._hurry(task)
+        else:
+            asyncio.get_running_loop().call_soon(hurry)
+
+    async def answer(_: Sequence[fanferro.PreparedMessage]) -> None:
+        raise AssertionError("nothing to publish")
+
+    async def main(client: fanferro.Client) -> None:
+        nonlocal relay, task
+        relay = OutboxRelay(client, Store(), round_timeout=10)
+        task = relay._start()
+        await asyncio.wait([task], timeout=60)
+        assert task.done()
+        assert (task.cancelled(), task.exception(), claims) == (False, None, 1)
+
+    relay: OutboxRelay
+    task: asyncio.Task[None]
+    _on_a_clock(monkeypatch, answer, main, _Clock())

@@ -140,6 +140,7 @@ async def test_a_failing_store_is_reported_once_a_minute_for_each_method(monkeyp
             ("claim_batch", 1),
             ("mark_published", 6),
         ]
+        assert seen[0].message == "outbox store failed to claim records"
         assert seen[0].fields["store"] == "_Failing"
         assert isinstance(seen[0].exception, sqlite3.OperationalError)
         monkeypatch.setattr(outbox_module, "_REPORTED_EVERY", 0.0)
@@ -393,9 +394,13 @@ async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
     outbox = Outbox()
     async with client:
         outbox.add(await client.queue("events-cancelled").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
         with pytest.raises(RuntimeError, match="CancelledError"):
-            await OutboxRelay(client, outbox).run_once()
-    assert [event.fields["method"] for event in seen] == ["mark_published"]
+            await relay.run_once()
+        assert relay.health().consecutive_store_failures == 1
+    assert [(event.fields["method"], event.message) for event in seen] == [
+        ("mark_published", "outbox relay round failed")
+    ]
 
 
 async def test_a_bucket_that_recovers_is_not_a_destination_that_does() -> None:
