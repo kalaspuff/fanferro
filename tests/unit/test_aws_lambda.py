@@ -295,8 +295,10 @@ async def test_retries_set_the_visibility_and_list_the_record_even_when_that_fai
     await client.close()
 
 
-async def test_fifo_records_of_a_group_after_a_failure_are_listed() -> None:
+async def test_fifo_records_of_a_group_after_a_failure_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = memory_client()
+    consumed: list[int] = []
+    monkeypatch.setattr(client._telemetry, "record_consumed", lambda queue, count: consumed.append(count))
     client.queue("orders.fifo")
     arn = ARN + ".fifo"
     records = [
@@ -314,6 +316,7 @@ async def test_fifo_records_of_a_group_after_a_failure_are_listed() -> None:
     response = await handler.handle({"Records": records})
     assert [item["itemIdentifier"] for item in response["batchItemFailures"]] == ["a2", "a3"]
     assert sorted(handled) == ["a1", "a2", "b1"]
+    assert sum(consumed) == 4, "the one handed back was received too"
     await client.close()
 
 
