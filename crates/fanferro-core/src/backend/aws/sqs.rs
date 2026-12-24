@@ -10,6 +10,7 @@ use aws_sdk_sqs::types::{
     MessageSystemAttributeName, MessageSystemAttributeNameForSends, MessageSystemAttributeValue, QueueAttributeName,
     SendMessageBatchRequestEntry,
 };
+use aws_smithy_runtime::client::retries::RetryPartition;
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority};
@@ -34,12 +35,14 @@ use crate::util::whole_seconds;
 #[derive(Clone, Debug)]
 pub struct AwsSqs {
     client: aws_sdk_sqs::Client,
+    receives: RetryPartition,
 }
 
 impl AwsSqs {
-    /// Wraps an SDK client.
-    pub fn new(client: aws_sdk_sqs::Client) -> Self {
-        Self { client }
+    /// Wraps an SDK client. `receives` is the retry quota of repeated receives: in an outage they use theirs up,
+    /// which must not leave the other calls without retries.
+    pub fn new(client: aws_sdk_sqs::Client, receives: RetryPartition) -> Self {
+        Self { client, receives }
     }
 }
 
@@ -317,6 +320,7 @@ impl SqsApi for AwsSqs {
             let attempts = retries.max_attempts().min(REPEATED_ATTEMPTS);
             override_config = override_config
                 .retry_config(retries.with_max_attempts(attempts))
+                .retry_partition(self.receives.clone())
                 .retry_classifier(IfSoon(Instant::now()));
         }
         let output = self
