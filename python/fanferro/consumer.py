@@ -73,7 +73,7 @@ from fanferro.policies import (
     RetryPolicy,
     ShutdownPolicy,
 )
-from fanferro.provisioning import allows_source
+from fanferro.provisioning import FIFO_MAX_RECEIVE_COUNT, allows_source
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -1965,15 +1965,23 @@ class Consumer:
         assert limit is not None
         return limit, f"exceeded {limit} seconds"
 
+    def _used_up(self, message: Message[Any]) -> bool:
+        """Whether a message that came back after its last attempt is given up without another one.
+
+        Not before many receives, which tell of a message that crashes its workers. SQS also counts those that no
+        handler saw: a FIFO message handed back behind an earlier one of its group, a prefetched one whose process
+        stopped or crashed, one whose claim another worker held. Only the process that had it knows, so for any other
+        the receive after the last attempt may be the first one that reaches a handler.
+        """
+        limit = self.retry_policy.max_attempts
+        if limit is None or message.attempt <= limit:
+            return False
+        return message.receive_count > max(FIFO_MAX_RECEIVE_COUNT, 2 * limit)
+
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
-        policy = self.retry_policy
         # With on_exhausted="retry", retries go on past max_attempts: the handler runs each time.
-        if (
-            policy.max_attempts is not None
-            and message.attempt > policy.max_attempts
-            and self.dead_letter_policy.on_exhausted != "retry"
-        ):
+        if self._used_up(message) and self.dead_letter_policy.on_exhausted != "retry":
             slot.release()
             await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", None)
             return

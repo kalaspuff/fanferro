@@ -793,10 +793,11 @@ async def test_a_failed_delete_keeps_the_fifo_group_in_order(
         assert [event.message for event in failures] == ["failed to ack message"]
 
 
-async def test_attempts_beyond_limit_skip_the_handler(client_factory: ClientFactory, name: Any) -> None:
+async def test_a_message_received_past_its_attempts_gets_one_more(client_factory: ClientFactory, name: Any) -> None:
     client = client_factory()
     queue = queue_with_dlq(client, name("limit"))
     calls: list[int] = []
+    late: list[int] = []
     slow_retry = fanferro.RetryPolicy(max_attempts=None, backoff=fanferro.Backoff.constant(1))
     # The next consumer reuses the queue right away: an aborted long poll could hide the retried
     # message for a visibility timeout, so this one lets its last poll finish.
@@ -814,14 +815,18 @@ async def test_attempts_beyond_limit_skip_the_handler(client_factory: ClientFact
         strict = client.consumer(queue, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=2), name="strict")
 
         @strict.route(OrderCreated)
-        async def never(order: OrderCreated) -> None:
-            raise AssertionError("must not run")
+        async def fail_again(message: fanferro.Message[OrderCreated]) -> None:
+            late.append(message.attempt)
+            raise RuntimeError("boom")
 
         assert queue.dead_letter_queue is not None
         dlq = queue.dead_letter_queue
         await consume_until(strict, lambda: strict.stats().engine.messages_dead_lettered == 1)
         dead_messages = await drain(dlq)
-    assert dead_messages[0].dead_letter_info.reason == "maximum attempts exceeded"  # type: ignore[union-attr]
+    # The receives before may have been none that a handler saw.
+    assert len(late) == 1
+    assert late[0] > 2
+    assert dead_messages[0].dead_letter_info.reason == "retries exhausted"  # type: ignore[union-attr]
 
 
 class _BrokenCloudEvent:

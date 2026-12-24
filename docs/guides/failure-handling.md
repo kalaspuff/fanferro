@@ -20,6 +20,15 @@ When a handler raises:
    keeps retrying past `max_attempts`, with the backoff of each attempt, until the handler succeeds
    (or SQS redrive moves the message).
 
+The attempt number is SQS's receive count (plus the attempts of requeued copies), less the receives that this consumer
+knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
+untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
+failed. So a message that arrives with more receives than `max_attempts` is not given up on sight: its handler runs, and
+`on_exhausted` applies if that fails. Only after 20 receives (or twice `max_attempts`, if that is more) is it taken for one that
+crashes its workers, and given up without another try. A `RedrivePolicy` with a lower `maxReceiveCount`, such as the 5 of a
+standard queue's `DeadLetterQueue`, moves it earlier. A handler must therefore stand another run also with `max_attempts=1`, as
+delivery is at least once.
+
 A handler that raises `asyncio.CancelledError` while the consumer is not cancelling it (it awaited
 a task or future that something else cancelled) fails like any other handler: the consumer raises
 `HandlerCancelledError` in its place (the `CancelledError` is its `__cause__`) and the steps above
@@ -107,7 +116,7 @@ reached until its attempts were used up.
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
 | Payload, or certificate of an SNS signature, cannot be fetched for now | [goes back for about an hour in all](#when-s3-or-sns-cannot-be-reached), then `on_exhausted` | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
-| Attempt > `max_attempts` on receipt | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
+| Received more than 20 times, or twice `max_attempts` if that is more (it crashes its workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |

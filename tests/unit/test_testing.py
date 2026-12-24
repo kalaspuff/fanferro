@@ -209,9 +209,12 @@ async def test_dispatch_applies_max_attempts_and_the_retry_policy() -> None:
         calls += 1
 
     retry = fanferro.RetryPolicy(max_attempts=3)
-    exhausted = await dispatch(counting, build_message(Order(1), attempt=4), retry=retry, dead_letter_queue=True)
+    exhausted = await dispatch(counting, build_message(Order(1), attempt=21), retry=retry, dead_letter_queue=True)
     assert exhausted.outcome == "dead_lettered"
     assert calls == 0
+    # Which of its receives were attempts, only the processes that had it know.
+    late = await dispatch(counting, build_message(Order(1), attempt=20), retry=retry, dead_letter_queue=True)
+    assert (late.outcome, calls) == ("acked", 1)
     failing = await dispatch(order_router(), build_message(Order(1, "fail"), attempt=3), retry=retry,
                              dead_letter_queue=True)  # fmt: skip
     assert failing.outcome == "dead_lettered"
