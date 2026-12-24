@@ -230,7 +230,7 @@ def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> No
     )
     (problem,) = failing.not_ready()
     assert problem.startswith("consumer orders has not fetched the certificate of SNS signatures for 9")
-    assert "(3 messages released, last: FanferroError)" in problem
+    assert "(3 messages went back to the queue, last: FanferroError)" in problem
     assert "NAT gateway or an SNS interface VPC endpoint" in problem
     assert not failing.ready()
     assert failing.healthy(), "a restart does not open the network"
@@ -240,6 +240,15 @@ def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> No
     # After a signature is checked again, only the latest failure is kept.
     assert _health(last_sns_certificate_error=failure).healthy()
     assert json.loads(json.dumps(failing.as_dict()))["sns_certificate_failures"] == 3
+
+
+def test_payloads_that_cannot_be_fetched_do_not_keep_a_consumer_from_being_ready() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    since = datetime.now(UTC) - timedelta(hours=1)
+    failing = _health(payload_failures=8, payload_failing_since=since)
+    assert failing.ready(), "whoever may send can name an object that S3 denies"
+    assert failing.healthy()
 
 
 def test_client_health_aggregates_consumers() -> None:

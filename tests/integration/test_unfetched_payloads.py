@@ -10,6 +10,7 @@ import pytest
 import fanferro
 import fanferro.consumer
 from fanferro.aws_lambda import sqs_handler
+from fanferro.envelopes import Raw
 from fanferro.testing import invoke_sqs_handler, memory_client, peek, wait_for
 
 if TYPE_CHECKING:
@@ -106,7 +107,9 @@ async def test_the_dead_letter_queue_gets_it_after_that_with_the_reason(
         queue = client.queue(name("large"), dead_letter=fanferro.DeadLetterQueue(dead.name))
         await queue.resolve()
         if what == "certificate":
-            await queue.send(_notification(1), envelope=fanferro.RawEnvelope())
+            await queue.send(
+                _notification(1), envelope=Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+            )
         else:
             await queue.send({"text": "x" * 2000})
             broker.fail("s3:GetObject", code=what, resource=bucket)
@@ -119,10 +122,10 @@ async def test_the_dead_letter_queue_gets_it_after_that_with_the_reason(
             health = consumer.health()
         assert len(delays) == 4
         (letter,) = await peek(dead)
-        assert letter.dead_letter is not None
-        assert letter.dead_letter.reason == "maximum attempts exceeded"
-        assert letter.dead_letter.queue == queue.name
-        assert (what if what != "certificate" else "certificate") in (letter.dead_letter.error_message or "")
+        assert letter.dead_letter_info is not None
+        assert letter.dead_letter_info.reason == "maximum attempts exceeded"
+        assert letter.dead_letter_info.queue == queue.name
+        assert (what if what != "certificate" else "certificate") in (letter.dead_letter_info.error_message or "")
         failures = health.sns_certificate_failures if what == "certificate" else health.payload_failures
         assert failures == 5
         assert consumer.stats().decode_failures == 1

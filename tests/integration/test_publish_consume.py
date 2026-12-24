@@ -761,7 +761,7 @@ async def test_payload_buckets_must_belong_to_the_expected_account(client_factor
         queue_name = name("jobs")
         await publisher.queue(queue_name).send(big)
         failures: list[fanferro.Event] = []
-        wrong_owner.on("message.decode_failed", failures.append)
+        wrong_owner.on("payload.unavailable", failures.append)
 
         async def handle(message: fanferro.Message[Any]) -> None:
             raise AssertionError("the payload was read")
