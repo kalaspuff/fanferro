@@ -564,10 +564,11 @@ impl Client {
     }
 }
 
-/// Whether AWS refused a write, which then did not apply (an error without that may hide one that did).
+/// Whether AWS refused a write (or throttled it), which then did not apply: an error without that may hide one that did.
 fn was_refused(error: &Error) -> bool {
     error.aws().is_some_and(|aws| {
-        matches!(aws.kind, AwsErrorKind::InvalidRequest | AwsErrorKind::AccessDenied | AwsErrorKind::NotFound)
+        aws.is_unread()
+            || matches!(aws.kind, AwsErrorKind::InvalidRequest | AwsErrorKind::AccessDenied | AwsErrorKind::NotFound)
     })
 }
 

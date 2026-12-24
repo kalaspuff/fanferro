@@ -283,6 +283,7 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("web-identity", "down", True, r"AWS STS at 127\.0\.0\.1:\d+ answered 500"),
         ("web-identity", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRoleWithWebIdentity"),
         ("assumed-role", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRole"),
+        ("assumed-role", "skewed", True, "403 SignatureDoesNotMatch: Signature expired: 2026"),
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
         ("sso", "denied", False, "run `aws sso login`"),
         ("sso-token-expired", "down", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 500"),

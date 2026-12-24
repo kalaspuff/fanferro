@@ -42,6 +42,7 @@ use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
 
 use super::credentials::error_chain;
+use crate::error::is_time_refusal;
 
 /// An answer without what AWS always says.
 #[derive(Debug)]
@@ -165,10 +166,12 @@ impl ClassifyRetry for Answers {
         let Some(response) = context.response() else { return RetryAction::NoActionIndicated };
         let status = response.status().as_u16();
         let foreign = if error.is_operation_error() {
-            let code = error_chain(error)
-                .find_map(|error| error.downcast_ref::<ErrorMetadata>())
-                .and_then(ProvideErrorMetadata::code);
-            is_foreign(code, response)
+            let metadata = error_chain(error).find_map(|error| error.downcast_ref::<ErrorMetadata>());
+            let code = metadata.and_then(ProvideErrorMetadata::code);
+            let message = metadata.and_then(ProvideErrorMetadata::message).unwrap_or_default();
+            // The SDK tries again when this host's clock is wrong, but not once it is right again: it signs by what
+            // it learned before, and takes the refusal for one of the keys.
+            is_foreign(code, response) || is_time_refusal(code, &message.to_ascii_lowercase())
         } else {
             // It lacks something, or the SDK could not read it.
             !error.is_timeout_error() && !error.is_connector_error() && (200..300).contains(&status)
