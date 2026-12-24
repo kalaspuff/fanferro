@@ -3307,7 +3307,10 @@ async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
 
 #[tokio::test(start_paused = true)]
 async fn copies_hold_up_neither_other_groups_nor_a_handler() {
-    for (fifo, at_once, waits) in [(true, false, 1), (false, false, 4), (false, true, 0)] {
+    // With few messages in flight one place is left for others all the same.
+    for (fifo, in_flight, at_once, waits) in
+        [(true, 20, false, 1), (true, 4, false, 1), (true, 1, false, 0), (false, 20, false, 4), (false, 20, true, 0)]
+    {
         let config = ClientConfig::default();
         let fx = if fifo { fifo_fixture(config).await } else { fixture(config).await };
         for n in 0..4 {
@@ -3315,9 +3318,9 @@ async fn copies_hold_up_neither_other_groups_nor_a_handler() {
         }
         let engine = fx.engine(|c| {
             c.dead_letter_queue_url = Some("http://dlq".into()); // it is out before it is found
-            c.max_in_flight = 20;
+            c.max_in_flight = in_flight;
         });
-        let deliveries = collect(&engine, 4).await;
+        let deliveries = collect(&engine, in_flight.min(4)).await;
         fx.broker.fail(Fault { times: None, ..Fault::new("sqs:SendMessage", "ServiceUnavailable") }).unwrap();
         let began = tokio::time::Instant::now();
         let details = BTreeMap::new();
@@ -3332,7 +3335,7 @@ async fn copies_hold_up_neither_other_groups_nor_a_handler() {
             began.elapsed() > Duration::from_secs(10)
         });
         let waited = futures::future::join_all(copies).await.into_iter().filter(|waited| *waited).count();
-        assert_eq!(waited, waits, "fifo {fifo}, at once {at_once}");
+        assert_eq!(waited, waits, "fifo {fifo}, {in_flight} in flight, at once {at_once}");
         engine.close(true).await;
     }
 }

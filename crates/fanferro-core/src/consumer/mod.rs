@@ -1072,7 +1072,9 @@ impl ConsumerEngine {
                 permits: Arc::new(Semaphore::new(settings.max_in_flight)),
                 settling: Arc::new(Semaphore::new(settings.max_settling)),
                 waiting_copies: Semaphore::new(if settings.fifo {
-                    (settings.max_in_flight / 20).min(settings.max_settling / 2)
+                    // One at least, unless it would stop everything else.
+                    let places = (settings.max_in_flight / 20).max(usize::from(settings.max_in_flight > 1));
+                    places.min(settings.max_settling / 2)
                 } else {
                     settings.max_settling / 2
                 }),
