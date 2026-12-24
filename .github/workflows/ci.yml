@@ -6,6 +6,15 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Which pytest jobs run: all 14 of them on main (release.yml publishes only what passed there), on a
+# release's pull request, on one with the label `full-ci` and in runs started by hand; seven on any
+# other pull request, since GitHub runs about twenty jobs of the repository at once and the rest wait
+# (.claude/skills/fanferro-pull-requests). The matrices list every job, and a pull request leaves some
+# out with `exclude`: an entry there that matches nothing takes no job away. The same condition
+# stands in both matrices and in ci-ok, which counts what ran; scripts/check_consistency.py compares
+# them. The label is read when a push starts a run: adding it starts none, as that would cancel the
+# run at work.
+
 # A pull request's new push cancels its previous run. Every commit on main gets a run of its own:
 # in a shared group, GitHub cancels a pending run when a newer one queues, so a burst of merges
 # left commits untested, and release.yml publishes only a commit whose push run succeeded.
@@ -154,6 +163,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
         python: ["3.12", "3.13", "3.14", "3.15"]
+        # Left on a pull request: 3.12.3, 3.13 (with PostgreSQL and the coverage), 3.14t, and 3.15 on ARM.
+        exclude: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[
+          {"os": "ubuntu-latest", "python": "3.14"},
+          {"os": "ubuntu-latest", "python": "3.15"},
+          {"os": "ubuntu-24.04-arm", "python": "3.12"},
+          {"os": "ubuntu-24.04-arm", "python": "3.13"},
+          {"os": "ubuntu-24.04-arm", "python": "3.14"}
+          ]' || '[]') }}
         include:
           # Python 3.12.3, the oldest 3.12 in wide use (Ubuntu 24.04's), on both architectures: its
           # typing module differs from later 3.12 releases (get_type_hints). uv downloads it where
@@ -268,6 +286,12 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
         python: ["3.12", "3.15"]
+        # Left on a pull request: macOS with 3.15, and Windows with 3.12, where more has failed.
+        exclude: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && !contains(github.event.pull_request.labels.*.name, 'full-ci') && '[
+          {"os": "macos-latest", "python": "3.12"},
+          {"os": "windows-latest", "python": "3.15"}
+          ]' || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -344,6 +368,8 @@ jobs:
     needs: [lint, rust, msrv, audit, python, uvloop, other-platforms, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read  # the jobs of this run
     steps:
       - name: Every job succeeded or was skipped by its condition
         # A job is skipped when its `if:` is false (or when a job it needs failed, which fails this
@@ -355,3 +381,24 @@ jobs:
           if echo "$NEEDS" | jq -e 'any(.[]; .result != "success" and .result != "skipped")' > /dev/null; then
             echo "::error::a job failed or was cancelled"; exit 1
           fi
+      - name: As many pytest jobs succeeded as this run is to have
+        # A matrix that comes out empty or too small by mistake leaves nothing that failed: it is skipped, or
+        # succeeds with fewer jobs. Only a pull request may have fewer than all, whatever the condition says.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs
+          EVENT: ${{ github.event_name }}
+          REDUCED: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && !contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          expected=14
+          if [ "$EVENT" = pull_request ] && [ "$REDUCED" = true ]; then expected=7; fi
+          for _ in 1 2 3 4 5 6; do
+            # Of every attempt: a re-run of the failed jobs leaves out those that had succeeded.
+            names=$(gh api --paginate "$JOBS?filter=all&per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "success" and (.name | startswith("Python "))) | .name' | sort -u) || names=""
+            found=$(grep -c . <<< "$names" || true)
+            if [ "$found" = "$expected" ]; then echo "$names"; exit 0; fi
+            sleep 10  # GitHub may know of a job's end only after a while
+          done
+          echo "$names"
+          echo "::error::$found pytest jobs succeeded, not $expected: see the matrices in ci.yml"; exit 1

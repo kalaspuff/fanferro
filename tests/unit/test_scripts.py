@@ -57,6 +57,44 @@ def test_submodules_the_type_checkers_cannot_see_fail_the_checks(
 
 
 @pytest.mark.parametrize(
+    ("old", "new", "problems"),
+    [
+        (
+            "]' || '[]'",
+            """, {"os": "ubuntu-latest", "python": "3.12"}, {"os": "windows-latest", "python": "3.12"}]' || '[]'""",
+            ["must test Python 3.12", "must test on windows-latest"],
+        ),
+        (
+            '{"os": "macos-latest", "python": "3.12"}',
+            '{"os": "macos-latest", "python": "3.12"}, {"os": "macos-latest", "python": "3.15"}',
+            ["must test on macos-latest", "must expect 14 pytest jobs, and 6 on a pull request"],
+        ),
+        (
+            '{"os": "windows-latest", "python": "3.15"}',
+            '{"os": "windows-latest", "python": "3.16"}',
+            ["excludes Python 3.16 on windows-latest", "must expect 14 pytest jobs, and 8 on a pull request"],
+        ),
+        (
+            'python: ["3.12", "3.13", "3.14", "3.15"]',
+            'python: ["3.12", "3.13", "3.14", "3.15", "3.16"]',
+            ["must expect 16 pytest jobs, and 9 on a pull request"],
+        ),
+        ('- python: "3.14t"', '- python: "3.16"', ["must test a Python without the GIL"]),
+        ("REDUCED: ${{ github.event_name == 'pull_request' && ", "REDUCED: ${{ ", ["must have the same condition"]),
+    ],
+)
+def test_pull_requests_run_enough_of_the_pytest_jobs(
+    monkeypatch: pytest.MonkeyPatch, old: str, new: str, problems: list[str]
+) -> None:
+    check_consistency = load("check_consistency")
+    text = check_consistency.read(".github/workflows/ci.yml")
+    assert old in text
+    monkeypatch.setattr(check_consistency, "read", lambda path: text.replace(old, new))
+    found = list(check_consistency.pull_requests_test_enough())
+    assert all(any(problem in line for line in found) for problem in problems), found
+
+
+@pytest.mark.parametrize(
     ("current", "requested", "expected"),
     [
         ("0.1.0", "patch", "0.1.1"),

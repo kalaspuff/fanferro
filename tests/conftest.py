@@ -25,12 +25,17 @@ import urllib.request
 import uuid
 from collections.abc import AsyncIterator, Callable, Generator, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import fanferro
 from fanferro import testing
+from tests import refused_sockets
 from tests.global_state import GlobalState
+
+if sys.platform == "win32":
+    socket.socketpair = refused_sockets.patient(socket.socketpair)
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +72,23 @@ elif _EVENT_LOOP != "asyncio":
 
 def pytest_report_header(config: pytest.Config) -> str:
     return f"event loop of async tests: {_EVENT_LOOP} (FANFERRO_TEST_EVENT_LOOP)"
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    # A worker of pytest-xdist hands them to the process that reports.
+    if (output := getattr(session.config, "workeroutput", None)) is not None:
+        output["refused_sockets"] = refused_sockets.REFUSALS
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any) -> None:
+    refused_sockets.REFUSALS.extend(getattr(node, "workeroutput", {}).get("refused_sockets", []))
+
+
+def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
+    on_github = os.environ.get("GITHUB_ACTIONS") == "true"
+    for line in refused_sockets.report(refused_sockets.REFUSALS, on_github=on_github):
+        terminalreporter.write_line(line)
 
 
 def unique_name(prefix: str = "t") -> str:

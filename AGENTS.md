@@ -85,7 +85,8 @@ on a free port by itself unless `FANFERRO_TEST_ENDPOINT_URL` is set.
    fail fast before the network, no I/O on import, graceful shutdown, cheap events, fork safety,
    clean interpreter exit).
 3. **Every behaviour change ships with tests, docs and a changelog-worthy commit message.**
-   CI enforces formatting, lint, types (pyrefly; pyright, mypy and ty over `tests/typing` and `examples`), clippy `-D warnings`, tests on Python 3.12-3.15 and 3.14t,
+   CI enforces formatting, lint, types (pyrefly; pyright, mypy and ty over `tests/typing` and `examples`), clippy `-D warnings`, tests on Python 3.12-3.15 and 3.14t
+   (a pull request runs half of those jobs, main all: see Commits, PRs and releases),
    and `scripts/check_consistency.py`.
 4. **Both backends.** A new SQS/SNS/S3 operation must be implemented in `backend/aws` *and*
    `backend/memory` and tested against both (integration tests are parametrized).
@@ -279,6 +280,11 @@ purpose ```` ```python fragment ```` with a sentence saying why.
   instructions for whoever merges, and each paragraph and list item on a single line: GitHub wraps
   them at 72 columns in the squash commit. Split large changes into stacked pull requests that each
   pass CI.
+* Which pytest jobs run: main, a release's pull request and runs started by hand have all 14 (Python 3.12-3.15 on
+  Linux x86_64 and arm64, 3.14t, 3.12 and 3.15 on macOS and Windows, uvloop); other pull requests seven: Linux x86_64
+  with 3.12.3, 3.13 (with PostgreSQL and coverage) and 3.14t, arm64 with 3.15, macOS with 3.15, Windows with 3.12, and
+  uvloop. The label `full-ci`, added before a push, asks for all of them: use it once for changes to the event
+  loop, the binding (`crates/fanferro-py`), a platform or Python version left out, or CI itself.
 * Agents that can push to GitHub work like any contributor: they branch, commit, push, open their
   pull requests with `gh pr create`, follow the checks and answer reviews themselves, without
   handing anything over. Pushed commits are never amended, rebased or force-pushed; branches are

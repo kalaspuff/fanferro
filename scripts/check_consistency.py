@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import inspect
+import json
 import pkgutil
 import re
 import sys
@@ -356,6 +357,51 @@ def workflow_jobs_guarded() -> Iterator[str]:
             listed = {name.strip() for name in needs.group(1).split(",")} if needs else set()
             for job in sorted(set(jobs) - listed - {"ci-ok"}):
                 yield f".github/workflows/ci.yml: the ci-ok job's needs do not list job {job}"
+
+
+def _pytest_jobs(job: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """The (python, os) jobs of a matrix in ci.yml, and those that a pull request leaves out."""
+    lists = {
+        key: re.findall(r"[^\s\",]+", values)
+        for key, values in re.findall(r"^        (os|python): \[(.*)\]$", job, flags=re.MULTILINE)
+    }
+    jobs = {(python, system) for python in lists.get("python", []) for system in lists.get("os", [])}
+    added = re.findall(r"^          - python: \"(.+)\"\n            os: (.+)$", job, flags=re.MULTILINE)
+    excluded = re.search(r"^        exclude: >-\n.*?'(\[.*?\])'", job, flags=re.MULTILINE | re.DOTALL)
+    left_out = json.loads(excluded.group(1)) if excluded else []
+    return jobs | set(added), {(entry["python"], entry["os"]) for entry in left_out}
+
+
+@check
+def pull_requests_test_enough() -> Iterator[str]:
+    # Pull requests run some of the pytest jobs, main all of them; ci-ok has the number of each.
+    text = read(".github/workflows/ci.yml")
+    jobs = workflow_jobs(text)
+    where = ".github/workflows/ci.yml"
+    conditions = re.findall(r"(?:fromJSON\(|REDUCED: \$\{\{ )(.*?)(?: && '\[| \}\}$)", text, flags=re.MULTILINE)
+    if len(conditions) != 3 or len(set(conditions)) != 1:
+        yield f"{where}: the matrices of python and other-platforms and REDUCED in ci-ok must have the same condition"
+    full: set[tuple[str, str]] = set()
+    reduced: set[tuple[str, str]] = set()
+    for name in ("python", "other-platforms"):
+        matrix, left_out = _pytest_jobs(jobs[name])
+        for python, system in sorted(left_out - matrix):
+            yield f"{where}: job {name} excludes Python {python} on {system}, which its matrix does not have"
+        full |= matrix
+        reduced |= matrix - left_out
+    versions = sorted({python for python, _ in full if not python.endswith("t")}, key=lambda v: int(v.split(".")[1]))
+    tested = {python for python, _ in reduced}
+    for version in (versions[0], versions[-1]):
+        if version not in tested:
+            yield f"{where}: pull requests must test Python {version}, an end of the supported range"
+    if not any(python.endswith("t") for python in tested):
+        yield f"{where}: pull requests must test a Python without the GIL"
+    for system in sorted({system for _, system in full} - {system for _, system in reduced}):
+        yield f"{where}: pull requests must test on {system}"
+    others = len(re.findall(r"^    name: Python [^$\n]*$", text, flags=re.MULTILINE))  # uvloop
+    expected = [len(full) + others, len(reduced) + others]
+    if [int(number) for number in re.findall(r"expected=(\d+)", jobs["ci-ok"])] != expected:
+        yield f"{where}: ci-ok must expect {expected[0]} pytest jobs, and {expected[1]} on a pull request"
 
 
 @check
