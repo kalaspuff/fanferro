@@ -513,13 +513,13 @@ async def test_provisioning_resolves_resources_concurrently(memory_client: fanfe
         for queue in queues:
             memory_client.subscription(topic, queue)
     slow = _SlowEnsure(memory_client)
-    started = asyncio.get_running_loop().time()
     outcomes = await memory_client.provision()
-    elapsed = asyncio.get_running_loop().time() - started
 
-    # 6 lookups at once, then 8 subscriptions, 2 of each queue in turn: 3 rounds, not 14.
-    assert elapsed < 0.5
-    assert slow.max_running > 1
+    # 6 lookups at once, then 8 subscriptions, 2 of each queue in turn, so 4 at once: not one by one. By count, as a
+    # busy machine takes any time for it.
+    assert slow.max_running == 6
+    subscriptions = {subscription.name for subscription in memory_client.subscriptions}
+    assert max(len(others) for name, others in slow.overlapping if name in subscriptions) == 3
     # Each dead-letter queue is provisioned once, by its queue, and reported in its place.
     assert [call for call in slow.calls if call[0] == "queue"] == [("queue", queue.name) for queue in queues]
     targets = [*memory_client.topics.values(), *memory_client.queues.values(), *memory_client.subscriptions]
