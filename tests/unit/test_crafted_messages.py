@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import datetime
@@ -18,7 +19,7 @@ from fanferro.codecs import CodecRegistry
 from fanferro.codecs._base import iso_duration
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import DeadLetterInfo
-from fanferro.testing import build_message
+from fanferro.testing import build_message, memory_client
 
 DEEP = b"[" * 100_000 + b"]" * 100_000
 
@@ -206,3 +207,74 @@ def test_a_body_that_is_no_json_is_parsed_once(monkeypatch: pytest.MonkeyPatch) 
             message.json()
         assert isinstance(caught.value.__cause__, ValueError)
     assert len(parsed) == 1
+
+
+HUGE_ATTEMPTS = ["9" * 4300, str(2**64)]
+
+
+async def _fail_once(attempt: str, **options: Any) -> tuple[int, list[fanferro.PeekedMessage], list[str]]:
+    """How often the handler ran for a message with ``attempt``, what was dead-lettered, and the consumer's errors."""
+    client = memory_client()
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+    assert queue.dead_letter_queue is not None
+    calls = 0
+    errors: list[str] = []
+    client.events.subscribe("consumer.error", lambda event: errors.append(event.message))
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("fails once")
+
+    async with client:
+        await queue.send("x", envelope=_AsWritten({"fanferro.attempt": attempt}))
+        consumer = client.consumer(queue, fail, wait_time=1, **options)
+        async with asyncio.timeout(5):
+            await consumer.run_until_idle(pending=True)
+        return calls, await queue.dead_letter_queue.peek(), errors
+
+
+@pytest.mark.parametrize("attempt", HUGE_ATTEMPTS)
+async def test_messages_with_huge_attempts_are_dead_lettered_with_their_reason(attempt: str) -> None:
+    # fanferro.attempt is the sender's to set. One more than 4,300 nines has more digits than Python writes: the
+    # consumer could not dead-letter the message, which came back at once until SQS moved it, without a reason.
+    calls, [dead], errors = await _fail_once(attempt)
+    assert (calls, errors) == (0, [])
+    assert dead.receive_count <= 2  # the consumer's and the peek
+    assert dead.dead_letter_info is not None
+    assert dead.dead_letter_info.reason == "maximum attempts exceeded"
+
+
+@pytest.mark.parametrize("attempt", HUGE_ATTEMPTS)
+async def test_messages_with_huge_attempts_are_requeued(attempt: str) -> None:
+    # The copy's count did not fit the 32 bits it is passed in: every settlement failed.
+    retry = fanferro.RetryPolicy(max_attempts=None, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    calls, dead, errors = await _fail_once(attempt, retry=retry)
+    assert (calls, dead, errors) == (2, [], [])
+
+
+@pytest.mark.parametrize(("attempt", "counted"), [("9" * 4300, 1_000_000_000), ("-" + "9" * 4300, 0), ("x", 0)])
+async def test_peeked_messages_count_attempts_as_consumers_do(attempt: str, counted: int) -> None:
+    client = memory_client()
+    queue = client.queue("work")
+    async with client:
+        await queue.send("x", envelope=_AsWritten({"fanferro.attempt": attempt}))
+        [peeked] = await queue.peek()
+        assert peeked.requeued_attempts == counted
+
+
+class _AsWritten:
+    """Puts attributes on the wire that ``send()`` refuses, as a producer without fanferro can."""
+
+    name = "as-written"
+
+    def __init__(self, attributes: dict[str, str]) -> None:
+        self.attributes = attributes
+
+    def wrap(self, payload: fanferro.envelopes.Payload) -> fanferro.envelopes.WireMessage:
+        attributes = {name: fanferro.AttributeValue.string(value) for name, value in self.attributes.items()}
+        return fanferro.envelopes.WireMessage(payload.data, attributes)
+
+    def unwrap(self, wire: fanferro.envelopes.WireMessage) -> None:
+        return None

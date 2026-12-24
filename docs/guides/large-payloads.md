@@ -45,7 +45,8 @@ send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores wi
   expired at ...") and is dead-lettered by default. A URL signed with temporary credentials (an
   IAM role on EC2, ECS, EKS or Lambda) also stops working when those credentials expire, often
   within hours: choose `presign_ttl` for how long messages may wait, and `reference="both"` when
-  consumers can read the bucket.
+  consumers can read the bucket. URLs are signed with the time of S3's last answer where the publisher's
+  clock is a minute off or more.
 * `reference="both"`: consumers try the method `PayloadFetch(prefer=...)` names first (`"s3"` by
   default, else `"url"`) and fall back to the other.
 
