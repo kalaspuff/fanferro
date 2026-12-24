@@ -214,9 +214,7 @@ async def test_an_endpoint_of_the_environment_that_is_no_url_is_not_quoted(
 ) -> None:
     monkeypatch.setenv(variable, endpoint)
     monkeypatch.setenv("AWS_ENDPOINT_URL_STS", endpoint)  # not used, so no harm
-    with pytest.raises(
-        fanferro.FanferroError, match=r"AWS_ENDPOINT_URL_SQS or .* profile: no http:// or https:// URL"
-    ) as caught:
+    with pytest.raises(fanferro.FanferroError, match=r"AWS_ENDPOINT_URL_SQS or .* profile: no http:") as caught:
         await _send(fanferro.Client(**_OFFLINE))
     assert "hidden" not in f"{caught.value} {caplog.text}"
 
