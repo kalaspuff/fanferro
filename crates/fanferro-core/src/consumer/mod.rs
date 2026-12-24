@@ -215,6 +215,9 @@ pub(crate) struct EngineInner {
     pub(crate) settings: Settings,
     pub(crate) permits: Arc<Semaphore>,
     pub(crate) settling: Arc<Semaphore>,
+    /// Taken by copies that wait for a dead-letter queue that is out: at most half of the settling slots, so that
+    /// acks go on.
+    pub(crate) waiting_copies: Semaphore,
     pub(crate) leases: Mutex<HashMap<u64, LeaseEntry>>,
     pub(crate) metrics: Arc<ConsumerMetrics>,
     next_lease_id: AtomicU64,
@@ -1067,6 +1070,7 @@ impl ConsumerEngine {
                 client: client.clone(),
                 permits: Arc::new(Semaphore::new(settings.max_in_flight)),
                 settling: Arc::new(Semaphore::new(settings.max_settling)),
+                waiting_copies: Semaphore::new(settings.max_settling / 2),
                 leases: Mutex::new(HashMap::new()),
                 metrics: Arc::new(ConsumerMetrics::default()),
                 next_lease_id: AtomicU64::new(1),

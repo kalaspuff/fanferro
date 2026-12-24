@@ -77,9 +77,10 @@ Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetter
 
 While the DLQ does not answer, answers with an error of the server or throttles, the consumer keeps the message and tries the
 forward again for two minutes. After that, and at once when SQS refuses it (no permission, no such queue) or the
-consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue, still there but without
-its error: the next forward says `maximum attempts exceeded`. In AWS Lambda and with `heartbeat=False` a message cannot
-be kept, so it comes back after the AWS SDK's own retries.
+consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue, without its error. If it
+has attempts left, its handler runs again; otherwise the next forward says `maximum attempts exceeded`. In AWS Lambda
+and with `heartbeat=False` a message cannot be kept, so it comes back after the AWS SDK's own retries. So it does while
+many messages are kept already (twice as many as may be in flight), for the acks of others to go on.
 
 Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default) so SQS redrive
 is only the safety net (with `strategy="visibility"`, a consumer emits a `config.warning` when

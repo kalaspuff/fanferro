@@ -3306,6 +3306,36 @@ async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_are_acked_while_copies_wait_for_a_dead_letter_queue_that_is_out() {
+    let fx = fixture(ClientConfig::default()).await;
+    let sqs = fx.client.backend().sqs.clone();
+    let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    for _ in 0..10 {
+        fx.send("m").await;
+    }
+    let engine = fx.engine(|c| {
+        c.dead_letter_queue_url = Some(dlq.clone());
+        c.max_in_flight = 10;
+        c.max_settling = Some(4);
+    });
+    let mut deliveries = collect(&engine, 10).await;
+    let good = deliveries.pop().unwrap();
+    fx.broker.fail(Fault { times: None, ..Fault::new("sqs:SendMessage", "ServiceUnavailable") }).unwrap();
+    let details = BTreeMap::new();
+    let copies = deliveries.iter().map(|poison| poison.lease.dead_letter("handler failed", &details));
+    let ack = async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let began = tokio::time::Instant::now();
+        good.lease.ack().await.unwrap();
+        began.elapsed()
+    };
+    let (copies, ack) = tokio::join!(futures::future::join_all(copies), ack);
+    assert!(ack < Duration::from_secs(2), "{ack:?}");
+    assert!(copies.iter().all(Result::is_err));
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stop_does_not_wait_for_a_dead_letter_queue_that_is_out() {
     let fx = fixture(ClientConfig::default()).await;
     let sqs = fx.client.backend().sqs.clone();

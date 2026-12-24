@@ -595,13 +595,18 @@ impl Lease {
         let kept = settings.heartbeat_enabled && !settings.external;
         let until = Instant::now() + COPY_PATIENCE;
         let mut attempt = 0;
+        let mut place = None;
         loop {
             let result = self.send_copy(dlq_url, request.clone()).await;
             let pause = COPY_PAUSES.delay(attempt);
             attempt += 1;
             let again = result.as_ref().is_err_and(Error::is_retryable) && kept && Instant::now() + pause < until;
+            if place.is_none() && again {
+                place = self.inner.waiting_copies.try_acquire().ok();
+            }
             // A stop has no time for this, and nor has a message that someone else receives by now.
             if !again
+                || place.is_none()
                 || self.inner.receive_token.run_until_cancelled(tokio::time::sleep(pause)).await.is_none()
                 || self.remaining_visibility().is_zero()
             {
