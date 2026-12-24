@@ -939,3 +939,49 @@ async def test_a_run_called_while_the_client_closes_does_not_wait_for_ever(memor
         with pytest.raises(fanferro.ConsumerStateError, match="stopping"):
             await run
         await close
+
+
+async def test_a_run_does_not_start_a_relay_that_was_stopped_before_its_turn(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The stop found it created, and the run started it once its consumers had started.
+    async with memory_client:
+        consumer = memory_client.consumer("a", _ignore, wait_time=1)
+        outbox = InMemoryOutbox()
+        outbox.add(await memory_client.queue("elsewhere").prepare({"n": 1}))
+        stopped = OutboxRelay(memory_client, outbox, poll_interval=0.01)
+        other = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.01, name="other")
+        starting, go_on = asyncio.Event(), asyncio.Event()
+        start = consumer._start
+
+        async def slow_start() -> None:
+            starting.set()
+            await go_on.wait()
+            await start()
+
+        monkeypatch.setattr(consumer, "_start", slow_start)
+        run = asyncio.create_task(memory_client.run(consumer, stopped, other, install_signal_handlers=False))
+        await starting.wait()
+        stopped.stop()
+        go_on.set()
+        await wait_for(lambda: other.state == "running")
+        assert (stopped.state, len(outbox.pending)) == ("created", 1)
+        memory_client.stop()
+        await run
+        again = asyncio.create_task(memory_client.run(stopped, install_signal_handlers=False))
+        await wait_for(lambda: not outbox.pending)
+        memory_client.stop()
+        await again
+
+
+async def test_a_run_of_a_relay_that_was_stopped_first_ends(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        relay = OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.01)
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        relay.stop()
+        await asyncio.wait([run], timeout=5)
+        ended = run.done()
+        memory_client.stop()
+        await run
+        assert ended
+        assert relay.state == "created"

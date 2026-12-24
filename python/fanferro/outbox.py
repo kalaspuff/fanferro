@@ -1834,15 +1834,23 @@ class OutboxRelay:
             " lease or a shorter round_timeout",
         )
 
-    def _stop_after_consumers(self) -> None:
-        """:meth:`stop` after one more round, for what their last handlers added."""
-        if self._state == "running":
-            self._one_more = True
-        self.stop()
-
     def stop(self) -> None:
-        """Stops :meth:`run` after the current round (one whose task has not begun yet does nothing)."""
+        """Stops :meth:`run` after the current round (one whose task has not begun yet does nothing).
+
+        A :meth:`Client.run` that has not come to this relay yet, as its consumers still start, does without it.
+        """
+        keep = getattr(self.client, "_keep_from_starting", None)  # a stand-in for the client may lack it
+        if keep is not None:
+            keep(self)
+        self._stop_for_run()
+
+    def _stop_for_run(self, *, one_more: bool = False) -> None:
+        """:meth:`stop`, called by what ran the relay: a :meth:`Client.run` called since may start it again.
+
+        ``one_more``: after one more round, for what the last handlers of the consumers added.
+        """
         self._stop_pending_runs()
         if self._state == "running":
+            self._one_more = one_more or self._one_more
             self._state = "stopping"
         self._stopped.set()
