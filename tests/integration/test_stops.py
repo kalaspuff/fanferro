@@ -1194,6 +1194,40 @@ async def test_a_call_that_a_run_left_behind_does_not_end_the_next_one(
         await second
 
 
+async def test_a_store_that_answers_again_marks_what_the_last_round_publishes_later(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only the time spent on the store counts, not that of the round, which still publishes to another queue.
+    monkeypatch.setattr("fanferro.outbox._STOP_PATIENCE", 0.1)
+    monkeypatch.setattr("fanferro.outbox._LAST_ANSWERS", 0.5)
+    calls: list[Sequence[str]] = []
+    publish = memory_client.publish_prepared_batch
+
+    class Store(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            calls.append(ids)
+            if len(calls) == 1:
+                relay.stop()
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.01)
+            await super().mark_published(ids)
+
+    async def publish_slowly(messages: Sequence[fanferro.PreparedMessage], **options: Any) -> Any:
+        if messages[0].destination == slow.destination:
+            await asyncio.sleep(1.5)
+        return await publish(messages, **options)
+
+    async with memory_client:
+        outbox = Store()
+        outbox.add(await memory_client.queue("quick").prepare({"n": 1}))
+        outbox.add(slow := await memory_client.queue("slow").prepare({"n": 2}))
+        relay = OutboxRelay(memory_client, outbox, poll_interval=0.01, round_timeout=None)
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", publish_slowly)
+        await _ends(relay.run())
+    assert len(calls) > 1
+    assert not outbox.pending
+
+
 @pytest.mark.parametrize("own_error", [None, ConnectionError("cancelled")])
 async def test_what_a_store_was_told_without_an_answer_is_reported(
     own_error: Exception | None, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch

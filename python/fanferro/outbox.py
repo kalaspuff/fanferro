@@ -134,7 +134,14 @@ class OutboxStore(Protocol):
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
-    A relay calls its store one call at a time. Delivery stays at least once whatever the store
+    A relay calls its store one call at a time. Once it is to stop, it cancels a call that takes longer
+    than 30 seconds, or than 5 seconds more than twice the store's ``timeout`` if that is longer: a store
+    that waits for its database longer than that has an attribute ``timeout`` with the seconds it waits.
+    All calls after a cancelled one get 5 seconds together. So set a timeout in the database driver,
+    and let a cancelled call end. A method that closes the client awaits ``client.close()`` directly, not
+    through a task made for it (``asyncio.gather()``), as the relay would wait for that task.
+
+    Delivery stays at least once whatever the store
     does: a relay that dies between publishing and marking has its records published again.
     """
 
@@ -184,7 +191,7 @@ _STOP_PATIENCE = 30.0
 """Seconds that a call of the store may take once the relay was asked to stop, before it is cut off."""
 
 _LAST_ANSWERS = 5.0
-"""Seconds for all further calls after that."""
+"""Seconds that all further calls may take together after that."""
 
 _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups of a destination a round publishes at once (each group's records one after another)."""
@@ -1259,8 +1266,8 @@ class OutboxRelay:
         """The tasks of the round in progress, but for the one that settles it."""
         self._clocks: set[asyncio.Timeout] = set()
         """Those of the calls of the store in progress: they run from the stop on."""
-        self._answers_by: float | None = None
-        """Until when the store has to answer, once it did not in time after a stop (of the event loop's clock)."""
+        self._answers_left: float | None = None
+        """Seconds left for the store's answers, once it did not answer in time after a stop."""
         self._register()
 
     def _register(self) -> None:
@@ -1531,6 +1538,8 @@ class OutboxRelay:
         It would never end if the call waited for that stop, or the database did not answer.
         """
         name, run = self._calling, self._ended
+        loop = asyncio.get_running_loop()
+        began = loop.time()
         clock = asyncio.timeout_at(None)
         try:
             async with clock:
@@ -1540,12 +1549,15 @@ class OutboxRelay:
                     return await call
                 finally:
                     self._clocks.discard(clock)
+                    # Only the store's time counts: the round may still publish to another destination meanwhile.
+                    if self._answers_left is not None and self._ended is run:
+                        self._answers_left = max(0.0, self._answers_left - (loop.time() - began))
         except Exception as error:
             if not clock.expired():
                 raise
             # What is left to tell the store gets little time, and no round follows, unless the relay runs anew by now.
-            if self._answers_by is None and self._ended is run:
-                self._answers_by = asyncio.get_running_loop().time() + _LAST_ANSWERS
+            if self._answers_left is None and self._ended is run:
+                self._answers_left = _LAST_ANSWERS
                 self._hurried = True
             raise _NoAnswer(
                 f"the outbox store did not answer {name}() after the relay was asked to stop. If the method waits for"
@@ -1585,7 +1597,8 @@ class OutboxRelay:
     def _last_answer_at(self) -> float | None:
         if self._state != "stopping" or self._ended is None:
             return None
-        return self._answers_by if self._answers_by is not None else self._ended.get_loop().time() + self._patience()
+        left = self._answers_left if self._answers_left is not None else self._patience()
+        return self._ended.get_loop().time() + left
 
     async def _mark_again(self, *, cancelled: bool = False) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
@@ -1821,7 +1834,7 @@ class OutboxRelay:
         self._stopped = asyncio.Event()  # of this event loop
         self._one_more = False
         self._hurried = False
-        self._answers_by = None
+        self._answers_left = None
         self._ended = asyncio.get_running_loop().create_future()
 
     async def _run(self) -> None:
