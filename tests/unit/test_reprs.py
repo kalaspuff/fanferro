@@ -223,7 +223,7 @@ async def test_an_endpoint_of_the_profile_that_is_no_url_is_not_quoted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = tmp_path / "config"
-    config.write_text("[default]\nendpoint_url = user:hidden@127.0.0.1\n")
+    config.write_text("[default]\nendpoint_url = user:hidden@127.0.0.1\n", encoding="utf-8")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
     with pytest.raises(fanferro.FanferroError, match=r"endpoint_url of the AWS profile: no http://") as caught:
         await _send(fanferro.Client(**_OFFLINE))
