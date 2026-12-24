@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import json
 from decimal import Decimal
@@ -237,6 +238,20 @@ def test_prepared_message_roundtrip() -> None:
         assert fanferro.PreparedMessage.from_json(control.to_json()) == control
     with pytest.raises(ValueError, match="version"):
         fanferro.PreparedMessage.from_dict({"version": 2})
+
+
+def test_the_trace_attributes_of_a_prepared_message_are_stored_with_it() -> None:
+    attributes = {name: fanferro.AttributeValue("String", "v") for name in ("traceparent", "tracestate")}
+    prepared = fanferro.PreparedMessage(
+        {"kind": "queue", "url": "https://sqs/q"}, "q", fanferro.WireMessage(b"x", attributes), "1"
+    )
+    # Only where there are any: what is stored of any other message is what earlier versions stored.
+    assert "trace_attributes" not in prepared.to_dict()
+    traced = dataclasses.replace(prepared, trace_attributes=("traceparent", "tracestate"))
+    assert fanferro.PreparedMessage.from_json(traced.to_json()) == traced
+    # Middleware took one of them out of the message.
+    changed = dataclasses.replace(traced, wire=fanferro.WireMessage(b"x", {"traceparent": attributes["traceparent"]}))
+    assert fanferro.PreparedMessage.from_json(changed.to_json()).trace_attributes == ("traceparent",)
 
 
 @pytest.mark.parametrize(

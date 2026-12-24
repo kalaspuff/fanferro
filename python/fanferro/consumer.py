@@ -27,8 +27,10 @@ import dataclasses
 import datetime
 import errno
 import functools
+import inspect
 import socket
 import time
+import weakref
 from collections import deque
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, overload
@@ -39,7 +41,7 @@ from fanferro._core import (
     LeaseError,
     ShutdownError,
 )
-from fanferro._utils import Duration, as_encodable, check_choice, optional_seconds, seconds
+from fanferro._utils import Duration, PendingRun, as_encodable, check_choice, optional_seconds, seconds
 from fanferro.actions import Discard, HandlerAction, Reject, Requeue, Retry
 from fanferro.batching import BatchResult
 from fanferro.codecs import is_json_content_type, media_type
@@ -78,7 +80,7 @@ from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFa
 from fanferro.telemetry import monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
     from types import TracebackType
 
     from fanferro.batching import Batch
@@ -248,13 +250,15 @@ class _Slot:
     """A handler slot (one of ``concurrency``), held while decoding, middleware and the handler run.
 
     It is released before the message is settled (auto-ack, retries, dead-lettering), so the next
-    message can start while the settlement's round trip completes.
+    message can start while the settlement's round trip completes. The consumer's counters forget
+    slots whose handler outlives a stop or a Lambda invocation (see :meth:`Consumer._count_anew`).
     """
 
-    __slots__ = ("_consumer", "_semaphore", "_waits", "held")
+    __slots__ = ("_consumer", "_counts", "_semaphore", "_waits", "held")
 
     def __init__(self, consumer: Consumer, semaphore: asyncio.Semaphore) -> None:
         self._consumer = consumer
+        self._counts = consumer._counts
         self._semaphore = semaphore
         self._waits = 0
         self.held = True
@@ -264,8 +268,10 @@ class _Slot:
         if self.held:
             self.held = False
             consumer = self._consumer
-            consumer._active -= 1
             self._semaphore.release()
+            if self._counts is not consumer._counts:
+                return
+            consumer._active -= 1
             if consumer._batchers:
                 consumer._flush_if_idle()
             if consumer._stopping:
@@ -280,14 +286,14 @@ class _Slot:
         """
         consumer = self._consumer
         self._waits += 1
-        if self._waits == 1:
+        if self._waits == 1 and self._counts is consumer._counts:
             consumer._blocked += 1
         return consumer._all_waiting()
 
     def unblock(self, _settlement: object = None) -> None:
         """Ends a wait started with :meth:`block` (usable as a done callback)."""
         self._waits -= 1
-        if self._waits == 0:
+        if self._waits == 0 and self._counts is self._consumer._counts:
             self._consumer._blocked -= 1
 
 
@@ -462,6 +468,24 @@ class _Settler:
         await self._call(message, lambda delivery: delivery.extend(timeout), settlement=False)
 
 
+async def _outlast(future: asyncio.Future[Any]) -> asyncio.CancelledError | None:
+    """Waits until ``future`` is done, however it ends; returns the last cancellation of this wait, if any."""
+    cancelled: asyncio.CancelledError | None = None
+    while not future.done():
+        try:
+            await asyncio.wait([future])
+        except asyncio.CancelledError as error:
+            cancelled = error
+    if not future.cancelled():
+        future.exception()  # retrieved: for the caller to look at
+    return cancelled
+
+
+def _begun_task(coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+    """A task that has begun: one that is cancelled before that runs no code, and so cleans nothing up."""
+    return asyncio.Task(coroutine, loop=asyncio.get_running_loop(), name=name, eager_start=True)
+
+
 class _GroupSequencer:
     """Processes messages of the same FIFO group one at a time, in order.
 
@@ -474,6 +498,16 @@ class _GroupSequencer:
     def __init__(self, consumer: Consumer) -> None:
         self._consumer = consumer
         self._pending: dict[str, deque[Delivery]] = {}
+        self._left: list[Delivery] = []
+        """What waited behind messages whose tasks were cancelled."""
+
+    def take(self) -> list[Delivery]:
+        """What waits and is not to begin any more: for the stop to hand back."""
+        waiting, self._left = self._left, []
+        for queue in self._pending.values():
+            waiting.extend(queue)
+            queue.clear()
+        return waiting
 
     def submit(self, group: str, delivery: Delivery) -> None:
         queue = self._pending.get(group)
@@ -484,9 +518,20 @@ class _GroupSequencer:
         self._consumer._waiting += 1  # the group's first message competes for a slot right away
         self._consumer._spawn(self._drain(group))
 
+    def _over(self) -> bool:
+        """Whether what waits is to be dropped: the consumer stopped (and maybe started again), or drained enough."""
+        consumer = self._consumer
+        if consumer._sequencer is not self or consumer._state == "stopped":
+            return True
+        if consumer._state != "stopping" or consumer.shutdown_policy.release_prefetched:
+            return False  # a stop that releases what waits does so message by message, in _run()
+        deadline = consumer._drain_deadline
+        return deadline is not None and time.monotonic() >= deadline
+
     async def _drain(self, group: str) -> None:
         queue = self._pending[group]
         counted = True  # whether the next message is already counted as waiting for a slot
+        self._consumer._task_began()
         try:
             while queue:
                 delivery = queue.popleft()
@@ -494,7 +539,12 @@ class _GroupSequencer:
                 outcome = await self._consumer._run(delivery, counted=was_counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._consumer._forget_handed_back(delivery)
-                if outcome not in ("acked", "discarded", "dead_lettered"):
+                if self._over():
+                    # The handler ignored its cancellation: the stop hands the rest back, or leaves it.
+                    for other in queue:
+                        self._consumer._note_handed_back(other)
+                    queue.clear()
+                elif outcome not in ("acked", "discarded", "dead_lettered"):
                     # The message comes back: hand back the rest of its batch, so that SQS
                     # redelivers the group in order. What arrives meanwhile is that redelivery.
                     later = list(queue)
@@ -508,6 +558,23 @@ class _GroupSequencer:
             if counted:
                 self._consumer._waiting -= 1
             self._pending.pop(group, None)
+            if queue:
+                self._left.extend(queue)
+                if not self._consumer._stopping:  # a handler cancelled itself, or something its task
+                    self._consumer._spawn(self._hand_back())
+            self._consumer._task_ended()
+
+    async def _hand_back(self) -> None:
+        """Hands back what waited behind a cancelled message, so that SQS redelivers its group in order."""
+        try:
+            await asyncio.sleep(0)  # an eager task factory would run this before a stop has begun
+            if self._consumer._stopping:
+                return  # as its policy says
+            left, self._left = self._left, []
+            for delivery in left:
+                self._consumer._note_handed_back(delivery)
+            await asyncio.gather(*(self._consumer._release_quietly(delivery) for delivery in left))
+        finally:
             self._consumer._task_ended()
 
 
@@ -760,6 +827,8 @@ class Consumer:
         self._engine: Any = None
         self._dispatcher: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._left_running: set[asyncio.Task[Any]] = set()  # handlers that ignored the cancellation of an earlier stop
+        self._paused = False  # from pause() until resume(), whether it runs or not
         self._semaphore: asyncio.Semaphore | None = None
         self._stopping = False
         self._stop_event: asyncio.Event | None = None
@@ -779,6 +848,7 @@ class Consumer:
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
         self._settler = _Settler(self)
         self._stats = _Stats()
+        self._counts = object()  # what the slots that count belong to, see _count_anew()
         self._active = 0  # handlers holding a slot
         self._batched = 0  # messages of batch routes whose middleware has not ended, which hold none after their batch
         self._waiting = 0  # messages scheduled for a handler that have no slot yet
@@ -789,13 +859,17 @@ class Consumer:
         self._failure: BaseException | None = None  # why it stopped by itself: a failed start or receive
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
         self._run_by: object = None  # the latest client.run() that started it, which stops it too
-        self._stop_when_started = False  # a stop began while the consumer was starting
+        # The drain timeout and abort_receives of a stop that began while the consumer was starting.
+        self._stops_when_started: list[tuple[float | EllipsisType | None, bool | None]] = []
+        self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()  # calls of run() that have not begun
         self._stops_waiting = 0  # calls of stop() that wait for the start to end
-        self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
+        self._stopped: asyncio.Future[None] | None = None  # resolved when the stop in progress (or the last one) ends
+        self._stop_task: asyncio.Task[None] | None = None  # what stops it (kept: the loop holds tasks weakly)
         self._drain_deadline: float | None = None  # when the stop in progress stops waiting for handlers
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
         self._aborting = False  # the stop in progress aborts the long poll in flight
         self._abort_receiving: asyncio.Future[None] | None = None
+        self._abandoned = False  # the stop in progress began since every task was cancelled, the handlers' too
         #: The receives of a consumer that stops have ended.
         self._received_last = False
         self._slot_waiters: set[asyncio.Task[Any]] = set()  # tasks of messages waiting for a slot
@@ -940,7 +1014,7 @@ class Consumer:
             name=self.name,
             queue=self.queue.name,
             state=self._state,
-            paused=bool(engine.paused) if engine is not None else False,
+            paused=self._paused,
             last_receive_at=raw.get("last_receive_at"),
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
@@ -964,12 +1038,17 @@ class Consumer:
         )
 
     def pause(self) -> None:
-        """Stops receiving new messages (in-flight messages continue)."""
+        """Stops receiving new messages until :meth:`resume` (in-flight messages continue).
+
+        A consumer that is paused before it runs, or while it starts, starts without receiving.
+        """
+        self._paused = True
         if self._engine is not None:
             self._engine.pause()
 
     def resume(self) -> None:
         """Resumes receiving."""
+        self._paused = False
         if self._engine is not None:
             self._engine.resume()
 
@@ -984,14 +1063,7 @@ class Consumer:
 
     async def start(self) -> None:
         """Resolves the queue (and its subscriptions), starts receiving and dispatching."""
-        if self._state not in ("created", "stopped"):
-            raise ConsumerStateError(f"consumer {self.name!r} is {self._state}")
-        if not len(self.router):
-            raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
-        self._state = "starting"
-        self._failure = None
-        self._dispatched = None
-        self._stop_when_started = False
+        self._begin_start()
         starting = self._starting = asyncio.get_running_loop().create_future()
         # Registered right away: closing the client meanwhile stops the consumer once it started.
         self._client._register_consumer(self)
@@ -1005,11 +1077,25 @@ class Consumer:
             self._client._unregister_consumer(self)
             raise
         else:
-            if self._stop_when_started:  # a stop began while it started (a cancelled close())
-                self._begin_stop_now()
+            # Stops that nobody waits for began while it started: the later ones may hurry the first.
+            for number, stop in enumerate(self._stops_when_started):
+                self._hurry_stop(*stop) if number else self._begin_stop(*stop)
         finally:
             self._starting = None
             starting.set_result(None)
+
+    def _begin_start(self) -> None:
+        if self._state not in ("created", "stopped"):
+            raise ConsumerStateError(f"consumer {self.name!r} is {self._state}")
+        if not len(self.router):
+            raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
+        self._state = "starting"
+        self._failure = None
+        self._dispatched = None
+        self._stops_when_started = []
+        # From now on, not from when it runs: request_stop() reaches a run that still starts.
+        self._stop_event = asyncio.Event()
+        self._force_stop = False
 
     async def _start_records(self) -> None:
         """Starts processing records that someone else received (see :mod:`fanferro.aws_lambda`).
@@ -1018,11 +1104,7 @@ class Consumer:
         each batch of records. The consumer is not registered with the client (closing the client
         does not stop it), and no dispatcher task runs.
         """
-        if self._state not in ("created", "stopped"):
-            raise ConsumerStateError(f"consumer {self.name!r} is {self._state}")
-        if not len(self.router):
-            raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
-        self._state = "starting"
+        self._begin_start()
         try:
             self._emit(EventKind.CONSUMER_STARTING, f"consumer {self.name} starting")
             await self._start(external=True)
@@ -1046,11 +1128,12 @@ class Consumer:
         # Those that need nothing fetched are decoded together, and handled in the order of the event.
         await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
+        earlier = set(self._tasks)  # a batch handler of an invocation that was cut off, still ending
         for in_order in self._in_order(accepted):
             self._waiting += 1  # the first one of each is on its way, which batches wait for
             self._spawn(self._run_records(in_order))
         del accepted  # a delivery nothing else holds must be dropped when its task ends
-        tasks = set(self._tasks)
+        tasks = self._tasks - earlier
         if tasks:
             # The handlers' own deadline comes first; what is left then did not start, or ignores it.
             limit = None if self._deadline is None else self._deadline + _DEADLINE_GRACE - loop.time()
@@ -1062,13 +1145,14 @@ class Consumer:
                     "runs out; their messages are reported as failures",
                     in_flight=len(pending),
                 )
+                # Batches that wait for a slot, too: one may come free during the next invocation.
+                pending |= self._slot_waiters
                 for task in pending:
                     task.cancel()
                 await asyncio.wait(pending)
                 self._tasks.difference_update(pending)
-                # Tasks cancelled before they ran left their counters and message groups behind.
-                self._active = self._waiting = self._blocked = self._group_waits = 0
-                self._sequencer = _GroupSequencer(self)
+                # A batch handler that is slow to end may still run: the next invocation does not wait for it.
+                self._count_anew()
                 self._semaphore = asyncio.Semaphore(self.concurrency)
                 self._close_batchers()
         settled = asyncio.ensure_future(engine.wait_settlements())
@@ -1182,11 +1266,16 @@ class Consumer:
         # loop); custom ones here, for each message.
         builtin = [envelope for envelope in self._unwrap_with if isinstance(envelope, _BUILTIN_ENVELOPES)]
         self._engine = core.consumer(config, builtin if len(builtin) == len(self._unwrap_with) else None)
+        if self._paused and not external:
+            self._engine.pause()
         self._semaphore = asyncio.Semaphore(self.concurrency)
-        self._stop_event = asyncio.Event()
         self._stopping = False
-        self._force_stop = False
-        self._active = self._waiting = self._blocked = self._group_waits = 0
+        self._forget_finished_tasks()
+        for task in self._tasks:  # handlers that an earlier stop could not end: no stop of this run waits for them
+            self._left_running.add(task)
+            task.add_done_callback(self._left_running.discard)
+        self._tasks = set()
+        self._count_anew()
         # A group task cancelled before it ran (stopping) left its group behind in the last one.
         self._sequencer = _GroupSequencer(self)
         self._close_batchers()
@@ -1204,8 +1293,8 @@ class Consumer:
             client._release_pump()
             raise
         self._last_activity = time.monotonic()
-        self._dispatcher = asyncio.get_running_loop().create_task(self._dispatch_loop(), name=f"fanferro-{self.name}")
         self._state = "running"
+        self._dispatcher = _begun_task(self._dispatch_loop(), f"fanferro-{self.name}")
 
     def _fit_batches(self) -> None:
         """Makes room in flight (``concurrency + prefetch``) for the largest batch of the batch routes.
@@ -1335,16 +1424,27 @@ class Consumer:
     def request_stop(self) -> None:
         """Asks :meth:`run` to stop (safe to call from signal handlers).
 
+        It reaches every :meth:`run` from its call on, also one that still starts the consumer (it stops it
+        once it started) or whose task has not begun yet (it starts nothing), and :meth:`run_until_idle`. A
+        consumer that :meth:`start` or ``async with`` started goes on until :meth:`stop`.
+
         A second request skips the drain: a stop in progress stops waiting for handlers (they are
         cancelled) and aborts the long poll in flight.
         """
+        self._stop_pending_runs()
         if self._stop_event is not None:
             if self._stop_event.is_set():
                 self._force_stop = True
                 self._hurry_stop(0, True)
             self._stop_event.set()
 
-    async def run(self, *, install_signal_handlers: bool = True) -> None:
+    def _stop_pending_runs(self) -> None:
+        """Keeps the calls of :meth:`run` whose tasks have not begun from starting the consumer."""
+        for run in list(self._pending_runs):
+            run.stopped = True
+
+    @inspect.markcoroutinefunction
+    def run(self, *, install_signal_handlers: bool = True) -> Coroutine[Any, Any, None]:
         """Starts the consumer and processes messages until stopped, then shuts down gracefully.
 
         Stops on :meth:`request_stop`, :meth:`stop` or SIGINT/SIGTERM (a second signal skips the
@@ -1352,7 +1452,20 @@ class Consumer:
         that is not retryable stops by itself and ``run()`` raises that error (a
         :class:`~fanferro.errors.ResourceNotFoundError` for a deleted queue,
         :class:`~fanferro.errors.AccessDeniedError`...), so that the process ends and is restarted.
+
+        :meth:`request_stop`, :meth:`stop` and ``client.close()`` reach it from this call on, also before its
+        task has begun: it then starts nothing.
         """
+        # Not an async function: that would run no code before its task begins, and miss a stop until then.
+        run = PendingRun()
+        self._pending_runs.add(run)
+        self._client._pending_runs.add(run)
+        return self._run_until_stopped(run, install_signal_handlers)
+
+    async def _run_until_stopped(self, run: PendingRun, install_signal_handlers: bool) -> None:
+        self._pending_runs.discard(run)
+        if run.stopped:
+            return
         await self.start()
         remove_signal_handler = self._client._on_signals(self.request_stop) if install_signal_handlers else None
         try:
@@ -1361,15 +1474,14 @@ class Consumer:
         finally:
             # The handlers stay installed while the consumer drains: a second signal cuts it short.
             try:
-                if self._force_stop:
-                    await self.stop(drain_timeout=0, abort_receives=True)
-                else:
-                    await self.stop()
+                await self._stop_as_requested()
             finally:
                 if remove_signal_handler is not None:
                     remove_signal_handler()
         if self._failure is not None:
             raise self._failure
+
+    _run_until_stopped.__qualname__ = "Consumer.run"  # in the repr of its task and the warning when nobody awaits it
 
     async def run_until_idle(
         self, *, idle_for: Duration = 0.3, timeout: Duration = 30.0, pending: bool = False
@@ -1380,6 +1492,9 @@ class Consumer:
         with ``pending=True`` it must also have none in flight or delayed, so that messages waiting
         for a retry (their visibility timeout) or sent with a delay are processed before this
         returns. Messages another consumer holds count as in flight too.
+
+        A stop meanwhile (a handler's ``consumer.stop()``, :meth:`request_stop`, ``client.close()``) ends it like
+        :meth:`run`, whatever the queue still holds.
 
         Args:
             idle_for: How long nothing must have happened (seconds or a ``timedelta``).
@@ -1395,9 +1510,14 @@ class Consumer:
         timeout = seconds(timeout, "timeout")
         if self._state != "running":
             await self.start()
+        elif self._stop_event is not None and self._stop_event.is_set():
+            # A request before this call was nothing to a consumer that start() started.
+            self._stop_event, self._force_stop = asyncio.Event(), False
         deadline = time.monotonic() + timeout
+        stop_event = self._stop_event
+        assert stop_event is not None
         try:
-            while True:
+            while not stop_event.is_set():
                 now = time.monotonic()
                 self._forget_finished_tasks()
                 engine_in_flight = 0
@@ -1408,7 +1528,7 @@ class Consumer:
                     # Locally idle: make sure the queue has nothing visible (or pending) left either.
                     counts = await self.queue.approximate_count()
                     if (counts.total if pending else counts.visible) == 0:
-                        return
+                        break
                     self._last_activity = time.monotonic()
                 if now >= deadline:
                     busy = await self._still_busy(len(self._tasks), engine_in_flight, pending)
@@ -1417,7 +1537,16 @@ class Consumer:
                     self._last_activity = now
                 await asyncio.sleep(min(0.05, idle_for / 4))
         finally:
-            await self.stop()
+            await self._stop_as_requested()
+        if self._failure is not None:
+            raise self._failure
+
+    async def _stop_as_requested(self) -> None:
+        """Stops the consumer, without a drain when :meth:`request_stop` was called twice."""
+        if self._force_stop:
+            await self._stop_for_run(0, True)
+        else:
+            await self._stop_for_run()
 
     async def _still_busy(self, handlers: int, in_flight: int, pending: bool) -> str:
         """What kept :meth:`run_until_idle` from returning, for its timeout error."""
@@ -1440,7 +1569,9 @@ class Consumer:
     ) -> None:
         """Gracefully stops the consumer (see :class:`~fanferro.ShutdownPolicy`).
 
-        A consumer that is starting is stopped as soon as its start completed. While a stop is in
+        A consumer that is starting is stopped as soon as its start completed. A :meth:`run` whose task
+        has not begun yet starts nothing, and a :meth:`Client.run` that has not come to this consumer yet starts
+        the others only. While a stop is in
         progress, ``stop()`` waits for it; a shorter ``drain_timeout`` or ``abort_receives=True``
         then cuts it short (``drain_timeout=0`` stops waiting for handlers at once). Called by one
         of the consumer's handlers, it begins the stop and returns at once: the stop waits for that
@@ -1453,10 +1584,21 @@ class Consumer:
         """
         if not isinstance(drain_timeout, EllipsisType):
             drain_timeout = optional_seconds(drain_timeout, "drain_timeout")
+        self._client._keep_from_starting(self)
+        await self._stop_for_run(drain_timeout, abort_receives)
+
+    async def _stop_for_run(
+        self, drain_timeout: float | EllipsisType | None = ..., abort_receives: bool | None = None
+    ) -> None:
+        """:meth:`stop`, called by what ran the consumer: a :meth:`Client.run` called since may start it again."""
+        self._stop_pending_runs()
         if self._state == "starting" and self._starting is not None:
             self._stops_waiting += 1
             try:
                 await asyncio.shield(self._starting)
+            except asyncio.CancelledError:
+                self._begin_stop_now(drain_timeout, abort_receives)  # like a stop in progress, which goes on too
+                raise
             finally:
                 self._stops_waiting -= 1
         if self._state == "running":
@@ -1471,24 +1613,26 @@ class Consumer:
         # Shielded: a cancelled caller must not interrupt the shutdown (it releases messages).
         await asyncio.shield(self._stopped)
 
-    def _begin_stop_now(self) -> None:
-        """Begins a stop with the policy's defaults without waiting for it (see :meth:`stop`).
+    def _begin_stop_now(
+        self, drain_timeout: float | EllipsisType | None = ..., abort_receives: bool | None = None
+    ) -> None:
+        """Begins a stop without waiting for it (see :meth:`stop`).
 
         A consumer that is starting begins its stop once it started.
         """
         if self._state == "running":
-            self._begin_stop(..., None)
+            self._begin_stop(drain_timeout, abort_receives)
         elif self._state == "starting":
-            self._stop_when_started = True
+            self._stops_when_started.append((drain_timeout, abort_receives))
 
     def _asked_to_stop(self) -> bool:
         """Whether a stop was requested or is in progress."""
         if self._stops_waiting:  # also right after the start, before stop() goes on
             return True
-        if self._state == "starting":  # the event is an earlier run's
-            return self._stop_when_started
+        if self._state == "starting" and self._stops_when_started:
+            return True
         return self._state == "stopping" or (
-            self._state == "running" and self._stop_event is not None and self._stop_event.is_set()
+            self._state in ("starting", "running") and self._stop_event is not None and self._stop_event.is_set()
         )
 
     def _within_handler(self) -> bool:
@@ -1498,6 +1642,10 @@ class Consumer:
 
     def _begin_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         """Moves to ``stopping`` at once (later requests see it) and runs the shutdown as a task."""
+        self._note_stop(drain_timeout, abort_receives)
+        self._stop_task = _begun_task(self._stop(), f"fanferro-{self.name}-stop")
+
+    def _note_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         policy = self.shutdown_policy
         timeout = policy.drain_timeout if isinstance(drain_timeout, EllipsisType) else drain_timeout
         self._drain_deadline = None if timeout is None else time.monotonic() + timeout
@@ -1505,11 +1653,12 @@ class Consumer:
         self._received_last = False
         self._aborting = policy.abort_receives if abort_receives is None else abort_receives
         self._abort_receiving = None
+        self._abandoned = False
         self._state = "stopping"
         self._stopping = True
         if self._stop_event is not None:
             self._stop_event.set()
-        self._stopped = asyncio.ensure_future(self._stop())
+        self._stopped = asyncio.get_running_loop().create_future()
 
     def _hurry_stop(self, drain_timeout: float | EllipsisType | None, abort_receives: bool | None) -> None:
         """Applies a later stop request to the stop in progress: an earlier deadline, an aborted poll."""
@@ -1526,6 +1675,25 @@ class Consumer:
             self._abort_receiving = asyncio.ensure_future(self._engine.stop_receiving(True))
 
     async def _stop(self) -> None:
+        """Runs the shutdown and tells those who wait for it, however it ends (see :meth:`_shut_down`)."""
+        stopped = self._stopped
+        assert stopped is not None
+        error: Exception | None = None
+        try:
+            await self._shut_down()
+        except Exception as failure:  # noqa: BLE001 - raised by the stop() calls that wait for it
+            error = failure
+        finally:
+            self._client._unregister_consumer(self)
+            self._client._release_pump()
+            self._state = "stopped"
+            # Not the task itself: one that was cancelled would cancel whoever waits for the stop.
+            if error is None:
+                stopped.set_result(None)
+            else:
+                stopped.set_exception(error)
+
+    async def _shut_down(self) -> None:
         policy = self.shutdown_policy
         self._emit(EventKind.CONSUMER_STOPPING, f"consumer {self.name} stopping", in_flight=self._active)
         engine = self._engine
@@ -1540,62 +1708,91 @@ class Consumer:
                 batcher.flush()
         stop_receiving = asyncio.ensure_future(engine.stop_receiving(self._aborting))
         stop_receiving.add_done_callback(self._receiving_ended)
-        releases: asyncio.Future[Any] | None = None
+        releases: list[asyncio.Future[Any]] = []
         try:
-            # The dispatcher exits on its own: `next_batch` returns as soon as receiving stops.
-            if self._dispatcher is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(self._dispatcher), timeout=5.0)
-                except TimeoutError:
-                    self._dispatcher.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._dispatcher
-            if policy.release_prefetched:
-                self._release_waiting_messages()
-            # Handlers keep running while a final long poll completes.
-            await self._drain()
-            await self._wait_for_receiving(stop_receiving)
-            buffered = engine.drain_buffered()
-            deadline = self._drain_deadline
-            if not policy.release_prefetched and (deadline is None or time.monotonic() < deadline):
-                for delivery in buffered:
-                    self._schedule(delivery)
-            elif policy.release_prefetched or policy.release_unfinished:
-                # Past the drain deadline their tasks would be cancelled before they ran.
-                # They are waited for last: handlers that still run get all their time.
-                releases = asyncio.gather(*(self._release_quietly(delivery) for delivery in buffered))
-                await asyncio.sleep(0)
-            # Otherwise they are left to time out, like unfinished messages (engine.leave_unsettled()).
-            await self._drain()
-            if self._tasks:
-                for task in list(self._tasks):
+            await self._finish_work(stop_receiving, releases)
+        except asyncio.CancelledError:
+            # The event loop ends, or the application cancels every task: the handlers' too, those not cancelled yet
+            # are now. What is left takes no time, and leaves nothing leased while the process lives.
+            for task in self._tasks:
+                if not task.cancelling():
                     task.cancel()
-                await asyncio.wait(list(self._tasks), timeout=policy.cancel_timeout)
-                self._forget_finished_tasks()
-                if self._tasks:
-                    # Their messages are released (or left) below while their handlers still run.
-                    self._emit(
-                        EventKind.CONSUMER_ERROR,
-                        f"consumer {self.name} stopped with {len(self._tasks)} message tasks still running "
-                        f"{policy.cancel_timeout} seconds after they were cancelled (a handler that catches "
-                        "CancelledError, or blocks the event loop?); their messages are handed back unfinished, "
-                        "and the event loop waits for those tasks when it closes",
-                        in_flight=len(self._tasks),
-                    )
+            self._aborting = True
+            self._abort_receiving = asyncio.ensure_future(engine.stop_receiving(True))
+            raise
         finally:
-            if not stop_receiving.done():
-                with contextlib.suppress(Exception):
-                    await stop_receiving
-            if self._abort_receiving is not None:
-                with contextlib.suppress(Exception):
-                    await self._abort_receiving
             self._close_batchers()
-            await engine.close(policy.release_unfinished)
-            if releases is not None:
-                await releases
-            self._client._unregister_consumer(self)
-            self._client._release_pump()
-            self._state = "stopped"
+            if policy.release_prefetched:
+                # Those of groups whose handler was cancelled, or still runs: with release_unfinished=False the engine
+                # leaves them.
+                for delivery in self._sequencer.take():
+                    self._note_handed_back(delivery)
+                    releases.append(_begun_task(self._release_quietly(delivery), f"fanferro-{self.name}-release"))
+            # To the end also when this is cancelled meanwhile, as when every task is: what the engine still sends
+            # would be lost with the process, and hide its messages until their visibility timeouts ran out. It
+            # gives up what gets no answer after about 10 s. (Futures of the engine's, which nobody else cancels.)
+            cancelled = await _outlast(stop_receiving)
+            if self._abort_receiving is not None:
+                cancelled = await _outlast(self._abort_receiving) or cancelled
+            closing = asyncio.ensure_future(engine.close(policy.release_unfinished))
+            cancelled = await _outlast(closing) or cancelled
+            for release in releases:
+                cancelled = await _outlast(release) or cancelled
+            closing.result()
+            if cancelled is not None:
+                raise cancelled
+
+    async def _finish_work(self, stop_receiving: asyncio.Future[None], releases: list[asyncio.Future[Any]]) -> None:
+        """Waits for the handlers within the drain deadline, and hands back or cancels what is left."""
+        policy = self.shutdown_policy
+        engine = self._engine
+        await self._dispatcher_ended()
+        if policy.release_prefetched:
+            self._release_waiting_messages()
+        # Handlers keep running while a final long poll completes.
+        await self._drain()
+        await self._wait_for_receiving(stop_receiving)
+        buffered = engine.drain_buffered()
+        deadline = self._drain_deadline
+        if not policy.release_prefetched and (deadline is None or time.monotonic() < deadline):
+            for delivery in buffered:
+                self._schedule(delivery)
+        elif policy.release_prefetched or policy.release_unfinished:
+            # Past the drain deadline their tasks would be cancelled before they ran.
+            # They are waited for last: handlers that still run get all their time.
+            releases.extend(asyncio.ensure_future(self._release_quietly(delivery)) for delivery in buffered)
+            await asyncio.sleep(0)
+        # Otherwise they are left to time out, like unfinished messages (engine.leave_unsettled()).
+        await self._drain()
+        if not self._tasks:
+            return
+        for task in list(self._tasks):
+            if not (self._abandoned and task.cancelling()):  # a second time would cut its cleaning up short
+                task.cancel()
+        await asyncio.wait(list(self._tasks), timeout=policy.cancel_timeout)
+        self._forget_finished_tasks()
+        if self._tasks:
+            # Their messages are released (or left) by the caller while their handlers still run.
+            self._emit(
+                EventKind.CONSUMER_ERROR,
+                f"consumer {self.name} stopped with {len(self._tasks)} message tasks still running "
+                f"{policy.cancel_timeout} seconds after they were cancelled (a handler that catches "
+                "CancelledError, or blocks the event loop?); their messages are handed back unfinished, "
+                "and the event loop waits for those tasks when it closes",
+                in_flight=len(self._tasks),
+            )
+
+    async def _dispatcher_ended(self) -> None:
+        """Waits for the dispatcher, which exits on its own: ``next_batch`` returns as soon as receiving stops."""
+        dispatcher = self._dispatcher
+        if dispatcher is None or dispatcher is asyncio.current_task():
+            return
+        _done, pending = await asyncio.wait([dispatcher], timeout=5.0)
+        if pending:
+            dispatcher.cancel()
+            await asyncio.wait([dispatcher])
+        if not dispatcher.cancelled() and (error := dispatcher.exception()) is not None:
+            self._emit(EventKind.CONSUMER_ERROR, f"the dispatcher of consumer {self.name} failed", exception=error)
 
     async def _wait_for_receiving(self, stop_receiving: asyncio.Future[None]) -> None:
         """Waits for receiving to stop; past the drain deadline, aborts it.
@@ -1697,32 +1894,20 @@ class Consumer:
         except asyncio.CancelledError:
             if not self._stopping:
                 # Cancelled while nothing stops the consumer: its event loop is ending
-                # (asyncio.run cancels every task left). Without this, the engine would go on
-                # receiving and extending leases for as long as the process lives.
+                # (asyncio.run cancels every task left), or the application cancels every task to
+                # shut down. Without this, the engine would go on receiving and extending leases
+                # for as long as the process lives.
                 await self._abandon()
             raise
 
     async def _abandon(self) -> None:
-        """Closes the engine of a consumer whose event loop ends while it runs, as a stop would."""
-        self._stopping = True
-        self._state = "stopping"
-        engine = self._engine
-        release = self.shutdown_policy.release_unfinished
-        if not release:
-            # Before the cancelled handlers drop their deliveries, which would release them.
-            engine.leave_unsettled()
-        try:
-            try:
-                with contextlib.suppress(Exception):
-                    await engine.stop_receiving(True)  # no waiting for the long poll in flight
-            finally:
-                with contextlib.suppress(Exception):
-                    await engine.close(release)
-        finally:
-            self._close_batchers()
-            self._client._unregister_consumer(self)
-            self._client._release_pump()
-            self._state = "stopped"
+        """Stops a consumer whose event loop ends while it runs, or whose application cancelled every task.
+
+        In this task: a new one would not run any more when the loop ends. Nothing is drained.
+        """
+        self._note_stop(0, True)
+        self._abandoned = True
+        await self._stop()
 
     async def _dispatch_deliveries(self) -> None:
         engine = self._engine
@@ -1783,8 +1968,20 @@ class Consumer:
             self._spawn(self._run(delivery, counted=True, task=True))
 
     def _spawn(self, coroutine: Any) -> None:
-        """Runs ``coroutine`` as a task (it calls :meth:`_task_ended` when it ends: no done callback)."""
-        self._tasks.add(asyncio.get_running_loop().create_task(coroutine))
+        """Runs ``coroutine`` as a task (it calls :meth:`_task_ended` when it ends: no done callback).
+
+        With an eager task factory the task has begun, and maybe ended, before this knows it: one that calls a handler
+        begins with :meth:`_task_began` (see :meth:`_within_handler`).
+        """
+        self._note_task(asyncio.get_running_loop().create_task(coroutine))
+
+    def _note_task(self, task: asyncio.Task[Any]) -> None:
+        if not task.done():
+            self._tasks.add(task)
+
+    def _task_began(self) -> None:
+        """Notes the running task (called by the task itself, at its very beginning)."""
+        self._tasks.add(asyncio.current_task())  # type: ignore[arg-type]
 
     def _task_ended(self) -> None:
         """Forgets the running task (called by the task itself, at its very end)."""
@@ -1794,6 +1991,11 @@ class Consumer:
     def _forget_finished_tasks(self) -> None:
         """Forgets tasks that ended without :meth:`_task_ended` (cancelled before they ever ran)."""
         self._tasks.difference_update([task for task in self._tasks if task.done()])
+
+    def _count_anew(self) -> None:
+        """Counts handlers and waits from zero; those that still run no longer count, nor does their end."""
+        self._counts = object()
+        self._active = self._waiting = self._blocked = self._group_waits = 0
 
     def _all_waiting(self) -> bool:
         """Whether every handler that could request another settlement waits for one."""
@@ -1840,8 +2042,22 @@ class Consumer:
         with contextlib.suppress(FanferroError):
             await delivery.release()
 
+    async def _release_unless_stopping(self, delivery: Delivery) -> None:
+        """Releases a message whose task was cancelled, unless a stop has begun that leaves the unfinished.
+
+        As a task of its own: an application that cancels all its tasks may cancel the message's before the run's.
+        """
+        try:
+            await asyncio.sleep(0)  # an eager task factory would run this before the stop has begun
+            if not self._stopping:
+                await self._release_quietly(delivery)
+        finally:
+            self._task_ended()
+
     async def _run(self, delivery: Delivery, *, counted: bool = False, task: bool = False) -> Outcome | None:
         """Processes one delivery; ``task``: this call is the message's whole task (see :meth:`_spawn`)."""
+        if task:
+            self._task_began()
         try:
             semaphore = self._semaphore
             assert semaphore is not None
@@ -2001,10 +2217,13 @@ class Consumer:
             except asyncio.CancelledError:
                 if message._settlements is not None:
                     self._abandon_settlements(message)
-                if not message.settled and self.shutdown_policy.release_unfinished:
-                    with contextlib.suppress(Exception):
-                        message.outcome = "released"
-                        await delivery.release()
+                if not message.settled:
+                    if self.shutdown_policy.release_unfinished:
+                        with contextlib.suppress(Exception):
+                            message.outcome = "released"
+                            await delivery.release()
+                    elif not self._stopping:
+                        self._spawn(self._release_unless_stopping(delivery))
                 raise
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 # The process is ending, or the coroutine is being closed (it must not await then):
@@ -2229,13 +2448,14 @@ class Consumer:
         assert self._batch_context is not None
         context = self._batch_context.copy()
         loop = asyncio.get_running_loop()
-        self._tasks.add(loop.create_task(self._run_batch(route, entries), context=context))
+        self._note_task(loop.create_task(self._run_batch(route, entries), context=context))
 
     async def _run_batch(
         self, route: Route, entries: list[tuple[Message[Any], asyncio.Future[_Failure | None]]]
     ) -> None:
         """Calls a batch route's handler in a handler slot and hands each message its outcome."""
         futures = [future for _message, future in entries]
+        self._task_began()
         try:
             # Messages of fanferro.testing.dispatch() have no consumer slots (it need not be started).
             semaphore = self._semaphore if self._semaphore is not None else asyncio.Semaphore(1)

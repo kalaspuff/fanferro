@@ -27,18 +27,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import inspect
 import itertools
 import logging
 import math
 import os
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fanferro._fork import ForkSafeLock
-from fanferro._utils import Duration, optional_seconds, seconds
+from fanferro._utils import Duration, PendingRun, optional_seconds, seconds
 from fanferro.errors import ConfigurationError, ShutdownError
 from fanferro.events import EventKind, failure_is_due
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -305,8 +307,13 @@ class _Trouble:
         return self.until + max(0.0, 2 * self.took - self.wait)
 
 
-async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
-    """Runs coroutines at once, raising the first error as it is.
+def _note_running_task(known: set[asyncio.Future[Any]] | set[asyncio.Task[None]]) -> None:
+    task: Any = asyncio.current_task()
+    known.add(task)
+
+
+async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyncio.Future[Any]]) -> None:
+    """Runs coroutines at once, raising the first error as it is. Their tasks are ``known`` while they run.
 
     When one raises, the others are cancelled and waited for first. ``KeyboardInterrupt`` is
     raised here too, rather than handed to the event loop as a task would.
@@ -314,6 +321,7 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
     tasks: list[asyncio.Future[BaseException | None]] = []
 
     async def guarded(coroutine: Coroutine[Any, Any, None]) -> BaseException | None:
+        _note_running_task(known)  # an eager task factory runs this before its task is returned
         try:
             await coroutine
         except asyncio.CancelledError:
@@ -326,6 +334,9 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
         return None
 
     tasks.extend(asyncio.ensure_future(guarded(coroutine)) for coroutine in coroutines)
+    known.update(tasks)
+    for task in tasks:
+        task.add_done_callback(known.discard)
     try:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     finally:
@@ -471,7 +482,7 @@ class _Round:
         ]
         work.extend(in_turn(limit(group[0], _MAX_CONCURRENT_GROUPS), group) for group in groups.values())
         try:
-            await _together(work)
+            await _together(work, self.relay._working)
         finally:  # before the store marks what was published, which may take long
             now = time.monotonic()
             self._took.update({identifier: now - sent for identifier, sent in self._sending.items()})
@@ -497,7 +508,7 @@ class _Round:
                     self._unrecorded.append((self._answered(record), result.error))
 
         batches = [records[start : start + _BATCH] for start in range(0, len(records), _BATCH)]
-        await _together([publish(batch) for batch in batches])
+        await _together([publish(batch) for batch in batches], self.relay._working)
         await self.mark_published()
         await self._record_failures()
 
@@ -1180,6 +1191,7 @@ class OutboxRelay:
         self._task: asyncio.Task[Any] | None = None
         """What runs :meth:`run`."""
         self._ended: asyncio.Future[None] | None = None
+        self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()
         self._gave_up = False
         """Whether :meth:`run` ended with an error."""
         self._stopped = asyncio.Event()
@@ -1232,6 +1244,8 @@ class OutboxRelay:
         self._unmarked: list[str] = []
         """Ids of records published in the last round that the store failed to mark."""
         self._settling: set[asyncio.Task[None]] = set()
+        self._working: set[asyncio.Future[Any]] = set()
+        """The tasks of the round in progress, but for the one that settles it."""
         self._register()
 
     def _register(self) -> None:
@@ -1487,7 +1501,11 @@ class OutboxRelay:
             raise
 
     def _settle(self, work: Callable[[], Coroutine[Any, Any, None]]) -> asyncio.Task[None]:
-        task = asyncio.create_task(work())
+        async def settle() -> None:
+            _note_running_task(self._settling)  # an eager task factory runs this before its task is returned
+            await work()
+
+        task = asyncio.create_task(settle())
         self._settling.add(task)
         task.add_done_callback(self._settling.discard)
         return task
@@ -1651,17 +1669,34 @@ class OutboxRelay:
             attempt=attempts,
         )
 
-    async def run(self) -> None:
-        """Publishes continuously until :meth:`stop` is called.
+    @inspect.markcoroutinefunction
+    def run(self) -> Coroutine[Any, Any, None]:
+        """Publishes continuously until :meth:`stop` is called, or ``client.close()``.
 
-        ``await client.run()`` does the same, with signals and the other relays and consumers.
+        ``await client.run()`` does the same, with signals and the other relays and consumers. Both stops reach
+        it from this call on, also before its task has begun: it then does nothing.
 
         Raises:
             RuntimeError: The relay is running already.
             Exception: The error of the store, after ``max_store_failures``.
         """
-        self._begin()
-        await self._run()
+        # Not an async function: that would run no code before its task begins, and miss a stop until then.
+        run = PendingRun()
+        self._pending_runs.add(run)
+        return self._run_until_stopped(run)
+
+    async def _run_until_stopped(self, run: PendingRun) -> None:
+        self._pending_runs.discard(run)
+        if not run.stopped:
+            self._begin()
+            await self._run()
+
+    _run_until_stopped.__qualname__ = "OutboxRelay.run"  # in the repr of its task
+
+    def _stop_pending_runs(self) -> None:
+        """Keeps the calls of :meth:`run` whose tasks have not begun from starting the relay."""
+        for run in list(self._pending_runs):
+            run.stopped = True
 
     def _start(self) -> asyncio.Task[None]:
         """:meth:`run` in a task: running, and so stopped by :meth:`stop`, from now on."""
@@ -1688,6 +1723,14 @@ class OutboxRelay:
                 f"outbox relay {self.name!r} is already {self._state}: client.run() runs the relays of its client,"
                 " so don't run them in a task of your own as well"
             )
+        running = getattr(self.client, "_running_consumers", None)
+        for consumer in running if isinstance(running, set) else ():  # a stand-in for the client may lack it
+            if consumer._within_handler():
+                raise RuntimeError(
+                    f"outbox relay {self.name!r} was run by a handler of consumer {consumer.name!r}: relays stop after"
+                    " the consumers, which would wait for that handler; run it beside the consumers instead"
+                    " (client.run() without arguments runs both)"
+                )
 
     def _begin(self) -> None:
         self._check_idle()
@@ -1765,10 +1808,15 @@ class OutboxRelay:
         )
         raise error
 
+    def _within_round(self) -> bool:
+        """Whether the running task is one of the relay's: a call of its store is what runs."""
+        task = asyncio.current_task()
+        return task is not None and (task is self._task or task in self._settling or task in self._working)
+
     async def _wait_ended(self) -> None:
-        """Waits until :meth:`run` has ended, unless it is what calls this or belongs to another event loop."""
+        """Waits until :meth:`run` has ended, unless it belongs to another event loop."""
         ended = self._ended
-        if ended is None or asyncio.current_task() is self._task or ended.get_loop() is not asyncio.get_running_loop():
+        if ended is None or ended.get_loop() is not asyncio.get_running_loop():
             return
         await asyncio.wait([ended])
 
@@ -1793,7 +1841,8 @@ class OutboxRelay:
         self.stop()
 
     def stop(self) -> None:
-        """Stops :meth:`run` after the current round."""
+        """Stops :meth:`run` after the current round (one whose task has not begun yet does nothing)."""
+        self._stop_pending_runs()
         if self._state == "running":
             self._state = "stopping"
         self._stopped.set()

@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LoopLocal",
+    "PendingRun",
     "as_encodable",
     "by_identity",
     "check_choice",
@@ -32,6 +33,15 @@ __all__ = [
 
 type Duration = float | int | timedelta
 """What options in seconds take: a number of seconds, or a ``timedelta``."""
+
+
+class PendingRun:
+    """A call of the ``run()`` of a consumer or an outbox relay whose task has not begun yet: a stop reaches it too."""
+
+    __slots__ = ("__weakref__", "stopped")
+
+    def __init__(self) -> None:
+        self.stopped = False
 
 
 def encodable(text: str) -> bool:

@@ -226,7 +226,7 @@ The engine never leases more than `concurrency + prefetch` unsettled messages (w
 `prefetch`, plus one batch for each extra receive loop while it runs). A message gives
 its slot back as soon as its settlement starts (the handler returned or raised), so receiving and
 the next handlers do not wait for delete round trips; settlements in progress are bounded
-separately. `consumer.pause()` / `resume()` stop and restart receiving without affecting
+separately. `consumer.pause()` / `resume()` stop and restart receiving (also before the consumer starts) without affecting
 in-flight messages (back-pressure, circuit breaking).
 
 ## Visibility and heartbeats
@@ -386,9 +386,12 @@ Shutdown follows `ShutdownPolicy`:
 A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the drain: handlers
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
-starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+starting, it stops the consumer once it started. A stop also reaches a `run()` whose task has not begun yet, which then
+starts nothing. `client.close()` stops all consumers at once.
 A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
-begins and the call returns at once, since the stop waits for that handler too.
+begins and the call returns at once, since the stop waits for that handler too. A handler cannot run an outbox relay
+(`RuntimeError`), which would wait for the consumers to stop.
+[What each call does in each state](../reference/life-cycle.md) is in the reference.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
 
@@ -411,7 +414,8 @@ others running: give everything to one `client.run()` when it should end togethe
 
 A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
 stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
-messages are released (`release_unfinished`) instead of staying leased while the process lives.
+messages are released (`release_unfinished`) instead of staying leased while the process lives. The same goes for an
+application that cancels all its tasks to shut down.
 
 ## Consume middleware
 

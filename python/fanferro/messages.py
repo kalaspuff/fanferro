@@ -934,6 +934,9 @@ class PreparedMessage:
     delay: float | None = None
     sns_subject: str | None = None
     trace_header: str | None = None
+    trace_attributes: tuple[str, ...] = ()
+    """Attributes with trace context that are left out, the last one first, if the message is too large with them
+    once the URL of its offloaded payload is signed."""
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-compatible representation."""
@@ -943,7 +946,7 @@ class PreparedMessage:
             # Control characters such as NUL are valid UTF-8 but not text that every store keeps
             # (PostgreSQL rejects the JSON escape of U+0000 in jsonb): such bodies go as base64.
             text = None
-        return {
+        data: dict[str, Any] = {
             "version": 1,
             "destination": dict(self.destination),
             "destination_name": self.destination_name,
@@ -957,6 +960,9 @@ class PreparedMessage:
             "sns_subject": self.sns_subject,
             "trace_header": self.trace_header,
         }
+        if self.trace_attributes:  # rare; versions of fanferro that do not know them ignore them
+            data["trace_attributes"] = list(self.trace_attributes)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreparedMessage:
@@ -1011,6 +1017,7 @@ class PreparedMessage:
             delay=delay,
             sns_subject=text("sns_subject"),
             trace_header=text("trace_header"),
+            trace_attributes=tuple(name for name in data.get("trace_attributes", ()) if name in attributes),
         )
 
     def to_json(self) -> str:
@@ -1054,6 +1061,7 @@ class PreparedMessage:
             "delay": self.delay,
             "subject": self.sns_subject,
             "trace_header": self.trace_header,
+            "trace_attributes": self.trace_attributes,
         }
 
 

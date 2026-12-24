@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, Literal
+
+import pytest
 
 import fanferro
 from fanferro.middleware import HandlerNext
@@ -282,3 +284,49 @@ async def test_a_batch_handler_cancelled_from_elsewhere_fails_its_messages_with_
         cause = event.exception.__cause__  # type: ignore[union-attr]
         assert isinstance(cause, asyncio.CancelledError)
         assert cause.args == ("upstream call cancelled",)
+
+
+@pytest.mark.parametrize(
+    ("ordering", "fifo", "together"),
+    [("auto", True, 1), ("auto", False, 3), ("fifo", False, 1), ("none", True, 3)],
+)
+async def test_ordering_says_whether_a_groups_messages_wait_for_each_other(
+    ordering: Literal["auto", "fifo", "none"], fifo: bool, together: int, memory_client: fanferro.Client, name: Any
+) -> None:
+    queue = memory_client.queue(name("ordering") + (".fifo" if fifo else ""))
+    running, most, handled = 0, 0, 0
+    consumer = memory_client.consumer(queue, wait_time=1, ordering=ordering)
+
+    @consumer.route(OrderCreated)
+    async def handle(order: OrderCreated) -> None:
+        nonlocal running, most, handled
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.2)
+        running -= 1
+        handled += 1
+
+    async with memory_client:
+        await queue.send_batch(
+            [fanferro.OutgoingMessage(body=OrderCreated(order_id=i), group_id="g") for i in range(3)]
+        )
+        await consume_until(consumer, lambda: handled == 3)
+    assert most == together
+
+
+@pytest.mark.parametrize("heartbeat", [True, False])
+async def test_a_consumer_without_heartbeat_extends_no_message(
+    heartbeat: bool, memory_client: fanferro.Client, name: Any
+) -> None:
+    queue, handled = memory_client.queue(name("no-heartbeat")), asyncio.Event()
+    consumer = memory_client.consumer(queue, wait_time=1, visibility_timeout=3, heartbeat=heartbeat)
+
+    @consumer.route(OrderCreated)
+    async def handle(order: OrderCreated) -> None:
+        await asyncio.sleep(2.3)
+        handled.set()
+
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consume_until(consumer, handled.is_set)
+    assert bool(consumer.stats().engine.lease_extensions) is heartbeat
