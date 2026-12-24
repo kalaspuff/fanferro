@@ -477,7 +477,8 @@ runs (`ttl`: 7 days by default, for shared stores; the in-memory store holds eve
 last `ttl` in memory, so give it an hour: duplicates usually arrive within minutes), marks it completed when the handler succeeds, and acks later copies without running the
 handler (`message.duplicate`, `consumer.stats().duplicates`). A copy that arrives while another
 consumer holds the claim is postponed by `retry_delay` (30 s; `idempotent(retry_delay=1)` in
-tests). Several processes need a shared store: implement `fanferro.idempotency.IdempotencyStore`
+tests). While the store is out, messages go back for longer each time, for about an hour until they are dead-lettered;
+give its client timeouts. Several processes need a shared store: implement `fanferro.idempotency.IdempotencyStore`
 (`claim`, `complete`, `release`) on Redis, DynamoDB or SQL. For exactly-once *effects*, use the
 inbox pattern instead: insert `message.id` into a processed-messages table in the same database
 transaction as the handler's writes, and return without doing anything when it is already there.

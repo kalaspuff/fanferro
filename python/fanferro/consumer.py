@@ -2347,7 +2347,7 @@ class Consumer:
         """Tries a message later whose handler could not run, since something it needs is out."""
         self._stats.failed += 1
         exhausted = self.retry_policy.exhausted(message.attempt)
-        action = self.dead_letter_policy.on_exhausted if exhausted else "retry"
+        action = self._unread_action if exhausted else "retry"
         self._emit(
             EventKind.MESSAGE_FAILED,
             f"handler could not run ({action}{', retries exhausted' if exhausted else ''})",
@@ -2358,10 +2358,14 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        if exhausted:
-            await self._apply_action(message, action, "retries exhausted", error)
-        else:
-            await self._settle_safely(message, "retry", error, delay=_UNFETCHED_BACKOFF.delay(message.attempt))
+        delay = None if exhausted else _UNFETCHED_BACKOFF.delay(message.attempt)
+        await self._apply_action(message, action, "retries exhausted" if exhausted else "not run", error, delay)
+
+    @property
+    def _unread_action(self) -> FailureAction:
+        """What becomes of a message without attempts that no handler has seen: it is not dropped."""
+        action = self.dead_letter_policy.on_exhausted
+        return "dead_letter" if action == "discard" else action
 
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
         message = self._undecoded_message(delivery)
@@ -2385,10 +2389,7 @@ class Consumer:
             retryable=retryable,
         )
         if delivery.unfetched:
-            # Not dropped: nobody has read it.
-            action = self.dead_letter_policy.on_exhausted
-            action = "dead_letter" if action == "discard" else action
-            await self._apply_action(message, action, "maximum attempts exceeded", error)
+            await self._apply_action(message, self._unread_action, "maximum attempts exceeded", error)
         elif retryable and not self.retry_policy.exhausted(message.attempt):
             await self._apply_action(message, "retry", "transient decode failure", error)
         else:

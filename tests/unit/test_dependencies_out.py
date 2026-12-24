@@ -86,7 +86,12 @@ class Worker:
         self.queue = self.client.queue(f"work{suffix}", dead_letter=dead)
         self.handled: list[tuple[str, int]] = []
         middleware = [idempotent(store, **options)] if store is not None else []
-        self.consumer = self.client.consumer(self.queue, self.handle, middleware=middleware)
+        # Neither says anything of a message that nobody has read.
+        policies: dict[str, Any] = {
+            "retry": fanferro.RetryPolicy(strategy="requeue"),
+            "dead_letter": fanferro.DeadLetterPolicy(on_exhausted="discard"),
+        }
+        self.consumer = self.client.consumer(self.queue, self.handle, middleware=middleware, **policies)
 
     async def handle(self, message: fanferro.Message[Any]) -> None:
         self.handled.append((message.data.decode(), message.receive_count))
