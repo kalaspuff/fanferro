@@ -11,6 +11,7 @@ mod connections;
 mod credential_source;
 mod credentials;
 pub(crate) mod errors;
+mod fetch;
 mod s3;
 mod sns;
 mod sqs;
@@ -28,8 +29,6 @@ use aws_types::app_name::AppName;
 use aws_types::region::Region;
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
-use time::macros::format_description;
-use time::{OffsetDateTime, PrimitiveDateTime};
 use tokio::sync::OnceCell;
 
 use answers::Answers;
@@ -38,11 +37,12 @@ use credential_source::{Chain, ProviderHttp};
 use credentials::{Cache, Refusals};
 pub(crate) use errors::classify;
 use errors::map_sdk_error;
+use fetch::ReqwestFetch;
 pub use s3::AwsObjectStore;
 pub use sns::AwsSns;
 pub use sqs::AwsSqs;
 
-use super::{Backend, BackendKind, HttpFetch, IN_FLIGHT_LIMIT, IdentityApi};
+use super::{Backend, BackendKind, IN_FLIGHT_LIMIT, IdentityApi};
 use crate::error::{Error, Result};
 use crate::events::EventBus;
 use crate::util::duration_from_secs;
@@ -394,101 +394,11 @@ impl IdentityApi for AwsIdentity {
     }
 }
 
-/// `reqwest`-based fetcher for presigned URLs. Its client is built on first use: building it loads
-/// the system's root certificates (milliseconds), which most applications never need.
-///
-/// Redirects are not followed: the transport checks the URL of a pointer against the allowed hosts
-/// before fetching it, and a redirect would lead the request to a host it never checked.
-#[derive(Debug, Default)]
-struct ReqwestFetch {
-    client: OnceCell<reqwest::Client>,
-}
-
-impl ReqwestFetch {
-    async fn client(&self) -> Result<&reqwest::Client> {
-        self.client
-            .get_or_try_init(|| async {
-                reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(300))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .user_agent(concat!("fanferro/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|err| Error::config(format!("cannot build HTTP client: {err}")))
-            })
-            .await
-    }
-}
-
-#[async_trait]
-impl HttpFetch for ReqwestFetch {
-    async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
-        let mut response =
-            self.client().await?.get(url).send().await.map_err(|err| Error::Http(redact_url_error(&err)))?;
-        let status = response.status();
-        if status.is_redirection() {
-            return Err(Error::Payload(format!(
-                "payload URL answered with a redirect (HTTP {status}); redirects are not followed, so that a \
-                 pointer cannot lead to a host outside the allowed hosts"
-            )));
-        }
-        if !status.is_success() {
-            return Err(if status.as_u16() == 404 || status.as_u16() == 403 {
-                inaccessible_url_error(url, status, OffsetDateTime::now_utc())
-            } else {
-                Error::Http(format!("GET returned HTTP {status}"))
-            });
-        }
-        let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes)?;
-        while let Some(chunk) = response.chunk().await.map_err(|err| Error::Http(redact_url_error(&err)))? {
-            buffer.push(&chunk)?;
-        }
-        Ok(buffer.finish())
-    }
-}
-
-/// Why a presigned URL was refused: it expired (by its `X-Amz-Date` and `X-Amz-Expires`), or it
-/// is not accessible for another reason. The URL itself is left out: it carries credentials.
-fn inaccessible_url_error(url: &str, status: reqwest::StatusCode, now: OffsetDateTime) -> Error {
-    let parsed = reqwest::Url::parse(url).ok();
-    let parameter =
-        |name: &str| parsed.as_ref()?.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
-    let signed_at = parameter("X-Amz-Date").and_then(|date| {
-        PrimitiveDateTime::parse(&date, format_description!("[year][month][day]T[hour][minute][second]Z")).ok()
-    });
-    let lifetime = parameter("X-Amz-Expires").and_then(|seconds| seconds.parse::<i64>().ok());
-    if let (Some(signed_at), Some(lifetime)) = (signed_at, lifetime) {
-        let expired_at = signed_at.assume_utc() + time::Duration::seconds(lifetime);
-        if expired_at <= now {
-            return crate::transport::claim_check::expired_url_error(expired_at);
-        }
-    }
-    let reason = if parameter("X-Amz-Security-Token").is_some() {
-        "it was signed with temporary credentials, which may have expired"
-    } else {
-        "it may have expired"
-    };
-    Error::Payload(format!("payload URL is not accessible (HTTP {status}); {reason}"))
-}
-
-/// Formats a reqwest error without the URL (presigned URLs contain credentials).
-fn redact_url_error(err: &reqwest::Error) -> String {
-    let mut text = err.to_string();
-    if let Some(url) = err.url() {
-        text = text.replace(url.as_str(), "<redacted url>");
-    }
-    if err.is_timeout() {
-        text.push_str(" (timeout)");
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     use futures::StreamExt;
-    use time::macros::datetime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
@@ -813,67 +723,5 @@ mod tests {
         let error = s3("403 Forbidden", "AccessDenied", owner).await.unwrap_err();
         assert_eq!(error.aws().and_then(|aws| aws.code.as_deref()), Some("AccessDenied"), "{error:?}");
         assert!(!s3("404 Not Found", "NoSuchBucket", owner).await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn payload_urls_are_not_redirected() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn answer(listener: tokio::net::TcpListener, response: String) {
-            let (mut connection, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = connection.read(&mut request).await.unwrap();
-            connection.write_all(response.as_bytes()).await.unwrap();
-        }
-
-        // An allowed host that redirects to another one: the transport checked only the first.
-        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_address = target.local_addr().unwrap();
-        let visited = Arc::new(AtomicBool::new(false));
-        let target = tokio::spawn({
-            let visited = visited.clone();
-            async move {
-                let (mut connection, _) = target.accept().await.unwrap();
-                visited.store(true, Ordering::SeqCst);
-                let mut request = [0u8; 1024];
-                let _ = connection.read(&mut request).await.unwrap();
-                let response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret";
-                connection.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let redirecting = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = redirecting.local_addr().unwrap();
-        let redirect = format!(
-            "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/latest/meta-data/\r\n\
-             Content-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let server = tokio::spawn(answer(redirecting, redirect));
-        let result = ReqwestFetch::default().get(&format!("http://{address}/payload"), 1024).await;
-        server.await.unwrap();
-        target.abort();
-        assert!(!visited.load(Ordering::SeqCst), "the redirect target was requested");
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::Payload(_)), "{error:?}");
-        assert!(error.to_string().contains("HTTP 302"), "{error}");
-        assert!(!error.is_retryable(), "a redirect is not transient");
-    }
-
-    #[test]
-    fn expired_presigned_urls_say_when_they_expired() {
-        let url = "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=20261016T120000Z\
-                   &X-Amz-Expires=3600&X-Amz-Signature=abc";
-        let forbidden = reqwest::StatusCode::FORBIDDEN;
-        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 13:00 UTC)).to_string();
-        assert!(error.contains("expired at 2026-10-16T13:00:00Z"), "{error}");
-        assert!(!error.contains("Signature"), "the URL is left out: {error}");
-        let error = inaccessible_url_error(url, forbidden, datetime!(2026-10-16 12:59 UTC)).to_string();
-        assert!(error.contains("not accessible (HTTP 403 Forbidden); it may have expired"), "{error}");
-        let session = format!("{url}&X-Amz-Security-Token=token");
-        let error = inaccessible_url_error(&session, forbidden, datetime!(2026-10-16 12:30 UTC)).to_string();
-        assert!(error.contains("temporary credentials"), "{error}");
-        let error = inaccessible_url_error("not a url", reqwest::StatusCode::NOT_FOUND, OffsetDateTime::now_utc());
-        assert!(error.to_string().contains("HTTP 404"), "{error}");
     }
 }
