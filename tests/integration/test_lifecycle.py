@@ -4,7 +4,9 @@ import asyncio
 import os
 import signal
 import time
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1135,10 +1137,12 @@ async def test_a_fifo_group_whose_task_never_ran_works_after_a_restart(
 
     async with memory_client:
         await consumer.start()
-        consumer._sequencer.submit("g", object())  # type: ignore[arg-type] - never processed
+        waiting = SimpleNamespace(sqs_message_id="1", release=AsyncMock())
+        consumer._sequencer.submit("g", cast(Any, waiting))
         for task in list(consumer._tasks):
             task.cancel()  # before it ran
         await consumer.stop()
+        waiting.release.assert_awaited_once()
         await queue.send({"id": "g1"}, group_id="g", deduplication_id="g1")
         await consumer.run_until_idle(idle_for=0.5, timeout=15)
     assert seen == ["g1"]

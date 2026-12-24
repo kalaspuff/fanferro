@@ -460,6 +460,16 @@ class _GroupSequencer:
     def __init__(self, consumer: Consumer) -> None:
         self._consumer = consumer
         self._pending: dict[str, deque[Delivery]] = {}
+        self._left: list[Delivery] = []
+        """What waited behind messages whose tasks were cancelled."""
+
+    def take(self) -> list[Delivery]:
+        """What waits and is not to begin any more: for the stop to hand back."""
+        waiting, self._left = self._left, []
+        for queue in self._pending.values():
+            waiting.extend(queue)
+            queue.clear()
+        return waiting
 
     def submit(self, group: str, delivery: Delivery) -> None:
         queue = self._pending.get(group)
@@ -509,6 +519,7 @@ class _GroupSequencer:
             if counted:
                 self._consumer._waiting -= 1
             self._pending.pop(group, None)
+            self._left.extend(queue)
             self._consumer._task_ended()
 
 
@@ -1582,6 +1593,12 @@ class Consumer:
             raise
         finally:
             self._close_batchers()
+            if policy.release_prefetched:
+                # Those of groups whose handler was cancelled, or still runs: with release_unfinished=False the engine
+                # leaves them.
+                for delivery in self._sequencer.take():
+                    self._note_handed_back(delivery)
+                    releases.append(_begun_task(self._release_quietly(delivery), f"fanferro-{self.name}-release"))
             # To the end also when this is cancelled meanwhile, as when every task is: what the engine still sends
             # would be lost with the process, and hide its messages until their visibility timeouts ran out. It
             # gives up what gets no answer after about 10 s. (Futures of the engine's, which nobody else cancels.)

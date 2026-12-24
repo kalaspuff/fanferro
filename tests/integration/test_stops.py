@@ -232,19 +232,21 @@ async def test_a_group_ends_with_the_run_of_its_handler(
         assert (await queue.approximate_count()).visible == 1
 
 
+@pytest.mark.parametrize("swallows", [True, False])
 @pytest.mark.parametrize(
     ("release_prefetched", "release_unfinished", "visible"),
     [(True, True, 2), (True, False, 2), (False, True, 2), (False, False, 0)],
 )
 async def test_a_group_begins_no_message_after_the_drain_deadline(
-    release_prefetched: bool, release_unfinished: bool, visible: int, memory_client: fanferro.Client
+    release_prefetched: bool, release_unfinished: bool, visible: int, swallows: bool, memory_client: fanferro.Client
 ) -> None:
     # It did once a cancelled handler returned as if nothing was, and the stop released the message meanwhile.
+    # And with a handler that is cancelled, only its group knew the messages that waited, and they stayed hidden.
     queue, handled = memory_client.queue("stops-late.fifo"), []
 
     async def handler(message: fanferro.Message[Any]) -> None:
         handled.append(message.json()["n"])
-        with contextlib.suppress(asyncio.CancelledError):
+        with contextlib.suppress(*([asyncio.CancelledError] if swallows else [])):
             await asyncio.sleep(3600)
 
     policy = fanferro.ShutdownPolicy(
@@ -257,7 +259,8 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(
         await wait_for(lambda: bool(handled) and not consumer.stats().engine.buffered)
         await consumer.stop()
         assert handled == [0]
-        assert (await queue.approximate_count()).visible == visible
+        # What the handler had is unfinished, unless it returned: then it is acked.
+        assert (await queue.approximate_count()).visible == visible + (release_unfinished and not swallows)
 
 
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
