@@ -70,26 +70,11 @@ if TYPE_CHECKING:
     from fanferro.codecs import Codec
     from fanferro.consumer import Consumer
     from fanferro.envelopes import Envelope
-    from fanferro.messages import HeaderValue
     from fanferro.options import ConsumerOptions, QueuePublishOptions, SubscriptionOptions, TopicPublishOptions
     from fanferro.payloads import LargePayloads
     from fanferro.routing import AnyHandler, Router
 
 __all__ = ["Queue", "Subscription", "Topic"]
-
-
-def _with_headers(payload: Payload, headers: Mapping[str, HeaderValue]) -> Payload:
-    return Payload(
-        payload.data,
-        content_type=payload.content_type,
-        message_type=payload.message_type,
-        id=payload.id,
-        time=payload.time,
-        source=payload.source,
-        subject=payload.subject,
-        data_schema=payload.data_schema,
-        headers=headers,
-    )
 
 
 class _Unset(enum.Enum):
@@ -399,6 +384,8 @@ class _Destination(_Resource):
             if attributes is None:
                 attributes = dict(wire.attributes)
             wire = self._fit_trace(wire, attributes, trace_attributes or {}, trace_headers, message, payload, envelope)
+            for name in trace_headers:  # of this send only: the application may send the message again
+                del message.headers[name]
         return wire, message_type
 
     def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
@@ -448,8 +435,8 @@ class _Destination(_Resource):
         """Takes the trace context out again as far as it takes the message over the destination's size limit.
 
         First the ``headers`` that it added to the envelope (attributes, where there are any, say the same), then the
-        attributes, the last one of :meth:`_add_trace_attributes` first. A message that is too large without them keeps
-        them: it is refused, and its error tells the size.
+        attributes, ``traceparent`` last of each. A message that is too large without them keeps them: it is refused,
+        and its error tells the size.
         """
         core, info = self._client._core_client, self._info
         if core is None or info is None:
@@ -468,21 +455,22 @@ class _Destination(_Resource):
         if body <= near:
             return wire
         added = [key for key in trace if key in attributes and key not in message.attributes]
+        carried = sorted(headers, key=lambda name: (name != "traceparent", name))
+        kept = dict(payload.headers)
         dropped: list[str] = []
         fitting = wire
         while not self._fits(core, info, fitting, message):
-            if headers:
-                dropped = sorted(headers, reverse=True)
-                kept = {name: value for name, value in payload.headers.items() if name not in headers}
-                fitting = self._wrap(_with_headers(payload, kept), envelope).replace(attributes=attributes)
-                headers = _NO_NAMES
+            if carried:
+                dropped.append(carried.pop())
+                del kept[dropped[-1]]
+                fitting = self._wrap(payload.replace(headers=kept), envelope).replace(attributes=attributes)
             elif added:
                 dropped.append(added.pop())
                 del attributes[dropped[-1]]
                 fitting = fitting.replace(attributes=attributes)
             else:
                 return wire
-        lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added]
+        lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added and key not in carried]
         if lost:
             self._warn_of_trace_left_out(lost, message, f"it would be larger than {limit} bytes", "the size")
         return fitting

@@ -463,14 +463,15 @@ async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str,
         meter_provider=meter_provider,
         propagation=Propagation(inject=inject),
     )
-    payloads, attributes = None, {}
+    payloads: fanferro.LargePayloads | None = None
+    attributes: dict[str, Any] = {}
     if how == "not to be offloaded":
         payloads = fanferro.LargePayloads(bucket="payloads", max_bytes=100)
     elif how == "custom types":
         attributes = {f"a{n}": fanferro.AttributeValue("String." + "t" * 200, "v") for n in range(7)}
 
-    async def taken(client: fanferro.Client) -> tuple[list[bool], list[bool]]:
-        """Which sizes the queue takes, and whether the messages that it took carry the trace."""
+    async def taken(client: fanferro.Client) -> tuple[list[bool], list[list[str]]]:
+        """Which sizes the queue takes, and what the messages that it took carry of the trace."""
         assert client.broker is not None
         client.broker.create_bucket("payloads")
         limit = {"custom types": 2048, "not to be offloaded": 8192}.get(how, 1024)
@@ -482,13 +483,20 @@ async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str,
         )
         sizes = []
         for size in range(300, 1100, 7) if limit < 8192 else range(7400, 8200, 7):
-            try:
-                await queue.send(b"x" * size, id="1", time=_NOON, attributes=attributes)
-            except fanferro.MessageTooLargeError:
-                sizes.append(False)
-            else:
-                sizes.append(True)
-        traced = ['"traceparent"' in m.body or "traceparent" in m.raw_attributes for m in await testing.peek(queue)]
+            message = fanferro.OutgoingMessage(b"x" * size, id="1", time=_NOON, attributes=attributes)
+            for again in (False, True):  # sending it does not change it
+                try:
+                    await queue.send(message)
+                except fanferro.MessageTooLargeError:
+                    sizes.append(False)
+                else:
+                    sizes.append(True)
+                assert not again or sizes[-1] == sizes[-2]
+            assert not message.headers
+        keys = ("traceparent", "tracestate")
+        traced = [
+            [key for key in keys if f'"{key}"' in m.body or key in m.raw_attributes] for m in await testing.peek(queue)
+        ]
         return sizes, traced
 
     async with testing.memory_client(telemetry=fanferro.Telemetry.disabled()) as plain:
@@ -502,7 +510,7 @@ async def test_a_message_that_is_sent_without_a_trace_is_sent_with_one(how: str,
         finally:
             otel_context.detach(token)
     assert sizes == expected
-    assert [carried for carried, _ in itertools.groupby(traced)] == [True, False]
+    assert [carried for carried, _ in itertools.groupby(traced)] == [["traceparent", "tracestate"], ["traceparent"], []]
 
 
 async def test_link_mode_and_errors(otel: Any, name: Any) -> None:
