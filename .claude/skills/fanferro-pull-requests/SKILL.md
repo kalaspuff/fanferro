@@ -49,6 +49,9 @@ or hand-over in that path. Only an agent that cannot push hands its work over as
   | Windows | 3.12 | also 3.15 |
   | uvloop (Linux x86_64) | 3.12 | the same |
 
+  A pull request that changes the version also waits for the release builds
+  (`.claude/skills/fanferro-release`).
+
   Ask for all of them, once and when the change is ready, if it touches the event loop, the binding
   (`crates/fanferro-py`), what only a version or platform left out can show, or CI itself:
   `gh pr edit <n> --add-label full-ci`, then push. The label counts for the runs that later pushes

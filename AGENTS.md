@@ -29,6 +29,7 @@ skills/fanferro/SKILL.md       Skill for agents of applications using fanferro (
 .claude/skills/                Skills for agents developing fanferro (this repository)
 scripts/                       check_consistency.py, check_snippets.py (the docs' Python code under each type
                                checker), generate_reference.py, release.py, release_notes.py,
+                               pypi_files.py (a release's files that PyPI has already),
                                smoke_test.py (run against every built wheel), benchmark.py,
                                performance_page.py (measures releases and writes docs/performance.md's tables),
                                third_party_licenses.py (writes THIRD-PARTY-LICENSES; texts that crates lack are
@@ -296,10 +297,11 @@ purpose ```` ```python fragment ```` with a sentence saying why.
 * Release: run the "Prepare release" workflow (or `uv run --no-project scripts/release.py <version>`)
   → polish the generated CHANGELOG.md section and squash-merge the release PR → the `v<version>` tag
   is created → `release.yml` builds wheels (Linux x86_64/aarch64 glibc+musl, macOS, Windows) and the
-  sdist, smoke-tests them, waits for CI on the tagged commit, creates the GitHub release with the
-  changelog section as notes, and publishes to PyPI (trusted publishing). The release PR runs the
+  sdist, smoke-tests them, waits for CI on the tagged commit, drafts the GitHub release with the
+  changelog section as notes, publishes to PyPI (trusted publishing) once a person has approved the
+  upload, and then makes the GitHub release public. The release PR runs the
   same builds and smoke tests first (when it is opened with the `RELEASE_TOKEN` secret, which lets
-  it start workflows). See `.claude/skills/fanferro-release`.
+  it start workflows), and `ci-ok` waits for them when a pull request changes the version. See `.claude/skills/fanferro-release`.
 
 ## Things to avoid
 
