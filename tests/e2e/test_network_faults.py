@@ -1,7 +1,8 @@
 """fanferro's AWS client over connections and answers that go wrong (``tests/fault_proxy.py``), against MiniStack.
 
-The table: every operation with every fault, once. A call goes on to succeed when something answered in AWS's
-place, broke the connection or said nothing, and whatever is reported as sent was stored.
+The table: everything that stores a message, or its payload, with every fault, once. A call goes on to succeed
+when something answered in AWS's place, broke the connection or said nothing, and whatever is reported as sent
+was stored.
 """
 
 from __future__ import annotations

@@ -55,7 +55,9 @@ where
             let kind = match refused {
                 // Credentials that are loaded again: the next call gets others.
                 Some(Refused { passes: true }) => AwsErrorKind::Transient,
-                _ if is_foreign(code.as_deref(), status) => AwsErrorKind::Transient,
+                _ if err.raw_response().is_some_and(|response| is_foreign(code.as_deref(), response)) => {
+                    AwsErrorKind::Transient
+                }
                 _ => classify(code.as_deref(), message.as_deref(), status),
             };
             (kind, code, message)
