@@ -125,7 +125,7 @@ async def test_the_copy_of_a_dead_letter_is_stored_before_the_original_is_delete
     assert len(await direct.queue(dead_letter.name).peek()) == 1
 
 
-@pytest.mark.parametrize("kind", ["empty", "html-200", "bad-json", "html-502", "html-429"])
+@pytest.mark.parametrize("kind", ["empty", "html-200", "bad-json", "html-502", "html-429", "html-404", "html-403"])
 async def test_errors_name_what_answered_instead_of_aws(kind: Kind, proxy: FaultProxy, name: Any) -> None:
     async with connect(proxy, aws_retry=dataclasses.replace(RETRY, max_attempts=1)) as client:
         topic = client.topic(name("t"))
@@ -164,6 +164,34 @@ async def test_a_consumer_says_that_its_network_is_gone_and_goes_on_when_it_is_b
         await queue.send({"n": 1})
         await asyncio.wait_for(handled.wait(), 30)
         assert consumer.health().ready()
+        await consumer.stop()
+
+
+async def test_a_proxy_that_says_404_does_not_end_a_consumer(
+    proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """Nor does it take the queue for missing, or the consumer for one without permissions."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    handled = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.set()
+
+    async with connect(proxy) as client:
+        consumer = client.consumer(client.queue(queue.name), handle, wait_time=1, max_receive_failures=3)
+        await consumer.start()
+        for kind in ("html-404", "html-403", "html-400"):
+            failed = consumer.stats().engine.receive_errors
+            proxy.fail("sqs:ReceiveMessage", Fault(kind, applied=False))
+            await wait_for(lambda failed=failed: consumer.stats().engine.receive_errors >= failed + 2, timeout=20)  # type: ignore[misc]
+        health = consumer.health()
+        assert health.last_error is not None
+        assert health.last_error.retryable
+        assert (health.state, health.healthy()) == ("running", True)
+        proxy.heal()
+        await queue.send({"n": 1})
+        await asyncio.wait_for(handled.wait(), 30)
         await consumer.stop()
 
 

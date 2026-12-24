@@ -45,6 +45,9 @@ type Kind = Literal[
     "length-too-short",  # Content-Length ends the answer early
     "empty",  # 200 without a body
     "html-200",
+    "html-400",  # a proxy's pages, which say nothing about the call
+    "html-403",
+    "html-404",
     "html-429",
     "html-502",
     "html-503",
@@ -177,7 +180,14 @@ _SKEWED = {
     "skewed-ahead": "Signature not yet current: 20260101T001000Z is still later than 20260101T000500Z "
     "(20260101T000000Z + 5 min.)",
 }
-_REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 429: "Too Many Requests", 500: "Internal Server Error"}
+_REASONS = {
+    200: "OK",
+    400: "Bad Request",
+    403: "Forbidden",
+    404: "Not Found",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+}
 
 
 def _made_up(operation: str, kind: Kind) -> _Message | None:
@@ -188,7 +198,7 @@ def _made_up(operation: str, kind: Kind) -> _Message | None:
             body = b""
         case "bad-json":
             body, content_type = b'{"Messages": [{"MessageId": "x", ', "application/x-amz-json-1.0"
-        case "html-200" | "html-429" | "html-502" | "html-503" | "html-504":
+        case "html-200" | "html-400" | "html-403" | "html-404" | "html-429" | "html-502" | "html-503" | "html-504":
             status, body = int(kind[5:]), HTML
         case "status-429" | "status-503":
             status, headers = int(kind[7:]), [("Retry-After", "1")]

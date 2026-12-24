@@ -291,8 +291,9 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
 * After a call that got no answer the client opens new connections: those that lay idle are likely as dead (a NAT
   gateway that failed over, a service that moved to other addresses), and each would cost a call its timeout.
 * An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
-  `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
-  retried, and the error (`kind="transient"`) says what came instead.
+  `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. Nor does it count
+  as a refusal: the `404` or `403` of a proxy, without an error code or a request id of AWS's, says nothing about
+  the queue or your permissions. The call is retried, and the error (`kind="transient"`) says what came instead.
 * Batch entries the service reports as failed are retried individually
   (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only, except that the
   entries of one SNS refuses as invalid are sent one by one. With

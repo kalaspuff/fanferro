@@ -56,6 +56,8 @@ class Server:
                 self.send_header("content-length", str(len(content)))
                 self.send_header("x-aws-ec2-metadata-token-ttl-seconds", "21600")  # of the metadata service's token
                 self.send_header("etag", '"e"')  # as S3 says of an object
+                if not content.startswith(b"<html"):
+                    self.send_header("x-amzn-requestid", "r")
                 self.end_headers()
                 self.wfile.write(content)
 
@@ -219,7 +221,8 @@ class FakeAws(Server):
 
     ``mode`` is what it does: ``"ok"``, ``"down"`` (500), ``"denied"`` (403), ``"hang"`` (no answer until ``mode``
     changes), ``"gone"`` (closes the connection without a word), ``"nonsense"``, ``"expired"`` (credentials whose
-    time was up when they were handed out) or ``"skewed"`` (STS refuses requests as signed too long ago).
+    time was up when they were handed out), ``"skewed"`` (STS refuses requests as signed too long ago) or ``"proxy"``
+    (something on the way says 403 in its place).
     ``token`` is the only one it takes, when set: ``rotate`` is called after each load to make the next.
     """
 
@@ -259,6 +262,8 @@ class FakeAws(Server):
                 return None
             if self.mode == "nonsense":
                 return 200, f"<html>{SECRET}".encode()
+            if self.mode == "proxy":
+                return 403, f"<html>{SECRET}".encode()
             if self.mode == "down":
                 return 500, f"it broke {SECRET}".encode()
             return self._respond(request, body)

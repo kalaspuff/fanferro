@@ -44,20 +44,20 @@ where
         }
         SdkError::ServiceError(context) => {
             let service_error = context.err();
-            let code = service_error.code().map(str::to_string);
+            let head = operation == "HeadBucket";
+            let foreign = err.raw_response().is_some_and(|response| is_foreign(response, head));
+            let code = service_error.code().filter(|_| !foreign).map(str::to_string);
             let mut message = service_error.message().map(str::to_string);
             let empty = service_error.source().is_some_and(|source| source.is::<ErrorMetadata>());
             // An answer without a body (S3's to `HeadBucket`) says nothing more: its cause is a struct of ids.
-            if code.is_none() && message.is_none() {
-                message = err.raw_response().and_then(|response| foreign_answer(response, service_error, empty));
+            if code.is_none() && (message.is_none() || foreign) {
+                message = err.raw_response().and_then(|response| foreign_answer(response, service_error, empty, head));
             }
             let refused = err.raw_response().and_then(|response| response.extension::<Refused>());
             let kind = match refused {
                 // Credentials that are loaded again: the next call gets others.
                 Some(Refused { passes: true }) => AwsErrorKind::Transient,
-                _ if err.raw_response().is_some_and(|response| is_foreign(code.as_deref(), response)) => {
-                    AwsErrorKind::Transient
-                }
+                _ if foreign => AwsErrorKind::Transient,
                 _ => classify(code.as_deref(), message.as_deref(), status),
             };
             (kind, code, message)
@@ -69,14 +69,20 @@ where
 
 /// What to say of an answer without an error of AWS's, such as a proxy's page: its status, what it is, and what
 /// the SDK could not make of it (`unread`: nothing). `None` for AWS's own answers without a body.
-fn foreign_answer(response: &HttpResponse, error: &(dyn std::error::Error + 'static), unread: bool) -> Option<String> {
+fn foreign_answer(
+    response: &HttpResponse,
+    error: &(dyn std::error::Error + 'static),
+    unread: bool,
+    head: bool,
+) -> Option<String> {
     let status = response.status().as_u16();
     let blank = response.body().bytes().is_none_or(<[u8]>::is_empty);
-    if blank && (has_request_id(response) || (400..500).contains(&status)) {
+    if blank && (has_request_id(response) || head && (400..500).contains(&status) && !is_foreign(response, head)) {
         return None;
     }
     let kind = response.headers().get("content-type").map(|kind| format!(" ({kind})")).unwrap_or_default();
-    let cause = if unread { String::new() } else { format!(": {}", describe(error)) };
+    // The SDK reads a `404` to a `HEAD` as `NotFound`, which is what it is not.
+    let cause = if unread || head { String::new() } else { format!(": {}", describe(error)) };
     Some(format!("HTTP {status}{kind} without an error of AWS's, perhaps from a proxy on the way to it{cause}"))
 }
 
