@@ -64,6 +64,7 @@ use crate::retry::RateLimiter;
 use crate::transport::DecodedBody;
 use crate::transport::claim_check::{may_pass, url_host};
 use crate::transport::sns_notification::{self, SnsInfo, SnsMessageKind};
+use crate::transport::sns_signature::is_served_in;
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
 use config::Settings;
@@ -303,8 +304,11 @@ pub struct ReceiveHealth {
     pub last_error: Option<ReceiveFailure>,
     /// Fetches of offloaded payloads that failed for a reason that may pass (see [`Delivery::unfetched`]).
     pub payloads: FetchHealth,
-    /// Likewise the certificates of SNS signatures.
+    /// Likewise the certificates of SNS signatures that the SNS endpoint of the queue's region serves.
     pub sns_certificates: FetchHealth,
+    /// Likewise those of other regions. Whoever may send to the queue chooses the region a message names, so a
+    /// failure says nothing sure about the consumer.
+    pub foreign_certificates: FetchHealth,
 }
 
 /// How fetching what messages need goes: a payload from S3, the certificate of an SNS signature.
@@ -374,6 +378,7 @@ struct HealthState {
     reports: Reports,
     payloads: FetchHealth,
     sns_certificates: FetchHealth,
+    foreign_certificates: FetchHealth,
 }
 
 /// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
@@ -385,7 +390,7 @@ const SETTLE_GRACE: Duration = Duration::from_secs(8);
 /// How often fetches that fail are reported with an event.
 const FETCH_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failed fetch a run of them ends without one that succeeds: the message may have been
-/// dead-lettered or deleted, and a consumer is not ready while certificates fail (one crafted message is enough).
+/// dead-lettered or deleted, and a consumer is not ready while the certificates of its region fail.
 const FETCH_RUN_TIMEOUT: Duration = Duration::from_secs(360);
 
 impl HealthState {
@@ -401,7 +406,13 @@ impl HealthState {
             reports: Reports::default(),
             payloads: FetchHealth::default(),
             sns_certificates: FetchHealth::default(),
+            foreign_certificates: FetchHealth::default(),
         }
+    }
+
+    /// The health of the SNS endpoint of the queue's region, or that of the others.
+    fn certificates(&mut self, own_region: bool) -> &mut FetchHealth {
+        if own_region { &mut self.sns_certificates } else { &mut self.foreign_certificates }
     }
 
     fn gap(&self, now: Instant) -> Duration {
@@ -761,16 +772,17 @@ impl EngineInner {
         // SNS does not sign, are unwrapped as not verified. A signature that cannot be
         // checked for now (the certificate cannot be fetched) is no reason to fail the message.
         if let Ok(Some(document)) = &mut unwrapped {
+            let url = document.signed.signing_cert_url.as_deref().unwrap_or_default();
+            let own_region = is_served_in(url, self.client.region());
             match self.client.verify_sns_signature(&document.signed).await {
                 Ok(verified) => {
                     document.info.verified = verified;
                     if verified {
-                        self.health.lock().sns_certificates.end();
+                        self.health.lock().certificates(own_region).end();
                     }
                 }
                 Err(error) if error.is_retryable() => {
-                    let host = document.signed.signing_cert_url.as_deref().and_then(url_host).unwrap_or_default();
-                    self.certificate_unavailable(&message, &host, &error);
+                    self.certificate_unavailable(&message, &url_host(url).unwrap_or_default(), own_region, &error);
                     return Some(Delivery {
                         lease: held.take()?,
                         sns: None,
@@ -848,9 +860,16 @@ impl EngineInner {
 
     /// Records that the certificate of an SNS signature cannot be fetched for now, and reports it once a minute. A
     /// consumer without a route to the SNS endpoint (a private subnet without a NAT gateway or an SNS endpoint) cannot
-    /// check signatures, which is no fault of the message.
-    fn certificate_unavailable(&self, message: &ReceivedMessage, host: &str, error: &Error) {
-        let Some(failures) = self.health.lock().sns_certificates.failed(error) else { return };
+    /// check signatures, which is no fault of the message. The endpoints of other regions count and are reported on
+    /// their own, so that messages that name one that does not exist hide no fault of the queue's own.
+    fn certificate_unavailable(&self, message: &ReceivedMessage, host: &str, own_region: bool, error: &Error) {
+        let Some(failures) = self.health.lock().certificates(own_region).failed(error) else { return };
+        let hint = if own_region {
+            ""
+        } else {
+            ". It is not the SNS endpoint of the queue's region, to which alone an interface VPC endpoint leads; if \
+             none of your topics is in that region, somebody else wrote the message"
+        };
         self.client.events().emit(EventKind::SnsCertificateUnavailable, || {
             Event::new(
                 EventKind::SnsCertificateUnavailable,
@@ -859,7 +878,7 @@ impl EngineInner {
                      queue for a while: the consumer verifies the signatures of SNS notifications and needs outbound \
                      HTTPS to the SNS endpoint (give a private subnet a NAT gateway or an SNS interface VPC \
                      endpoint), or set verify_sns_signatures=False when only your topics may send to the queue (its \
-                     queue policy)"
+                     queue policy){hint}"
                 ),
             )
             .field("queue", self.settings.queue_name())
@@ -1484,6 +1503,7 @@ impl ConsumerEngine {
         let mut health = self.inner.health.lock();
         health.payloads.expire();
         health.sns_certificates.expire();
+        health.foreign_certificates.expire();
         let receive_gap = if self.inner.settings.external { Duration::ZERO } else { health.gap(Instant::now()) };
         ReceiveHealth {
             last_receive_at: health.last_success,
@@ -1492,6 +1512,7 @@ impl ConsumerEngine {
             last_error: health.last_error.clone(),
             payloads: health.payloads.clone(),
             sns_certificates: health.sns_certificates.clone(),
+            foreign_certificates: health.foreign_certificates.clone(),
         }
     }
 

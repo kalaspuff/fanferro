@@ -242,6 +242,15 @@ def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> No
     assert json.loads(json.dumps(failing.as_dict()))["sns_certificate_failures"] == 3
 
 
+def test_certificates_of_another_region_do_not_keep_a_consumer_from_being_ready() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    since = datetime.now(UTC) - timedelta(hours=1)
+    failing = _health(foreign_certificate_failures=8, foreign_certificate_failing_since=since)
+    assert failing.ready(), "whoever may send can name a region that does not exist"
+    assert failing.as_dict()["foreign_certificate_failures"] == 8
+
+
 def test_payloads_that_cannot_be_fetched_do_not_keep_a_consumer_from_being_ready() -> None:
     from datetime import UTC, datetime, timedelta
 
