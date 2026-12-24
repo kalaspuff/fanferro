@@ -174,3 +174,22 @@ def test_python_reprs_leave_out_bodies_attribute_values_and_presigned_urls() -> 
     assert "acme" not in repr(peeked)
     expected = "PeekedMessage(sqs_message_id='s-1', body=<18 characters>, raw_attributes=['tenant'], receive_count=1"
     assert repr(peeked).startswith(expected)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "shown"),
+    [
+        ("http://localhost:4566", "http://localhost:4566"),
+        ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
+        ("http://user:hidden/?@proxy.example", "http://proxy.example"),
+    ],
+)
+def test_clients_show_no_password_of_their_endpoint(endpoint: str, shown: str) -> None:
+    assert repr(fanferro.Client(endpoint_url=endpoint)) == f"Client(backend={shown!r}, region=None)"
+
+
+def test_an_endpoint_that_is_no_url_is_not_quoted() -> None:
+    # The AWS SDK quoted it in an error that looked like one of the network, so it was tried again and logged.
+    with pytest.raises(fanferro.ConfigurationError) as caught:
+        fanferro.Client(endpoint_url="user:hidden@proxy.example")
+    assert "hidden" not in str(caught.value)
