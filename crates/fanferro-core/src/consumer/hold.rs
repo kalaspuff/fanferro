@@ -558,6 +558,9 @@ impl EngineInner {
         for decoded in decoded {
             let group = decoded.group().cloned().filter(|_| self.settings.fifo);
             if group.as_ref().is_some_and(|group| blocked.contains(group)) {
+                if let Some(lease) = decoded.lease() {
+                    self.hand_backs.note(&lease.message().message_id);
+                }
                 continue;
             }
             match decoded {

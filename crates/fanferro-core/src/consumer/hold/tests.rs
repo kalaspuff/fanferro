@@ -820,6 +820,28 @@ async fn receives_that_no_handler_saw_are_counted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn on_lambda_receives_behind_a_message_that_goes_back_are_counted() {
+    let fx = fx(true).await;
+    fx.send("a1", true, "a").await;
+    fx.send("a2", false, "a").await;
+    fx.fail("ServiceUnavailable");
+    let mut config = ConsumerConfig::new(fx.url.clone());
+    config.external = true;
+    config.fifo = true;
+    config.heartbeat.enabled = false;
+    let engine = ConsumerEngine::new(&fx.client, config).unwrap();
+    engine.start().unwrap();
+    let records = fx.receive().await;
+    let ids: Vec<_> = records.iter().map(|message| message.message_id.clone()).collect();
+    for received in 1..=2 {
+        assert!(engine.accept_records(records.clone()).await.unwrap().is_empty());
+        let hand_backs: Vec<_> = ids.iter().map(|id| engine.inner.hand_backs.of(id)).collect();
+        assert_eq!(hand_backs, [received, received]);
+    }
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_fails_only_now_and_then_is_no_fault_of_a_message() {
     /// Fails most of the fetches, without an answer.
     #[derive(Debug)]
