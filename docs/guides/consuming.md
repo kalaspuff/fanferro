@@ -274,8 +274,9 @@ So a consumer that receives a message for the third time or more together with o
 at a time from then on, until for 15 minutes no message (of any group) came for the third time or more: SQS then hands out
 nothing behind the failing message, whose retries no longer add receives to the others (retries 15 minutes or more apart
 still add one each: a consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
-message, of any group. That limits a consumer whose handlers are quick: at the defaults and 10 ms a receive to about 300
-messages a second instead of 2,000. One with a higher `concurrency` has more receive loops (`max_pollers`) and loses less, up to
+message, of any group. That limits a consumer whose handlers are quick to one message per receive loop and round trip: at
+10 ms a receive to about 200 messages a second instead of 2,000 at the defaults (two loops), and to 1,100 instead of 10,000
+with `concurrency=100` (eleven). A higher `max_pollers` raises it, up to
 the 300 receive calls a second that SQS allows a FIFO queue without high throughput, from all its consumers.
 
 The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
