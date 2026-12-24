@@ -61,6 +61,8 @@ type Outcome = Literal["acked", "retried", "requeued", "dead_lettered", "release
 _INTERNAL_PREFIX = "fanferro."
 MAX_ATTRIBUTES = 100
 """Message attributes SQS and SNS accept per message (``MAX_ATTRIBUTES`` of the core)."""
+_MAX_REQUEUED = 1_000_000_000
+"""Most attempts ``fanferro.attempt`` counts: requeued copies carry the number in 32 bits."""
 _HIDDEN_ATTRIBUTES = frozenset({"ExtendedPayloadSize", "SQSLargePayloadSize"})
 
 
@@ -227,6 +229,21 @@ class Settler(Protocol):
     async def extend(self, message: Message[Any], timeout: float) -> None:
         """Sets the visibility timeout to ``timeout`` seconds from now."""
         ...
+
+
+def requeued_attempts(attributes: Mapping[str, AttributeValue]) -> int:
+    """The attempts that ``fanferro.attempt`` counts, from 0 to 1,000,000,000.
+
+    Bounded, as senders can set the attribute: a negative count would keep a failing message from
+    ever running out of attempts, and one that no counter holds from being settled.
+    """
+    value = attributes.get("fanferro.attempt")
+    if value is None:
+        return 0
+    try:
+        return min(max(0, int(str(value.value))), _MAX_REQUEUED)
+    except ValueError:
+        return 0
 
 
 _UNSET: Any = object()
@@ -511,16 +528,7 @@ class Message[T]:
         message of its group was retried, are not attempts (they still count for SQS's
         ``maxReceiveCount``, and in another consumer process that receives the group next).
         """
-        requeued = self.raw_attributes.get("fanferro.attempt")
-        previous = 0
-        if requeued is not None:
-            try:
-                # Never below 0: senders can set the attribute, and a negative count would keep a
-                # failing message from ever running out of attempts.
-                previous = max(0, int(str(requeued.value)))
-            except ValueError:
-                previous = 0
-        return max(1, previous + self.receive_count - self._handed_back)
+        return max(1, requeued_attempts(self.raw_attributes) + self.receive_count - self._handed_back)
 
     @property
     def group_id(self) -> str | None:

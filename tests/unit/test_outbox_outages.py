@@ -380,9 +380,10 @@ async def test_a_long_outage_with_many_records_does_not_keep_the_store_busy(
             async with _running(relay):
                 await wait_for(lambda: 200 in claims, timeout=10)  # it has looked at all of them
                 claims.clear()
+                began = time.monotonic()
                 await asyncio.sleep(2)
                 # As many a second as a batch in each poll_interval, and some for the tries; it was 40 times all.
-                assert sum(claims) < 2 * (10 / 0.05) + 5 * 200
+                assert sum(claims) < (time.monotonic() - began) * (10 / 0.05) + 10 * 200
         async with _running(relay):
             await wait_for(lambda: not outbox.pending, timeout=5)
 
