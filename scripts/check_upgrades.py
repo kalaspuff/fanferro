@@ -72,17 +72,17 @@ type Json = dict[str, Any]
 SINCE_0_11 = r"(?!0\.10\.).*"  # later releases too, and this checkout
 
 KNOWN = (
-    # (writers, readers, what, why): what these readers refuse of what these writers wrote, and why that is right.
+    # (writers, readers, difference, why): what these readers refuse of what these writers wrote, and why that is right.
     (
         SINCE_0_11,
         r"0\.10\..*",
-        r"(messages|raw|wrapped|outbox): .*dataclass-duration",
+        r"(messages|raw|wrapped|outbox): .*dataclass-duration: expected read, found refused .* to timedelta.*",
         "timedeltas are ISO 8601 durations since 0.11.0 (ADR 0018): upgrade consumers before producers",
     ),
     (
         SINCE_0_11,
         r"0\.10\..*",
-        r"outbox: (raw 30 attributes|every prepared message is accepted|refused messages .*)",
+        r"outbox: every prepared message is accepted: .*\[\"raw 30 attributes: ValidationError: .* at most 10 .*",
         "relays of 0.10.1 take ten attributes and give a row with more up, which stays in the table: upgrade first",
     ),
     (
@@ -96,6 +96,12 @@ KNOWN = (
         r"0\.10\..*",
         r"idempotency: long id .*",
         "ids over 200 characters are keyed by their hash since 0.11.0: such a message may be processed once more",
+    ),
+    (
+        r"0\.10\..*",
+        SINCE_0_11,
+        r"messages: dict \{'clusterArn'.*: written alike: .*",
+        "AwsNotifications writes the whole EventBridge event since 0.11.0, its detail alone before: both are read",
     ),
 )
 
@@ -408,9 +414,13 @@ async def send_cases(setup: Setup, name: Callable[[str], str]) -> None:
             through = [case for case in mine if case.through_topic]
             await asyncio.gather(*(topic.publish(case.body, id=case.name, **case.options) for case in through))
     async with setup.client() as client:
-        fifo = client.queue(name("messages") + ".fifo")
+        fifo, topic = client.queue(name("messages") + ".fifo"), client.topic(name("topic") + ".fifo")
+        for what in ("raw", "wrapped"):
+            client.subscription(topic, name(what) + ".fifo", raw_message_delivery=what == "raw")
+        await client.provision()
         for number in range(10):
             await fifo.send({"n": number}, id=f"fifo-{number}", group_id=f"g{number % 2}")
+            await topic.publish({"n": number}, id=f"fifo-{number}", group_id=f"g{number % 2}")
 
 
 async def read_all(setup: Setup, queue: str, **options: Any) -> Json:
@@ -548,12 +558,13 @@ async def relay_rows(setup: Setup, name: Callable[[str], str]) -> Json:
     """Sends another version's prepared messages: from their JSON to one queue, by a relay to the same later."""
     texts = json.loads((setup.folder / f"{name('outbox')}.json").read_text(encoding="utf-8"))
     refused = []
-    async with setup.client(large_payloads=setup.payloads()) as client:
+    async with setup.client(large_payloads=setup.payloads()) as offloading, setup.client() as client:
         for text in texts:
+            message = fanferro.PreparedMessage.from_json(text)
             try:
-                await client.publish_prepared(fanferro.PreparedMessage.from_json(text))
+                await (offloading if "offloaded" in message.message_id else client).publish_prepared(message)
             except Exception as error:  # noqa: BLE001 - reported
-                refused.append(f"{type(error).__name__}: {error}")
+                refused.append(f"{message.message_id}: {type(error).__name__}: {error}")
     found: Json = {"refused": refused, "json": await read_all(setup, name("outbox"))}
     found["json fifo"] = (await read_all(setup, name("outbox") + ".fifo"))["order"]
     database = setup.folder / f"{name('outbox')}.db"
@@ -678,17 +689,18 @@ async def step_read(setup: Setup) -> Json:
     found: Json = {}
 
     async def read(other: str, name: Callable[[str], str]) -> None:
-        queues = [name("messages"), name("raw"), name("wrapped"), name("messages") + ".fifo"]
-        reads = asyncio.gather(*(read_all(setup, queue) for queue in queues))
+        queues = [name(what) for what in ("messages", "raw", "wrapped")]
+        reads = asyncio.gather(*(read_all(setup, queue) for queue in [*queues, *(f"{queue}.fifo" for queue in queues)]))
         rest = asyncio.gather(
             fail_again(setup, name), dig_out(setup, name), relay_rows(setup, name), process(setup, name),
             subscribe(setup, name, ["a", "b"]),
         )  # fmt: skip
-        messages, raw, wrapped, fifo = await reads
+        messages, raw, wrapped, *fifo = await reads
         retries, dead, outbox, processed, reports = await rest
         await subscribe(setup, name, ["a", "b", "c"])
         found[other] = {
-            "messages": messages, "raw": raw, "wrapped": wrapped, "fifo": fifo["order"], "retries": retries,
+            "messages": messages, "raw": raw, "wrapped": wrapped, "retries": retries,
+            "fifo": dict(zip(("messages", "raw", "wrapped"), (queue["order"] for queue in fifo), strict=True)),
             "dead": dead, "outbox": outbox, "processed": processed, "reports": reports,
         }  # fmt: skip
 
@@ -883,7 +895,8 @@ class Findings:
 
     def differs(self, writer: str, reader: str, what: str, details: str) -> None:
         for writers, readers, known, why in KNOWN:
-            if re.fullmatch(writers, writer) and re.fullmatch(readers, reader) and re.fullmatch(known, what):
+            versions = re.fullmatch(writers, writer) and re.fullmatch(readers, reader)
+            if versions and re.fullmatch(known, f"{what}: {details}"):
                 self.known[f"{writer} -> {reader}: {why}"] += 1
                 return
         self.unknown.append(f"{writer} -> {reader}: {what}: {details}")
@@ -931,13 +944,19 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
             check(writer, writer, f"{case}: every case arrives", count, len(own[case]["seen"]))
         prepared = sum(case.prepared for case in sent) + 1  # and one to a topic
         check(writer, writer, "outbox: every case arrives", prepared, len(own["outbox"]["json"]["seen"]))
+        for before in versions[: versions.index(writer)][-1:]:  # a version may write more, but nothing less
+            earlier = results["read"][before][before]
+            for of, now, then in (*((case, own[case], earlier[case]) for case in ("messages", "raw", "wrapped")),
+                                  ("outbox", own["outbox"]["json"], earlier["outbox"]["json"])):  # fmt: skip
+                for case, expected in then["seen"].items():
+                    check(before, writer, f"{of}: {case}: written alike", expected, now["seen"].get(case))
         for reader in versions:
             seen, back = results["read"][reader][writer], results["return"][writer][reader]
             for case in ("messages", "raw", "wrapped"):
                 compare_reads(findings, writer, reader, case, own[case], seen[case])
             for group in (0, 1):
                 order = [f"fifo-{n}" for n in range(10) if n % 2 == group]
-                for what, names in (("messages", seen["fifo"]), ("outbox", seen["outbox"]["json fifo"])):
+                for what, names in [*seen["fifo"].items(), ("outbox", seen["outbox"]["json fifo"])]:
                     check(writer, reader, f"{what}: order in a FIFO group", order, [n for n in names if n in order])
             for strategy in STRATEGIES:
                 again = seen["retries"][strategy]
@@ -990,7 +1009,9 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
 
 def compare_outbox(findings: Findings, writer: str, reader: str, own: Json, seen: Json) -> None:
     findings.check(writer, reader, "outbox: every prepared message is accepted", [], seen["refused"])
-    compare_reads(findings, writer, reader, "outbox", own["json"], seen["json"])
+    refused = [text.partition(":")[0] for text in seen["refused"]]
+    sent = {case: value for case, value in own["json"]["seen"].items() if case not in refused}
+    compare_reads(findings, writer, reader, "outbox", own["json"] | {"seen": sent}, seen["json"])
     if "relay" not in seen:
         return
     findings.check(writer, reader, "outbox: no row is left", 0, seen["left"])

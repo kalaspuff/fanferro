@@ -147,6 +147,17 @@ def _timeless(text: str) -> str:
     return re.sub(r'(Timestamp[\\"]+:[\\"]+)[^\\"]+', r"\1", text)
 
 
+def _unordered(body: str) -> list[int]:
+    """The bytes of a protobuf message, in the order of their values: the entries of a map come in any.
+
+    So does the hash of an offloaded payload.
+    """
+    text = json.loads(body)["Message"] if body.startswith('{"Type":') else re.sub("[0-9a-f]{64}", "", body)
+    with contextlib.suppress(ValueError):
+        return sorted(base64.b64decode(text, validate=True))
+    return sorted(text.encode())
+
+
 async def test_the_wire_format_is_that_of_the_latest_release(tmp_path: Path) -> None:
     """What this version writes is what the latest release did: versions run side by side during a deployment.
 
@@ -160,10 +171,10 @@ async def test_the_wire_format_is_that_of_the_latest_release(tmp_path: Path) -> 
     for case in latest["messages"].keys() - CHANGED.keys():
         before, now = latest["messages"][case], found["messages"][case]
         assert now["reads"] == before["reads"], case
-        if "protobuf" in case:  # the order of a map's entries differs from one time to the next
-            assert now["attributes"].keys() == before["attributes"].keys(), case
-        else:
-            assert now | {"body": _timeless(now["body"])} == before | {"body": _timeless(before["body"])}, case
+        assert now["attributes"] == before["attributes"], case
+        if case != "tomodachi protobuf compressed":  # which depends on the order, too
+            same = _unordered if "protobuf" in case else _timeless
+            assert same(now["body"]) == same(before["body"]), case
     for case in latest["prepared"].keys() - CHANGED.keys():
         assert json.loads(_timeless(found["prepared"][case])) == json.loads(_timeless(latest["prepared"][case])), case
     assert found["dead letter"]["attributes"].keys() == latest["dead letter"]["attributes"].keys()
