@@ -13,6 +13,7 @@
 //! resolved, base64 bodies decoded, and transport attributes removed again.
 
 pub mod claim_check;
+mod silence;
 pub mod sns_notification;
 pub mod sns_signature;
 
@@ -28,6 +29,7 @@ use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numb
 use crate::types::text::as_sqs_safe_text;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage, reserved};
 pub use claim_check::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat};
+use silence::Silences;
 
 /// Maximum SQS message size (body plus attributes).
 pub const SQS_MAX_MESSAGE_SIZE: usize = 1_048_576;
@@ -111,6 +113,7 @@ pub struct Transport {
     backend: Backend,
     offload: Option<Arc<OffloadSettings>>,
     fetch: Arc<FetchSettings>,
+    silences: Silences,
 }
 
 impl Transport {
@@ -123,7 +126,7 @@ impl Transport {
             fetch.own_buckets.add(&settings.bucket, settings.bucket_owner.as_deref());
         }
         fetch.validate()?;
-        Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch) })
+        Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch), silences: Silences::default() })
     }
 
     /// Allows pointers to name `bucket` when [`FetchSettings::allowed_buckets`] is empty: a bucket
@@ -266,7 +269,8 @@ impl Transport {
             None
         };
         if let Some(pointer) = pointer {
-            let data = claim_check::fetch(&self.backend, &self.fetch, &pointer).await?;
+            let fetching = claim_check::fetch(&self.backend, &self.fetch, &pointer);
+            let data = self.silences.ask(&pointer.source(), fetching).await?;
             attributes.remove(reserved::ENCODING);
             return Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) });
         }
@@ -358,6 +362,48 @@ mod tests {
             storage_class: None,
             bucket_owner: None,
         }
+    }
+
+    /// S3 that never answers.
+    #[derive(Debug, Default)]
+    struct Silent(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::backend::HttpFetch for Silent {
+        async fn get(&self, _: &str, _: usize) -> Result<Bytes> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+            Err(Error::Http("operation timed out".into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payloads_of_a_silent_source_do_not_all_wait_for_it() {
+        let mut backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        let http = Arc::new(Silent::default());
+        backend.http = http.clone();
+        let fetch = FetchSettings { allowed_url_hosts: vec!["*.example.com".into()], ..FetchSettings::default() };
+        let transport = Transport::new(backend, None, fetch).unwrap();
+        let decode = async |host: &str| {
+            let body = format!(
+                r#"{{"fanferro":"claim-check/v1","url":"https://{host}.example.com/k?secret=1","sha256":"00"}}"#
+            );
+            let attributes = MessageAttributes::from([(reserved::CLAIM_CHECK.into(), AttributeValue::string("v1"))]);
+            transport.clone().decode(body.into(), attributes).await.unwrap_err()
+        };
+        for _ in 0..3 {
+            let error = decode("a").await;
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
+        let begun = tokio::time::Instant::now();
+        for _ in 0..20 {
+            let error = decode("a").await;
+            assert!(error.is_retryable() && error.to_string().contains("a.example.com did not answer"), "{error}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        assert!(begun.elapsed().is_zero());
+        assert!(decode("b").await.to_string().contains("timed out"), "another source is asked");
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

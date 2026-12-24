@@ -333,8 +333,17 @@ async def background(*work: Callable[[], Awaitable[None]]) -> AsyncIterator[None
 @pytest.mark.timeout(240 + SECONDS)
 @pytest.mark.parametrize("seed", SEEDS)
 async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
-    seed: int, proxy: FaultProxy, aws: FakeAws, ministack_endpoint: str, lines: Lines, name: Any
+    seed: int,
+    proxy: FaultProxy,
+    aws: FakeAws,
+    ministack_endpoint: str,
+    lines: Lines,
+    name: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # What cannot be fetched goes back for up to 45 minutes, by its attempt: longer than the time to recover here.
+    monkeypatch.setattr("fanferro.consumer._UNFETCHED_BACKOFF", fanferro.Backoff(initial=1, maximum=5))
+    monkeypatch.setattr("fanferro.consumer._UNASKED_DELAY", 5.0)
     rng = random.Random(seed)
     work = Work(rng)
     base = name("net")

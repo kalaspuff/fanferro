@@ -154,7 +154,9 @@ pub fn to_py_err_with(py: Python<'_>, error: &Error) -> PyErr {
         Error::Envelope(_) => EnvelopeError::new_err(message),
         Error::Lease(_) => LeaseError::new_err(message),
         Error::Shutdown(_) => ShutdownError::new_err(message),
-        Error::Http(_) | Error::Timeout(_) | Error::Checksum(_) => TransportError::new_err(message),
+        Error::Http(_) | Error::NotAsked(_) | Error::Timeout(_) | Error::Checksum(_) => {
+            TransportError::new_err(message)
+        }
         _ => FanferroError::new_err(message),
     };
     let value = err.value(py);

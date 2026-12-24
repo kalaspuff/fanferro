@@ -369,10 +369,10 @@ fn the_certificate_cache_is_cleared_when_full() {
     for i in 0..MAX_CACHED_CERTIFICATES {
         cache.insert(&url(i), key.clone());
     }
-    assert_eq!(cache.0.lock().len(), MAX_CACHED_CERTIFICATES);
+    assert_eq!(cache.keys.lock().len(), MAX_CACHED_CERTIFICATES);
     assert!((0..MAX_CACHED_CERTIFICATES).all(|i| cache.get(&url(i)).is_some()));
     cache.insert(&url(MAX_CACHED_CERTIFICATES), key);
-    assert_eq!(cache.0.lock().len(), 1);
+    assert_eq!(cache.keys.lock().len(), 1);
     assert!(cache.get(&url(MAX_CACHED_CERTIFICATES)).is_some());
 }
 
