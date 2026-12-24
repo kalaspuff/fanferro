@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, get_args
@@ -16,6 +17,7 @@ from typing import Any, get_args
 import pytest
 
 import fanferro
+import fanferro.aws_lambda
 import fanferro.consumer
 from fanferro.testing import wait_for
 from tests.conftest import emulator_client
@@ -418,3 +420,119 @@ async def test_messages_whose_silent_source_is_not_asked_pay_no_attempt(
         late = dict(handled)
         assert [late[n] for n in range(3, 13)] == [1] * 10
         assert consumer.stats().engine.messages_dead_lettered == 0
+
+
+class _Invocation:
+    """Lambda's context object: an invocation that has ``seconds`` left."""
+
+    def __init__(self, seconds: float) -> None:
+        self.ends = time.monotonic() + seconds
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int((self.ends - time.monotonic()) * 1000)
+
+
+async def _event(queue: fanferro.Queue, count: int) -> dict[str, Any]:
+    event: dict[str, Any] = {"Records": []}
+    while len(event["Records"]) < count:
+        event["Records"].extend((await fanferro.testing.receive_sqs_event(queue, wait_time=1))["Records"])
+    return event
+
+
+@pytest.mark.parametrize("kind", ["standard", "fifo", "batch"])
+async def test_an_invocation_handles_what_needs_nothing_of_a_silent_s3(kind: str, proxy: FaultProxy, name: Any) -> None:
+    # It waited for every payload first, for some 50 seconds: Lambda cut it off, and all records came back.
+    suffix = ".fifo" if kind == "fifo" else ""
+    handled: list[str] = []
+    router = fanferro.Router()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.append(message.body["n"])
+
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        handled.extend(sorted(message.body["n"] for message in messages))
+
+    if kind == "batch":
+        # Not waited for: it gets what it has after half of the time.
+        router.route(batch=fanferro.Batch(max_wait=60))(handle_batch)
+    else:
+        router.default(handle)
+    async with emulator_client(proxy.url, large_payloads=offload()) as client:
+        queue = client.queue(name("fn") + suffix)
+        for n in ("a1", "a2", "a3", "a4", "b1"):
+            body = {"n": n, "text": "x" * (300_000 if n == "a3" else 1)}
+            await queue.send(body, group_id=n[0] if suffix else None)
+        event = await _event(queue, 5)
+        # The body of the one in S3 is a pointer.
+        ids = {json.loads(record["body"]).get("n", "a3"): record["messageId"] for record in event["Records"]}
+        handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue)
+        retried: list[fanferro.Event] = []
+        client.on("message.retry_scheduled", retried.append)
+        proxy.fail("s3:GetObject", Fault("hang"))
+        invocation = _Invocation(5)
+        response = await handler.handle(event, invocation)
+        assert invocation.get_remaining_time_in_millis() > 0
+        # On a FIFO queue, what is behind it in its group comes back with it.
+        back = ["a3", "a4"] if suffix else ["a3"]
+        assert sorted(handled) == [n for n in ("a1", "a2", "a3", "a4", "b1") if n not in back]
+        assert {item["itemIdentifier"] for item in response["batchItemFailures"]} == {ids[n] for n in back}
+        assert [event.fields["delay_seconds"] for event in retried] == [10], "as one that cannot be fetched"
+
+
+async def test_a_payload_that_comes_late_does_not_overtake_its_group(proxy: FaultProxy, name: Any) -> None:
+    handled: list[int] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.append(message.body["n"])
+        if message.body["n"] == 0:
+            raise RuntimeError("no")
+
+    async with emulator_client(proxy.url, large_payloads=offload()) as client:
+        queue = client.queue(name("fn") + ".fifo")
+        for n in range(3):
+            await queue.send({"n": n, "text": "x" * (300_000 if n == 1 else 1)}, group_id="g")
+        event = await _event(queue, 3)
+        proxy.fail("s3:GetObject", Fault("slow", delay=0.5))
+        response = await fanferro.aws_lambda.sqs_handler(client, handle, queue=queue).handle(event, _Invocation(10))
+        assert handled == [0]
+        assert len(response["batchItemFailures"]) == 3
+
+
+async def test_an_invocation_reports_in_time_when_sqs_takes_no_retry(proxy: FaultProxy, name: Any) -> None:
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if message.body["n"] == 0:
+            raise RuntimeError("no")
+
+    async with emulator_client(proxy.url) as client:
+        queue = client.queue(name("fn"))
+        for n in range(3):
+            await queue.send({"n": n})
+        event = await _event(queue, 3)
+        proxy.fail("sqs:ChangeMessageVisibilityBatch", Fault("hang"))
+        invocation = _Invocation(3)
+        response = await fanferro.aws_lambda.sqs_handler(client, handle, queue=queue).handle(event, invocation)
+        assert invocation.get_remaining_time_in_millis() > 0
+        assert len(response["batchItemFailures"]) == 1
+        assert proxy.of("sqs:ChangeMessageVisibilityBatch")
+
+
+async def test_the_batches_of_a_group_do_not_each_wait_for_a_silent_s3(proxy: FaultProxy, name: Any) -> None:
+    # One message of a group is in a batch, and each batch waited again: the last ones were cut off.
+    handled: list[int] = []
+    router = fanferro.Router()
+
+    @router.route(batch=fanferro.Batch(max_wait=60))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        await asyncio.sleep(0.1)
+        handled.extend(message.body["n"] for message in messages)
+
+    async with emulator_client(proxy.url, large_payloads=offload()) as client:
+        queue = client.queue(name("fn") + ".fifo")
+        await queue.send({"n": 100, "text": "x" * 300_000}, group_id="silent")
+        for n in range(8):
+            await queue.send({"n": n}, group_id="g")
+        event = await _event(queue, 9)
+        proxy.fail("s3:GetObject", Fault("hang"))
+        response = await fanferro.aws_lambda.sqs_handler(client, router, queue=queue).handle(event, _Invocation(5))
+        assert handled == list(range(8))
+        assert len(response["batchItemFailures"]) == 1

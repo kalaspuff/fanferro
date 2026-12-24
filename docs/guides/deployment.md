@@ -573,12 +573,16 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 | retried (an exception, `Retry`) | listed | its visibility timeout is set to the retry policy's backoff (`ChangeMessageVisibility`; if that fails, it comes back after the queue's visibility timeout) |
 | released, not settled (`auto_ack=False`), settlement failed | listed | it comes back |
 | handler still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled and has failed (`HandlerTimeoutError`): retried with the policy's backoff, or dead-lettered after its last attempt |
-| handler not started by then | listed | released: it comes back at once |
+| payload or certificate not fetched, or idempotency store silent, by then | listed | it goes back [as in any consumer](failure-handling.md#when-s3-or-sns-cannot-be-reached): for 10 seconds, 80 seconds, 11 minutes and 45 minutes, then `on_exhausted` |
+| handler not started by then for another reason | listed | released: it comes back at once |
 | FIFO: a later record of a group with a listed or requeued record | listed, unprocessed | the group comes back in order |
 
 * The handler keeps one event loop between invocations, and with it the client's connections; Rust
   events and running event hooks are flushed before each invocation returns. In code that runs an
   event loop already (tests, async adapters), `await handler.handle(event, context)`.
+* Each record is handled as soon as its own payload is there. A batch route waits for the event's other records while one
+  is still to come, but no longer than `Batch.max_wait`, and not in the second half of the invocation's time; what comes
+  later forms another batch.
 * The queue is resolved the first time records of it arrive (a cold start), like a consumer's,
   with its dead-letter queue (`DeadLetterPolicy(queue=...)`, the declaration's, or the redrive
   policy's target). Without `queue=`, the handler takes the queue each record names

@@ -173,7 +173,8 @@ async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.Batch
 - Stopping hands the batch being collected back to the queue unprocessed, like prefetched
   messages (`ShutdownPolicy(release_prefetched=False)` hands it to the handler at once instead).
   Messages handed over by AWS Lambda (`fanferro.aws_lambda`) and `fanferro.testing.dispatch_batch`
-  form their batches as soon as all of them joined, without waiting for `max_wait`.
+  form their batches as soon as all of them joined. `max_wait` is only the longest that a batch waits while others of them
+  are still being fetched or handled (in Lambda no longer than for the first half of the invocation's time).
 - The handler runs in the context the consumer started in, not in a message's: its
   OpenTelemetry spans have no message's `process` span as parent. Each message's `process` span
   covers its wait in the batch, and so does the `duration` of its `message.processed` event.

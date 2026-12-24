@@ -2892,7 +2892,10 @@ async fn external_records_record_deletes_and_send_visibility_changes() {
         c.external = true;
         c.heartbeat.enabled = false;
     });
-    let deliveries = engine.accept_records(records).await.unwrap();
+    let mut deliveries = Vec::new();
+    for record in engine.accept_records(records).unwrap() {
+        deliveries.push(record.decode(None).await.unwrap());
+    }
     assert_eq!(deliveries.iter().map(body).collect::<Vec<_>>(), ["m0", "m1", "m2", "m3"]);
     let [first, second, third, fourth] = <[Delivery; 4]>::try_from(deliveries).unwrap().map(Arc::new);
     first.lease.ack().await.unwrap();
@@ -2918,16 +2921,97 @@ async fn external_records_record_deletes_and_send_visibility_changes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_record_whose_payload_does_not_come_in_time_is_unfetched_and_holds_up_no_other() {
+    let (fx, _slow) = slow_download_fixture().await;
+    fx.client.events().set_enabled(&[EventKind::PayloadUnavailable]);
+    fx.send("small").await;
+    let engine = fx.engine(|c| {
+        c.external = true;
+        c.heartbeat.enabled = false;
+    });
+    let mut records = engine.accept_records(lambda_records(&fx).await).unwrap();
+    records.sort_by_key(|record| record.message().body != "small");
+    let [small, large] = <[AcceptedRecord; 2]>::try_from(records).unwrap();
+    let begun = Instant::now();
+    let until = Some(begun + Duration::from_secs(9));
+    let late = async {
+        let delivery = large.decode(until).await.unwrap();
+        (delivery, begun.elapsed())
+    };
+    let other = async {
+        let delivery = small.decode(until).await.unwrap();
+        (body(&delivery), begun.elapsed())
+    };
+    let ((late, waited), other) = tokio::join!(late, other);
+    assert_eq!(other, ("small".to_owned(), Duration::ZERO));
+    assert_eq!(waited, Duration::from_secs(9), "the download takes 120 s");
+    assert!(late.unfetched() && !late.unasked(), "{:?}", late.decoded);
+    assert!(late.decoded.as_ref().unwrap_err().to_string().contains("before the invocation's time ran out"));
+    assert_eq!(engine.receive_health().payloads.failures, 1);
+    assert_eq!(fx.client.events().drain(10).len(), 1, "payload.unavailable");
+    late.lease.nack(Duration::ZERO).await.unwrap();
+
+    // After the third invocation S3 is known to be silent: the next one does not wait for it.
+    let mut waited = Vec::new();
+    for _ in 0..3 {
+        let begun = Instant::now();
+        let record = engine.accept_records(lambda_records(&fx).await).unwrap().pop().unwrap();
+        let delivery = record.decode(Some(begun + Duration::from_secs(9))).await.unwrap();
+        waited.push((delivery.unasked(), begun.elapsed().as_secs()));
+        delivery.lease.nack(Duration::ZERO).await.unwrap();
+    }
+    assert_eq!(waited, [(false, 9), (false, 9), (true, 0)]);
+    engine.close(true).await;
+}
+
+/// Certificates whose endpoint accepts the connection and says nothing.
+#[derive(Debug)]
+struct SilentHttp;
+
+#[async_trait::async_trait]
+impl crate::backend::HttpFetch for SilentHttp {
+    async fn get(&self, _url: &str, _max_bytes: usize) -> Result<Bytes> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_whose_certificate_does_not_come_in_time_is_unfetched() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.http = Arc::new(SilentHttp);
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send(&signed(
+        r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}"#,
+    ))
+    .await;
+    let engine = fx.engine(|c| {
+        c.external = true;
+        c.heartbeat.enabled = false;
+    });
+    let begun = Instant::now();
+    let record = engine.accept_records(lambda_records(&fx).await).unwrap().pop().unwrap();
+    let delivery = record.decode(Some(begun + Duration::from_secs(9))).await.unwrap();
+    assert_eq!(begun.elapsed(), Duration::from_secs(9));
+    assert!(delivery.unfetched(), "{:?}", delivery.decoded);
+    assert_eq!(engine.receive_health().sns_certificates.failures, 1);
+    delivery.lease.nack(Duration::from_secs(10)).await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn only_external_engines_accept_records() {
     let fx = fixture(ClientConfig::default()).await;
     let engine = fx.engine(|_| {});
-    let error = engine.accept_records(Vec::new()).await.unwrap_err();
+    let error = engine.accept_records(Vec::new()).unwrap_err();
     assert!(error.to_string().contains("external"), "{error}");
     engine.close(true).await;
     let mut config = ConsumerConfig::new(fx.url.clone());
     config.external = true;
     let engine = ConsumerEngine::new(&fx.client, config).unwrap();
-    let error = engine.accept_records(Vec::new()).await.unwrap_err();
+    let error = engine.accept_records(Vec::new()).unwrap_err();
     assert!(error.to_string().contains("created"), "{error}");
 }
 

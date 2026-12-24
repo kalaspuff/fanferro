@@ -143,7 +143,7 @@ async fn signatures_of_both_versions_verify() {
         // SignatureVersion 1 is the default.
         SignedDocument { signature_version: None, ..notification("1", NOTIFICATION_SHA1) },
     ] {
-        verify(&backend, &cache, &document).await.unwrap();
+        verify(&backend, &cache, &document, None).await.unwrap();
     }
     assert_eq!(certificates.0.load(Ordering::SeqCst), 1, "the certificate is fetched once");
 }
@@ -154,7 +154,7 @@ async fn altered_and_unsigned_messages_fail() {
     let cache = CertificateCache::default();
     let failure = |document: SignedDocument| {
         let (backend, cache) = (&backend, &cache);
-        async move { verify(backend, cache, &document).await.unwrap_err().to_string() }
+        async move { verify(backend, cache, &document, None).await.unwrap_err().to_string() }
     };
     let altered =
         SignedDocument { message: Some("Hello from someone else".into()), ..notification("1", NOTIFICATION_SHA1) };
@@ -252,9 +252,9 @@ async fn certificates_that_cannot_be_fetched_for_now_fail_retryably() {
     backend.http = Arc::new(FlakyCertificates::default());
     let cache = CertificateCache::default();
     let document = notification("2", NOTIFICATION_SHA256);
-    let error = verify(&backend, &cache, &document).await.unwrap_err();
+    let error = verify(&backend, &cache, &document, None).await.unwrap_err();
     assert!(error.is_retryable(), "{error}");
-    verify(&backend, &cache, &document).await.expect("verifies once the certificate is fetched");
+    verify(&backend, &cache, &document, None).await.expect("verifies once the certificate is fetched");
 }
 
 /// Serves one certificate (PEM) at every URL.
@@ -332,7 +332,7 @@ async fn certificates_of_other_keys_than_rsa_of_2048_bits_or_more_fail() {
     ] {
         let mut backend = MemoryBroker::new("us-west-2", "123456789012").backend();
         backend.http = Arc::new(Serves(certificate));
-        let error = verify(&backend, &CertificateCache::default(), &document).await.unwrap_err();
+        let error = verify(&backend, &CertificateCache::default(), &document, None).await.unwrap_err();
         assert!(!error.is_retryable(), "{error}");
         assert!(error.to_string().contains(expected), "{expected}: {error}");
     }
@@ -411,9 +411,9 @@ async fn signing_certificates_of_up_to_64_kib_are_fetched() {
     let padded = |size: usize| format!("{}\n{CERTIFICATE}", "x".repeat(size - CERTIFICATE.len() - 1));
     let mut backend = MemoryBroker::new("us-west-2", "123456789012").backend();
     backend.http = Arc::new(Limited(padded(64 * 1024)));
-    verify(&backend, &CertificateCache::default(), &document).await.unwrap();
+    verify(&backend, &CertificateCache::default(), &document, None).await.unwrap();
     backend.http = Arc::new(Limited(padded(64 * 1024 + 1)));
-    let error = verify(&backend, &CertificateCache::default(), &document).await.unwrap_err();
+    let error = verify(&backend, &CertificateCache::default(), &document, None).await.unwrap_err();
     assert!(error.to_string().contains("cannot fetch the signing certificate"), "{error}");
 }
 
@@ -426,11 +426,11 @@ async fn verification_cost() {
     let (backend, _) = backend();
     let cache = CertificateCache::default();
     for document in [notification("1", NOTIFICATION_SHA1), notification("2", NOTIFICATION_SHA256)] {
-        verify(&backend, &cache, &document).await.unwrap();
+        verify(&backend, &cache, &document, None).await.unwrap();
         let rounds = 20_000;
         let start = std::time::Instant::now();
         for _ in 0..rounds {
-            verify(&backend, &cache, &document).await.unwrap();
+            verify(&backend, &cache, &document, None).await.unwrap();
         }
         let version = document.signature_version.unwrap_or_default();
         eprintln!("SignatureVersion {version}: {:.1} µs", start.elapsed().as_secs_f64() * 1e6 / f64::from(rounds));

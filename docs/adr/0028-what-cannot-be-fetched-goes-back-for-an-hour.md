@@ -19,7 +19,8 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   damaged content: those fail to decode, as before.
 * Such a message goes back to its queue for 10 s, 80 s, 11 minutes and 45 minutes, by its attempt. That is an attempt like
   any other: with the defaults of `max_attempts` and `maxReceiveCount`, five, it lasts for about an hour, and a blip
-  of seconds costs seconds. The rule is the same for standard and FIFO queues, without heartbeats and in AWS Lambda;
+  of seconds costs seconds. The rule is the same for standard and FIFO queues, without heartbeats and in AWS Lambda,
+  where a fetch also fails when the invocation's time runs out;
   on a FIFO queue the group waits as it does behind a handler that failed.
 * After its last attempt `on_exhausted` applies, not `on_decode_error`, with the error of the fetch in the dead-letter
   details. `"discard"` counts as `"dead_letter"` here: nobody has read the message.

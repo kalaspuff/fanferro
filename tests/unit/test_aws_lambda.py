@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 import fanferro
+import fanferro.idempotency
 from fanferro.testing import memory_client, peek
 
 ARN = "arn:aws:sqs:us-east-1:000000000000:orders"
@@ -294,8 +295,10 @@ async def test_retries_set_the_visibility_and_list_the_record_even_when_that_fai
     await client.close()
 
 
-async def test_fifo_records_of_a_group_after_a_failure_are_listed() -> None:
+async def test_fifo_records_of_a_group_after_a_failure_are_listed(monkeypatch: pytest.MonkeyPatch) -> None:
     client = memory_client()
+    consumed: list[int] = []
+    monkeypatch.setattr(client._telemetry, "record_consumed", lambda queue, count: consumed.append(count))
     client.queue("orders.fifo")
     arn = ARN + ".fifo"
     records = [
@@ -313,6 +316,7 @@ async def test_fifo_records_of_a_group_after_a_failure_are_listed() -> None:
     response = await handler.handle({"Records": records})
     assert [item["itemIdentifier"] for item in response["batchItemFailures"]] == ["a2", "a3"]
     assert sorted(handled) == ["a1", "a2", "b1"]
+    assert sum(consumed) == 4, "the one handed back was received too"
     await client.close()
 
 
@@ -681,3 +685,83 @@ def test_handler_defaults_match_the_documentation() -> None:
     options = handler._options
     assert (options["concurrency"], options["strict_ordering"]) == (10, True)
     assert (options["auto_confirm_subscriptions"], options["delete_offloaded_payloads"]) == (False, False)
+
+
+class _SilentFor:
+    """An idempotency store that does not answer for the message ``key``, and claims any other."""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+    async def claim(self, key: str, *, lock_ttl: float) -> str:
+        if key == self.key:
+            await asyncio.sleep(3600)
+        return "acquired"
+
+    async def complete(self, key: str, *, ttl: float) -> None: ...
+
+    async def release(self, key: str) -> None: ...
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why(batched: bool) -> None:
+    # One of a batch route was released, visible again at once: SQS dead-lettered it after five receives in a few
+    # seconds, without a reason.
+    client = memory_client()
+    queue = client.queue("orders")
+    router = fanferro.Router()
+    handled: list[str] = []
+
+    async def handle(message: fanferro.Message[dict[str, str]]) -> None:
+        handled.append(message.body["n"])
+
+    async def handle_batch(messages: list[fanferro.Message[dict[str, str]]]) -> None:
+        handled.extend(message.body["n"] for message in messages)
+
+    if batched:
+        router.route(batch=fanferro.Batch(max_wait=60))(handle_batch)
+    else:
+        router.default(handle)
+    store = fanferro.idempotency.idempotent(_SilentFor("1"), key=lambda message: message.json()["n"])
+    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, middleware=[store])
+    events: list[fanferro.Event] = []
+    client.on(["message.retry_scheduled", "message.failed", "message.released"], events.append)
+    async with client:
+        await queue.send_batch([{"n": "1"}, {"n": "2"}])
+        response = await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=2))
+        assert len(response["batchItemFailures"]) == 1
+        assert handled == ["2"]
+        assert sorted(event.kind for event in events) == ["message.failed", "message.retry_scheduled"]
+        failed, scheduled = sorted(events, key=lambda event: event.kind)
+        assert "invocation's time ran out" in str(failed.exception)
+        assert scheduled.fields["delay_seconds"] == 10
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+async def test_records_that_need_nothing_fetched_are_handled_in_the_order_of_the_event(
+    monkeypatch: pytest.MonkeyPatch, batched: bool
+) -> None:
+    monkeypatch.setattr("fanferro.consumer._DECODED_TOGETHER", 10)  # a busy machine may take longer
+    client = memory_client()
+    client.queue("orders")
+    router = fanferro.Router()
+    handled: list[list[int]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled[-1].append(message.body["n"])
+
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        assert len(messages) == 10
+        handled[-1].extend(message.body["n"] for message in messages)
+
+    if batched:
+        router.route(batch=fanferro.Batch(max_wait=0))(handle_batch)
+    else:
+        router.default(handle)
+    handler = fanferro.aws_lambda.sqs_handler(client, router, concurrency=1)
+    records = [record(json.dumps({"n": n}), message_id=str(n)) for n in range(10)]
+    for _ in range(20):
+        handled.append([])
+        await handler.handle({"Records": records}, _Context(remaining=30))
+    assert handled == [list(range(10))] * 20
+    await client.close()
