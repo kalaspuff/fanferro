@@ -43,6 +43,22 @@ pub(crate) fn canonical_json(value: &Value) -> Value {
     }
 }
 
+/// An access policy (or a part of one) as compared: in IAM, the order of the statements, actions, resources,
+/// principals and values of a condition says nothing, nor does whether one stands alone or in a list. AWS may
+/// return them in another form than it was given, and code that builds a list from a set orders it anew
+/// each time.
+pub(crate) fn canonical_policy(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), canonical_policy(v))).collect()),
+        Value::Array(items) => {
+            let mut items: Vec<Value> = items.iter().map(canonical_policy).collect();
+            items.sort_by_cached_key(Value::to_string);
+            if items.len() == 1 { items.remove(0) } else { Value::Array(items) }
+        }
+        other => canonical_json(other),
+    }
+}
+
 /// Normalizes an attribute value for comparison (JSON documents, booleans, whitespace).
 pub fn normalize(name: &str, value: &str) -> String {
     let trimmed = value.trim();
@@ -51,7 +67,9 @@ pub fn normalize(name: &str, value: &str) -> String {
             if json.as_object().is_some_and(serde_json::Map::is_empty) {
                 return String::new();
             }
-            return canonical_json(&json).to_string();
+            // The queues a RedriveAllowPolicy lists have no order either.
+            let policy = matches!(name, "Policy" | "RedriveAllowPolicy");
+            return if policy { canonical_policy(&json) } else { canonical_json(&json) }.to_string();
         }
         return trimmed.to_string();
     }
@@ -114,6 +132,29 @@ mod tests {
             ("VisibilityTimeout", "30"),
         ]);
         assert!(compare(&desired, &actual).is_empty());
+    }
+
+    #[test]
+    fn the_order_of_lists_in_a_policy_is_no_drift() {
+        let statement = |actions: &str, topics: &str| {
+            format!(
+                r#"{{"Effect":"Allow","Action":{actions},"Condition":{{"ArnEquals":{{"aws:SourceArn":{topics}}}}}}}"#
+            )
+        };
+        let policy = |statements: &[String]| format!(r#"{{"Statement":[{}]}}"#, statements.join(","));
+        let deny = r#"{"Effect":"Deny","Action":"*"}"#.to_string();
+        let same =
+            |name: &str, one: &str, other: &str| compare(&map(&[(name, one)]), &map(&[(name, other)])).is_empty();
+        let written = policy(&[statement(r#"["a","b"]"#, r#""t""#), deny.clone()]);
+        assert!(same("Policy", &written, &policy(&[deny.clone(), statement(r#"["b","a"]"#, r#"["t"]"#)])));
+        assert!(!same("Policy", &written, &policy(&[deny.clone(), statement(r#"["b","c"]"#, r#""t""#)])));
+        assert!(!same("Policy", &written, &policy(&[deny, statement(r#"["b"]"#, r#""t""#)])));
+        let sources = |list: &str| format!(r#"{{"redrivePermission":"byQueue","sourceQueueArns":[{list}]}}"#);
+        assert!(same("RedriveAllowPolicy", &sources(r#""x","y""#), &sources(r#""y","x""#)));
+        assert!(!same("RedriveAllowPolicy", &sources(r#""x","y""#), &sources(r#""x""#)));
+        // Order has a meaning in a filter: a range.
+        let range = |list: &str| format!(r#"{{"n":[{{"numeric":[{list}]}}]}}"#);
+        assert!(!same("FilterPolicy", &range(r#"">",1,"<",2"#), &range(r#"">",2,"<",1"#)));
     }
 
     #[test]
