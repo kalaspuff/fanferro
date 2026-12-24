@@ -280,8 +280,8 @@ class _AsWritten:
         return None
 
 
-class _Panic(BaseException):
-    """Stands in for PyO3's PanicException, which is no Exception either."""
+class PanicException(BaseException):
+    """Stands in for ``pyo3_runtime.PanicException``, which cannot be imported and is no Exception either."""
 
 
 class _Panicking:
@@ -292,11 +292,11 @@ class _Panicking:
 
     def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
         if wire.body == b"panic":
-            raise _Panic("a fault in decoding")
+            raise PanicException("index 7 is not a char boundary of `hidden`")
         return fanferro.Payload(wire.body)
 
 
-async def test_messages_whose_decoding_panics_are_dead_lettered() -> None:
+async def test_messages_whose_decoding_panics_are_dead_lettered(caplog: pytest.LogCaptureFixture) -> None:
     # Their task ended without a word, and they came back at once: 400 times a second, until SQS moved them.
     client = memory_client(envelope=_Panicking(), accept_envelopes=[_Panicking()])
     queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
@@ -316,4 +316,8 @@ async def test_messages_whose_decoding_panics_are_dead_lettered() -> None:
     assert sorted(handled) == [b"one", b"two"]
     assert consumer.stats().decode_failures == 1
     assert dead.dead_letter_info is not None
-    assert dead.dead_letter_info.error_message == "a fault in decoding"
+    # The panic's own text may quote the message.
+    assert dead.dead_letter_info.error_type == "fanferro.errors.EnvelopeError"
+    assert "panicked" in (dead.dead_letter_info.error_message or "")
+    assert "hidden" not in f"{dead.dead_letter_info} {caplog.text}"
+    assert "cannot decode message" in caplog.text

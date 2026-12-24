@@ -51,6 +51,7 @@ from fanferro.errors import (
     BatchItemFailedError,
     ConfigurationError,
     ConsumerStateError,
+    EnvelopeError,
     HandlerCancelledError,
     HandlerTimeoutError,
     ResourceNotFoundError,
@@ -1761,6 +1762,13 @@ class Consumer:
             if self.delete_offloaded_payloads and _is_missing_payload(error):
                 return self._counted(await self._payload_gone(delivery))
             self._stats.decode_failures += 1
+            if type(error).__name__ == "PanicException":
+                # A panic in the core, or in another extension written with PyO3: like the core's own
+                # report of one, without its text, which may hold a part of the message.
+                error = EnvelopeError(
+                    "decoding the message panicked, which is a fault of fanferro's or of an envelope (standard error "
+                    "says where)"
+                )
             return self._counted(await self._undecodable(delivery, error))
         return await self._process_message(message, slot, started)
 
