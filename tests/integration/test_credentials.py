@@ -122,7 +122,7 @@ async def test_calls_go_on_while_a_source_renews_its_credentials(
 async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
     source: str, mode: str, environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    aws.lifetime = 4.0
+    aws.lifetime = 8.0 if source == "process" else 4.0  # as above
     SOURCES[source](environment)
     # Those of EC2 stay in use past their expiry while the service is away, as in the AWS SDKs. AWS takes them, but
     # not these services: they are loaded again and the call is sent once more.
