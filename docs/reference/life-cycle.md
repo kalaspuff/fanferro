@@ -45,7 +45,7 @@ Three rules hold for all of them:
 | --- | --- | --- | --- |
 | `run()`, `client.run(relay)` | runs it | `RuntimeError` | `RuntimeError` |
 | `run_once()` | one round | `RuntimeError` | `RuntimeError` |
-| `stop()` | a `run()` that has not begun does nothing | ends it after its round | nothing more |
+| `stop()` | a `run()` that has not begun does nothing, a `client.run()` that has not come to it does without it | ends it after its round | nothing more |
 
 A handler cannot run a relay (`RuntimeError`): relays stop after the consumers, which wait for their handlers. Run it beside
 the consumers (`client.run()` without arguments runs both), or in a task of its own.

@@ -194,7 +194,7 @@ class _Run:
         """Asked twice: nothing is waited for any more."""
         self.consumers: list[Consumer] = []
         """Those it is for, started or not."""
-        self.left_out: weakref.WeakSet[Consumer] = weakref.WeakSet()
+        self.left_out: weakref.WeakSet[Consumer | OutboxRelay] = weakref.WeakSet()
         """Those that were removed or stopped since the call: it does not start them."""
         self._started: list[Consumer] = []
         self.relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
@@ -599,7 +599,7 @@ class Client:
             stops = await asyncio.gather(*(consumer._stop_for_run() for consumer in consumers), return_exceptions=True)
         finally:
             for relay in relays:  # also when this close() is cancelled
-                relay._stop_after_consumers() if consumers else relay.stop()
+                relay._stop_for_run(one_more=bool(consumers))
         await asyncio.gather(*(relay._wait_ended() for relay in relays))
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         await self._stop_redrives()
@@ -1302,10 +1302,10 @@ class Client:
         self._keep_from_starting(consumer)
         self._forget(consumer)
 
-    def _keep_from_starting(self, consumer: Consumer) -> None:
-        """Keeps every :meth:`run` called so far from starting ``consumer``, if it has not come to it yet."""
+    def _keep_from_starting(self, target: Consumer | OutboxRelay) -> None:
+        """Keeps every :meth:`run` called so far from starting ``target``, if it has not come to it yet."""
         for run in list(self._runs):
-            run.left_out.add(consumer)
+            run.left_out.add(target)
 
     @property
     def relays(self) -> list[OutboxRelay]:
@@ -1396,9 +1396,13 @@ class Client:
                 if consumer not in run.left_out:
                     await run.start(consumer)
             for relay in relays if not run.stopping.is_set() else ():
+                if relay in run.left_out:
+                    continue
                 task = relay._start()
                 run.relaying[relay] = task
                 task.add_done_callback(run.relay_ended)
+            if relays and not run.consumers and not run.relaying:  # its relays were stopped, as if they had ended
+                run.stop()
             await run.stopping.wait()
         except asyncio.CancelledError:
             cancelled = True
@@ -1740,7 +1744,7 @@ async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one
     tasks = relaying.values()
     for relay, task in relaying.items():
         if not task.done():  # else it may run again by now
-            relay._stop_after_consumers() if one_more else relay.stop()
+            relay._stop_for_run(one_more=one_more)
     if tasks:
         try:
             await asyncio.wait(tasks)
