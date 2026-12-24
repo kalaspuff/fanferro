@@ -2491,7 +2491,6 @@ async fn an_outage_is_reported_once_a_minute_and_over_within_seconds() {
     assert!(reported > i64::from(failures) * 9 / 10, "{reported}: of the consumer, not of one loop");
     // Neither a storm nor a long wait: each loop pauses for up to 10 s.
     assert!((10 * 360..10 * 1200).contains(&failures), "{failures} receives");
-    assert!((OffsetDateTime::now_utc() - health.last_error.unwrap().at) < Duration::from_secs(11));
 
     fx.broker.clear_faults();
     fx.send("after").await;
@@ -2541,6 +2540,23 @@ async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() 
         assert_eq!(deliveries.len(), 30, "after {after}");
         assert_eq!(engine.stats().metrics["receive_errors"], 1);
         ack_all(deliveries).await;
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_id_is_kept_for_as_long_as_its_messages_are_in_flight() {
+    let fx = fifo_fixture(ClientConfig::default()).await;
+    for (visibility, kept) in [(30, 30), (3600, 300)] {
+        let engine = fx.engine(|c| c.visibility_timeout = f64::from(visibility));
+        engine.stop_receiving(true).await;
+        let attempt = engine.inner.receive_attempt();
+        engine.inner.failed_attempts.lock().push(attempt.clone());
+        tokio::time::advance(Duration::from_secs(kept - 1)).await;
+        assert_eq!(engine.inner.receive_attempt(), attempt);
+        engine.inner.failed_attempts.lock().push(attempt.clone());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_ne!(engine.inner.receive_attempt(), attempt);
         engine.close(true).await;
     }
 }

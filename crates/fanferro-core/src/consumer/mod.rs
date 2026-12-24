@@ -234,8 +234,9 @@ pub(crate) struct EngineInner {
     /// down, spawning drops the loop on the spot, and its [`PollerSlot`] takes that lock.
     /// (`poller_tasks` before `pollers` where both are held.)
     poller_tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Attempt ids of the receives of a FIFO queue that failed, for those that repeat them (at most one per loop).
-    failed_attempts: Mutex<Vec<String>>,
+    /// Attempt ids of the receives of a FIFO queue that failed, and since when they are used, for the receives that
+    /// repeat them (at most one per loop).
+    failed_attempts: Mutex<Vec<(String, Instant)>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -881,6 +882,15 @@ impl EngineInner {
 
     pub(crate) fn is_paused(&self) -> bool {
         *self.paused.borrow()
+    }
+
+    /// The attempt id for a receive of a FIFO queue: that of one that failed, while the messages it may have taken are
+    /// still in flight and SQS remembers it (5 minutes), or a new one.
+    fn receive_attempt(&self) -> (String, Instant) {
+        let kept = self.settings.visibility_timeout.min(Duration::from_secs(300));
+        let mut failed = self.failed_attempts.lock();
+        failed.retain(|(_, since)| since.elapsed() < kept);
+        failed.pop().unwrap_or_else(|| (uuid::Uuid::new_v4().to_string(), Instant::now()))
     }
 
     /// Marks a receive loop as waiting for capacity (free in-flight slots, the rate limiter, a

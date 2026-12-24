@@ -64,16 +64,13 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             continue;
         }
         // A FIFO queue hands out what a receive took whose answer was lost again only to the same attempt.
-        let attempt_id = inner.settings.fifo.then(|| {
-            let failed = inner.failed_attempts.lock().pop();
-            failed.unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
-        });
+        let attempt = inner.settings.fifo.then(|| inner.receive_attempt());
         let request = ReceiveRequest {
             queue_url: inner.settings.queue_url.clone(),
             max_messages: u8::try_from(requested).unwrap_or(10),
             wait_time,
             visibility_timeout: Some(inner.settings.visibility_timeout),
-            attempt_id: attempt_id.clone(),
+            attempt_id: attempt.as_ref().map(|(id, _)| id.clone()),
             repeats: true,
         };
         let Some(receiving) = inner.begin_receive() else {
@@ -148,8 +145,10 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             }
             Err(error) => {
                 drop(permits);
-                // For the next receive of any loop: an extra one ends here.
-                inner.failed_attempts.lock().extend(attempt_id);
+                if error.is_retryable() {
+                    // For the next receive of any loop: an extra one ends here.
+                    inner.failed_attempts.lock().extend(attempt);
+                }
                 if let Some(limiter) = &inner.rate_limiter {
                     limiter.refund(u32::try_from(requested).unwrap_or(0));
                 }

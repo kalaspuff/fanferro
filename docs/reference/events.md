@@ -34,7 +34,7 @@ available as `fanferro events`.
 | `consumer.error` | error | A consumer hit an unrecoverable error. |
 | `receive.succeeded` | debug | A receive call returned messages. |
 | `receive.empty` | debug | A receive call returned no messages. |
-| `receive.failed` | warning | Receive calls fail; the consumer backs off and retries. Emitted at once, and every minute while the same error goes on. |
+| `receive.failed` | warning | Receive calls fail; the consumer backs off and retries. Emitted at most once a minute for the same error. |
 | `receive.in_flight_limit` | warning | The queue has messages but hands out none: about as many as SQS allows are in flight. Looked for at most every five minutes, when a receive returns nothing; a short poll of a standard queue fails instead (receive.failed, OverLimit). |
 | `message.received` | debug | A message was received and leased. |
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
@@ -51,7 +51,7 @@ available as `fanferro events`.
 | `message.released` | debug | A message was made visible again without processing. |
 | `message.dropped` | warning | A message was deleted without being processed. |
 | `lease.extended` | debug | Message visibility was extended by the heartbeat. |
-| `lease.extension_failed` | warning | Extending message visibility failed. Emitted at once, and every minute while the same error goes on. |
+| `lease.extension_failed` | warning | Extending message visibility failed. Emitted at most once a minute for the same error. |
 | `lease.lost` | warning | The receipt handle became invalid; the message may be processed twice. |
 | `lease.lapsed` | warning | The visibility ran out before the message was settled; the message may be processed twice. |
 | `lease.expired` | warning | The maximum lease duration was reached; heartbeats stopped. |
