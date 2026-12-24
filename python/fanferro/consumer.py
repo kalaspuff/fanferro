@@ -519,7 +519,20 @@ class _GroupSequencer:
             if counted:
                 self._consumer._waiting -= 1
             self._pending.pop(group, None)
-            self._left.extend(queue)
+            if queue:
+                self._left.extend(queue)
+                if not self._consumer._stopping:  # a handler cancelled itself, or something its task
+                    self._consumer._spawn(self._hand_back())
+            self._consumer._task_ended()
+
+    async def _hand_back(self) -> None:
+        """Hands back what waited behind a cancelled message, so that SQS redelivers its group in order."""
+        try:
+            left, self._left = self._left, []
+            for delivery in left:
+                self._consumer._note_handed_back(delivery)
+            await asyncio.gather(*(self._consumer._release_quietly(delivery) for delivery in left))
+        finally:
             self._consumer._task_ended()
 
 

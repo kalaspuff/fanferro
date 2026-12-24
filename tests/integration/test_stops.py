@@ -263,6 +263,26 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(
         assert (await queue.approximate_count()).visible == visible + (release_unfinished and not swallows)
 
 
+async def test_a_group_goes_on_after_a_handler_that_cancels_itself(memory_client: fanferro.Client) -> None:
+    queue, handled = memory_client.queue("stops-itself.fifo"), []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.json()["n"])
+        if len(handled) == 1:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+
+    consumer = memory_client.consumer(queue, handler, wait_time=1, visibility_timeout=60)
+    async with memory_client:
+        await queue.send_batch([fanferro.OutgoingMessage(body={"n": n}, group_id="g") for n in range(3)])
+        await consumer.start()
+        await wait_for(lambda: len(handled) == 4, timeout=10)
+        await consumer.stop()
+    assert handled == [0, 0, 1, 2]
+
+
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
     assert memory_client.broker is not None
     consumer = memory_client.consumer("stops-lost", _ignore, wait_time=1, max_receive_failures=1)
