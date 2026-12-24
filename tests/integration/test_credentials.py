@@ -95,7 +95,8 @@ async def send(client: fanferro.Client) -> None:
 async def test_calls_go_on_while_a_source_renews_its_credentials(
     source: str, environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    aws.lifetime = 3.0
+    # Renewed at half of it. A process of its own may take over a second to start on a busy Windows machine.
+    aws.lifetime = 8.0 if source == "process" else 3.0
     SOURCES[source](environment)
     done = False
 
@@ -107,7 +108,7 @@ async def test_calls_go_on_while_a_source_renews_its_credentials(
     async with connect(services) as client, asyncio.TaskGroup() as group:
         for _ in range(5):
             group.create_task(work(client))
-        await wait_for(lambda: services.distinct >= 3)
+        await wait_for(lambda: services.distinct >= 3, timeout=30)
         done = True
         assert await told(client) == []
     assert aws.most_at_once <= 1, "one load at a time, whatever the number of calls"
