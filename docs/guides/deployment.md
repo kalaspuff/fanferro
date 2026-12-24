@@ -369,6 +369,45 @@ Use `Provisioning.assume()` (or `existing()` with read permissions) in productio
 manage infrastructure with IaC; reserve `ensure()` for development, tests and services that own
 their queues. See [Provisioning → IAM permissions](provisioning.md#iam-permissions).
 
+## Upgrading fanferro
+
+During a rolling deployment two versions of fanferro work side by side, and after a rollback the old
+one finds what the new one wrote. A version reads all that earlier ones wrote: messages, dead
+letters, idempotency keys and outbox rows. Before each release every version since 0.10.1 is run
+against the new one, both ways.
+
+For the other direction, upgrade in this order, and roll back in the reverse one:
+
+1. **consumers** and Lambda functions, with whoever redrives or peeks at dead-letter queues;
+2. **outbox relays**, which send what applications stored;
+3. **publishers**, and applications that `prepare()` messages.
+
+What a consumer cannot read goes to its dead-letter queue with `message.decode_failed`, and
+`redrive()` brings it back once the consumer is upgraded. A row that a relay cannot read stays in
+the table, with an error in the log.
+
+| From | What needs the order |
+| --- | --- |
+| 0.12 | Nothing: 0.12 reads all that later versions write, so far. |
+| 0.11 | Nothing. |
+| 0.10 | Dataclass fields of type `timedelta` are ISO 8601 durations since 0.11.0, which 0.10 refuses ([message formats](message-formats.md#codecs)). Relays of 0.10 take ten attributes in a message: they give up a row with more, which stays in the table. Consumers of 0.10 dead-letter a message of ten attributes or more without the reason, and `redrive()` does not know where it came from: pass it the queue. |
+
+While both versions run:
+
+* An outage of S3, the SNS endpoint, an idempotency store or a schema registry uses up a message's
+  attempts sooner. Consumers up to 0.12 dead-letter at once, or within seconds, what later ones [try
+  again for an hour](failure-handling.md#when-s3-or-sns-cannot-be-reached), and each receive of
+  either counts. Nothing is lost: `redrive()` brings such messages back.
+* A version up to 0.12 that deletes a subscription leaves the topic's permission in a queue policy
+  that a later one wrote. It allows more than it needs to, never less; `prune_topic_permissions()`
+  of the later version removes it.
+* 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
+  later versions, so a message with such an id may be processed once by each.
+
+Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
+messages over the size limit has to give `large_payloads=` to that client too, not to the relay's
+alone.
+
 ## Several environments in one AWS account
 
 When environments share an account (a dev environment per developer, several dev stacks,
