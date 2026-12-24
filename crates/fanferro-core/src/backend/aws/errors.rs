@@ -7,7 +7,7 @@ use aws_types::request_id::RequestId;
 
 use super::answers::{Incomplete, has_request_id, is_foreign};
 use super::credentials::{Refused, error_chain, load_failure};
-use crate::error::{AwsError, AwsErrorKind, Error};
+use crate::error::{AwsError, AwsErrorKind, Error, is_time_refusal};
 
 /// Converts an SDK error into a classified [`Error::Aws`].
 pub(crate) fn map_sdk_error<E>(service: &'static str, operation: &'static str, err: SdkError<E, HttpResponse>) -> Error
@@ -101,6 +101,11 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
     // SQS query-protocol codes look like "AWS.SimpleQueueService.NonExistentQueue".
     let short = full.rsplit('.').next().unwrap_or(full);
     let message_lower = message.unwrap_or_default().to_ascii_lowercase();
+    // Signed too long ago, or in the future: the process was frozen, or its clock is wrong. The next request is
+    // signed anew, by the time that the SDK learns from AWS's answers.
+    if is_time_refusal(Some(short), &message_lower) {
+        return AwsErrorKind::Transient;
+    }
     match short {
         "QueueDoesNotExist"
         | "NonExistentQueue"
@@ -146,9 +151,6 @@ pub(crate) fn classify(code: Option<&str>, message: Option<&str>, status: Option
         | "QueueDeletedRecently"
         | "PurgeQueueInProgress" => AwsErrorKind::Throttling,
         "RequestTimeout" | "RequestTimeoutException" => AwsErrorKind::Timeout,
-        // Signed too long ago: the process was frozen, or its clock is wrong. The next request is signed
-        // anew, by the time that the SDK learns from AWS's answers.
-        "RequestExpired" | "RequestTimeTooSkewed" => AwsErrorKind::Transient,
         "InternalError"
         | "InternalFailure"
         | "ServiceUnavailable"
@@ -351,6 +353,23 @@ mod tests {
         let store = super::super::AwsObjectStore::new(aws_sdk_s3::Client::from_conf(config));
         let error = store.bucket_exists("payloads", None).await.unwrap_err();
         assert_eq!(error.aws().map(|aws| aws.kind), Some(AwsErrorKind::AccessDenied), "{error:?}");
+    }
+
+    #[test]
+    fn a_refusal_for_the_time_of_the_signature_passes() {
+        let expired =
+            "Signature expired: 20260101T000000Z is now earlier than 20260101T000500Z (20260101T001000Z - 5 min.)";
+        let ahead = "Signature not yet current: 20260101T001000Z is still later than 20260101T000500Z (20260101T000000Z + 5 min.)";
+        for code in ["InvalidSignatureException", "SignatureDoesNotMatch"] {
+            for (message, kind) in [
+                (expired, AwsErrorKind::Transient),
+                (ahead, AwsErrorKind::Transient),
+                ("The request signature we calculated does not match", AwsErrorKind::AccessDenied),
+            ] {
+                assert_eq!(classify(Some(code), Some(message), Some(403)), kind, "{code}: {message}");
+            }
+        }
+        assert_eq!(classify(Some("RequestTimeTooSkewed"), None, Some(403)), AwsErrorKind::Transient);
     }
 
     #[test]

@@ -123,7 +123,23 @@ pub(crate) const CREDENTIAL_REFUSALS: [&str; 6] = [
     "InvalidToken",
 ];
 
+/// Whether AWS refused a request for the time it was signed at: the clock of this host is wrong, was set, or the
+/// process slept. `message` is the error's, in lower case.
+pub(crate) fn is_time_refusal(code: Option<&str>, message: &str) -> bool {
+    matches!(code, Some("RequestExpired" | "RequestTimeTooSkewed"))
+        || message.starts_with("signature expired")
+        || message.starts_with("signature not yet current")
+}
+
 impl AwsError {
+    /// Whether AWS refused the request before it looked at what it asks for, so that it was certainly not applied.
+    pub(crate) fn is_unread(&self) -> bool {
+        let code = self.code.as_deref();
+        self.kind == AwsErrorKind::Throttling
+            || code.is_some_and(|code| CREDENTIAL_REFUSALS.contains(&code))
+            || is_time_refusal(code, &self.message.as_deref().unwrap_or_default().to_ascii_lowercase())
+    }
+
     /// Creates an error with the given classification and message.
     pub fn new(service: &'static str, operation: &'static str, kind: AwsErrorKind, message: impl Into<String>) -> Self {
         Self { service, operation, kind, code: None, message: Some(message.into()), request_id: None, status: None }

@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{DeleteFailure, FailingDeletes};
 use crate::backend::{ReceiveRequest, SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -230,6 +231,56 @@ async fn a_throttled_visibility_change_is_sent_again() {
     flush(&context, vec![command]).await;
     assert!(receiver.await.unwrap().is_ok(), "the release was sent again after the throttling");
     assert_eq!(throttled.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_visibility_change_refused_for_the_clock_is_sent_again() {
+    // The host's clock was set, or it slept: AWS refuses the first call after that unread, and the SDK, which makes
+    // only one of visibility changes, learns the time from the answer.
+    let fx = Fixture::new([]).await;
+    let handles = fx.received(1).await;
+    let refusal = Fault {
+        message: Some("Signature expired: 20260101T000000Z is now earlier than 20260101T000500Z".into()),
+        times: Some(1),
+        ..Fault::new("sqs:ChangeMessageVisibility", "InvalidSignatureException")
+    };
+    fx.broker.fail(refusal).unwrap();
+    let (sender, receiver) = oneshot::channel();
+    let command =
+        SettleCommand::new(handles[0].clone(), SettleKind::Visibility(Duration::ZERO), Some(Reply::Channel(sender)));
+    flush(&fx.context, vec![command]).await;
+    receiver.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_visibility_change_whose_entry_may_have_been_applied_is_not_sent_again() {
+    // SQS failed over the entry, or its answer lacks it: the message may be visible, and another consumer's by now.
+    for code in ["InternalError", "MissingBatchResult"] {
+        let fx = Fixture::new([]).await;
+        let handles = fx.received(2).await;
+        let Fixture { mut context, .. } = fx;
+        let mut backend = context.client.backend().clone();
+        let failing = Arc::new(
+            crate::backend::testing::FailingVisibility::new(backend.sqs.clone())
+                .with_error(AwsErrorKind::Transient, code)
+                .failing_entries()
+                .failing_calls(1),
+        );
+        backend.sqs = failing.clone();
+        context.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let mut outcomes = Vec::new();
+        let kinds = [SettleKind::Visibility(Duration::ZERO), SettleKind::Extend(Duration::from_secs(30))];
+        let commands = handles.into_iter().zip(kinds).map(|(handle, kind)| {
+            let (sender, receiver) = oneshot::channel();
+            outcomes.push(receiver);
+            SettleCommand::new(handle, kind, Some(Reply::Channel(sender)))
+        });
+        let commands = commands.collect();
+        flush(&context, commands).await;
+        assert!(outcomes.remove(0).await.unwrap().is_err(), "{code}: the release");
+        assert!(outcomes.remove(0).await.unwrap().is_ok(), "{code}: the extension, which nobody else can suffer from");
+        assert_eq!(failing.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }
 
 #[tokio::test(start_paused = true)]

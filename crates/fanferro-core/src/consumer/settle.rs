@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::backend::{BatchEntryError, VisibilityChange};
 use crate::client::Client;
-use crate::error::{AwsError, CREDENTIAL_REFUSALS, Error, Result};
+use crate::error::{AwsError, Error, Result};
 use crate::metrics::ConsumerMetrics;
 use crate::publish::MAX_BATCH_ENTRIES;
 use crate::retry::{Backoff, RetrySettings};
@@ -191,9 +191,9 @@ fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
     Error::from(error)
 }
 
-/// Whether a failed call may have reached SQS and been applied: it timed out, its connection
-/// failed, or SQS answered with a server error. Only throttling and a refusal of the credentials say
-/// for sure that it was not.
+/// Whether a failed call (or its entry of a batch) may have been applied: it timed out, its connection
+/// failed, SQS answered with a server error, or its answer says nothing of the entry. Only throttling and a refusal of the credentials or of
+/// the time it was signed at say for sure that it was not.
 ///
 /// A visibility change is not sent again after such a failure: a retry or release that was applied
 /// made the message visible, another receive may have taken it since (with a new receipt handle),
@@ -203,10 +203,7 @@ fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
 /// extensions ([`SettleKind::Extend`]) are sent again: deleting twice changes nothing, and nobody
 /// else can hold a message whose visibility is being extended.
 pub(crate) fn may_have_applied(error: &Error) -> bool {
-    error.aws().is_none_or(|aws| {
-        aws.kind != crate::error::AwsErrorKind::Throttling
-            && !aws.code.as_deref().is_some_and(|code| CREDENTIAL_REFUSALS.contains(&code))
-    })
+    error.aws().is_none_or(|aws| !aws.is_unread())
 }
 
 fn reply(command: SettleCommand, result: Result<()>) {
@@ -323,7 +320,8 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                         Ok(()) => reply(command, Ok(())),
                         Err(entry) => {
                             let error = entry_error(operation, &entry);
-                            if error.is_retryable() && !last_attempt {
+                            let safe = !matches!(command.kind, SettleKind::Visibility(_)) || !may_have_applied(&error);
+                            if error.is_retryable() && !last_attempt && safe {
                                 retry_later.push(command);
                             } else {
                                 reply(command, Err(error));

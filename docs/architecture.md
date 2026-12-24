@@ -123,8 +123,8 @@ These are relied upon across layers; tests cover each of them.
    old receipt handle after another consumer received the message, so only the time tells.
    A retry or a release of a lease waits until an extension call of it that is in flight ended
    (at most that call's timeout), so that the extension cannot reach SQS after it and hide the
-   message for another `extend_by`. A retry or a release whose call may have reached SQS without an answer
-   (a lost connection, a timeout, a server error; not throttling) is not sent again, by the settle
+   message for another `extend_by`. A retry or a release whose call (or entry of a batch) may have been applied without an answer that says so
+   (a lost connection, a timeout, a server error; not throttling, nor a refusal of its credentials or of the time it was signed at) is not sent again, by the settle
    loop or the AWS SDK: a standard queue takes earlier receipt handles, so the change sent again
    could make the message visible while a consumer that received it since processes it. The
    message comes back when its visibility runs out instead. The lease stays tracked until its settlement completed.
