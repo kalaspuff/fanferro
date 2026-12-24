@@ -988,10 +988,14 @@ def test_a_backlog_without_an_answer_is_looked_past_before_it_is_tried_again(
 
 
 class _Quiet:
-    """A client whose queue "dead" gives no answer until ``back``, and whose queue "bad" refuses every message."""
+    """A client whose queue "dead" gives no answer until ``back``, and that refuses every message to queues "bad"."""
 
     def __init__(self, time: _Clock, back: float) -> None:
         self.time, self.back = time, back
+
+    async def publish_prepared(self, message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        assert message.destination_name == "bad.fifo"
+        raise fanferro.ConfigurationError("never")
 
     async def publish_prepared_batch(self, messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
         name = messages[0].destination_name
@@ -1011,7 +1015,10 @@ def _quiet_relay(
 
     async def prepare() -> dict[str, fanferro.PreparedMessage]:
         async with memory_client() as client:
-            return {name: await client.queue(name).prepare({}) for name in set(names)}
+            return {
+                name: await client.queue(name).prepare({}, group_id="g" if name.endswith(".fifo") else None)
+                for name in set(names)
+            }
 
     prepared = asyncio.run(prepare())
     store, claims = InMemoryOutbox(), list[float]()
@@ -1029,13 +1036,13 @@ def _quiet_relay(
     return OutboxRelay(client, store, **options), store, claims
 
 
-@pytest.mark.parametrize("failing", [0, 1])  # a record that keeps failing, whatever the network does
+@pytest.mark.parametrize("failing", [[], ["bad"], ["bad.fifo"] * 2])  # one keeps failing, and holds up its group
 @pytest.mark.parametrize("backlog", [20, 1000, 1500])
 def test_what_waits_goes_out_soon_after_an_outage_however_much_it_is(
-    backlog: int, failing: int, monkeypatch: pytest.MonkeyPatch
+    backlog: int, failing: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     time = _Clock()
-    names = [*["bad"] * failing, *["dead"] * backlog]
+    names = [*failing, *["dead"] * backlog]
     relay, store, _claims = _quiet_relay(time, monkeypatch, time.now + 20, *names, max_attempts=None)
 
     async def first() -> float:
@@ -1055,7 +1062,7 @@ def test_what_waits_goes_out_soon_after_an_outage_however_much_it_is(
 def test_a_record_that_keeps_failing_does_not_keep_the_store_busy(monkeypatch: pytest.MonkeyPatch) -> None:
     # It leaves the destination without an answer its long pauses, and the store has to be spared for as long.
     time = _Clock()
-    names = ["bad", *["dead"] * 500]
+    names = ["bad", "bad.fifo", "bad.fifo", *["dead"] * 500]
     relay, _store, claims = _quiet_relay(time, monkeypatch, math.inf, *names, max_attempts=None)
 
     async def some_minutes() -> None:

@@ -370,7 +370,7 @@ class _Round:
         """
         now = time.monotonic()
         troubles = self.relay._troubles
-        others = self._unseen()
+        others = self._unseen() or self._others()
         waiting: dict[str, list[OutboxRecord]] = {}
         blocked: set[str] = set()  # groups with a record that waits: those behind it cannot try a destination
         for record in self.records:
@@ -380,8 +380,6 @@ class _Round:
                     waiting.setdefault(destination, []).append(record)
                 if group is not None:
                     blocked.add(group)
-            elif (group is None or group not in blocked) and record.id not in self.relay._failures:
-                others = True  # not one that was refused for what it is: it may be for ever
         due = {
             name
             for name in waiting
@@ -640,18 +638,35 @@ class _Round:
                 if group is not None:
                     groups.add(group)
         before, relay._waiting = relay._waiting, min(len(self._waiting), _MAX_LOOKED_PAST)
-        others = {record.id for record in self.records} - published - self._waiting - relay._failures.keys()
+        others = self._others()
         relay._due = 0.0
         relay._further = 0
         if not self._unseen():
             waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
             relay._due = min(
-                (relay._troubles[name].due(relay._accepted, others=bool(others)) for name in waiting_for), default=0.0
+                (relay._troubles[name].due(relay._accepted, others=others) for name in waiting_for), default=0.0
             )
         elif not others and relay._waiting > before and hasattr(relay.store, "release"):
             # Each claim holds more that waits, so there are few until all is seen. Not with a store that cannot
             # release them: what is looked past stays claimed until the lease ends.
             relay._further = relay._waiting
+
+    def _others(self) -> bool:
+        """Whether a record that is left could go out: its destination works, as does what goes before it in its group.
+
+        Not one that was refused for what it is, which may be for ever.
+        """
+        published = set(self.published)
+        held: set[str] = set()
+        for record in self.records:
+            group = record.message.fifo_group
+            if record.id in published or (group is not None and group in held):
+                continue
+            if record.id not in self.relay._failures and self.relay._destination(record) not in self.relay._troubles:
+                return True
+            if group is not None:
+                held.add(group)
+        return False
 
     def _unseen(self) -> bool:
         """Whether records of others may be behind those that wait: the claim came back full, and can look further."""
