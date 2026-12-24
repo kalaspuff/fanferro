@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 import enum
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, Literal, Unpack
 
 from fanferro._core import (
@@ -30,6 +30,8 @@ from fanferro.envelopes.compat import _outgoing_metadata
 from fanferro.errors import (
     ConfigurationError,
     DeleteMessagesError,
+    FanferroError,
+    MessageTooLargeError,
     RedriveError,
     ResourceUnavailableError,
     ShutdownError,
@@ -86,6 +88,9 @@ class _Unset(enum.Enum):
 
 _UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
+_MAX_MESSAGE_SIZE = {"queue": 1024 * 1024, "topic": 256 * 1024}
+"""The size limit of a destination whose own is not known, as the core has it."""
+_NO_NAMES: frozenset[str] = frozenset()
 _DESTINATION_ENVELOPES = (TomodachiJSONEnvelope, TomodachiProtobufEnvelope, MetadataProtobufEnvelope)
 """Envelopes whose layout depends on the destination (``wrap_for(payload, kind, name)``)."""
 
@@ -215,7 +220,7 @@ class _Destination(_Resource):
         self._native_destination_cache: tuple[Mapping[str, Any], Any] | None = None
         self._pending_subscriptions: list[Subscription] = []
         """Subscriptions of this topic declared after the client provisioned, resolved before publishing."""
-        self._trace_budget_warned = False
+        self._trace_warned: set[str] = set()  # the limits for which trace attributes were left out
 
     async def _resolve_pending_subscriptions(self) -> None:
         """Resolves subscriptions declared after the client provisioned, so the next message reaches them.
@@ -310,7 +315,7 @@ class _Destination(_Resource):
         return self._encode_now(context.message, info)
 
     def _encode_now(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
-        wire, message_type = self._encode_wire(message)
+        wire, message_type, trace_header = self._encode_wire(message)
         return PreparedMessage(
             destination=self._destination_for(info),
             destination_name=self.name,
@@ -322,11 +327,11 @@ class _Destination(_Resource):
             # Middleware may have set a timedelta after the message was created.
             delay=optional_seconds(message.delay, "delay"),
             sns_subject=message.sns_subject,
-            trace_header=message.trace_header,
+            trace_header=trace_header,
         )
 
-    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None]:
-        """Encodes and wraps ``message`` (setting its group id and trace header): its wire message and type."""
+    def _encode_wire(self, message: OutgoingMessage) -> tuple[WireMessage, str | None, str | None]:
+        """Encodes and wraps ``message`` (setting its group id): its wire message, type and AWS trace header."""
         client = self._client
         if message.group_id is None and self._group_id is not None:
             message.group_id = self._group_id(message) if callable(self._group_id) else self._group_id
@@ -337,9 +342,20 @@ class _Destination(_Resource):
         # AWS services send their notifications without trace context (and without attributes):
         # those sent as they do (tests that put S3 or EventBridge events on a queue) carry none, so
         # their consumer's span does not join the sender's trace.
+        #
+        # What inject() adds is of this send only, also when it fails: the application may send the message again.
+        own_headers = frozenset(message.headers) if message.headers else _NO_NAMES
+        own_trace_header = message.trace_header
         trace_attributes = (
             None if isinstance(envelope, AwsNotificationsEnvelope) else client._telemetry.inject(message, envelope)
         )
+        trace_headers = message.headers.keys() - own_headers if len(message.headers) > len(own_headers) else _NO_NAMES
+        headers, data_schema = message.headers, message.data_schema
+        trace_header, message.trace_header = message.trace_header, own_trace_header
+        if trace_headers:
+            headers = dict(headers)
+            for name in trace_headers:
+                del message.headers[name]
         codec = message.codec if message.codec is not None else self._codec
         if isinstance(codec, str):
             codec = client.codecs.by_name(codec)
@@ -348,7 +364,6 @@ class _Destination(_Resource):
         if message_type is None and _structured(message.body):
             message_type = client.types.name_of(message.body)
         content_type = message.content_type or encoded.content_type
-        headers, data_schema = message.headers, message.data_schema
         if isinstance(envelope, MetadataProtobufEnvelope):
             headers, data_schema = _outgoing_metadata(envelope, message.body, content_type, headers, data_schema)
         payload = Payload(
@@ -362,11 +377,8 @@ class _Destination(_Resource):
             data_schema=data_schema,
             headers=headers,
         )
-        if isinstance(envelope, _DESTINATION_ENVELOPES):
-            # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
-            wire = envelope.wrap_for(payload, self.kind, self.name.removeprefix(client.topic_prefix))
-        else:
-            wire = envelope.wrap(payload)
+        wire = self._wrap(payload, envelope)
+        attributes: dict[str, AttributeValue] | None = None
         if message.attributes or trace_attributes:
             attributes = dict(wire.attributes)
             for name, value in message.attributes.items():
@@ -374,16 +386,28 @@ class _Destination(_Resource):
                     raise ValidationError(f"attribute {name!r} uses the reserved 'fanferro.' prefix")
                 attributes[name] = to_attribute_value(value)
             if trace_attributes:
-                self._add_trace_attributes(attributes, trace_attributes, wire.body, message)
+                self._add_trace_attributes(attributes, trace_attributes, wire.body, trace_header)
             wire = wire.replace(attributes=attributes)
-        return wire, message_type
+        if trace_attributes or trace_headers:
+            if attributes is None:
+                attributes = dict(wire.attributes)
+            wire = self._fit_trace(
+                wire, attributes, trace_attributes or {}, trace_headers, trace_header, message, payload, envelope
+            )
+        return wire, message_type, trace_header
+
+    def _wrap(self, payload: Payload, envelope: Envelope) -> WireMessage:
+        if isinstance(envelope, _DESTINATION_ENVELOPES):
+            # The topic as tomodachi names it: without the prefix (its aws_sns_sqs.topic_prefix).
+            return envelope.wrap_for(payload, self.kind, self.name.removeprefix(self._client.topic_prefix))
+        return envelope.wrap(payload)
 
     def _add_trace_attributes(
         self,
         attributes: dict[str, AttributeValue],
         trace: dict[str, str],
         body: bytes,
-        message: OutgoingMessage,
+        trace_header: str | None,
     ) -> None:
         """Adds the trace context attributes that fit into the attribute limit.
 
@@ -401,21 +425,99 @@ class _Destination(_Resource):
             attributes[key] = AttributeValue.string(value)
             free -= 1
         dropped = [key for key in trace if key not in attributes]
-        if dropped and not self._trace_budget_warned and len(attributes) <= MAX_ATTRIBUTES:
-            self._trace_budget_warned = True
-            fallback = (
-                "the trace continues through the AWS trace header"
-                if message.trace_header is not None
-                else "the trace context is not propagated"
+        if dropped and len(attributes) <= MAX_ATTRIBUTES:
+            self._warn_of_trace_left_out(
+                dropped, trace_header, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
             )
-            self._client.events.emit(
-                EventKind.CONFIG_WARNING,
-                f"left trace context attributes {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
-                f"a message carries at most {MAX_ATTRIBUTES} attributes and {fallback}; "
-                "reduce the attributes of its messages to propagate it (reported once per destination)",
-                destination=self.name,
-                attributes=dropped,
+
+    def _fit_trace(
+        self,
+        wire: WireMessage,
+        attributes: dict[str, AttributeValue],
+        trace: dict[str, str],
+        headers: Collection[str],
+        trace_header: str | None,
+        message: OutgoingMessage,
+        payload: Payload,
+        envelope: Envelope,
+    ) -> WireMessage:
+        """Takes the trace context out again as far as it takes the message over the destination's size limit.
+
+        First the ``headers`` that it added to the envelope (attributes, where there are any, say the same), then the
+        attributes, ``traceparent`` last of each. A message that is too large without them keeps them: it is refused,
+        and its error tells the size.
+        """
+        core, info = self._client._core_client, self._info
+        if core is None or info is None:
+            return wire
+        limit = info.max_message_size or _MAX_MESSAGE_SIZE[self.kind]
+        # The exact size takes the transport's encoding: asked only of messages that may come near the limit. What
+        # is offloaded leaves a pointer, whose length is mostly that of the object's key.
+        body, near, payloads = 2 * len(wire.body), limit, self.large_payloads
+        if payloads is not None:
+            if payloads.max_bytes is None or body <= payloads.max_bytes:
+                body = 4096
+            else:  # it may be too large to be offloaded, which the trace may make it
+                near = min(limit, payloads.threshold)
+        for name, value in attributes.items():
+            body += len(name) + 4 * len(str(value.value)) + len(value.data_type) + 64
+        if body <= near:
+            return wire
+        added = [key for key in trace if key in attributes and key not in message.attributes]
+        carried = sorted(headers, key=lambda name: (name != "traceparent", name))
+        kept = dict(payload.headers)
+        dropped: list[str] = []
+        fitting = wire
+        while not self._fits(core, info, fitting, message):
+            if carried:
+                dropped.append(carried.pop())
+                del kept[dropped[-1]]
+                fitting = self._wrap(payload.replace(headers=kept), envelope).replace(attributes=attributes)
+            elif added:
+                dropped.append(added.pop())
+                del attributes[dropped[-1]]
+                fitting = fitting.replace(attributes=attributes)
+            else:
+                return wire
+        lost = [key for key in dict.fromkeys(reversed(dropped)) if key not in added and key not in carried]
+        if lost:
+            self._warn_of_trace_left_out(lost, trace_header, f"it would be larger than {limit} bytes", "the size")
+        return fitting
+
+    def _fits(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool:
+        """Whether ``wire`` is within the size limit, as the core decides it when it sends it."""
+        try:
+            core.check(
+                self._native_destination(core, self._destination_for(info)),
+                wire,
+                message.id,
+                group_id=message.group_id,
+                deduplication_id=message.deduplication_id,
+                transport=self._transport,
             )
+        except MessageTooLargeError:
+            return False
+        except FanferroError:
+            pass  # refused for something else, with or without the trace
+        return True
+
+    def _warn_of_trace_left_out(self, dropped: list[str], trace_header: str | None, limit: str, reduce: str) -> None:
+        if limit in self._trace_warned:
+            return
+        self._trace_warned.add(limit)
+        fallback = (
+            "the trace continues through the AWS trace header"
+            if trace_header is not None
+            else "the trace context is not propagated"
+        )
+        self._client.events.emit(
+            EventKind.CONFIG_WARNING,
+            f"left trace context {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
+            f"{limit} and {fallback}; "
+            f"reduce {reduce} of its messages to propagate it (reported once per destination)",
+            destination=self.name,
+            attributes=dropped,
+        )
 
     async def _prepare_message(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
         if not self._client.publish_middleware:
@@ -432,9 +534,10 @@ class _Destination(_Resource):
         info = await self._resolve()
         if self._pending_subscriptions:
             await self._resolve_pending_subscriptions()
-        prepared = await self._prepare_message(message, info)
         client = self._client
         core = client._core_client if client._core_client is not None else await client._core()
+        transport = await self._transport_for()
+        prepared = await self._prepare_message(message, info)
         core.check(
             self._native_destination(core, prepared.destination),
             prepared.wire,
@@ -444,7 +547,7 @@ class _Destination(_Resource):
             delay=prepared.delay,
             subject=prepared.sns_subject,
             trace_header=prepared.trace_header,
-            transport=None if self._large_payloads is _UNSET else await self._transport_for(),
+            transport=transport,
         )
         return prepared
 
@@ -467,11 +570,11 @@ class _Destination(_Resource):
                     delay, sns_subject, trace_header = prepared.delay, prepared.sns_subject, prepared.trace_header
                 else:
                     # Without middleware nothing reads a PreparedMessage: pass the fields directly.
-                    wire, message_type = self._encode_wire(message)
+                    wire, message_type, trace_header = self._encode_wire(message)
                     destination = self._destination_for(info)
                     message_id, group_id, deduplication_id = message.id, message.group_id, message.deduplication_id
                     delay = optional_seconds(message.delay, "delay")  # may have been changed after creation
-                    sns_subject, trace_header = message.sns_subject, message.trace_header
+                    sns_subject = message.sns_subject
                 receipt = await core.publish(
                     self._native_destination(core, destination),
                     wire,

@@ -362,13 +362,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_fault_in_passing_does_not_fail_a_fetch() {
-        const FAULTS: [&[Does]; 5] = [
+        const FAULTS: [&[Does]; 7] = [
             &[Does::SaysNothing],
             &[Does::Closes("")],
             &[Does::Closes("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda")],
             // Half of the payload, and then nothing.
             &[Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda")],
             &[Does::Answers("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n"); 4],
+            // S3 says so itself: that is no refusal of the URL.
+            &[Does::Answers(
+                "HTTP/1.1 503 Slow Down\r\nx-amz-request-id: 1\r\ncontent-length: 36\r\n\r\n\
+                 <Error><Code>SlowDown</Code></Error>",
+            )],
+            &[Does::Answers("HTTP/1.1 429 Too Many Requests\r\nx-amz-request-id: 1\r\ncontent-length: 0\r\n\r\n")],
         ];
         for faults in FAULTS {
             let (url, requests) = server(faults).await;
@@ -434,6 +440,16 @@ mod tests {
         assert!(fetch.client.lock().client.is_some(), "a call of the first client came back later");
         fetch.start_over(second);
         assert!(fetch.client.lock().client.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_server_that_falls_silent_costs_the_idle_connections() {
+        for (fault, given_up) in [(Does::SaysNothing, 1), (Does::Closes(""), 0)] {
+            let (url, _) = server(Vec::leak(vec![fault])).await;
+            let fetch = quick();
+            fetch.get(&url, 1024).await.unwrap();
+            assert_eq!(fetch.client.lock().generation, given_up, "{fault:?}");
+        }
     }
 
     #[tokio::test]

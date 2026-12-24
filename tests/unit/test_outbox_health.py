@@ -72,6 +72,8 @@ async def test_a_relay_is_live_but_not_ready_before_and_after_it_runs(memory_cli
         async with _running(relay):
             await wait_for(lambda: relay.health().last_round_at is not None)
             assert relay.health().ready()
+            await wait_for(lambda: relay._waiting_since is None)  # between two rounds
+            assert (relay.health().round_gap, relay.health().publish_gap) == (0.0, 0.0)
             relay.stop()
             assert relay.health().not_ready() == ("outbox relay invoices is stopping",)
         assert relay.health().not_ready() == ("outbox relay invoices is stopped",)
