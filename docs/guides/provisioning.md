@@ -299,7 +299,8 @@ what SNS delivers there: a longer message published to a topic arrives all the s
 `TopicAttributes`: `display_name`, `encryption`, `content_based_deduplication`, `tracing`
 (`"Active"` for X-Ray), `signature_version`, `max_message_size`, `fifo_throughput_scope`,
 `policy`, `delivery_policy`, `archive_policy`, `extra`.
-Durations accept seconds or `timedelta`. JSON-valued attributes are compared semantically;
+Durations accept seconds or `timedelta`. JSON-valued attributes are compared semantically (in policies, the order
+of statements, actions, principals and other lists makes no difference);
 `FifoQueue`/`FifoTopic` are immutable and reported as drift instead of updated.
 
 A dead-letter queue's `redrive_allow_policy` says which queues may name it in their

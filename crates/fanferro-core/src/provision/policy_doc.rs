@@ -349,7 +349,7 @@ pub struct SpecStatements {
     /// The statements of the spec's policy, as written.
     pub kept: Vec<Value>,
     /// Statements the writes removed (that the spec's policy does not have), as compared
-    /// (`canonical_json`).
+    /// (`canonical_policy`).
     pub removed: Vec<Value>,
 }
 
@@ -374,7 +374,7 @@ impl SpecStatements {
     /// Whether the statements that are not fanferro's are the same in `policy`.
     pub fn keeps_those_of(&self, policy: &str) -> bool {
         let canonical =
-            |statements: &[Value]| -> Vec<Value> { statements.iter().map(super::drift::canonical_json).collect() };
+            |statements: &[Value]| -> Value { super::drift::canonical_policy(&Value::Array(statements.to_vec())) };
         canonical(&self.kept) == canonical(&foreign_statements(Some(policy)))
     }
 
@@ -382,9 +382,9 @@ impl SpecStatements {
     /// writes of `earlier` (if any, still propagating).
     pub fn after_write(earlier: Option<&Self>, before: Option<&str>, after: &str) -> Self {
         let kept = foreign_statements(Some(after));
-        let compared: Vec<Value> = kept.iter().map(super::drift::canonical_json).collect();
+        let compared: Vec<Value> = kept.iter().map(super::drift::canonical_policy).collect();
         let mut removed: Vec<Value> = earlier.map(|earlier| earlier.removed.clone()).unwrap_or_default();
-        for statement in foreign_statements(before).iter().map(super::drift::canonical_json) {
+        for statement in foreign_statements(before).iter().map(super::drift::canonical_policy) {
             if !removed.contains(&statement) {
                 removed.push(statement);
             }
@@ -409,12 +409,12 @@ pub fn with_recent_writes(
     let mut document = Document::parse(read)?;
     let original = document.statements.clone();
     if let Some(spec) = spec {
-        let kept: Vec<Value> = spec.kept.iter().map(super::drift::canonical_json).collect();
+        let kept: Vec<Value> = spec.kept.iter().map(super::drift::canonical_policy).collect();
         let statements = &mut document.statements;
         // The spec's statements replace those of the same id; what its writes removed goes.
         statements.retain(|statement| {
             is_managed(statement) || {
-                let canonical = super::drift::canonical_json(statement);
+                let canonical = super::drift::canonical_policy(statement);
                 !spec.removed.contains(&canonical)
                     && (kept.contains(&canonical)
                         || statement_sid(statement)
@@ -422,7 +422,7 @@ pub fn with_recent_writes(
             }
         });
         for (statement, canonical) in spec.kept.iter().zip(&kept) {
-            if !statements.iter().any(|existing| super::drift::canonical_json(existing) == *canonical) {
+            if !statements.iter().any(|existing| super::drift::canonical_policy(existing) == *canonical) {
                 statements.push(statement.clone());
             }
         }
@@ -519,7 +519,8 @@ pub fn same_but_for_grouping(one: &str, other: &str, queue_arn: &str) -> bool {
         topics.sort_unstable();
         document.statements.retain(|statement| topics_of(statement, queue_arn).is_none());
         document.object.remove("Statement");
-        let rest: Vec<Value> = document.statements.iter().map(super::drift::canonical_json).collect();
+        let mut rest: Vec<Value> = document.statements.iter().map(super::drift::canonical_policy).collect();
+        rest.sort_by_cached_key(Value::to_string);
         Some((document.object, rest, topics))
     };
     normal(one).is_some_and(|one| normal(other) == Some(one))
@@ -633,6 +634,20 @@ mod tests {
 
     const QUEUE: &str = "arn:aws:sqs:us-east-1:111111111111:orders";
     const TOPIC: &str = "arn:aws:sns:us-east-1:111111111111:events";
+
+    #[test]
+    fn a_policy_read_in_another_order_is_the_one_written() {
+        // Without an id, a statement is known by its content alone.
+        let statement = |actions: [&str; 2]| json!({"Effect": "Allow", "Principal": "*", "Action": actions});
+        let policy = |statements: &[Value]| json!({"Statement": statements}).to_string();
+        let deny = json!({"Effect": "Deny", "Principal": "*", "Action": "sqs:DeleteQueue"});
+        let written = policy(&[statement(["a", "b"]), deny.clone()]);
+        let read = policy(&[deny, statement(["b", "a"])]);
+        let spec = SpecStatements::after_write(None, None, &written);
+        assert!(spec.keeps_those_of(&read));
+        assert_eq!(with_recent_writes(Some(&read), QUEUE, Some(&spec), &[], &[]), None);
+        assert!(same_but_for_grouping(&written, &read, QUEUE));
+    }
 
     #[test]
     fn adds_statement_to_empty_policy() {
