@@ -186,7 +186,7 @@ protocol issue), fix, keep the test.
   to `backend/aws`, retries or timeouts gets its faults there; `calls` tells what arrived and when.
   `tests/e2e/test_network_soak.py` mixes them: publishers, a consumer for each of a standard, a FIFO and a topic's
   queue, an outbox relay, a redrive, offloaded payloads and credentials that expire, under spells of broken calls,
-  one operation that always fails, outages, clocks that are wrong and sources of credentials that fail. Nothing may
+  one operation broken at every call, outages, clocks that are wrong and sources of credentials that fail. Nothing may
   be lost, out of order or left behind, and all is well within a minute after it. CI runs one seed for 12 seconds;
   search longer with `FANFERRO_SOAK_ROUNDS=20 FANFERRO_SOAK_SECONDS=60 uv run pytest
   tests/e2e/test_network_soak.py -n 3` (`FANFERRO_SOAK_SEED` is the first seed; a seed draws the same weather, but

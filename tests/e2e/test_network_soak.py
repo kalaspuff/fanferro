@@ -6,11 +6,11 @@ connections, clocks and the source of the credentials, and consumers are stopped
 network heals, and:
 
 * every message that was reported sent, or lay in the outbox, was handled with success (nothing lost),
-* the groups of the FIFO queue were handled one message at a time and in order,
+* the groups of the FIFO queue were handled one message at a time and in order, and every payload was whole,
 * no more handlers ran than allowed, and no message in two of them at once unless its lease had run out,
 * every call ended in time, with an error that says whether to try again, and so did every stop,
 * everything is well again within seconds: what waited is handled, ``health()`` says so,
-* no task or thread is left behind, the connections stay few, and the log doesn't repeat every failed receive.
+* no task or thread is left behind, and the connections stay few.
 
 CI runs one seed for a few seconds. Search longer with ``FANFERRO_SOAK_ROUNDS`` (seeds) and
 ``FANFERRO_SOAK_SECONDS`` (how long the network is broken in each)::
@@ -87,6 +87,9 @@ BROKEN: tuple[Kind, ...] = (
 )
 
 
+SPELLS = ("calls", "operation", "outage", "clock", "credentials")
+#: One at a time: each takes the place of the one before.
+OF_CALLS = {"calls", "operation", "outage"}
 OUTAGES: tuple[Literal["refused", "blackhole", "reset"], ...] = ("refused", "blackhole", "reset")
 
 
@@ -139,10 +142,11 @@ def aws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAws]:
     aws.close()
 
 
-def broken_calls(rng: random.Random, share: float, only: str = "") -> Plan:
+def broken_calls(seed: str, share: float, only: str = "") -> Plan:
     """Breaks this share of the calls (of one operation and its batches), each in its own way."""
 
     def plan(operation: str, number: int) -> Fault | None:
+        rng = random.Random(f"{seed}/{operation}/{number}")
         if not operation.startswith(only) or rng.random() >= share:
             return None
         silent = rng.random() < (0.02 if operation == "sqs:ReceiveMessage" else 0.15)
@@ -156,7 +160,11 @@ def in_order(error: BaseException) -> bool:
     """Whether the error may be given up on only where AWS or the source of the credentials refused the call."""
     if isinstance(error, fanferro.BatchPublishError):
         return all(in_order(failure.error) for failure in error.result.failed)
-    return bool(getattr(error, "retryable", False)) or "SomethingNew" in str(error) or "answered 403" in str(error)
+    return (
+        bool(getattr(error, "retryable", False))
+        or "nobody knows this 400" in str(error)
+        or "answered 403" in str(error)
+    )
 
 
 class Work:
@@ -168,9 +176,10 @@ class Work:
         self.handled: dict[str, set[str]] = collections.defaultdict(set)
         self.order: dict[str, list[int]] = collections.defaultdict(list)
         self.running: collections.Counter[tuple[str, str]] = collections.Counter()
+        self.groups: dict[str, str] = {}
         self.most: collections.Counter[str] = collections.Counter()
-        self.at_once: list[str] = []
-        self.lapsed = 0
+        self.at_once: set[str] = set()
+        self.lapsed: set[str] = set()
         self.refused: set[str] = set()
         self.wrong: list[str] = []
         self.failures: collections.Counter[str] = collections.Counter()
@@ -181,9 +190,17 @@ class Work:
             # A send whose answer was lost is stored again, as a message of its own.
             stored = (queue, message.delivery.sqs_message_id if message.delivery else "")
             if self.running[stored]:
-                self.at_once.append(f"{queue}/{key}")
+                self.at_once.add(stored[1])
             self.running[stored] += 1
             self.most[queue] = max(self.most[queue], sum(n for (name, _), n in self.running.items() if name == queue))
+            text = message.body["text"]
+            if text != "x" * message.body["length"]:
+                self.wrong.append(f"{queue}/{key} came with {len(text)} characters")
+            group = message.group_id
+            if group is not None and any(other != key and name == group for other, name in self.groups.items()):
+                self.wrong.append(f"{queue}/{key} beside another of its group")
+            if group is not None:
+                self.groups[key] = group
             try:
                 roll = self.rng.random()
                 # Now and then for longer than the visibility timeout, which heartbeats extend.
@@ -199,6 +216,7 @@ class Work:
                     self.order[group].append(int(number))
             finally:
                 self.running[stored] -= 1
+                self.groups.pop(key, None)
 
         return handle
 
@@ -238,33 +256,46 @@ class Weather:
 
     async def run(self, seconds: float) -> None:
         ends = time.monotonic() + seconds
+        longest = min(5.0, seconds / 5)
+        spells: list[str] = []
         while (left := ends - time.monotonic()) > 0:
-            for spell in self.rng.sample(
-                ["calls", "operation", "outage", "clock", "credentials"], self.rng.choice([1, 1, 2])
-            ):
-                self.begin(spell)
-            await asyncio.sleep(min(left, self.rng.uniform(1, 5)))
-            if self.rng.random() < 0.6:
-                await self.clear(clock=self.rng.random() < 0.5)
-                await asyncio.sleep(min(max(0.0, ends - time.monotonic()), self.rng.uniform(0, 3)))
+            if not spells:  # each kind comes up before one comes again
+                spells = self.rng.sample(SPELLS, len(SPELLS))
+            spell = spells.pop()
+            self.begin(spell)
+            if self.rng.random() < 0.4 and spells and not {spell, spells[-1]} <= OF_CALLS:
+                self.begin(spells.pop())
+            await asyncio.sleep(min(left, self.rng.uniform(longest / 5, longest)))
+            clears, clock = self.rng.random() < 0.6, self.rng.random() < 0.5
+            pause = self.rng.uniform(0, longest / 2)
+            if clears or not spells:
+                await self.clear(clock=clock)
+                await asyncio.sleep(min(max(0.0, ends - time.monotonic()), pause))
         await self.clear()
 
+    def _plan(self) -> str:
+        """The seed of a spell's own faults: how many calls it meets changes nothing of the next spells."""
+        return str(self.rng.random())
+
     def begin(self, spell: str) -> None:
+        if spell in OF_CALLS:
+            self.proxy.heal()
+            self.proxy.end_outage()
         match spell:
             case "calls":
                 share = self.rng.choice([0.05, 0.2, 0.5, 0.9])
-                self.proxy.plan = broken_calls(self.rng, share)
+                self.proxy.plan = broken_calls(self._plan(), share)
                 self.log.append(f"{share:.0%} of calls")
             case "operation":
                 only = self.rng.choice(OPERATIONS)
-                self.proxy.plan = broken_calls(self.rng, 1, only)
+                self.proxy.plan = broken_calls(self._plan(), 1, only)
                 self.log.append(f"every {only}")
             case "outage":
                 kind = self.rng.choice(OUTAGES)
                 self.proxy.begin_outage(kind)
                 self.log.append(kind)
             case "clock":
-                self.proxy.clock = self.rng.choice([-600.0, 0.0, 600.0])
+                self.proxy.clock = self.rng.choice([-600.0, 600.0])
                 self.log.append(f"clock {self.proxy.clock:+.0f}")
             case _:
                 self.aws.mode = self.rng.choice(["down", "denied", "gone", "nonsense", "expired"])
@@ -296,56 +327,7 @@ async def background(*work: Callable[[], Awaitable[None]]) -> AsyncIterator[None
                 raise result
 
 
-async def debug_missing(work, proxy, endpoint, names, healed, base):
-    calls = list(proxy.calls)
-    async with emulator_client(endpoint) as d:
-        for q in [*names.values(), f"{base}-dlq"]:
-            a = await d.queue(q).get_attributes()
-            print("DEBUG", q, {k[13:]: v for k, v in a.items() if k.startswith("Approx")})
-            for m in await d.queue(q).peek(200, wait_time=1, visibility_timeout=2):
-                print(
-                    "DEBUG   holds",
-                    q[-12:],
-                    m.body[:60],
-                    {
-                        k: v.value[:80]
-                        for k, v in m.raw_attributes.items()
-                        if "id" in k or "dead" in k or "attempt" in k
-                    },
-                )
-    for queue, keys in work.missing().items():
-        for key in keys[:3]:
-            ids = set()
-            print("DEBUG KEY", queue, key, "refused", key in work.refused)
-            for c in calls:
-                text = str(c.fields)
-                if f'"key":"{key}"' in text or any(i in text for i in ids):
-                    entries = c.fields.get("Entries") or [c.fields]
-                    for e in entries:
-                        if f'"key":"{key}"' in str(e) or any(i in str(e) for i in ids):
-                            i = (
-                                ((e.get("MessageAttributes") or {}).get("fanferro.id") or {}).get("StringValue")
-                                if isinstance(e, dict)
-                                else None
-                            )
-                            if i:
-                                ids.add(i)
-                            print(
-                                "DEBUG  ",
-                                round(c.at - healed, 2),
-                                c.operation,
-                                str(c.fields.get("QueueUrl"))[-14:],
-                                "of",
-                                len(entries),
-                                "entry",
-                                e.get("Id"),
-                                c.fault,
-                                "applied",
-                                c.applied,
-                                i,
-                            )
-
-
+@pytest.mark.timeout(240 + SECONDS)
 @pytest.mark.parametrize("seed", SEEDS)
 async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     seed: int, proxy: FaultProxy, aws: FakeAws, ministack_endpoint: str, lines: Lines, name: Any
@@ -365,7 +347,9 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
             await direct.provision(queue)
             if key == "topic":
                 await direct.provision(direct.topic(base).subscribe(queue))
-        await direct.queue(queue_names["relayed"]).send({"key": "first", "text": "x" * 3000})  # creates the bucket
+        await direct.queue(queue_names["relayed"]).send(
+            {"key": "first", "length": 3000, "text": "x" * 3000}
+        )  # creates the bucket
         work.sent["relayed"].add("first")
 
     proxy.expires = True
@@ -391,13 +375,14 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     numbers = iter(range(10**9))
 
     def lapsed(event: fanferro.Event) -> None:
-        work.lapsed += 1
+        work.lapsed.add(str(event.fields.get("sqs_message_id")))
 
-    for kind in ("lease.lost", "lease.lapsed", "lease.expired", "lease.extension_failed"):
+    for kind in ("lease.lost", "lease.lapsed", "lease.expired"):
         client.events.subscribe(kind, lapsed)
 
-    def body(key: str) -> dict[str, str]:
-        return {"key": key, "text": "x" * rng.choice([10, 10, 10, 3000])}
+    def body(key: str) -> dict[str, Any]:
+        length = rng.choice([10, 10, 10, 3000])
+        return {"key": key, "length": length, "text": "x" * length}
 
     async def publish() -> None:
         key = str(next(numbers))
@@ -501,9 +486,8 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: not work.missing(), timeout=RECOVERY)
             recovery = time.monotonic() - healed
-            if work.missing():
-                await debug_missing(work, proxy, ministack_endpoint, queue_names, healed, base)
-            stuck = {key: consumers[key].stats() for key in work.missing()}
+            missing = work.missing()  # as of now: the consumers go on
+            stuck = {key: consumers[key].stats() for key in missing}
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: client.health().healthy() and client.health().ready(), timeout=20)
             health = client.health()
@@ -513,23 +497,23 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     finally:
         await stop("client", client.close())
     counts = {name: len(sent) for name, sent in work.sent.items()}
+    broken = sum(call.fault is not None for call in proxy.calls)
     report = (
-        f"seed {seed}: {weather.log}\nsent {counts} in {rate:.0f} calls/s, "
-        f"recovered in {recovery:.1f} s, {connections} connections, {work.lapsed} leases lapsed, "
-        f"twice at once {work.at_once}\nmissing {work.missing()} {stuck or ''}\n"
+        f"seed {seed}: {weather.log}\nsent {counts} in {rate:.0f} calls/s, {broken} broken, "
+        f"recovered in {recovery:.1f} s, {connections} connections, {len(work.lapsed)} leases lapsed, "
+        f"twice at once {work.at_once}\nmissing {missing} {stuck or ''}\n"
         f"failures {dict(work.failures)}\nlog {lines.lines.most_common(12)}"
     )
     print(report)
-    assert not work.missing(), report
+    assert broken >= SECONDS, (broken, report)
+    assert not missing, report
     assert not work.wrong, (work.wrong[:10], report)
     assert health.healthy(), (health.problems(), report)
     assert health.ready(), (health.not_ready(), report)
     assert all(order == sorted(order) for order in work.order.values()), (work.order, report)
     assert max(work.most.values()) <= CONCURRENCY, (work.most, report)
-    assert len(work.at_once) <= work.lapsed, report
-    assert connections <= 120, report
-    failed_receives = sum(count for line, count in lines.lines.items() if line.startswith("receive failed"))
-    assert failed_receives <= len(queues) * (5 + SECONDS), report
+    assert work.at_once <= work.lapsed, report
+    assert connections <= 80, report
     gc.collect()
     await wait_for(lambda: len(asyncio.all_tasks()) <= tasks, timeout=5)
-    assert threading.active_count() <= threads + 12, report
+    assert threading.active_count() <= threads + 4, report

@@ -196,7 +196,7 @@ def _made_up(operation: str, kind: Kind) -> _Message | None:
             content_type, body = _aws_error(operation, code, "come back later")
         case "unknown-code-400" | "unknown-code-500":
             status = int(kind[13:])
-            content_type, body = _aws_error(operation, "SomethingNew", "nobody knows this code")
+            content_type, body = _aws_error(operation, "SomethingNew", f"nobody knows this {status}")
         case "skewed" | "skewed-ahead":
             status = 403
             code = {"sqs": "InvalidSignatureException", "s3": "RequestTimeTooSkewed"}.get(operation.split(":")[0])
@@ -435,6 +435,7 @@ class _Connection:
         except OSError:
             answer = None
         if answer is None:
+            writer.close()
             self.upstream = None
             if fresh:
                 raise _GoneError  # the emulator is gone
