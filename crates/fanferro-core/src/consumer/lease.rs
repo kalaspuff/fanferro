@@ -236,10 +236,12 @@ impl Lease {
         if self.is_settled() {
             return;
         }
-        let entry = self.inner.leases.lock().remove(&self.id);
-        if let Some(entry) = entry {
-            *self.left.lock() = self.inner.visible_until(&entry);
-            self.inner.metrics.in_flight.add(-1);
+        {
+            let mut leases = self.inner.leases.lock();
+            if let Some(entry) = leases.remove(&self.id) {
+                *self.left.lock() = self.inner.visible_until(&entry);
+                self.inner.metrics.in_flight.add(-1);
+            }
         }
         self.permit.lock().take();
     }
@@ -469,10 +471,8 @@ impl Lease {
         }
         let timeout = self.cap_visibility(timeout);
         let started = Instant::now();
-        let result = self.settle(SettleKind::Extend(timeout)).await;
-        if result.is_ok()
-            && let Some(entry) = self.inner.leases.lock().get_mut(&self.id)
-        {
+        self.settle(SettleKind::Extend(timeout)).await?;
+        if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
             let settings = &self.inner.settings;
             entry.visible_until = started + timeout;
             // A heartbeat sets the visibility to `extend_by`: it must not shorten a longer extension,
@@ -481,8 +481,10 @@ impl Lease {
                 (started + timeout).checked_sub(settings.extend_by).map(|at| at + settings.heartbeat_interval);
             entry.next_heartbeat =
                 (started + settings.heartbeat_interval.min(timeout / 2)).max(takeover.unwrap_or(started));
+        } else if let Some(left) = self.left.lock().as_mut() {
+            *left = started + timeout;
         }
-        result
+        Ok(())
     }
 
     /// Forwards the message to the dead-letter queue, then deletes it.

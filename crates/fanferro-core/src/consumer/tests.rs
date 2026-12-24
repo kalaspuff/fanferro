@@ -641,27 +641,36 @@ fn failed_extensions_back_off_unless_retrying_soon_may_help() {
     assert_eq!(heartbeat::retry_delay(&aws(AwsErrorKind::AccessDenied), 5, short), Duration::from_secs(1));
 }
 
+/// A consumer that received one message for five seconds, from an SQS that takes `passing` changes of its visibility and
+/// throttles the others.
+async fn throttled_changes(passing: usize) -> (Arc<FailingVisibility>, ConsumerEngine, Delivery) {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let throttled = Arc::new(
+        FailingVisibility::new(backend.sqs.clone())
+            .with_error(AwsErrorKind::Throttling, "ThrottlingException")
+            .passing_calls(passing),
+    );
+    backend.sqs = throttled.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("one").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 5.0;
+        c.heartbeat.enabled = false;
+        c.max_in_flight = 1;
+        c.settle.retry.max_attempts = 3;
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    (throttled, engine, delivery)
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_throttled_change_of_a_message_that_is_visible_again_is_tried_once() {
     for (waited, expected) in [(0, 3), (6, 1)] {
         for how in ["retry", "left", "dropped", "closed"] {
-            let broker = MemoryBroker::new("us-east-1", "000000000000");
-            let mut backend = broker.backend();
-            let throttled = Arc::new(
-                FailingVisibility::new(backend.sqs.clone()).with_error(AwsErrorKind::Throttling, "ThrottlingException"),
-            );
-            backend.sqs = throttled.clone();
-            let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
-            let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
-            let fx = Fixture { broker, client, url };
-            fx.send("one").await;
-            let engine = fx.engine(|c| {
-                c.visibility_timeout = 5.0;
-                c.heartbeat.enabled = false;
-                c.max_in_flight = 1;
-                c.settle.retry.max_attempts = 3;
-            });
-            let delivery = collect(&engine, 1).await.remove(0);
+            let (throttled, engine, delivery) = throttled_changes(0).await;
             tokio::time::sleep(Duration::from_secs(waited)).await;
             match how {
                 "retry" => drop(delivery.lease.nack(Duration::ZERO).await.unwrap_err()),
@@ -678,9 +687,20 @@ async fn a_throttled_change_of_a_message_that_is_visible_again_is_tried_once() {
                     drop(delivery);
                 }
             }
-            let calls = throttled.calls.load(Ordering::SeqCst);
-            assert_eq!(calls, expected, "{how} after {waited} s");
+            assert_eq!(throttled.calls.load(Ordering::SeqCst), expected, "{how} after {waited} s");
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_of_a_message_that_was_left_tells_when_it_is_visible_again() {
+    for (extended, waited, expected) in [(30, 6, 3), (1, 3, 1)] {
+        let (throttled, _engine, delivery) = throttled_changes(1).await;
+        delivery.lease.leave();
+        delivery.lease.extend(Duration::from_secs(extended)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(waited)).await;
+        delivery.lease.nack(Duration::ZERO).await.unwrap_err();
+        assert_eq!(throttled.calls.load(Ordering::SeqCst) - 1, expected, "extended by {extended} s");
     }
 }
 
