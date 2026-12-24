@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
@@ -98,17 +98,17 @@ async def test_idempotency_keys_are_bounded() -> None:
     assert ":short" in "".join(store._completed)
 
 
-@pytest.mark.parametrize("attempt", ["9" * 4300, str(2**64)])
-@pytest.mark.parametrize("on_exhausted", ["dead_letter", "retry"])
-async def test_huge_attempt_attributes_do_not_keep_a_message_from_being_settled(
-    attempt: str, on_exhausted: Literal["dead_letter", "retry"]
-) -> None:
-    # fanferro.attempt is the sender's to set. One more than 4,300 nines has more digits than Python writes: the
-    # message could not be dead-lettered, and came back at once, for ever. (2**64 could not be requeued.)
+HUGE_ATTEMPTS = ["9" * 4300, str(2**64)]
+
+
+async def _fail_once(attempt: str, **options: Any) -> tuple[int, list[fanferro.PeekedMessage], list[str]]:
+    """How often the handler ran for a message with ``attempt``, what was dead-lettered, and the consumer's errors."""
     client = memory_client()
     queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
     assert queue.dead_letter_queue is not None
     calls = 0
+    errors: list[str] = []
+    client.events.subscribe("consumer.error", lambda event: errors.append(event.message))
 
     async def fail(message: fanferro.Message[Any]) -> None:
         nonlocal calls
@@ -118,17 +118,39 @@ async def test_huge_attempt_attributes_do_not_keep_a_message_from_being_settled(
 
     async with client:
         await queue.send("x", envelope=_AsWritten({"fanferro.attempt": attempt}))
-        consumer = client.consumer(
-            queue,
-            fail,
-            wait_time=1,
-            retry=fanferro.RetryPolicy(strategy="requeue", backoff=fanferro.Backoff.constant(0)),
-            dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
-        )
+        consumer = client.consumer(queue, fail, wait_time=1, **options)
         async with asyncio.timeout(5):
             await consumer.run_until_idle(pending=True)
-        dead = (await queue.dead_letter_queue.approximate_count()).visible
-    assert (dead, calls) == ((1, 0) if on_exhausted == "dead_letter" else (0, 2))
+        return calls, await queue.dead_letter_queue.peek(), errors
+
+
+@pytest.mark.parametrize("attempt", HUGE_ATTEMPTS)
+async def test_messages_with_huge_attempts_are_dead_lettered_with_their_reason(attempt: str) -> None:
+    # fanferro.attempt is the sender's to set. One more than 4,300 nines has more digits than Python writes: the
+    # consumer could not dead-letter the message, which came back at once until SQS moved it, without a reason.
+    calls, [dead], errors = await _fail_once(attempt)
+    assert (calls, errors) == (0, [])
+    assert dead.receive_count <= 2  # the consumer's and the peek
+    assert dead.dead_letter_info is not None
+    assert dead.dead_letter_info.reason == "maximum attempts exceeded"
+
+
+@pytest.mark.parametrize("attempt", HUGE_ATTEMPTS)
+async def test_messages_with_huge_attempts_are_requeued(attempt: str) -> None:
+    # The copy's count did not fit the 32 bits it is passed in: every settlement failed.
+    retry = fanferro.RetryPolicy(max_attempts=None, strategy="requeue", backoff=fanferro.Backoff.constant(0))
+    calls, dead, errors = await _fail_once(attempt, retry=retry)
+    assert (calls, dead, errors) == (2, [], [])
+
+
+@pytest.mark.parametrize(("attempt", "counted"), [("9" * 4300, 1_000_000_000), ("-" + "9" * 4300, 0), ("x", 0)])
+async def test_peeked_messages_count_attempts_as_consumers_do(attempt: str, counted: int) -> None:
+    client = memory_client()
+    queue = client.queue("work")
+    async with client:
+        await queue.send("x", envelope=_AsWritten({"fanferro.attempt": attempt}))
+        [peeked] = await queue.peek()
+        assert peeked.requeued_attempts == counted
 
 
 class _AsWritten:

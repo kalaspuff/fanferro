@@ -231,6 +231,21 @@ class Settler(Protocol):
         ...
 
 
+def requeued_attempts(attributes: Mapping[str, AttributeValue]) -> int:
+    """The attempts that ``fanferro.attempt`` counts, from 0 to 1,000,000,000.
+
+    Bounded, as senders can set the attribute: a negative count would keep a failing message from
+    ever running out of attempts, and one that no counter holds from being settled.
+    """
+    value = attributes.get("fanferro.attempt")
+    if value is None:
+        return 0
+    try:
+        return min(max(0, int(str(value.value))), _MAX_REQUEUED)
+    except ValueError:
+        return 0
+
+
 _UNSET: Any = object()
 
 
@@ -513,16 +528,7 @@ class Message[T]:
         message of its group was retried, are not attempts (they still count for SQS's
         ``maxReceiveCount``, and in another consumer process that receives the group next).
         """
-        requeued = self.raw_attributes.get("fanferro.attempt")
-        previous = 0
-        if requeued is not None:
-            try:
-                # Bounded, as senders can set the attribute: a negative count would keep a failing message from
-                # ever running out of attempts, and one that no counter holds from being settled.
-                previous = min(max(0, int(str(requeued.value))), _MAX_REQUEUED)
-            except ValueError:
-                previous = 0
-        return max(1, previous + self.receive_count - self._handed_back)
+        return max(1, requeued_attempts(self.raw_attributes) + self.receive_count - self._handed_back)
 
     @property
     def group_id(self) -> str | None:
