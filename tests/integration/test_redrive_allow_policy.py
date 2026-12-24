@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -130,3 +131,34 @@ async def test_a_closed_dead_letter_queue_gets_what_the_consumer_forwards(
         assert attempts == [1]
         assert len(await fanferro.testing.peek(queue.dead_letter_queue)) == int(forwarded)
         assert (await queue.approximate_count()).total == int(not forwarded)
+
+
+async def test_a_consumer_warns_of_a_dead_letter_queue_that_is_closed_to_its_queue(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    source, dead_letter = name("source"), name("dlq")
+    prefix = "arn:aws:sqs:us-east-1:000000000000:"
+
+    async def warnings(policy: dict[str, Any] | None, *, declared: bool) -> list[str]:
+        """What a consumer says at its start, once the dead-letter queue has ``policy``."""
+        async with fanferro.testing.memory_client(broker=broker) as other:
+            allow = {"RedriveAllowPolicy": json.dumps(policy) if policy else ""}
+            await other.queue(dead_letter, attributes=allow).resolve()
+        async with fanferro.testing.memory_client(broker=broker) as client:
+            events: list[fanferro.Event] = []
+            client.on("config.warning", events.append)
+            queue = client.queue(source, dead_letter=fanferro.DeadLetterQueue(dead_letter) if declared else None)
+
+            async def handle(message: fanferro.Message[Any]) -> None: ...
+
+            await client.consumer(queue, handle, wait_time=0).run_until_idle(idle_for=0.1)
+            return [event.message for event in events]
+
+    assert await warnings(None, declared=True) == []
+    for declared in (True, False):  # found through the RedrivePolicy, if it is not declared
+        listed = {"redrivePermission": "byQueue", "sourceQueueArns": [prefix + source]}
+        assert await warnings(listed, declared=declared) == []
+        other = {"redrivePermission": "byQueue", "sourceQueueArns": [prefix + "other"]}
+        for policy in ({"redrivePermission": "denyAll"}, other):
+            [warning] = await warnings(policy, declared=declared)
+            assert f"the redrive_allow_policy of {dead_letter} does not allow {source}" in warning
+            assert f"add {prefix}{source} to the sourceQueueArns" in warning

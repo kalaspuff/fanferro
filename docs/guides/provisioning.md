@@ -313,7 +313,8 @@ A queue that names the dead-letter queue already keeps its `RedrivePolicy` when 
 until the policy allows it, and so does changing its `max_receive_count` (with `update`); the error says
 which ARN to add.
 
-**SQS no longer moves that queue's messages, though, and says so nowhere.** One received `max_receive_count` times
+**SQS no longer moves that queue's messages, though, and says so nowhere** (a consumer of the queue does, with a
+`config.warning` when it starts). One received `max_receive_count` times
 stays in its queue and is received again and again, until it is deleted or its retention ends. A
 fanferro consumer still forwards what it gives up on, since it sends the message to the dead-letter queue itself. Whatever
 is left to SQS no longer gets there: `DeadLetterPolicy(on_exhausted="leave")` and the other `"leave"` actions, the

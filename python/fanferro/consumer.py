@@ -72,6 +72,7 @@ from fanferro.policies import (
     RetryPolicy,
     ShutdownPolicy,
 )
+from fanferro.provisioning import allows_source
 from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFailure
 from fanferro.telemetry import monotonic
 
@@ -1164,6 +1165,21 @@ class Consumer:
                 "messages may be redelivered while still being processed",
             )
 
+    def _check_dead_letter_queue(self, info: Any, arn: str, attributes: Mapping[str, str]) -> None:
+        """Warns when SQS does not move the queue's messages to the dead-letter queue its ``RedrivePolicy`` names."""
+        allow = attributes.get("RedriveAllowPolicy")
+        redrive = info.redrive_policy
+        if not allow or not redrive or redrive.get("deadLetterTargetArn") != arn or allows_source(allow, info.arn):
+            return
+        name = arn.rpartition(":")[2]
+        self._emit(
+            EventKind.CONFIG_WARNING,
+            f"the redrive_allow_policy of {name} does not allow {self.queue.name}, so SQS moves none of its messages "
+            "there: one that is left to SQS comes back until it expires, however often it was received (the consumer "
+            f"still forwards what it dead-letters itself); add {info.arn} to the sourceQueueArns of {name} (byQueue, "
+            "at most 10), or set it to allowAll",
+        )
+
     async def _resolve_dead_letter_queue(self, info: Any) -> tuple[str | None, str | None]:
         """The name of the dead-letter queue, as the application calls it, and its URL."""
         client = self._client
@@ -1172,6 +1188,7 @@ class Consumer:
             queue = client.queue(self.dead_letter_policy.queue)
         if queue is not None:
             found = await queue.resolve()
+            self._check_dead_letter_queue(info, found.arn, found.attributes)
             return found.name, found.url  # another name than declared if a fallback took its place
         redrive = info.redrive_policy
         target = redrive.get("deadLetterTargetArn") if redrive else None
@@ -1184,6 +1201,7 @@ class Consumer:
             resource = report.get("resource")
             if resource:
                 url = resource["url"]
+                self._check_dead_letter_queue(info, resource["arn"], resource["attributes"])
                 declared = (queue.name for queue in client._queues.values() if queue._url == url)
                 return next(declared, parts[5]), url
         return None, None
