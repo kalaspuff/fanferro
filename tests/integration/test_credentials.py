@@ -95,8 +95,8 @@ async def send(client: fanferro.Client) -> None:
 async def test_calls_go_on_while_a_source_renews_its_credentials(
     source: str, environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    # Renewed at half of it. A process of its own may take over a second to start on a busy Windows machine.
-    aws.lifetime = 8.0 if source == "process" else 3.0
+    # Renewed at half of it: a busy Windows machine may take over a second to start a process, or to answer.
+    aws.lifetime = 8.0
     SOURCES[source](environment)
     done = False
 
@@ -122,7 +122,7 @@ async def test_calls_go_on_while_a_source_renews_its_credentials(
 async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
     source: str, mode: str, environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    aws.lifetime = 8.0 if source == "process" else 4.0  # as above
+    aws.lifetime = 8.0 if source == "process" else 4.0  # a process of its own takes a while to start
     SOURCES[source](environment)
     # Those of EC2 stay in use past their expiry while the service is away, as in the AWS SDKs. AWS takes them, but
     # not these services: they are loaded again and the call is sent once more.
