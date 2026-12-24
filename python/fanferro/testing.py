@@ -284,7 +284,7 @@ class FakeDelivery:
         self._record("extend", settles=False, timeout=timeout)
         self.remaining_visibility = timeout
 
-    async def dead_letter(self, reason: str, details: Mapping[str, str] | None = None) -> None:
+    async def dead_letter(self, reason: str, details: Mapping[str, str] | None = None, *, patient: bool = True) -> None:
         """Records a forward to the dead-letter queue."""
         self._record("dead_letter", reason=reason, details=dict(details or {}))
 

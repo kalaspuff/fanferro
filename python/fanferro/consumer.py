@@ -356,7 +356,10 @@ class _Settler:
             details["error_type"] = info["error_type"]
             details["error_message"] = info["error_message"]
         details = {name: as_encodable(value) for name, value in details.items()}
-        await self._call(message, lambda delivery: delivery.dead_letter(as_encodable(reason), details))
+        # A handler that waits for it keeps its slot, which others could use while the dead-letter queue is out.
+        slot: _Slot | None = message._slot
+        patient = slot is None or not slot.held
+        await self._call(message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient))
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())

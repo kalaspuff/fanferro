@@ -3269,8 +3269,8 @@ async fn a_dead_letter_copy_goes_without_its_metadata_only_where_that_is_too_lar
 async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
     // How long the outage lasts, what SQS says, whether heartbeats keep the message, and when the call is over.
     for (outage, code, heartbeat, copied, within) in [
-        (90, "ServiceUnavailable", true, true, 90..110),
-        (600, "ServiceUnavailable", true, false, 100..150),
+        (90, "ServiceUnavailable", true, true, 90..120),
+        (600, "ServiceUnavailable", true, false, 100..121),
         (90, "AccessDenied", true, false, 0..2),
         (90, "ServiceUnavailable", false, false, 0..2),
     ] {
@@ -3303,6 +3303,59 @@ async fn a_dead_letter_copy_is_tried_again_while_the_queue_is_out() {
         }
         engine.close(true).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn copies_hold_up_neither_other_groups_nor_a_handler() {
+    for (fifo, at_once, waits) in [(true, false, 1), (false, false, 4), (false, true, 0)] {
+        let config = ClientConfig::default();
+        let fx = if fifo { fifo_fixture(config).await } else { fixture(config).await };
+        for n in 0..4 {
+            fx.send(&n.to_string()).await;
+        }
+        let engine = fx.engine(|c| {
+            c.dead_letter_queue_url = Some("http://dlq".into()); // it is out before it is found
+            c.max_in_flight = 20;
+        });
+        let deliveries = collect(&engine, 4).await;
+        fx.broker.fail(Fault { times: None, ..Fault::new("sqs:SendMessage", "ServiceUnavailable") }).unwrap();
+        let began = tokio::time::Instant::now();
+        let details = BTreeMap::new();
+        let copies = deliveries.iter().map(|delivery| async {
+            let lease = &delivery.lease;
+            let result = if at_once {
+                lease.dead_letter_at_once("failed", &details).await
+            } else {
+                lease.dead_letter("failed", &details).await
+            };
+            assert!(result.is_err());
+            began.elapsed() > Duration::from_secs(10)
+        });
+        let waited = futures::future::join_all(copies).await.into_iter().filter(|waited| *waited).count();
+        assert_eq!(waited, waits, "fifo {fifo}, at once {at_once}");
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_copy_is_sent_of_a_message_that_someone_else_may_have() {
+    // All of SQS is out, so heartbeats fail too: the message is visible again after its 30 s.
+    let fx = fixture(ClientConfig::default()).await;
+    let sqs = fx.client.backend().sqs.clone();
+    let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    fx.send("m").await;
+    let engine = fx.engine(|c| {
+        c.dead_letter_queue_url = Some(dlq.clone());
+        c.visibility_timeout = 30.0;
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    for operation in ["sqs:SendMessage", "sqs:ChangeMessageVisibility"] {
+        fx.broker.fail(Fault { times: None, ..Fault::new(operation, "ServiceUnavailable") }).unwrap();
+    }
+    let began = tokio::time::Instant::now();
+    delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap_err();
+    assert!((30..45).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+    engine.close(true).await;
 }
 
 #[tokio::test(start_paused = true)]

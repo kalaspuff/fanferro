@@ -178,3 +178,25 @@ async def test_error_texts_that_no_message_can_carry_reach_the_dead_letter_queue
     assert info.error_message == "cannot open 'caf\\udce9\uffff.txt'"
     assert info.error_type == f"{error.__module__}.{error.__qualname__}"
     assert (len(handled), failed) == (1, [])
+
+
+async def test_a_handler_does_not_wait_for_a_dead_letter_queue_that_is_out() -> None:
+    # The consumer itself tries again for two minutes, but a handler has a slot that others could use.
+    client = memory_client()
+    assert client.broker is not None
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    raised: list[BaseException] = []
+
+    async def gives_up(message: fanferro.Message[Any]) -> None:
+        try:
+            await message.dead_letter("no such order")
+        except fanferro.FanferroError as error:
+            raised.append(error)
+
+    consumer = client.consumer(queue, wait_time=0)
+    consumer.default(gives_up)
+    async with client:
+        await client.provision()
+        await queue.send({"id": 1})
+        with client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="orders-dlq"):
+            await consume_until(consumer, lambda: len(raised) == 1, timeout=4)

@@ -148,9 +148,10 @@ const MAX_DETAIL_LEN: usize = 1024;
 /// How long a copy for the dead-letter queue is tried again while nothing answers, or SQS says that it is out: the
 /// message comes back otherwise, without what its handler said of it.
 const COPY_PATIENCE: Duration = Duration::from_secs(120);
-/// The pauses between those tries, each of which has the retries of the AWS SDK.
+/// The pauses between those tries, each of which has the retries of the AWS SDK. There are six at most: one whose answer
+/// is lost may have left a copy.
 const COPY_PAUSES: Backoff =
-    Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(15), multiplier: 2.0, jitter: true };
+    Backoff { initial: Duration::from_secs(5), max: Duration::from_secs(40), multiplier: 2.0, jitter: false };
 
 fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -479,8 +480,23 @@ impl Lease {
     /// Forwards the message to the dead-letter queue, then deletes it.
     ///
     /// The original body and attributes are preserved (so the message can be redriven),
-    /// and a `fanferro.dead-letter` attribute records why it was dead-lettered.
+    /// and a `fanferro.dead-letter` attribute records why it was dead-lettered. While the dead-letter queue is out,
+    /// this takes up to about two minutes.
     pub async fn dead_letter(&self, reason: &str, details: &BTreeMap<String, String>) -> Result<()> {
+        self.dead_letter_within(reason, details, COPY_PATIENCE).await
+    }
+
+    /// The same, but fails after one call: for a handler that waits for it, and has a slot others could use.
+    pub async fn dead_letter_at_once(&self, reason: &str, details: &BTreeMap<String, String>) -> Result<()> {
+        self.dead_letter_within(reason, details, Duration::ZERO).await
+    }
+
+    async fn dead_letter_within(
+        &self,
+        reason: &str,
+        details: &BTreeMap<String, String>,
+        patience: Duration,
+    ) -> Result<()> {
         let Some(dlq_url) = self.inner.settings.dead_letter_queue_url.clone() else {
             return Err(Error::config(format!(
                 "cannot dead-letter message {}: no dead-letter queue is configured for {}",
@@ -488,7 +504,7 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
-        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details).await;
+        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
         let result = match result {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
@@ -532,6 +548,7 @@ impl Lease {
         dlq_url: &str,
         reason: &str,
         details: &BTreeMap<String, String>,
+        patience: Duration,
     ) -> Result<()> {
         let message = &self.message;
         let mut info = serde_json::Map::new();
@@ -576,24 +593,26 @@ impl Lease {
         // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
         let without_metadata =
             (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
-        let mut result = self.send_dead_letter(dlq_url, &request).await;
+        let mut result = self.send_dead_letter(dlq_url, &request, patience).await;
         if refusal(&result).is_some_and(|code| code != TOO_LARGE) {
             // It may have been in passing. Without the metadata nobody would know why the message is there, nor
             // where to redrive it: if this fails too, the message stays in its queue instead.
-            result = self.send_dead_letter(dlq_url, &request).await;
+            result = self.send_dead_letter(dlq_url, &request, patience).await;
         }
         match without_metadata {
-            Some(smaller) if refusal(&result) == Some(TOO_LARGE) => self.send_dead_letter(dlq_url, &smaller).await,
+            Some(smaller) if refusal(&result) == Some(TOO_LARGE) => {
+                self.send_dead_letter(dlq_url, &smaller, patience).await
+            }
             _ => result,
         }
     }
 
     /// Sends a copy to the dead-letter queue, for a while if need be: the message has failed for good, and what its
     /// handler said of it is known only here.
-    async fn send_dead_letter(&self, dlq_url: &str, request: &SendRequest) -> Result<()> {
+    async fn send_dead_letter(&self, dlq_url: &str, request: &SendRequest, patience: Duration) -> Result<()> {
         let settings = &self.inner.settings;
         let kept = settings.heartbeat_enabled && !settings.external;
-        let until = Instant::now() + COPY_PATIENCE;
+        let until = Instant::now() + patience;
         let mut attempt = 0;
         let mut place = None;
         loop {
