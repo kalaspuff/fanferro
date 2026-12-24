@@ -1366,6 +1366,19 @@ async fn messages_whose_extensions_were_refused_are_visible_and_not_counted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_low_rate_needs_no_extensions() {
+    // Each message was received as the one before it was sent, and then waited for 100 s.
+    let (broker, plain) = client();
+    let (dlq, target) = filled(&plain, "", (0..4).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let client = client_without_visibility_changes(&broker);
+    let started = Instant::now();
+    let slow = RedriveOptions { to: Some(target), max_per_second: Some(0.01), ..options() };
+    let report = client.redrive(&dlq, &slow).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (4, 0), "{report:?}");
+    assert!(started.elapsed() >= Duration::from_secs(300), "{:?}", started.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_extension_that_comes_too_late_does_not_make_a_message_ours_again() {
     let (broker, plain) = client();
     let (dlq, _) = filled(&plain, "", mixed()).await;

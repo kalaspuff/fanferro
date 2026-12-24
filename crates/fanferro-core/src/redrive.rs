@@ -826,6 +826,10 @@ impl<'a> Redrive<'a> {
                 wanted = wanted.min(rate.ceil() as usize).max(1);
             }
             if received.is_empty() {
+                // At a low rate, not long before their turn: they would have to be kept hidden until then.
+                let early = self.options.visibility_timeout / 2;
+                self.wait_until(self.next_send.checked_sub(early).unwrap_or(self.next_send)).await;
+                self.scan.check_cancelled()?;
                 // With a filter, most messages of a batch may stay (and on a FIFO queue, a batch is
                 // all that can be seen of a group with one that stays).
                 let max = if self.options.filter.is_some() { BATCH } else { wanted };
@@ -1156,7 +1160,7 @@ impl<'a> Redrive<'a> {
             }
             let error = Error::validation(
                 "the message may have become visible again before its turn came, as extending its visibility failed, so \
-                 another run may have moved it: redrive it again, with a longer visibility_timeout if that goes on",
+                 another run may have moved it: redrive it again",
             );
             self.not_moved(message, Some(url.to_owned()), error);
         }
@@ -1200,12 +1204,20 @@ impl<'a> Redrive<'a> {
     /// messages is not made up for with a burst.
     async fn throttle(&mut self, count: usize) {
         if let Some(rate) = self.options.max_per_second {
-            tokio::select! {
-                () = tokio::time::sleep_until(self.next_send) => {}
-                () = self.scan.cancelled.cancelled() => return,
+            self.wait_until(self.next_send).await;
+            if self.scan.cancelled.is_cancelled() {
+                return;
             }
             // Capped: a rate next to zero would not fit a `Duration`.
             self.next_send = Instant::now() + Duration::from_secs_f64((count as f64 / rate).min(MAX_PAUSE_SECONDS));
+        }
+    }
+
+    /// Waits until `time`, or until the run is cancelled.
+    async fn wait_until(&self, time: Instant) {
+        tokio::select! {
+            () = tokio::time::sleep_until(time) => {}
+            () = self.scan.cancelled.cancelled() => {}
         }
     }
 }
