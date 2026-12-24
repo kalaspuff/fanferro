@@ -281,21 +281,36 @@ class IdempotencyMiddleware:
             # redriven): its next delivery must run the handler again, not be skipped as a duplicate.
             await self._release(message, key)
             return
-        try:
-            with _after_handler(message, _STORE_TIMEOUT) as limit:
-                await _answer(self.store.complete(key, ttl=self.ttl), limit)
-        except Exception as error:  # noqa: BLE001 - reported; the handler's effects are done
-            # Failing the message would run the handler again (or, while the claim is live,
-            # postpone it until it expires): the effects are done, so the message is acked.
-            _report_error(message, f"could not mark message {message.id} as processed", error)
+        # A store that fails does not fail the message, which would run the handler again (or, while the
+        # claim is live, postpone it until it expires): the effects are done, so the message is acked.
+        await self._tell(
+            message, lambda: self.store.complete(key, ttl=self.ttl), f"could not mark message {message.id} as processed"
+        )
 
     async def _release(self, message: Message[Any], key: str) -> None:
-        """Drops the claim; a store that fails must not replace what became of the message."""
+        """Drops the claim; it expires after ``lock_ttl`` if the store fails."""
+        await self._tell(
+            message, lambda: self.store.release(key), f"could not release the claim on message {message.id}"
+        )
+
+    async def _tell(
+        self, message: Message[Any], call: Callable[[], Awaitable[None]], failure: str, *, again: bool = False
+    ) -> None:
+        """Tells the store what became of the message, whose handler is done; errors are reported as ``failure``.
+
+        A cancellation (the consumer stops, and its drain is over) may come before the store knows. The message comes
+        back then, and without its mark the handler would run again, so the store is told once more, in less time
+        than the consumer gives cancelled handlers.
+        """
         try:
-            with _after_handler(message, _STORE_TIMEOUT) as limit:
-                await _answer(self.store.release(key), limit)
-        except Exception as error:  # noqa: BLE001 - reported; the claim expires after lock_ttl
-            _report_error(message, f"could not release the claim on message {message.id}", error)
+            with _after_handler(message, _STORE_TIMEOUT / 2 if again else _STORE_TIMEOUT) as limit:
+                await _answer(call(), limit)
+        except asyncio.CancelledError:
+            if not again:
+                await self._tell(message, call, failure, again=True)
+            raise
+        except Exception as error:  # noqa: BLE001 - reported; it must not replace what became of the message
+            _report_error(message, failure, error)
 
 
 def idempotent(
