@@ -164,3 +164,39 @@ async def test_a_consumer_says_that_its_network_is_gone_and_goes_on_when_it_is_b
         await asyncio.wait_for(handled.wait(), 30)
         assert consumer.health().ready()
         await consumer.stop()
+
+
+@pytest.mark.parametrize("ahead", [600, -600], ids=["clock-behind", "clock-ahead"])
+async def test_a_clock_that_jumps_loses_nothing(
+    ahead: float, proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """AWS's time is ten minutes away from this host's from one moment to the next (as after a sleep)."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    await queue.send({"n": 1})
+    attempts: list[int] = []
+    jumped = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+        await jumped.wait()
+        if message.attempt == 1:
+            raise ValueError("retry me")
+
+    proxy.clock = 0
+    async with connect(proxy, aws_retry=dataclasses.replace(RETRY, max_attempts=1)) as client:
+        retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(1))
+        consumer = client.consumer(client.queue(queue.name), handle, wait_time=1, visibility_timeout=60, retry=retry)
+        await consumer.start()
+        await wait_for(lambda: attempts == [1], timeout=10)
+        proxy.clock = ahead
+        jumped.set()
+        # Its retry is the first call that AWS refuses, long before its visibility runs out.
+        await wait_for(lambda: attempts == [1, 2], timeout=15)
+        await consumer.stop()
+        assert consumer.stats().engine.retry_failures == 0
+        proxy.clock = -ahead
+        with pytest.raises(fanferro.AwsError, match="Signature") as caught:
+            await client.queue(queue.name).send({"n": 2})
+        assert caught.value.retryable
+        await client.queue(queue.name).send({"n": 2})
