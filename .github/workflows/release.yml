@@ -285,6 +285,7 @@ jobs:
         with:
           name: sdist
           path: dist/*.tar.gz
+          overwrite: true  # when the job runs again after a failure below
       - name: Build and smoke-test a wheel from the sdist
         # --no-config: in the checkout, uv would apply pyproject.toml's [tool.uv] settings, whose
         # config-settings-package builds with the editable profile; users build the release profile.
