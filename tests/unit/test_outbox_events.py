@@ -187,6 +187,19 @@ async def test_a_failing_destination_is_reported_once_a_minute(monkeypatch: pyte
             assert told() == ["events-down"] * 2
 
 
+async def test_failures_without_a_code_differ_by_their_category() -> None:
+    client = memory_client()
+    async with client:
+        prepared = await client.queue("events-q").prepare({"n": 1})
+        relay = OutboxRelay(client, InMemoryOutbox())
+        due: list[bool] = []
+        for category in ("network", "network", "timeout", "transient", "timeout"):
+            error = fanferro.AwsError("no answer")
+            vars(error).update(category=category, kind=category, retryable=True)
+            due.append(relay._failure_is_due(prepared, error))
+    assert due == [True, False, True, True, False]
+
+
 async def test_each_record_that_is_refused_for_what_it_is_gets_reported() -> None:
     client = memory_client()
     failed: list[fanferro.Event] = []

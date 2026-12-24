@@ -1303,7 +1303,8 @@ class OutboxRelay:
         A failure that says nothing about the record itself is the same for all of its destination.
         """
         now = time.monotonic()
-        name = (_address(message), type(error).__name__, str(getattr(error, "code", None)))
+        category, code = getattr(error, "category", None), getattr(error, "code", None)
+        name = (_address(message), type(error).__name__, str(category), str(code))
         if not _may_pass(error) and getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION:
             name = (*name, message.message_id)
         reported = self._publish_reported
