@@ -1754,7 +1754,9 @@ class Consumer:
         started = monotonic()
         try:
             message = self._build_message(delivery)
-        except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
+        except (KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError):
+            raise
+        except BaseException as error:  # noqa: BLE001 - also a PanicException of the core; the error is reported
             slot.release()
             if self.delete_offloaded_payloads and _is_missing_payload(error):
                 return self._counted(await self._payload_gone(delivery))

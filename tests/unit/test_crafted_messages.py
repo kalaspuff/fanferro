@@ -167,3 +167,42 @@ class _AsWritten:
 
     def unwrap(self, wire: fanferro.envelopes.WireMessage) -> None:
         return None
+
+
+class _Panic(BaseException):
+    """Stands in for PyO3's PanicException, which is no Exception either."""
+
+
+class _Panicking:
+    name = "panicking"
+
+    def wrap(self, payload: fanferro.Payload) -> fanferro.WireMessage:
+        return fanferro.WireMessage(payload.data, {})
+
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        if wire.body == b"panic":
+            raise _Panic("a fault in decoding")
+        return fanferro.Payload(wire.body)
+
+
+async def test_messages_whose_decoding_panics_are_dead_lettered() -> None:
+    # Their task ended without a word, and they came back at once: 400 times a second, until SQS moved them.
+    client = memory_client(envelope=_Panicking(), accept_envelopes=[_Panicking()])
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+    assert queue.dead_letter_queue is not None
+    handled = []
+
+    async def handle(message: fanferro.Message[bytes]) -> None:
+        handled.append(message.data)
+
+    async with client:
+        for body in (b"one", b"panic", b"two"):
+            await queue.send(body)
+        consumer = client.consumer(queue, handle, wait_time=1)
+        async with asyncio.timeout(5):
+            await consumer.run_until_idle(pending=True)
+        [dead] = await queue.dead_letter_queue.peek()
+    assert sorted(handled) == [b"one", b"two"]
+    assert consumer.stats().decode_failures == 1
+    assert dead.dead_letter_info is not None
+    assert dead.dead_letter_info.error_message == "a fault in decoding"
