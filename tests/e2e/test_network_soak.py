@@ -90,6 +90,19 @@ BROKEN: tuple[Kind, ...] = (
 OUTAGES: tuple[Literal["refused", "blackhole", "reset"], ...] = ("refused", "blackhole", "reset")
 
 
+#: Those that one spell breaks while the others work: a copy that cannot be sent, a delete that never arrives.
+OPERATIONS = (
+    "sqs:SendMessage",
+    "sqs:SendMessageBatch",
+    "sqs:ReceiveMessage",
+    "sqs:DeleteMessage",
+    "sqs:ChangeMessageVisibility",
+    "sns:Publish",
+    "s3:PutObject",
+    "s3:GetObject",
+)
+
+
 class Lines(logging.Handler):
     """What fanferro logs."""
 
@@ -126,11 +139,11 @@ def aws(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeAws]:
     aws.close()
 
 
-def broken_calls(rng: random.Random, share: float) -> Plan:
-    """Breaks this share of the calls, each in its own way."""
+def broken_calls(rng: random.Random, share: float, only: str = "") -> Plan:
+    """Breaks this share of the calls (of one operation and its batches), each in its own way."""
 
     def plan(operation: str, number: int) -> Fault | None:
-        if rng.random() >= share:
+        if not operation.startswith(only) or rng.random() >= share:
             return None
         silent = rng.random() < (0.02 if operation == "sqs:ReceiveMessage" else 0.15)
         kind = rng.choice(SILENT if silent else BROKEN)
@@ -177,7 +190,7 @@ class Work:
                 await asyncio.sleep(VISIBILITY + 1 if roll < 0.004 else roll * 0.05)
                 if roll > 0.95 and queue != "fifo":
                     raise ValueError("the handler failed")
-                if queue == "standard" and int(key) % 9 == 0 and key not in self.refused:
+                if queue == "standard" and int(key) % 4 == 0 and key not in self.refused:
                     self.refused.add(key)
                     raise fanferro.Reject("to the dead-letter queue, once")
                 self.handled[queue].add(key)
@@ -227,7 +240,7 @@ class Weather:
         ends = time.monotonic() + seconds
         while (left := ends - time.monotonic()) > 0:
             for spell in self.rng.sample(
-                ["calls", "calls", "outage", "clock", "credentials"], self.rng.choice([1, 1, 2])
+                ["calls", "operation", "outage", "clock", "credentials"], self.rng.choice([1, 1, 2])
             ):
                 self.begin(spell)
             await asyncio.sleep(min(left, self.rng.uniform(1, 5)))
@@ -242,6 +255,10 @@ class Weather:
                 share = self.rng.choice([0.05, 0.2, 0.5, 0.9])
                 self.proxy.plan = broken_calls(self.rng, share)
                 self.log.append(f"{share:.0%} of calls")
+            case "operation":
+                only = self.rng.choice(OPERATIONS)
+                self.proxy.plan = broken_calls(self.rng, 1, only)
+                self.log.append(f"every {only}")
             case "outage":
                 kind = self.rng.choice(OUTAGES)
                 self.proxy.begin_outage(kind)
@@ -286,7 +303,16 @@ async def debug_missing(work, proxy, endpoint, names, healed, base):
             a = await d.queue(q).get_attributes()
             print("DEBUG", q, {k[13:]: v for k, v in a.items() if k.startswith("Approx")})
             for m in await d.queue(q).peek(200, wait_time=1, visibility_timeout=2):
-                print("DEBUG   holds", q[-12:], m.body[:60], {k: v.value[:80] for k, v in m.raw_attributes.items() if "id" in k or "dead" in k or "attempt" in k})
+                print(
+                    "DEBUG   holds",
+                    q[-12:],
+                    m.body[:60],
+                    {
+                        k: v.value[:80]
+                        for k, v in m.raw_attributes.items()
+                        if "id" in k or "dead" in k or "attempt" in k
+                    },
+                )
     for queue, keys in work.missing().items():
         for key in keys[:3]:
             ids = set()
@@ -297,9 +323,27 @@ async def debug_missing(work, proxy, endpoint, names, healed, base):
                     entries = c.fields.get("Entries") or [c.fields]
                     for e in entries:
                         if f'"key":"{key}"' in str(e) or any(i in str(e) for i in ids):
-                            i = ((e.get("MessageAttributes") or {}).get("fanferro.id") or {}).get("StringValue") if isinstance(e, dict) else None
-                            if i: ids.add(i)
-                            print("DEBUG  ", round(c.at - healed, 2), c.operation, str(c.fields.get("QueueUrl"))[-14:], "of", len(entries), "entry", e.get("Id"), c.fault, "applied", c.applied, i)
+                            i = (
+                                ((e.get("MessageAttributes") or {}).get("fanferro.id") or {}).get("StringValue")
+                                if isinstance(e, dict)
+                                else None
+                            )
+                            if i:
+                                ids.add(i)
+                            print(
+                                "DEBUG  ",
+                                round(c.at - healed, 2),
+                                c.operation,
+                                str(c.fields.get("QueueUrl"))[-14:],
+                                "of",
+                                len(entries),
+                                "entry",
+                                e.get("Id"),
+                                c.fault,
+                                "applied",
+                                c.applied,
+                                i,
+                            )
 
 
 def open_files() -> int:
