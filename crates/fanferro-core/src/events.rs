@@ -112,7 +112,7 @@ event_kinds! {
     MessageDecodeFailed => ("message.decode_failed", Error, "A message could not be decoded (transport, envelope or codec)."),
     MessageUnroutable => ("message.unroutable", Warning, "No route matched a message."),
     MessageProcessed => ("message.processed", Debug, "A handler processed a message successfully."),
-    MessageFailed => ("message.failed", Warning, "A handler raised an error for a message."),
+    MessageFailed => ("message.failed", Warning, "A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out."),
     MessageDuplicate => ("message.duplicate", Info, "A message was skipped as an already processed duplicate."),
     MessageAcked => ("message.acked", Debug, "A message was deleted from the queue."),
     MessageAckFailed => ("message.ack_failed", Warning, "Deleting a message failed; it may be redelivered."),

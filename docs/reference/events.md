@@ -41,7 +41,7 @@ available as `fanferro events`.
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
 | `message.unroutable` | warning | No route matched a message. |
 | `message.processed` | debug | A handler processed a message successfully. |
-| `message.failed` | warning | A handler raised an error for a message. |
+| `message.failed` | warning | A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out. |
 | `message.duplicate` | info | A message was skipped as an already processed duplicate. |
 | `message.acked` | debug | A message was deleted from the queue. |
 | `message.ack_failed` | warning | Deleting a message failed; it may be redelivered. |
