@@ -152,10 +152,16 @@ def _unordered(body: str) -> list[int]:
 
     So does the hash of an offloaded payload.
     """
-    text = json.loads(body)["Message"] if body.startswith('{"Type":') else re.sub("[0-9a-f]{64}", "", body)
+    data = b""
+    text = re.sub("[0-9a-f]{64}", "", body)
+    if body.startswith('{"Type":'):
+        text = json.loads(body)["Message"]
+    elif '"data_base64":' in body:
+        document = json.loads(body)
+        data, text = base64.b64decode(document.pop("data_base64")), json.dumps(document)
     with contextlib.suppress(ValueError):
         return sorted(base64.b64decode(text, validate=True))
-    return sorted(text.encode())
+    return sorted(text.encode() + data)
 
 
 async def test_the_wire_format_is_that_of_the_latest_release(tmp_path: Path) -> None:
