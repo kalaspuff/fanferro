@@ -415,9 +415,9 @@ async def test_retries_for_want_of_credentials_take_nothing_from_the_retry_quota
         for _ in range(5):
             aws.mode = "down"
             services.revoked.update(services.keys)  # nor does the retry after a refusal
-            loads = len(aws.requests)
+            aws.requests.clear()
             calls = [asyncio.create_task(send(client)) for _ in range(100)]
-            await wait_for(lambda: len(aws.requests) >= loads + 7)  # two failed loads, of three requests each
+            await wait_for(lambda: len(aws.requests) >= 7)  # two failed loads, of three requests each
             aws.mode = "ok"
             await asyncio.gather(*calls)
         assert len(services.refused) > 350
