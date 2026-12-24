@@ -7,6 +7,7 @@ use crate::backend::{ReceiveRequest, ReceivedMessage, VisibilityChange};
 use crate::events::{Event, EventKind};
 use crate::retry::sleep_or_cancel;
 
+use super::settle::unless_given_up;
 use super::{EngineInner, PollerSlot};
 
 /// The least time between two receives of a loop that return nothing. A short poll (`wait_time` 0) of an empty
@@ -237,11 +238,12 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
     while !entries.is_empty() {
         let rest = entries.split_off(entries.len().min(crate::publish::MAX_BATCH_ENTRIES));
         let count = entries.len() as u64;
-        let released =
-            match inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries).await {
-                Ok(results) => results.iter().filter(|result| result.is_ok()).count() as u64,
-                Err(_) => 0,
-            };
+        let releasing = inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries);
+        // A stop that aborts the receives waits for them.
+        let released = match unless_given_up(&inner.abort_token, releasing).await {
+            Ok(results) => results.iter().filter(|result| result.is_ok()).count() as u64,
+            Err(_) => 0,
+        };
         inner.metrics.messages_released.add(released);
         inner.metrics.release_failures.add(count.saturating_sub(released));
         entries = rest;

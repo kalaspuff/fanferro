@@ -692,6 +692,8 @@ class Consumer:
         self._hurry: asyncio.Event | None = None  # set when a later stop request moved the deadline
         self._aborting = False  # the stop in progress aborts the long poll in flight
         self._abort_receiving: asyncio.Future[None] | None = None
+        #: Releases that a stop started.
+        self._releases: list[asyncio.Future[None]] = []
         self._slot_waiters: set[asyncio.Task[Any]] = set()  # tasks of messages waiting for a slot
         self._releasing: set[asyncio.Task[Any]] = set()  # waiters cancelled to release their message
         self._batchers: dict[int, _Batcher] = {}  # of the batch routes, by Route.order (created on use)
@@ -1379,6 +1381,8 @@ class Consumer:
                     await self._abort_receiving
             self._close_batchers()
             await engine.close(policy.release_unfinished)
+            await asyncio.gather(*self._releases, return_exceptions=True)
+            self._releases.clear()
             self._client._unregister_consumer(self)
             self._client._release_pump()
             self._state = "stopped"
@@ -1606,7 +1610,12 @@ class Consumer:
 
     async def _release_quietly(self, delivery: Delivery) -> None:
         with contextlib.suppress(FanferroError):
-            await delivery.release()
+            release = delivery.release()
+            if self._stopping:
+                # Not waited for here: the engine's close does, for as long as it waits for any settlement.
+                self._releases.append(asyncio.ensure_future(release))
+            else:
+                await release
 
     async def _run(self, delivery: Delivery, *, counted: bool = False, task: bool = False) -> Outcome | None:
         """Processes one delivery; ``task``: this call is the message's whole task (see :meth:`_spawn`)."""

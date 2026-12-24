@@ -344,7 +344,8 @@ const SNS_CERTIFICATE_MAX_RETRY_DELAY: Duration = Duration::from_secs(300);
 /// How long a closing engine waits for SQS to answer the settlements it still sends. They take milliseconds, or a
 /// few seconds with retries; without an answer, a delete and all its retries would hold up the shutdown for minutes,
 /// longer than orchestrators wait before they kill a process. After it each call left gets two seconds more
-/// (`settle::LAST_CALL`), and what is not settled then is received again.
+/// (`settle::LAST_CALL`), and what is not settled then is received again: about 10 s
+/// in all, and 14 s at most (a copy, the delete of its original and the release of other messages, one after another).
 const SETTLE_GRACE: Duration = Duration::from_secs(8);
 /// How often a run of SNS certificate failures is reported with an event.
 const SNS_CERTIFICATE_REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -490,7 +491,8 @@ impl EngineInner {
     pub(crate) async fn after_extension(&self, id: u64) {
         let extension = self.leases.lock().get(&id).and_then(|entry| entry.extending.clone());
         if let Some(extension) = extension {
-            let _ = tokio::time::timeout(self.extension_wait(), extension.cancelled()).await;
+            let ended = tokio::time::timeout(self.extension_wait(), extension.cancelled());
+            let _ = self.give_up.run_until_cancelled(ended).await;
         }
     }
 
@@ -1321,7 +1323,7 @@ impl ConsumerEngine {
     }
 
     /// Closes the engine: releases (or abandons) unsettled messages, flushes pending
-    /// settlements and stops the heartbeat. Call after [`ConsumerEngine::stop_receiving`]
+    /// settlements (for about 10 s at most: what SQS does not answer is given up) and stops the heartbeat. Call after [`ConsumerEngine::stop_receiving`]
     /// and after in-flight handlers finished or were cancelled.
     pub async fn close(&self, release_unsettled: bool) {
         if !release_unsettled {
