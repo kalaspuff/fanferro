@@ -124,9 +124,13 @@ impl Hold {
                     };
                     match extended {
                         Some(true) => {
-                            held.timeout = timeout;
-                            held.visible_at = started + timeout;
-                            held.hidden_until = held.hidden_until.max(held.visible_at);
+                            held.hidden_until = held.hidden_until.max(started + timeout);
+                            // An answer after that may have come too late: it hides a message from another run
+                            // that has received it meanwhile, too.
+                            if now < held.visible_at {
+                                held.timeout = timeout;
+                                held.visible_at = started + timeout;
+                            }
                         }
                         Some(false) => {}
                         None => held.hidden_until = held.hidden_until.max(now + timeout),

@@ -194,7 +194,7 @@ pub struct RedriveReport {
     /// How many messages were moved to each queue URL.
     pub destinations: BTreeMap<String, usize>,
     /// The messages that stay in the dead-letter queue, those that came back after this run had moved
-    /// them included.
+    /// them included, and those another run may have moved meanwhile, as they could not be kept hidden.
     pub not_moved: Vec<NotMoved>,
     /// Messages that were sent to their destination but could not be deleted from the
     /// dead-letter queue: they are in both queues now (and counted in `moved`).
@@ -1155,7 +1155,7 @@ impl<'a> Redrive<'a> {
                 failed.insert(message.system.message_group_id.clone());
             }
             let error = Error::validation(
-                "the message became visible again before its turn came, as its visibility could not be extended, so \
+                "the message may have become visible again before its turn came, as extending its visibility failed, so \
                  another run may have moved it: redrive it again, with a longer visibility_timeout if that goes on",
             );
             self.not_moved(message, Some(url.to_owned()), error);
