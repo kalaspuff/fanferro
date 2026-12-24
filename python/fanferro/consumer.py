@@ -371,7 +371,8 @@ class _Settler:
             await self._call(message, lambda delivery: delivery.nack(min(backoff.maximum, _MAX_VISIBILITY_DELAY)))
 
     async def requeue(self, message: Message[Any], delay: float | None, error: BaseException | None) -> None:
-        if await self._gave_up(message, error):
+        # With "retry", copies go on: those that _unprepared() sends must not become receives, which SQS counts.
+        if self._consumer.dead_letter_policy.on_exhausted != "retry" and await self._gave_up(message, error):
             return
         if delay is None:
             delay = self._consumer.retry_policy.backoff.delay(message.attempt)

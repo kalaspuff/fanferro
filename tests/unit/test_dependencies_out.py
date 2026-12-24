@@ -11,7 +11,7 @@ import logging
 import socket
 import urllib.error
 import weakref
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
@@ -156,13 +156,17 @@ async def test_an_order_kept_is_worth_more_than_the_receives(delays: list[float]
     assert [data for data, _ in worker.handled] == ["a", "b"]
 
 
-async def test_attempts_without_end_do_not_come_faster_than_the_first(delays: list[float]) -> None:
+@pytest.mark.parametrize("strategy", ["visibility", "requeue"])
+async def test_attempts_without_end_do_not_come_faster_than_the_first(
+    delays: list[float], strategy: Literal["visibility", "requeue"]
+) -> None:
     keep_trying = fanferro.DeadLetterPolicy(on_exhausted="retry")
-    settings = {"retry": fanferro.RetryPolicy(max_attempts=2), "dead_letter": keep_trying}
-    worker = Worker(store=Store(3), settings=settings)
+    settings = {"retry": fanferro.RetryPolicy(max_attempts=2, strategy=strategy), "dead_letter": keep_trying}
+    # Copies go on past max_attempts, too: their receives do not count.
+    worker = Worker(store=Store(3), settings=settings, receives=1 if strategy == "requeue" else 20)
     async with worker.running():
         await worker.queue.send("a")
-        await wait_for(lambda: worker.handled == [("a", 4)], timeout=20)
+        await wait_for(lambda: worker.handled == [("a", 1 if strategy == "requeue" else 4)], timeout=20)
     assert delays == [10, 80, 640]
 
 
