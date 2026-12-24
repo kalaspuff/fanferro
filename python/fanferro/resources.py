@@ -30,6 +30,8 @@ from fanferro.envelopes.compat import _outgoing_metadata
 from fanferro.errors import (
     ConfigurationError,
     DeleteMessagesError,
+    FanferroError,
+    MessageTooLargeError,
     RedriveError,
     ResourceUnavailableError,
     ShutdownError,
@@ -86,6 +88,8 @@ class _Unset(enum.Enum):
 
 _UNSET: Final = _Unset.UNSET
 _RETRY_AFTER_FAILURE = (1.0, 60.0)
+_MAX_MESSAGE_SIZE = {"queue": 1024 * 1024, "topic": 256 * 1024}
+"""The size limit of a destination whose own is not known, as the core has it."""
 _DESTINATION_ENVELOPES = (TomodachiJSONEnvelope, TomodachiProtobufEnvelope, MetadataProtobufEnvelope)
 """Envelopes whose layout depends on the destination (``wrap_for(payload, kind, name)``)."""
 
@@ -215,7 +219,7 @@ class _Destination(_Resource):
         self._native_destination_cache: tuple[Mapping[str, Any], Any] | None = None
         self._pending_subscriptions: list[Subscription] = []
         """Subscriptions of this topic declared after the client provisioned, resolved before publishing."""
-        self._trace_budget_warned = False
+        self._trace_warned: set[str] = set()  # the limits for which trace attributes were left out
 
     async def _resolve_pending_subscriptions(self) -> None:
         """Resolves subscriptions declared after the client provisioned, so the next message reaches them.
@@ -376,6 +380,8 @@ class _Destination(_Resource):
             if trace_attributes:
                 self._add_trace_attributes(attributes, trace_attributes, wire.body, message)
             wire = wire.replace(attributes=attributes)
+            if trace_attributes:
+                wire = self._fit_trace_attributes(wire, attributes, trace_attributes, message)
         return wire, message_type
 
     def _add_trace_attributes(
@@ -401,21 +407,79 @@ class _Destination(_Resource):
             attributes[key] = AttributeValue.string(value)
             free -= 1
         dropped = [key for key in trace if key not in attributes]
-        if dropped and not self._trace_budget_warned and len(attributes) <= MAX_ATTRIBUTES:
-            self._trace_budget_warned = True
-            fallback = (
-                "the trace continues through the AWS trace header"
-                if message.trace_header is not None
-                else "the trace context is not propagated"
+        if dropped and len(attributes) <= MAX_ATTRIBUTES:
+            self._warn_of_trace_left_out(
+                dropped, message, f"a message carries at most {MAX_ATTRIBUTES} attributes", "the attributes"
             )
-            self._client.events.emit(
-                EventKind.CONFIG_WARNING,
-                f"left trace context attributes {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
-                f"a message carries at most {MAX_ATTRIBUTES} attributes and {fallback}; "
-                "reduce the attributes of its messages to propagate it (reported once per destination)",
-                destination=self.name,
-                attributes=dropped,
+
+    def _fit_trace_attributes(
+        self,
+        wire: WireMessage,
+        attributes: dict[str, AttributeValue],
+        trace: dict[str, str],
+        message: OutgoingMessage,
+    ) -> WireMessage:
+        """Takes the trace context attributes out again that take the message over the destination's size limit.
+
+        In the order of :meth:`_add_trace_attributes`. A message that is too large without them keeps them: it is
+        refused, and its error tells the size.
+        """
+        core, info = self._client._core_client, self._info
+        if core is None or info is None:
+            return wire
+        limit = info.max_message_size or _MAX_MESSAGE_SIZE[self.kind]
+        # The exact size takes the transport's encoding: asked only of messages that may come near the limit. What
+        # is offloaded leaves a pointer, whose length is mostly that of the object's key.
+        body = 4096 if self.large_payloads is not None else 2 * len(wire.body)
+        if body + sum(len(name) + 4 * len(str(value.value)) + 64 for name, value in attributes.items()) <= limit:
+            return wire
+        added = [key for key in trace if key in attributes]
+        dropped: list[str] = []
+        fitting = wire
+        while not self._fits(core, info, fitting, message):
+            if not added:
+                return wire
+            dropped.insert(0, added.pop())
+            del attributes[dropped[0]]
+            fitting = wire.replace(attributes=attributes)
+        if dropped:
+            self._warn_of_trace_left_out(dropped, message, f"it would be larger than {limit} bytes", "the size")
+        return fitting
+
+    def _fits(self, core: CoreClient, info: Any, wire: WireMessage, message: OutgoingMessage) -> bool:
+        """Whether ``wire`` is within the size limit, as the core decides it when it sends it."""
+        try:
+            core.check(
+                self._native_destination(core, self._destination_for(info)),
+                wire,
+                message.id,
+                group_id=message.group_id,
+                deduplication_id=message.deduplication_id,
+                transport=self._transport,
             )
+        except MessageTooLargeError:
+            return False
+        except FanferroError:
+            pass  # refused for something else, with or without the trace
+        return True
+
+    def _warn_of_trace_left_out(self, dropped: list[str], message: OutgoingMessage, limit: str, reduce: str) -> None:
+        if limit in self._trace_warned:
+            return
+        self._trace_warned.add(limit)
+        fallback = (
+            "the trace continues through the AWS trace header"
+            if message.trace_header is not None
+            else "the trace context is not propagated"
+        )
+        self._client.events.emit(
+            EventKind.CONFIG_WARNING,
+            f"left trace context attributes {', '.join(dropped)} out of a message to {self.kind} {self.name!r}: "
+            f"{limit} and {fallback}; "
+            f"reduce {reduce} of its messages to propagate it (reported once per destination)",
+            destination=self.name,
+            attributes=dropped,
+        )
 
     async def _prepare_message(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
         if not self._client.publish_middleware:
@@ -432,9 +496,10 @@ class _Destination(_Resource):
         info = await self._resolve()
         if self._pending_subscriptions:
             await self._resolve_pending_subscriptions()
-        prepared = await self._prepare_message(message, info)
         client = self._client
         core = client._core_client if client._core_client is not None else await client._core()
+        transport = await self._transport_for()
+        prepared = await self._prepare_message(message, info)
         core.check(
             self._native_destination(core, prepared.destination),
             prepared.wire,
@@ -444,7 +509,7 @@ class _Destination(_Resource):
             delay=prepared.delay,
             subject=prepared.sns_subject,
             trace_header=prepared.trace_header,
-            transport=None if self._large_payloads is _UNSET else await self._transport_for(),
+            transport=transport,
         )
         return prepared
 
