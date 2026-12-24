@@ -18,7 +18,7 @@ from fanferro._core import CoreClient, MemoryBroker
 from fanferro._utils import Duration, LoopLocal, PendingRun, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
-from fanferro.envelopes import Envelope, Raw, as_tuple
+from fanferro.envelopes import Envelope, Raw, WireMessage, as_tuple
 from fanferro.errors import (
     ConfigurationError,
     ConsumerStateError,
@@ -43,7 +43,7 @@ from fanferro.provisioning import (
     allows_source,
     attributes_to_aws,
 )
-from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
+from fanferro.resources import _UNSET, MAX_MESSAGE_SIZE, GroupId, Queue, Subscription, Topic, _Unset
 from fanferro.routing import Router
 from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
@@ -434,6 +434,8 @@ class Client:
         takes it along."""
         self._begun_runs: set[_Run] = set()
         """Those whose task has begun, and so the tasks: the event loop holds tasks weakly."""
+        self._trace_warned: set[tuple[str, str, str]] = set()
+        """The destinations (kind and name) and the limits for which trace context was left out of a message."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
         """Outbox relays created with this client: held weakly those that the application drives itself."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
@@ -1527,6 +1529,7 @@ class Client:
                     delay=prepared.delay,
                     subject=prepared.sns_subject,
                     trace_header=prepared.trace_header,
+                    trace_attributes=prepared.trace_attributes,
                     transport=transport,
                 )
             except Exception as error:
@@ -1538,6 +1541,10 @@ class Client:
                 self._drain_core_events()
                 raise
         self._telemetry.record_publish(prepared.destination_name, kind, monotonic() - started, 1, None)
+        if receipt["trace_left_out"]:
+            self._warn_of_trace_size(
+                prepared.destination, prepared.destination_name, prepared.wire, receipt, prepared.trace_header
+            )
         result = PublishResult.from_core(receipt, prepared.destination_name)
         if self.events.is_enabled(EventKind.PUBLISH_SUCCEEDED):
             self.events.emit(
@@ -1609,6 +1616,9 @@ class Client:
                 text = f"failed to publish prepared batch entry {index} to {kind} {name}"
                 self._prepared_failed(text, messages[index], receipt, kind=kind, index=index)
             else:
+                if receipt["trace_left_out"]:
+                    prepared = messages[index]
+                    self._warn_of_trace_size(first.destination, name, prepared.wire, receipt, prepared.trace_header)
                 results[index] = PublishResult.from_core(receipt, name)
                 succeeded += 1
         if succeeded:
@@ -1622,6 +1632,49 @@ class Client:
                     count=succeeded,
                     duration=round(duration, 6),
                 )
+
+    def _warn_of_trace_size(
+        self,
+        destination: Mapping[str, Any],
+        name: str,
+        wire: WireMessage,
+        receipt: Mapping[str, Any],
+        trace_header: str | None,
+    ) -> None:
+        """Reports the trace attributes that the core left out of ``wire`` (see ``PreparedMessage.trace_attributes``).
+
+        Not those whose values its envelope carries too: they reach the consumer.
+        """
+        lost = [
+            key
+            for key in receipt["trace_left_out"]
+            if key in wire.attributes and str(wire.attributes[key].value).encode() not in wire.body
+        ]
+        if lost:
+            kind = destination.get("kind", "queue")
+            limit = destination.get("max_message_size") or MAX_MESSAGE_SIZE[kind]
+            reason = f"it would be larger than {limit} bytes"
+            self._warn_of_trace_left_out(kind, name, lost, trace_header, reason, "the size")
+
+    def _warn_of_trace_left_out(
+        self, kind: str, name: str, dropped: list[str], trace_header: str | None, limit: str, reduce: str
+    ) -> None:
+        if (kind, name, limit) in self._trace_warned:
+            return
+        self._trace_warned.add((kind, name, limit))
+        fallback = (
+            "the trace continues through the AWS trace header"
+            if trace_header is not None
+            else "the trace context is not propagated"
+        )
+        self.events.emit(
+            EventKind.CONFIG_WARNING,
+            f"left trace context {', '.join(dropped)} out of a message to {kind} {name!r}: "
+            f"{limit} and {fallback}; "
+            f"reduce {reduce} of its messages to propagate it (reported once per destination)",
+            destination=name,
+            attributes=dropped,
+        )
 
     def _prepared_failed(self, text: str, prepared: PreparedMessage, error: BaseException, **fields: Any) -> None:
         due = failure_is_due.get()

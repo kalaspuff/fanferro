@@ -3,7 +3,7 @@
 
 A rolling deployment runs two versions at once, and a rollback leaves the old one with what the new one wrote::
 
-    uv run python scripts/check_upgrades.py run                     # the last three releases (about a minute)
+    uv run python scripts/check_upgrades.py run                     # the releases in RELEASES (about a minute)
     uv run python scripts/check_upgrades.py run 0.12.0 --keep /tmp/upgrades
     uv run python scripts/check_upgrades.py sample 0.13.0           # record a release's formats for the unit tests
 
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLES = ROOT / "tests" / "samples" / "wire"
-RELEASES = ("0.10.1", "0.11.0", "0.12.0")
+RELEASES = ("0.10.1", "0.11.0", "0.12.0", "0.13.0")
 MAIN = "main"
 
 type Json = dict[str, Any]
