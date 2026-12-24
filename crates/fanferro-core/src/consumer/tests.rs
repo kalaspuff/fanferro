@@ -2384,6 +2384,7 @@ async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let leased = engine.stats().metrics["in_flight"];
     assert!((10..=17).contains(&leased), "{leased} messages leased at once");
+    let _held = engine.drain_buffered();
     engine.close(false).await;
 }
 
