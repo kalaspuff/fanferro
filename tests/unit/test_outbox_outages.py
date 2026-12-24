@@ -55,52 +55,34 @@ def _hang(monkeypatch: pytest.MonkeyPatch, client: fanferro.Client, *prefixes: s
 async def test_a_try_that_hangs_is_followed_by_a_long_pause_only_for_the_sake_of_others(
     others: bool, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The network was gone: what waits goes out soon after it is back, not three rounds later."""
-    outbox = InMemoryOutbox()
-    queue, other = memory_client.queue("outbox-hanging"), memory_client.queue("outbox-working")
-    async with memory_client:
-        for n in range(2):
-            outbox.add(await queue.prepare({"n": n}))
-            outbox.add(await other.prepare({"n": n}))
-        relay = OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.05)
-        assert await relay.run_once() == 4
-        with monkeypatch.context() as patched:
-            # Everything hangs, or this destination only.
-            _hang(patched, memory_client, "outbox-hanging" if others else "outbox-")
-            outbox.add(await queue.prepare({"n": 2}))
-            outbox.add(await other.prepare({"n": 2}))
-            assert await relay.run_once() == (1 if others else 0)
-            pauses = [trouble.until - time.monotonic() for trouble in relay._troubles.values()]
-            failures = [trouble.failure for trouble in relay._troubles.values()]
-        assert len(pauses) == (1 if others else 2)
-        assert [(f.category, f.retryable) for f in failures if f] == [("timeout", True)] * len(pauses)
-        assert all(0.6 < pause <= 0.9 if others else pause <= 0.2 for pause in pauses), pauses
-
-
-async def test_the_long_pause_goes_by_what_was_accepted_since_the_last_try(
-    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """However long the store takes to mark it, and not by what was accepted before the network went away altogether."""
+    """The network went away in the middle of a round: what waits goes out soon after it is back, not three rounds
+    later, unless another destination still works after the try."""
     outbox = InMemoryOutbox()
     dead, works = memory_client.queue("outbox-hanging"), memory_client.queue("outbox-working")
-    mark = outbox.mark_published
-
-    async def slow_mark(ids: Sequence[str]) -> None:
-        await asyncio.sleep(0.1)
-        await mark(ids)
-
-    monkeypatch.setattr(outbox, "mark_published", slow_mark)
+    tries: list[float] = []
     async with memory_client:
+        publish = memory_client.publish_prepared_batch
+
+        async def batch(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+            if messages[0].destination_name == "outbox-hanging":
+                tries.append(time.monotonic())
+                await asyncio.Event().wait()
+            return await publish(messages)
+
+        monkeypatch.setattr(memory_client, "publish_prepared_batch", batch)
         outbox.add(await dead.prepare({"n": 0}))
+        outbox.add(await works.prepare({"n": 0}))
         relay = OutboxRelay(memory_client, outbox, round_timeout=0.4, poll_interval=0.05)
-        _hang(monkeypatch, memory_client, "outbox-hanging")
-        for accepted in (1, 0, 1):
-            if accepted:
-                outbox.add(await works.prepare({"n": 1}))
-            assert await relay.run_once() == accepted
-            (trouble,) = relay._troubles.values()
-            pause = trouble.until - trouble.tried_at
-            assert pause >= 0.75 if accepted else pause <= 0.3, (accepted, pause)
+        async with _running(relay), asyncio.timeout(15):
+            while len(tries) < 3:
+                if others:
+                    outbox.add(await works.prepare({"n": 0}))
+                await asyncio.sleep(0.05)
+        (trouble,) = relay._troubles.values()
+        assert trouble.failure
+        assert (trouble.failure.category, trouble.failure.retryable) == ("timeout", True)
+    pauses = [after - before - 0.4 for before, after in itertools.pairwise(tries)]
+    assert min(pauses) >= 0.75 if others else min(pauses) < 0.5, pauses
 
 
 @pytest.mark.parametrize("name", ["outbox-hanging", "outbox-hanging.fifo"])

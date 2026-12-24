@@ -267,9 +267,9 @@ of a FIFO group then goes out after later ones of its group.
 **A destination in trouble holds up no other.** One that accepted nothing when it was last tried is in trouble,
 whatever the reason: it refuses every message, AWS throttles or fails, or there was no answer. Its rows then wait,
 and the relay looks past up to 1,000 of them for those of other destinations. It is tried again with one row, after
-pauses that double from `poll_interval` to 10 seconds. If another destination accepted a row since the try before,
-they last at least twice as long as the last try took, so that tries that hang leave the larger part of the time to
-the others. A row for a destination that had none for a while may still wait for such a try to end, one
+pauses that double from `poll_interval` to 10 seconds. Once another destination has accepted a row after the last
+try, they last at least twice as long as the last try took, so that tries that hang leave the larger part of the
+time to the others. A row for a destination that had none for a while may still wait for such a try to end, one
 `round_timeout` at most. One row that is accepted ends the trouble. So what waits goes out at most 10 seconds after
 the trouble ends, plus one `round_timeout` if a try without an answer is under way then. With other destinations
 that work, it is twice the time the last try took if that is longer (three `round_timeout`s in all if there was no
