@@ -22,16 +22,20 @@ const EXTRA_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 /// long poll that is sent while the network is gone would find out 35 s later that it has long been back.
 const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a consumer of a FIFO queue receives one message at a time after one came back for the second time. As long
+/// as a retry waits by default, and an idempotency claim lasts, so that a message that keeps coming back keeps it so.
+pub(super) const ONE_BY_ONE: std::time::Duration = std::time::Duration::from_secs(900);
+
 /// One receive loop. Runs until the engine's receive token is cancelled; an `extra` loop (see
 /// [`EngineInner::add_poller`]) ends earlier, at its first receive that does not come back full
 /// or when no full batch of in-flight slots becomes free within `receive_batch_wait`.
 pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
     let inner = slot.inner.clone();
-    let batch_size = usize::from(inner.settings.batch_size);
     let wait_time = if extra { inner.settings.wait_time.min(EXTRA_WAIT_TIME) } else { inner.settings.wait_time };
     let mut consecutive_failures: u32 = 0;
     loop {
         inner.trim_permits();
+        let batch_size = inner.receive_size();
         // Waiting for a resume, free slots or the rate limiter: the engine does not want messages
         // then, which the receive gap leaves out (extra loops wait briefly, if at all).
         let waiting = (!extra).then(|| inner.not_receiving());
@@ -39,12 +43,12 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             if inner.receive_token.is_cancelled() || inner.is_paused() {
                 break;
             }
-            take_free_batch(&inner).await
+            take_free_batch(&inner, batch_size).await
         } else {
             if inner.receive_token.is_cancelled() || !inner.wait_unpaused().await {
                 break;
             }
-            acquire_permits(&inner).await
+            acquire_permits(&inner, batch_size).await
         };
         let Some(mut permits) = permits else {
             break;
@@ -138,6 +142,9 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                         .field("queue", inner.settings.queue_name())
                         .field("count", messages.len())
                 });
+                if inner.settings.fifo && messages.iter().any(|m| m.system.approximate_receive_count > 2) {
+                    inner.receive_one_by_one();
+                }
                 let full = messages.len() == batch_size;
                 permits.truncate(messages.len());
                 inner.accept(messages, permits);
@@ -183,17 +190,17 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
 /// then up to `receive_batch_wait` until `min_receive_batch` slots are free (so receives stay
 /// full instead of asking for whatever single slot just became free), then takes every other
 /// free slot up to `batch_size`. Returns `None` once receiving stops.
-async fn acquire_permits(inner: &EngineInner) -> Option<Vec<OwnedSemaphorePermit>> {
+async fn acquire_permits(inner: &EngineInner, batch_size: usize) -> Option<Vec<OwnedSemaphorePermit>> {
     let settings = &inner.settings;
-    let batch_size = usize::from(settings.batch_size);
+    let least = settings.min_receive_batch.min(batch_size);
     let first = tokio::select! {
         () = inner.receive_token.cancelled() => return None,
         permit = inner.permits.clone().acquire_owned() => permit.ok()?,
     };
     let mut permits = Vec::with_capacity(batch_size);
     permits.push(first);
-    if settings.min_receive_batch > 1 {
-        let rest = u32::try_from(settings.min_receive_batch - 1).unwrap_or(u32::MAX);
+    if least > 1 {
+        let rest = u32::try_from(least - 1).unwrap_or(u32::MAX);
         tokio::select! {
             () = inner.receive_token.cancelled() => return None,
             more = inner.permits.clone().acquire_many_owned(rest) => {
@@ -218,15 +225,15 @@ async fn acquire_permits(inner: &EngineInner) -> Option<Vec<OwnedSemaphorePermit
 
 /// A full batch of in-flight permits for an extra receive loop, if one is free within
 /// `receive_batch_wait` (the handlers are not keeping up otherwise).
-async fn take_free_batch(inner: &EngineInner) -> Option<Vec<OwnedSemaphorePermit>> {
-    let batch_size = inner.settings.batch_size;
+async fn take_free_batch(inner: &EngineInner, batch_size: usize) -> Option<Vec<OwnedSemaphorePermit>> {
+    let wanted = u32::try_from(batch_size).unwrap_or(1);
     let mut batch = tokio::select! {
         biased; // free permits are taken also with a `receive_batch_wait` of 0
         () = inner.receive_token.cancelled() => return None,
-        batch = inner.permits.clone().acquire_many_owned(u32::from(batch_size)) => batch.ok()?,
+        batch = inner.permits.clone().acquire_many_owned(wanted) => batch.ok()?,
         () = tokio::time::sleep(inner.settings.receive_batch_wait) => return None,
     };
-    let mut permits = Vec::with_capacity(usize::from(batch_size));
+    let mut permits = Vec::with_capacity(batch_size);
     while let Some(permit) = batch.split(1) {
         permits.push(permit);
     }

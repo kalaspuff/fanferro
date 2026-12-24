@@ -262,6 +262,8 @@ pub(crate) struct EngineInner {
     /// Attempt ids of the receives of a FIFO queue that failed, and since when they are used, for the receives that
     /// repeat them (at most one per loop).
     failed_attempts: Mutex<Vec<(String, Instant)>>,
+    /// Until when receives ask for one message (see [`EngineInner::receive_size`]).
+    one_by_one_until: Mutex<Option<Instant>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -566,6 +568,21 @@ impl EngineInner {
         receives.count += 1;
         receives.latest_start = Some(Instant::now());
         Some(ReceiveInFlight(self))
+    }
+
+    /// How many messages a receive asks for: `batch_size`, or one while a message of a FIFO queue keeps coming back.
+    ///
+    /// SQS hands out up to ten messages of a group together, and counts a receive for each. Those behind a message
+    /// that is retried go back with it untried, so each of its retries uses up one of their receives: of
+    /// `maxReceiveCount`, and of the attempts as any other process counts them.
+    fn receive_size(&self) -> usize {
+        let one_by_one = self.one_by_one_until.lock().is_some_and(|until| Instant::now() < until);
+        if one_by_one { 1 } else { usize::from(self.settings.batch_size) }
+    }
+
+    /// Receives one message at a time for a while.
+    fn receive_one_by_one(&self) {
+        *self.one_by_one_until.lock() = Some(Instant::now() + poller::ONE_BY_ONE);
     }
 
     /// Starts another receive loop after a full receive, if a full batch of in-flight slots is
@@ -1158,6 +1175,7 @@ impl ConsumerEngine {
                 pollers: Mutex::new(Pollers::default()),
                 poller_tasks: Mutex::new(Vec::new()),
                 failed_attempts: Mutex::default(),
+                one_by_one_until: Mutex::default(),
                 receives: Mutex::new(ReceivesInFlight::default()),
                 // Messages received by someone else are left to them (see `ConsumerConfig::external`).
                 leave_dropped: AtomicBool::new(settings.external),

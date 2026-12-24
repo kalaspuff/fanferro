@@ -2808,6 +2808,48 @@ async fn long_polls_that_are_cut_short_do_not_become_a_storm() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn messages_behind_one_that_keeps_coming_back_are_not_received_with_it() {
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    for body in ["failing", "second", "third"] {
+        fixture.send(body).await;
+    }
+    let engine = fixture.engine(|_| {});
+    let mut received = Vec::new();
+    for _ in 0..8 {
+        // Its handler fails, and what waited behind it is handed back, as the Python consumer does.
+        let mut deliveries = collect_within(&engine, 1, Duration::from_secs(90)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        deliveries.extend(engine.drain_buffered());
+        received.push(deliveries.len());
+        assert_eq!(deliveries[0].message().body, "failing");
+        for later in &deliveries[1..] {
+            later.lease.release().await.unwrap();
+        }
+        deliveries[0].lease.nack(Duration::from_secs(60)).await.unwrap();
+    }
+    assert_eq!(received, [3, 3, 3, 1, 1, 1, 1, 1]);
+    let counts = |stored: Vec<crate::backend::memory::MessageSnapshot>| -> Vec<u32> {
+        stored.iter().map(|message| message.receive_count).collect()
+    };
+    assert_eq!(counts(fixture.stored()), [8, 3, 3]);
+
+    // Once it is gone, those behind it are received together again after a while.
+    collect_within(&engine, 1, Duration::from_secs(90)).await[0].lease.ack().await.unwrap();
+    for _ in 0..2 {
+        let next = collect_within(&engine, 1, Duration::from_secs(90)).await;
+        assert_eq!(next.len(), 1);
+        next[0].lease.ack().await.unwrap();
+    }
+    tokio::time::sleep(poller::ONE_BY_ONE + Duration::from_secs(25)).await;
+    for body in ["fourth", "fifth", "sixth"] {
+        fixture.send(body).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(engine.drain_buffered().len(), 3);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() {
     // Its messages are in flight: only the same attempt gets them again before their visibility runs out. The
     // later ones are receives of extra loops, which end with a failure.
