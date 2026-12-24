@@ -226,6 +226,8 @@ pub(crate) struct EngineInner {
     receive_token: CancellationToken,
     abort_token: CancellationToken,
     shutdown_token: CancellationToken,
+    /// Runs since the settlements have only a last time ([`ConsumerEngine::begin_grace`]).
+    grace: Mutex<Option<tokio::task::AbortHandle>>,
     /// Settlements were waited for long enough (see [`SETTLE_GRACE`]).
     give_up: CancellationToken,
     paused: watch::Sender<bool>,
@@ -1078,6 +1080,7 @@ impl ConsumerEngine {
                 abort_token: CancellationToken::new(),
                 shutdown_token: CancellationToken::new(),
                 give_up: CancellationToken::new(),
+                grace: Mutex::default(),
                 paused: watch::Sender::new(false),
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
@@ -1322,6 +1325,20 @@ impl ConsumerEngine {
         self.inner.leave_dropped.store(true, Ordering::SeqCst);
     }
 
+    /// Starts the time that settlements still get ([`SETTLE_GRACE`]), if it did not start before. [`ConsumerEngine::close`]
+    /// does so; call it earlier when no handler runs any more and none will, but settlements are waited for first.
+    pub fn begin_grace(&self) {
+        let mut grace = self.inner.grace.lock();
+        if grace.is_none() {
+            let give_up = self.inner.give_up.clone();
+            let timer = self.inner.runtime.spawn(async move {
+                tokio::time::sleep(SETTLE_GRACE).await;
+                give_up.cancel();
+            });
+            *grace = Some(timer.abort_handle());
+        }
+    }
+
     /// Closes the engine: releases (or abandons) unsettled messages, flushes pending
     /// settlements (for about 10 s at most: what SQS does not answer is given up) and stops the heartbeat. Call after [`ConsumerEngine::stop_receiving`]
     /// and after in-flight handlers finished or were cancelled.
@@ -1330,13 +1347,10 @@ impl ConsumerEngine {
             self.leave_unsettled();
         }
         self.stop_receiving(false).await;
-        {
-            let settling = self.settle_rest(release_unsettled);
-            tokio::pin!(settling);
-            if tokio::time::timeout(SETTLE_GRACE, &mut settling).await.is_err() {
-                self.inner.give_up.cancel();
-                settling.await;
-            }
+        self.begin_grace();
+        self.settle_rest(release_unsettled).await;
+        if let Some(timer) = &*self.inner.grace.lock() {
+            timer.abort();
         }
         let was = std::mem::replace(&mut *self.inner.state.lock(), EngineState::Stopped);
         if was != EngineState::Stopped {
