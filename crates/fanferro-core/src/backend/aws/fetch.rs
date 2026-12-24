@@ -7,6 +7,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use time::macros::format_description;
 use time::{OffsetDateTime, PrimitiveDateTime};
+use tokio::time::Instant;
 
 use super::PayloadBuffer;
 use crate::backend::HttpFetch;
@@ -19,6 +20,16 @@ const ATTEMPTS: u32 = 5;
 /// How long the server may say nothing, before its answer or in the middle of it (as `Timeouts.read`).
 const SILENCE: Duration = Duration::from_secs(10);
 
+/// How long connecting may take (as `Timeouts.connect`).
+const CONNECT: Duration = Duration::from_millis(3100);
+
+/// How long a URL is asked for again although no attempt got any data: the caller may have another way to the
+/// payload, or a deadline of its own (an AWS Lambda function).
+const PATIENCE: Duration = Duration::from_secs(15);
+
+/// How long a fetch may take in all, for a server that sends a little at a time.
+const LONGEST: Duration = Duration::from_secs(300);
+
 /// `reqwest`-based fetcher for presigned URLs. Its client is built on first use: building it loads
 /// the system's root certificates (milliseconds), which most applications never need.
 ///
@@ -26,65 +37,99 @@ const SILENCE: Duration = Duration::from_secs(10);
 /// before fetching it, and a redirect would lead the request to a host it never checked.
 #[derive(Debug)]
 pub(super) struct ReqwestFetch {
-    client: Mutex<Option<reqwest::Client>>,
+    client: Mutex<Current>,
     silence: Duration,
+    patience: Duration,
+    longest: Duration,
     backoff: Backoff,
+}
+
+#[derive(Debug, Default)]
+struct Current {
+    client: Option<reqwest::Client>,
+    /// How often it was given up.
+    generation: u64,
+}
+
+/// Why an attempt failed.
+struct Failure {
+    error: Error,
+    /// Whether another one may do better.
+    passes: bool,
+    /// Whether it had received some of the payload.
+    progressed: bool,
+}
+
+impl From<Error> for Failure {
+    /// One that lasts.
+    fn from(error: Error) -> Self {
+        Self { error, passes: false, progressed: false }
+    }
 }
 
 impl Default for ReqwestFetch {
     fn default() -> Self {
         let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
-        Self { client: Mutex::default(), silence: SILENCE, backoff }
+        Self { client: Mutex::default(), silence: SILENCE, patience: PATIENCE, longest: LONGEST, backoff }
     }
 }
 
 impl ReqwestFetch {
-    fn client(&self) -> Result<reqwest::Client> {
-        let mut client = self.client.lock();
-        if let Some(client) = &*client {
-            return Ok(client.clone());
+    /// The client, and which one it is.
+    fn client(&self) -> Result<(reqwest::Client, u64)> {
+        let mut current = self.client.lock();
+        if let Some(client) = &current.client {
+            return Ok((client.clone(), current.generation));
         }
         let built = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(CONNECT)
             .read_timeout(self.silence)
-            .timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("fanferro/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| Error::config(format!("cannot build HTTP client: {err}")))?;
-        *client = Some(built.clone());
-        Ok(built)
+        current.client = Some(built.clone());
+        Ok((built, current.generation))
     }
 
-    /// One attempt; `Err((error, true))` if another one may do better.
-    async fn try_get(&self, url: &str, max_bytes: usize) -> std::result::Result<Bytes, (Error, bool)> {
-        let broken = |err: reqwest::Error| {
-            if err.is_timeout() {
+    /// Drops the idle connections, unless that happened since `generation`.
+    fn start_over(&self, generation: u64) {
+        let mut current = self.client.lock();
+        if current.generation == generation {
+            *current = Current { client: None, generation: generation + 1 };
+        }
+    }
+
+    async fn try_get(&self, url: &str, max_bytes: usize, limit: Duration) -> std::result::Result<Bytes, Failure> {
+        let (client, generation) = self.client()?;
+        let broken = |err: reqwest::Error, progressed: bool| {
+            if err.is_timeout() && !err.is_connect() {
                 // The connections that lie idle are likely as dead (see `connections`).
-                self.client.lock().take();
+                self.start_over(generation);
             }
-            (Error::Http(redact_url_error(&err)), true)
+            Failure { error: Error::Http(redact_url_error(&err)), passes: true, progressed }
         };
-        let fatal = |err| (err, false);
-        let mut response = self.client().map_err(fatal)?.get(url).send().await.map_err(broken)?;
+        let mut response = client.get(url).timeout(limit).send().await.map_err(|err| broken(err, false))?;
         let status = response.status();
         if status.is_redirection() {
-            return Err(fatal(Error::Payload(format!(
+            return Err(Failure::from(Error::Payload(format!(
                 "payload URL answered with a redirect (HTTP {status}); redirects are not followed, so that a \
                  pointer cannot lead to a host outside the allowed hosts"
             ))));
         }
         if !status.is_success() {
             return Err(if status.as_u16() == 404 || status.as_u16() == 403 {
-                fatal(inaccessible_url_error(url, status, OffsetDateTime::now_utc()))
+                Failure::from(inaccessible_url_error(url, status, OffsetDateTime::now_utc()))
             } else {
                 let passes = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
-                (Error::Http(format!("GET returned HTTP {status}")), passes)
+                Failure { error: Error::Http(format!("GET returned HTTP {status}")), passes, progressed: false }
             });
         }
-        let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes).map_err(fatal)?;
-        while let Some(chunk) = response.chunk().await.map_err(broken)? {
-            buffer.push(&chunk).map_err(fatal)?;
+        let mut buffer = PayloadBuffer::new(response.content_length(), max_bytes)?;
+        let mut progressed = false;
+        while let Some(chunk) = response.chunk().await.map_err(|err| broken(err, progressed))? {
+            buffer.push(&chunk)?;
+            progressed = true;
         }
         Ok(buffer.finish())
     }
@@ -93,16 +138,20 @@ impl ReqwestFetch {
 #[async_trait]
 impl HttpFetch for ReqwestFetch {
     async fn get(&self, url: &str, max_bytes: usize) -> Result<Bytes> {
+        let began = Instant::now();
         let mut attempt = 0;
         loop {
-            match self.try_get(url, max_bytes).await {
+            let failure = match self.try_get(url, max_bytes, self.longest.saturating_sub(began.elapsed())).await {
                 Ok(data) => return Ok(data),
-                Err((_, true)) if attempt + 1 < ATTEMPTS => {
-                    tokio::time::sleep(self.backoff.delay(attempt)).await;
-                    attempt += 1;
-                }
-                Err((error, _)) => return Err(error),
+                Err(failure) => failure,
+            };
+            let pause = self.backoff.delay(attempt);
+            attempt += 1;
+            let patience = if failure.progressed { self.longest } else { self.patience };
+            if !failure.passes || attempt == ATTEMPTS || began.elapsed() + pause >= patience {
+                return Err(failure.error);
             }
+            tokio::time::sleep(pause).await;
         }
     }
 }
@@ -160,6 +209,8 @@ mod tests {
         /// Answers, and closes the connection in the middle or after it.
         Closes(&'static str),
         SaysNothing,
+        /// Announces a payload and sends a byte of it every 20 ms.
+        Drips,
     }
 
     const PAYLOAD: Does = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ndata");
@@ -181,6 +232,14 @@ mod tests {
                             Does::Answers(answer) => connection.write_all(answer.as_bytes()).await.unwrap(),
                             Does::Closes(answer) => return connection.write_all(answer.as_bytes()).await.unwrap(),
                             Does::SaysNothing => std::future::pending().await,
+                            Does::Drips => {
+                                let head = b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n";
+                                connection.write_all(head).await.unwrap();
+                                while connection.write_all(b"x").await.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                                return;
+                            }
                         }
                     }
                 });
@@ -218,6 +277,45 @@ mod tests {
         let error = quick().get(&url, 1024).await.unwrap_err();
         assert!(error.is_retryable(), "{error:?}");
         assert_eq!(requests.load(Ordering::SeqCst), ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_server_without_an_answer_is_given_up_before_all_attempts() {
+        let (url, requests) = server(&[Does::SaysNothing; 20]).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        let error = fetch.get(&url, 1024).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "no attempt begins after the first half second");
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_stops_in_the_middle_gets_all_attempts() {
+        let half = Does::Answers("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nda");
+        let (url, requests) = server(Vec::leak(vec![half; 4])).await;
+        let fetch = ReqwestFetch { patience: Duration::from_millis(500), ..quick() };
+        assert_eq!(&fetch.get(&url, 1024).await.unwrap()[..], b"data");
+        assert_eq!(requests.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_takes_too_long_is_not_downloaded_again() {
+        let (url, requests) = server(&[Does::Drips; 20]).await;
+        let fetch = ReqwestFetch { longest: Duration::from_secs(1), silence: SILENCE, ..quick() };
+        let error = fetch.get(&url, 1024).await.unwrap_err();
+        assert!(error.is_retryable(), "{error:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_timeout_gives_up_only_the_connections_of_its_time() {
+        let fetch = ReqwestFetch::default();
+        let (_, first) = fetch.client().unwrap();
+        fetch.start_over(first);
+        let (_, second) = fetch.client().unwrap();
+        fetch.start_over(first);
+        assert!(fetch.client.lock().client.is_some(), "a call of the first client came back later");
+        fetch.start_over(second);
+        assert!(fetch.client.lock().client.is_none());
     }
 
     #[tokio::test]
