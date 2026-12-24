@@ -69,6 +69,7 @@ class EventKind(StrEnum):
     PUBLISH_FAILED = "publish.failed"
     PUBLISH_RETRIED = "publish.retried"
     PAYLOAD_OFFLOADED = "payload.offloaded"
+    PAYLOAD_UNAVAILABLE = "payload.unavailable"
     PAYLOAD_FETCHED = "payload.fetched"
     PAYLOAD_DELETED = "payload.deleted"
     CONSUMER_STARTING = "consumer.starting"
@@ -142,6 +143,7 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.PUBLISH_FAILED: logging.ERROR,
     EventKind.PUBLISH_RETRIED: logging.WARNING,
     EventKind.PAYLOAD_OFFLOADED: logging.DEBUG,
+    EventKind.PAYLOAD_UNAVAILABLE: logging.WARNING,
     EventKind.PAYLOAD_FETCHED: logging.DEBUG,
     EventKind.PAYLOAD_DELETED: logging.DEBUG,
     EventKind.CONSUMER_STARTING: logging.INFO,

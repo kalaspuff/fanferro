@@ -1,5 +1,6 @@
 //! Test helpers for backends (compiled for tests only).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -12,7 +13,7 @@ use super::{
     Backend, BatchEntryError, BatchResult, ObjectStoreApi, PublishOutput, PublishRequest, PutOptions, ReceiveRequest,
     ReceivedMessage, SendOutput, SendRequest, SnsApi, SqsApi, StringMap, SubscriptionInfo, VisibilityChange,
 };
-use crate::error::{AwsError, AwsErrorKind, Result};
+use crate::error::{AwsError, AwsErrorKind, Error, Result};
 
 /// Lets every topic send to a queue, as provisioning a subscription lets its topic.
 pub(crate) async fn allow_topics(backend: &Backend, queue_url: &str) {
@@ -86,6 +87,86 @@ impl ObjectStoreApi for SlowUploads {
         owner: Option<&str>,
         verify: bool,
     ) -> Result<Bytes> {
+        self.inner.get_object(bucket, key, max_bytes, owner, verify).await
+    }
+    async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {
+        self.inner.delete_object(bucket, key, owner).await
+    }
+    async fn presign_get(&self, bucket: &str, key: &str, ttl: Duration) -> Result<String> {
+        self.inner.presign_get(bucket, key, ttl).await
+    }
+    async fn bucket_exists(&self, bucket: &str, owner: Option<&str>) -> Result<bool> {
+        self.inner.bucket_exists(bucket, owner).await
+    }
+    async fn create_bucket(&self, bucket: &str) -> Result<()> {
+        self.inner.create_bucket(bucket).await
+    }
+}
+
+/// S3 that denies access to some objects, as it does to those of another account, or encrypted with a key of its own.
+#[derive(Debug)]
+pub(crate) struct Forbids {
+    inner: Arc<dyn ObjectStoreApi>,
+    keys: parking_lot::Mutex<HashSet<String>>,
+    /// The part of the requests that are denied, of 1,000.
+    denied: AtomicUsize,
+    requests: AtomicUsize,
+}
+
+impl Forbids {
+    pub(crate) fn new(inner: Arc<dyn ObjectStoreApi>, keys: impl IntoIterator<Item = String>) -> Self {
+        let keys = parking_lot::Mutex::new(keys.into_iter().collect());
+        Self { inner, keys, denied: AtomicUsize::new(1000), requests: AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn allow(&self, key: &str) {
+        self.keys.lock().remove(key);
+    }
+
+    /// Denies only a part of the requests, evenly spread.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(crate) fn deny_only(&self, part: f64) {
+        self.denied.store((part * 1000.0) as usize, Ordering::SeqCst);
+    }
+
+    fn denies(&self, key: &str) -> bool {
+        // 617 and 1,000 have no common divisor: every remainder comes up once.
+        let drawn = self.requests.fetch_add(1, Ordering::SeqCst) * 617 % 1000;
+        self.keys.lock().contains(key) && drawn < self.denied.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ObjectStoreApi for Forbids {
+    async fn put_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: Bytes,
+        options: &PutOptions,
+        owner: Option<&str>,
+    ) -> Result<()> {
+        self.inner.put_object(bucket, key, data, options, owner).await
+    }
+    async fn get_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+        owner: Option<&str>,
+        verify: bool,
+    ) -> Result<Bytes> {
+        if self.denies(key) {
+            return Err(Error::Aws(Box::new(AwsError {
+                service: "s3",
+                operation: "GetObject",
+                kind: AwsErrorKind::AccessDenied,
+                code: Some("AccessDenied".into()),
+                message: Some("Access Denied".into()),
+                status: Some(403),
+                request_id: None,
+            })));
+        }
         self.inner.get_object(bucket, key, max_bytes, owner, verify).await
     }
     async fn delete_object(&self, bucket: &str, key: &str, owner: Option<&str>) -> Result<()> {

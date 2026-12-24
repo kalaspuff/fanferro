@@ -135,8 +135,9 @@ without consumers and relays is ready once it is connected and provisioned. `/re
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
   the server goes on answering until handlers have drained;
 * when the first receives fail, so that a rollout with a wrong queue or permission stops there;
-* when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
-  notifications with could not be fetched for that long (see [Network access](#network-access));
+* when nothing was received for `max_receive_gap`, whatever the reason, or offloaded payloads, or the
+  certificate SNS signs notifications with, could not be fetched for that long (see
+  [Network access](#network-access));
 * while a call of an outbox relay's store fails, while a destination refuses every message of the
   relay (a missing permission or topic), and when one has accepted nothing for `max_relay_gap`. Single
   records that go nowhere do not count: watch `oldest_pending_at` for them.
@@ -240,10 +241,11 @@ json.dumps(health.as_dict())            # times as ISO 8601 strings
 
 `max_receive_gap`, `max_dispatch_gap` and, for relays, `max_relay_gap` are arguments of all four, and of
 `serve` and `touch_file`.
-The certificate of SNS signatures has its own figures: `sns_certificate_failures`, since
-`sns_certificate_failing_since`, and `last_sns_certificate_error`. That run of failures ends when a
-signature is checked again, or when no fetch failed for 6 minutes (the released messages were
-dead-lettered or deleted).
+What messages need from elsewhere has its own figures: `payload_failures`, since
+`payload_failing_since`, and `last_payload_error` for payloads in S3, and `sns_certificate_failures`,
+`sns_certificate_failing_since` and `last_sns_certificate_error` for the certificate of SNS
+signatures. A run of failures ends when a fetch succeeds, or when none failed for 6 minutes (no
+message waits any more; 35 minutes without heartbeats).
 
 ### Consumers that give up
 
@@ -354,11 +356,9 @@ which they then cache. In a private subnet without internet access, give the sub
 an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), as for SNS API calls.
 
 When the certificate cannot be fetched (a timeout, a refused connection, an error of the endpoint),
-the consumer releases the message to be received again after 30 s, doubling up to 5 minutes, and
-does not count it as a decode failure; it emits `sns.certificate_unavailable` (a warning, at most
-once a minute) and `consumer.health()` reports the failures. A message released this way still
-counts towards the queue's `maxReceiveCount`, after which SQS moves it to the dead-letter queue.
-Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
+the messages [wait in the consumer](failure-handling.md#when-s3-or-sns-cannot-be-reached) until it can
+be; it emits `sns.certificate_unavailable` (a warning, at most once a minute) and `consumer.health()`
+reports the failures. Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
 [consuming](consuming.md#sns-subscriptions)), `Client(verify_sns_signatures=False)` turns the check
 off.
 

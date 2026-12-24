@@ -36,7 +36,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::backend::{Backend, BackendKind, ObjectEncryption, PutOptions};
-use crate::error::{Error, Result};
+use crate::error::{AwsErrorKind, Error, Result};
 use crate::types::arn;
 use crate::util::duration_from_secs;
 
@@ -544,6 +544,10 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             // The payload is there, but not what the pointer says: its URL refers to the same object.
             Err(err @ Error::PayloadIntegrity(_)) => return Err(err),
             Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => missing_object = Some(err),
+            // One that may pass is not hidden by the other way's, such as a URL that expired.
+            Err(err) if last_error.as_ref().is_some_and(is_out) => drop(err),
+            // Who reads by URL may have no access to the bucket: that says nothing.
+            Err(err) if last_error.is_some() && !err.is_retryable() && method == FetchPreference::S3 => drop(err),
             Err(err) => last_error = Some(err),
         }
     }
@@ -600,6 +604,25 @@ pub async fn delete_object(backend: &Backend, settings: &FetchSettings, bucket: 
         .delete_object(bucket, key, Some(&owner))
         .await
         .map_err(|err| explain_owner_denied(err, bucket, &owner, "PayloadFetch.bucket_owners"))
+}
+
+/// Whether an error says that a payload cannot be had for now, rather than that this one cannot be had: no answer,
+/// throttling, a server error, or a refusal that is not about the object: permissions, a KMS key.
+pub(crate) fn is_out(error: &Error) -> bool {
+    match error {
+        // Its content is not what S3 stored: that is an answer.
+        Error::Checksum(_) => false,
+        Error::Aws(aws) => {
+            aws.kind.is_retryable()
+                || matches!(aws.kind, AwsErrorKind::AccessDenied | AwsErrorKind::Kms | AwsErrorKind::Service)
+        }
+        error => error.is_retryable(),
+    }
+}
+
+/// Whether an error is an answer about the payload itself: S3 has it no more, or it is not what was stored.
+pub(crate) fn is_answer(error: &Error) -> bool {
+    is_missing_object(error) || matches!(error, Error::PayloadIntegrity(_) | Error::Checksum(_))
 }
 
 /// Whether S3 answered that the payload object does not exist (deleted, or expired by a lifecycle
@@ -1026,13 +1049,12 @@ mod tests {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
         }
-        // Only S3's answer that the object is gone takes precedence: otherwise the error of the
-        // method tried last is reported (here, from a consumer that may not read the bucket).
+        // For a consumer that may not read the bucket, the URL's error tells why.
         let refused = FetchSettings { allowed_buckets: vec!["other".into()], ..fetch_settings() };
-        for (prefer, refusal_last) in [(FetchPreference::S3, false), (FetchPreference::Url, true)] {
+        for prefer in [FetchPreference::S3, FetchPreference::Url] {
             let settings = FetchSettings { prefer, ..refused.clone() };
             let error = fetch(&backend, &settings, &pointer).await.unwrap_err().to_string();
-            assert_eq!(error.contains("refusing to read a payload"), refusal_last, "{prefer:?}: {error}");
+            assert!(error.contains("payload URL is not accessible"), "{prefer:?}: {error}");
         }
     }
 

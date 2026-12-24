@@ -229,17 +229,37 @@ def test_consumer_health_reports_sns_certificates_that_cannot_be_fetched() -> No
         sns_certificate_failures=3, sns_certificate_failing_since=since, last_sns_certificate_error=failure
     )
     (problem,) = failing.not_ready()
-    assert problem.startswith("consumer orders has not fetched the certificate of SNS signatures for 9")
-    assert "(3 messages released, last: FanferroError)" in problem
+    assert problem.startswith("consumer orders could not fetch the certificate of SNS signatures for 9")
+    assert "(3 failures, last: FanferroError)" in problem
     assert "NAT gateway or an SNS interface VPC endpoint" in problem
     assert not failing.ready()
     assert failing.healthy(), "a restart does not open the network"
-    refused = dataclasses.replace(failing, last_sns_certificate_error=dataclasses.replace(failure, retryable=False))
-    assert refused.problems() == (problem,)
     assert failing.ready(max_receive_gap=120), "a run shorter than the receive gap limit is no problem"
     # After a signature is checked again, only the latest failure is kept.
     assert _health(last_sns_certificate_error=failure).healthy()
     assert json.loads(json.dumps(failing.as_dict()))["sns_certificate_failures"] == 3
+
+
+def test_consumer_health_reports_payloads_that_cannot_be_fetched() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    failure = fanferro.ReceiveFailure(
+        error_type="fanferro.errors.AccessDeniedError",
+        category="access_denied",
+        code="AccessDenied",
+        message="s3:GetObject failed",
+        retryable=False,
+        at=datetime.now(UTC),
+    )
+    since = datetime.now(UTC) - timedelta(seconds=90)
+    failing = _health(payload_failures=8, payload_failing_since=since, last_payload_error=failure)
+    (reason,) = failing.not_ready()
+    assert reason.startswith("consumer orders could not fetch a payload of its messages for 9")
+    assert "(8 failures, last: AccessDeniedError AccessDenied): it needs S3" in reason
+    assert "kms:Decrypt" in reason
+    assert failing.healthy(), "a restart repairs no permission"
+    assert failing.ready(max_receive_gap=120)
+    assert _health(last_payload_error=failure).ready()
 
 
 def test_client_health_aggregates_consumers() -> None:

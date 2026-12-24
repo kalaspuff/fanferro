@@ -35,6 +35,11 @@ fn d1() -> usize {
 fn d30() -> f64 {
     30.0
 }
+/// SQS's own default.
+fn d_message_retention() -> f64 {
+    4.0 * 24.0 * 3600.0
+}
+
 fn d_receive_batch_wait() -> f64 {
     0.1
 }
@@ -182,6 +187,10 @@ pub struct ConsumerConfig {
     /// Verify MD5 digests of received messages (opt-in).
     #[serde(default)]
     pub verify_md5: bool,
+    /// How long the queue keeps messages, in seconds. One whose payload cannot be fetched waits for three quarters
+    /// of it at most, before SQS deletes it.
+    #[serde(default = "d_message_retention")]
+    pub message_retention: f64,
     /// Backoff after failed receive calls.
     #[serde(default = "default_receive_backoff")]
     pub receive_backoff: RetrySettings,
@@ -234,6 +243,8 @@ pub(crate) struct Settings {
     pub auto_confirm_subscriptions: bool,
     pub subscribed_topics: Vec<String>,
     pub verify_md5: bool,
+    /// The age at which a message no longer waits for its payload (or the certificate of its signature).
+    pub longest_wait: Duration,
     pub receive_backoff: Backoff,
     pub external: bool,
 }
@@ -396,6 +407,7 @@ impl ConsumerConfig {
             auto_confirm_subscriptions: self.auto_confirm_subscriptions,
             subscribed_topics: self.subscribed_topics.clone(),
             verify_md5: self.verify_md5,
+            longest_wait: duration_from_secs(self.message_retention, "message_retention")?.mul_f64(0.75),
             receive_backoff: self.receive_backoff.backoff()?,
             external: self.external,
         })
@@ -438,6 +450,7 @@ impl ConsumerConfig {
             auto_confirm_subscriptions: false,
             subscribed_topics: Vec::new(),
             verify_md5: false,
+            message_retention: d_message_retention(),
             receive_backoff: default_receive_backoff(),
             external: false,
         }

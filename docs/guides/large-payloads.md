@@ -165,6 +165,6 @@ Take into account before enabling it:
   queue (its retention period, and the time it spends in redrive from a dead-letter queue), and
   enable the option only on point-to-point queues. Watch `message.duplicate` events with
   `reason="payload_deleted"` if such losses must be noticed.
-* A missing bucket (`NoSuchBucket`), denied access and other errors are not affected: they are
-  decode failures as before (`on_decode_error`, or retried when transient).
+* A missing bucket (`NoSuchBucket`), denied access and other errors are not affected: the message
+  [waits](failure-handling.md#when-s3-or-sns-cannot-be-reached), or fails to decode (`on_decode_error`).
 * Without the option, a missing object stays a decode failure and the message is dead-lettered.

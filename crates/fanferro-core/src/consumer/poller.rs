@@ -7,6 +7,7 @@ use crate::backend::{ReceiveRequest, ReceivedMessage, VisibilityChange};
 use crate::events::{Event, EventKind};
 use crate::retry::sleep_or_cancel;
 
+use super::hold::MAX_HELD;
 use super::settle::unless_given_up;
 use super::{EngineInner, PollerSlot};
 
@@ -36,12 +37,12 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
         // then, which the receive gap leaves out (extra loops wait briefly, if at all).
         let waiting = (!extra).then(|| inner.not_receiving());
         let permits = if extra {
-            if inner.receive_token.is_cancelled() || inner.is_paused() {
+            if inner.receive_token.is_cancelled() || inner.is_paused() || *inner.held.borrow() >= MAX_HELD {
                 break;
             }
             take_free_batch(&inner).await
         } else {
-            if inner.receive_token.is_cancelled() || !inner.wait_unpaused().await {
+            if inner.receive_token.is_cancelled() || !inner.wait_unpaused().await || !inner.has_room().await {
                 break;
             }
             acquire_permits(&inner).await

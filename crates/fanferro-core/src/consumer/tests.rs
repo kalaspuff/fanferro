@@ -3087,7 +3087,7 @@ impl crate::backend::HttpFetch for UnreachableAtFirst {
 }
 
 #[tokio::test(start_paused = true)]
-async fn messages_whose_sns_certificate_cannot_be_fetched_are_released_and_retried() {
+async fn messages_whose_sns_certificate_cannot_be_fetched_wait_for_it() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
     backend.http = Arc::new(UnreachableAtFirst { inner: backend.http.clone(), failures: AtomicU64::new(2) });
@@ -3101,27 +3101,24 @@ async fn messages_whose_sns_certificate_cannot_be_fetched_are_released_and_retri
     .await;
     let engine = fx.engine(|_| {});
 
-    // The first fetch fails: the message is released for 30 s, not failed as undecodable.
-    assert!(collect_within(&engine, 1, Duration::from_secs(5)).await.is_empty());
+    // Both fetches fail: the message waits, and is not failed as undecodable.
+    assert!(collect_within(&engine, 1, Duration::from_millis(2900)).await.is_empty());
     let health = engine.receive_health();
-    assert_eq!(health.sns_certificate_failures, 1);
+    assert_eq!(health.sns_certificate_failures, 2);
     assert!(health.sns_certificate_failing_since.is_some());
     assert!(health.last_sns_certificate_error.as_ref().is_some_and(|failure| failure.error.is_retryable()));
     assert_eq!(engine.stats().metrics["decode_failures"], 0);
     let events = fx.client.events().drain(10);
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "reported at most once a minute");
     let event = &events[0];
     assert!(event.message.contains("NAT gateway or an SNS interface VPC endpoint"), "{}", event.message);
     assert!(event.message.contains("verify_sns_signatures=False"), "{}", event.message);
     assert_eq!(event.fields.get("host"), Some(&FieldValue::Str("sns.us-east-1.amazonaws.com".into())));
-    assert_eq!(event.fields.get("retry_in"), Some(&FieldValue::Float(30.0)));
+    assert_eq!(event.fields.get("failures"), Some(&FieldValue::Int(1)));
 
-    // The second fails too (released for 60 s, reported again only after a minute); the third
-    // fetches the certificate and delivers the message.
-    assert!(collect_within(&engine, 1, Duration::from_secs(30)).await.is_empty());
-    assert_eq!(engine.receive_health().sns_certificate_failures, 2);
-    assert!(fx.client.events().drain(10).is_empty(), "reported at most once a minute");
-    let deliveries = collect_within(&engine, 1, Duration::from_secs(70)).await;
+    // The third fetches the certificate and delivers the message, which was received once.
+    let deliveries = collect_within(&engine, 1, Duration::from_secs(2)).await;
+    assert_eq!(deliveries[0].lease.message().system.approximate_receive_count, 1);
     assert_eq!(body(&deliveries[0]), "placed");
     assert!(deliveries[0].sns.is_some());
     let health = engine.receive_health();
@@ -3146,16 +3143,16 @@ async fn certificate_failures_end_when_no_message_fails_for_a_while() {
         r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"}"#,
     ))
     .await;
-    let engine = fx.engine(|_| {});
+    // It goes back to SQS, as nothing would keep it here.
+    let engine = fx.engine(|config| config.heartbeat.enabled = false);
     assert!(collect_within(&engine, 1, Duration::from_secs(5)).await.is_empty());
     assert_eq!(engine.receive_health().sns_certificate_failures, 1);
 
-    // The message is dead-lettered or deleted elsewhere, and no SNS message comes since: the run
-    // ends once a released message would have come back.
+    // The message is dead-lettered or deleted elsewhere, and no SNS message comes since: the run ends.
     fx.client.backend().sqs.purge_queue(&fx.url).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(300)).await;
-    assert_eq!(engine.receive_health().sns_certificate_failures, 1, "a released message may still come back");
-    tokio::time::sleep(Duration::from_secs(70)).await;
+    tokio::time::sleep(Duration::from_secs(1800)).await;
+    assert_eq!(engine.receive_health().sns_certificate_failures, 1, "others may still come back");
+    tokio::time::sleep(Duration::from_secs(310)).await;
     let health = engine.receive_health();
     assert_eq!(health.sns_certificate_failures, 0);
     assert!(health.sns_certificate_failing_since.is_none());

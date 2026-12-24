@@ -127,6 +127,8 @@ pub struct Lease {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     /// Settling slot: held while the settlement is in progress.
     settling: Mutex<Option<OwnedSemaphorePermit>>,
+    /// Told when the message left the queue (see [`Lease::deleted`]).
+    deleted: Mutex<Option<oneshot::Sender<()>>>,
     settled: AtomicBool,
     /// The next settlement is awaited by a handler (see [`Lease::mark_awaited`]).
     awaited: AtomicBool,
@@ -167,10 +169,33 @@ impl Lease {
             message,
             permit: Mutex::new(permit),
             settling: Mutex::new(None),
+            deleted: Mutex::new(None),
             settled: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
         }
+    }
+
+    /// Exchanges the in-flight permit, which a message gives back while it waits.
+    pub(super) fn set_permit(&self, permit: Option<OwnedSemaphorePermit>) {
+        *self.permit.lock() = permit;
+    }
+
+    pub(super) fn has_permit(&self) -> bool {
+        self.permit.lock().is_some()
+    }
+
+    /// Resolves once the message was processed and left the queue; an error when it goes back to it, or may.
+    pub(super) fn deleted(&self) -> oneshot::Receiver<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.deleted.lock() = Some(sender);
+        receiver
+    }
+
+    /// How often this engine handed the message back since it was sent although no handler saw it, because something
+    /// it needs could not be fetched: receives that were no attempts to process it.
+    pub fn hand_backs(&self) -> u32 {
+        self.inner.hand_backs.of(&self.message.message_id)
     }
 
     /// The raw received message.
@@ -209,6 +234,8 @@ impl Lease {
             self.inner.metrics.in_flight.add(-1);
         }
         self.permit.lock().take();
+        // It comes back, which it could not while others of its group are held for it.
+        self.deleted.lock().take();
     }
 
     /// Marks the message as being processed (stops counting it as buffered).
@@ -278,6 +305,16 @@ impl Lease {
         }
         self.permit.lock().take();
         self.end_settling();
+        let deleted = self.deleted.lock().take();
+        if let Some(deleted) = deleted
+            && matches!(outcome, Outcome::Acked | Outcome::DeadLettered)
+            && result.is_ok()
+        {
+            let _ = deleted.send(());
+        }
+        if matches!(outcome, Outcome::Acked | Outcome::Requeued | Outcome::DeadLettered) && result.is_ok() {
+            self.inner.hand_backs.forget(&self.message.message_id);
+        }
         let metrics = &self.inner.metrics;
         let queue = self.inner.settings.queue_name();
         let message_id = self.message.message_id.as_str();

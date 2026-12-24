@@ -94,12 +94,48 @@ found no dead-letter queue.
 | Situation | Action (configurable) | Event |
 | --- | --- | --- |
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
-| Transient decode failure (S3 download error) | retried with backoff | `message.decode_failed` |
+| Payload, or certificate of an SNS signature, cannot be fetched for now | [waits in the consumer](#when-s3-or-sns-cannot-be-reached) | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Attempt > `max_attempts` on receipt | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed | `message.duplicate` |
+
+### When S3 or SNS cannot be reached
+
+A consumer fetches the payload of a [large message](large-payloads.md) from S3, and the certificate of
+an SNS signature from SNS. When that fails for a reason that says nothing about the message (no
+answer, an error of S3, denied access, a disabled KMS key), the message waits in the consumer: its
+handler has not seen it, so it uses up no attempt, and its heartbeats go on, so it uses up no receive
+of the queue's `maxReceiveCount` either. An outage of hours, or a policy that somebody broke in the
+evening and repairs in the morning, leaves nothing in the dead-letter queue.
+
+* After five fetches in a row without an answer (or with an error of the server) the consumer takes the
+  bucket or endpoint to be out. One message at a time asks then, after pauses that grow to 30 s, and the
+  first answer lets all of them go on. A refusal may be about one object: each message that is refused
+  asks again on its own, after pauses that grow to a minute, and holds up none of the others.
+* Waiting messages take none of the places of `concurrency` and `prefetch`, so messages that need nothing
+  of S3 are handled as usual. Once 1,000 messages wait, the consumer receives nothing more until some of
+  them are done.
+* On a FIFO queue the later messages of the group wait too, and the group keeps its order. When an earlier one is
+  retried, those behind it go back to the queue with it. That is no attempt for a consumer that receives them again, but SQS counts it.
+* `payload.unavailable` tells of it (a warning, at most once a minute for each bucket), and
+  `consumer.health()` says since when, with the error; the consumer is not ready after a minute, but
+  healthy, as a restart repairs nothing.
+* A payload that is gone (`NoSuchKey`) or damaged is no outage: the message is handled as one that cannot
+  be decoded, at once. So is, after five minutes or more, one that S3 refuses again and again while others get theirs
+  from the bucket, such as an object with a key of its own that the consumer may not use.
+* Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
+  does not exist, which looks like an outage while no other payload can be read either.
+* A message that has been in the queue for three quarters of its retention period (3 of the default 4
+  days) is handled as one that cannot be decoded, before SQS deletes it.
+* SQS lets nobody keep a message for longer than 12 hours. After 9 of them (three quarters of
+  `Heartbeat(max_duration=...)`) it goes back to SQS and is received once more, which counts: with
+  `maxReceiveCount=5` the dead-letter queue gets it after about two days.
+
+An AWS Lambda function, and a consumer with `heartbeat=False`, cannot keep a message. There it goes back
+to SQS for 30 s, then 2, 8 and 30 minutes, which counts as a receive each time: with `maxReceiveCount=5`
+the dead-letter queue gets it after an outage of 40 minutes.
 
 ## Poison messages and redrive
 

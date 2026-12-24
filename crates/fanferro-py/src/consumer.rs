@@ -184,40 +184,35 @@ impl PyConsumerEngine {
     }
 
     /// How receiving goes: `last_receive_at`, `receive_gap` (seconds), `consecutive_failures`,
-    /// `last_error` (the exception) and `last_error_at`; and fetching the certificates of SNS
-    /// signatures: `sns_certificate_failures`, `sns_certificate_failing_since`,
-    /// `last_sns_certificate_error` and `last_sns_certificate_error_at`.
+    /// `last_error` (the exception) and `last_error_at`; and how fetching payloads and the
+    /// certificates of SNS signatures does: `payload_failures`, `payload_failing_since`,
+    /// `last_payload_error` and `last_payload_error_at`, and the same with `sns_certificate`.
     fn receive_health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let health = self.engine()?.receive_health();
         let dict = PyDict::new(py);
         dict.set_item("last_receive_at", health.last_receive_at.map(|at| time_to_py(py, at)).transpose()?)?;
         dict.set_item("receive_gap", health.receive_gap.as_secs_f64())?;
         dict.set_item("consecutive_failures", health.consecutive_failures)?;
-        match health.last_error {
-            Some(failure) => {
-                dict.set_item("last_error", to_py_err_with(py, &failure.error).into_value(py))?;
-                dict.set_item("last_error_at", time_to_py(py, failure.at)?)?;
-            }
-            None => {
-                dict.set_item("last_error", py.None())?;
-                dict.set_item("last_error_at", py.None())?;
-            }
+        let failures = [
+            ("last_error", health.last_error),
+            ("last_payload_error", health.last_payload_error),
+            ("last_sns_certificate_error", health.last_sns_certificate_error),
+        ];
+        for (name, failure) in failures {
+            let (error, at) = match failure {
+                Some(failure) => {
+                    (Some(to_py_err_with(py, &failure.error).into_value(py)), Some(time_to_py(py, failure.at)?))
+                }
+                None => (None, None),
+            };
+            dict.set_item(name, error)?;
+            dict.set_item(format!("{name}_at"), at)?;
         }
+        let since = |at: Option<_>| at.map(|at| time_to_py(py, at)).transpose();
+        dict.set_item("payload_failures", health.payload_failures)?;
+        dict.set_item("payload_failing_since", since(health.payload_failing_since)?)?;
         dict.set_item("sns_certificate_failures", health.sns_certificate_failures)?;
-        dict.set_item(
-            "sns_certificate_failing_since",
-            health.sns_certificate_failing_since.map(|at| time_to_py(py, at)).transpose()?,
-        )?;
-        match health.last_sns_certificate_error {
-            Some(failure) => {
-                dict.set_item("last_sns_certificate_error", to_py_err_with(py, &failure.error).into_value(py))?;
-                dict.set_item("last_sns_certificate_error_at", time_to_py(py, failure.at)?)?;
-            }
-            None => {
-                dict.set_item("last_sns_certificate_error", py.None())?;
-                dict.set_item("last_sns_certificate_error_at", py.None())?;
-            }
-        }
+        dict.set_item("sns_certificate_failing_since", since(health.sns_certificate_failing_since)?)?;
         Ok(dict)
     }
 }
@@ -294,6 +289,12 @@ impl PyDelivery {
     #[getter]
     fn receive_count(&self) -> u32 {
         self.inner.message().system.approximate_receive_count
+    }
+
+    /// How often this engine handed the message back although no handler saw it (it waited for its payload).
+    #[getter]
+    fn hand_backs(&self) -> u32 {
+        self.inner.lease.hand_backs()
     }
 
     /// When the message was sent.

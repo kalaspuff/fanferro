@@ -96,6 +96,12 @@ class QueueInfo:
         return int(value) if value is not None and value.isdigit() else None
 
     @property
+    def message_retention(self) -> int | None:
+        """How long the queue keeps messages in seconds, when known."""
+        value = self.attributes.get("MessageRetentionPeriod")
+        return int(value) if value is not None and value.isdigit() else None
+
+    @property
     def redrive_policy(self) -> dict[str, Any] | None:
         """The parsed ``RedrivePolicy`` (dead-letter target and max receive count)."""
         value = self.attributes.get("RedrivePolicy")

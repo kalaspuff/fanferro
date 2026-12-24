@@ -761,13 +761,16 @@ async def test_payload_buckets_must_belong_to_the_expected_account(client_factor
         queue_name = name("jobs")
         await publisher.queue(queue_name).send(big)
         failures: list[fanferro.Event] = []
-        wrong_owner.on("message.decode_failed", failures.append)
+        wrong_owner.on("payload.unavailable", failures.append)
+        handled: list[Any] = []
 
         async def handle(message: fanferro.Message[Any]) -> None:
-            raise AssertionError("the payload was read")
+            handled.append(message.json())
 
+        # The message waits for a setting that is right.
         consumer = wrong_owner.consumer(wrong_owner.queue(queue_name), handle, wait_time=1)
         await consume_until(consumer, lambda: len(failures) == 1)
+        assert handled == []
         message = str(failures[0].error.message)  # type: ignore[union-attr]
         assert "PayloadFetch.bucket_owners" in message, message
         # The publisher's own account owns it: its consumers read it.

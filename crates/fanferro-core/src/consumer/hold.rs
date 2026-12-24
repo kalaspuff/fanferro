@@ -1,0 +1,725 @@
+//! Messages that wait for what they need from outside the queue.
+//!
+//! The payload of a message may lie in S3, and the certificate of an SNS signature at SNS. When one of them cannot
+//! be had for now, nothing is wrong with the message, and its handler has not seen it. Giving it back to SQS would
+//! use up its receives: after `maxReceiveCount` of them, minutes into an outage, SQS moves it to the dead-letter
+//! queue. So the consumer holds it. Heartbeats go on, and what it lacks is asked for again, with growing pauses.
+//!
+//! * A [`Source`] is where something is fetched from: a bucket, or the host of a URL. Once several fetches in a row got
+//!   no answer (or an error of the server) it is taken to be out: one message at a time asks, the others wait for its
+//!   answer, and those received meanwhile don't ask at all.
+//! * A refusal (denied access, a KMS key) may be about all objects or about some. Each message asks for itself, so
+//!   that those which nobody may read do not hold up the others.
+//! * A held message gives its in-flight permit back, so that messages which need nothing of the source go on. While
+//!   [`MAX_HELD`] or more wait, nothing is received. Permits are taken one at a time, before a fetch or a handover,
+//!   and never kept while waiting: whoever has what it needs gets one.
+//! * It may be the message after all: when it fails again and again while the source gives others what they ask for, or
+//!   gets too old to wait, it is handed over with its error, as one that cannot be decoded.
+//! * Messages of a FIFO group that were received together are handed over one after another: each once those before
+//!   it are gone from the queue. When one of them goes back to it, so do those behind it.
+//! * Without heartbeats (AWS Lambda, `heartbeat=False`) a message cannot be held: it goes back to SQS, for longer
+//!   each time.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use parking_lot::Mutex;
+use time::OffsetDateTime;
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot, watch};
+use tokio::time::Instant;
+
+use super::lease::Lease;
+use super::{Delivery, EngineInner, ReceiveFailure, Unwrapped, url_host};
+use crate::error::Error;
+use crate::events::{Event, EventKind};
+use crate::retry::Backoff;
+use crate::transport::DecodedBody;
+use crate::transport::claim_check::PayloadPointer;
+use crate::transport::sns_notification::SnsInfo;
+
+/// How many messages wait before nothing more is received.
+pub(super) const MAX_HELD: usize = 1000;
+/// Fetches in a row without an answer after which a source is taken to be out.
+const OUT_AFTER: u32 = 5;
+/// The pauses of a message between its own tries, and of a source that is out between those of any message.
+const PAUSES: Backoff =
+    Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(30), multiplier: 2.0, jitter: false };
+/// The pauses of a message that is refused, for which each asks on its own.
+const REFUSED_PAUSES: Backoff =
+    Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(60), multiplier: 2.0, jitter: true };
+/// How often a message may fail after its source gave others what they asked for, before it is taken to be at fault.
+const OWN_FAILURES: u32 = 5;
+/// How long that takes at least: a permission that was given back does not count at all of S3's servers at once.
+const OWN_TIME: Duration = Duration::from_secs(300);
+/// How often a source that is out is reported with an event.
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// How long after the last failure a run of them ends without a success: nobody asks any more, as the messages that did
+/// are gone. Held messages ask at least every minute.
+const RUN_TIMEOUT: Duration = Duration::from_secs(360);
+/// The same for messages that went back to SQS, which come again after half an hour at most.
+const RUN_TIMEOUT_RETURNED: Duration = Duration::from_secs(2100);
+/// The pauses of a message that cannot be held, by its receives: the five of a queue's default `maxReceiveCount` last
+/// for 40 minutes.
+const RETURNS: Backoff =
+    Backoff { initial: Duration::from_secs(30), max: Duration::from_secs(1800), multiplier: 4.0, jitter: false };
+/// Receives after which a message that cannot be held is handed over with its error, on a queue whose own redrive
+/// policy does not take it before.
+const MAX_RETURNS: u32 = 10;
+/// The part of its longest lease (12 hours at most) for which a message is held. The rest is its handler's.
+const HELD_LEASE: f64 = 0.75;
+
+/// What is fetched for a message.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Need {
+    /// Its payload, from a bucket or the host of a URL.
+    Payload(String),
+    /// The certificate of its SNS signature, by its URL: SNS may use a new one while the old one is at hand.
+    Certificate(String),
+}
+
+impl Need {
+    pub(super) fn payload(pointer: &PayloadPointer) -> Self {
+        let bucket = pointer.bucket.clone().filter(|_| pointer.key.is_some());
+        Self::Payload(bucket.or_else(|| pointer.url.as_deref().and_then(url_host)).unwrap_or_default())
+    }
+}
+
+/// Where payloads or certificates come from, and how fetching them goes.
+#[derive(Debug)]
+pub(super) struct Source {
+    need: Need,
+    state: Mutex<State>,
+    run_timeout: Duration,
+    /// Held by the message that asks a source that is out. First come, first served: a message that fails goes to the
+    /// back, so that one which nobody can fetch does not keep the others from finding out that the source is back.
+    turn: Semaphore,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// Fetches that got what they asked for, or heard that it does not exist.
+    served: u64,
+    /// Fetches that failed since.
+    failures: u32,
+    /// Fetches in a row that got no answer.
+    silent: u32,
+    /// Those of messages that had the turn.
+    turns: u32,
+    failing_since: Option<OffsetDateTime>,
+    failed_at: Option<Instant>,
+    last_error: Option<ReceiveFailure>,
+    reported_at: Option<Instant>,
+}
+
+impl State {
+    /// Starts anew after a run of failures.
+    fn reset(&mut self) {
+        (self.failures, self.silent, self.turns, self.failing_since) = (0, 0, 0, None);
+    }
+}
+
+impl Source {
+    /// Records that the source gave what it was asked for, or said that it does not exist.
+    pub(super) fn served(&self) {
+        let mut state = self.state.lock();
+        state.served += 1;
+        state.reset();
+    }
+
+    /// Records a failure; returns how many there are in a row, if that is to be reported.
+    fn failed(&self, error: &Error, had_turn: bool) -> Option<u32> {
+        let mut state = self.state.lock();
+        if !self.failing(&state) {
+            state.reset();
+        }
+        let at = OffsetDateTime::now_utc();
+        state.failures = state.failures.saturating_add(1);
+        if error.is_retryable() {
+            state.silent = state.silent.saturating_add(1);
+            state.turns = state.turns.saturating_add(u32::from(had_turn));
+        } else {
+            // It answers.
+            (state.silent, state.turns) = (0, 0);
+        }
+        state.failed_at = Some(Instant::now());
+        state.failing_since.get_or_insert(at);
+        state.last_error = Some(ReceiveFailure { error: error.clone(), at });
+        let due = state.reported_at.is_none_or(|at| at.elapsed() >= REPORT_INTERVAL);
+        if due {
+            state.reported_at = Some(Instant::now());
+        }
+        due.then_some(state.failures)
+    }
+
+    fn failing(&self, state: &State) -> bool {
+        state.failures > 0 && state.failed_at.is_some_and(|at| at.elapsed() <= self.run_timeout)
+    }
+
+    fn last_error(&self) -> Option<Error> {
+        self.state.lock().last_error.as_ref().map(|failure| failure.error.clone())
+    }
+
+    pub(super) fn is_out(&self) -> bool {
+        let state = self.state.lock();
+        state.silent >= OUT_AFTER && self.failing(&state)
+    }
+
+    /// Waits while the source is out. Returns the turn to ask it, or `None` once it answered someone else.
+    async fn turn(&self) -> Option<SemaphorePermit<'_>> {
+        if !self.is_out() {
+            return None;
+        }
+        let turn = self.turn.acquire().await.ok()?; // never closed
+        if !self.is_out() {
+            return None;
+        }
+        let next = {
+            let state = self.state.lock();
+            state.failed_at.map(|at| at + PAUSES.ceiling(state.turns))
+        };
+        if let Some(next) = next {
+            tokio::time::sleep_until(next).await;
+        }
+        // A fetch that began before may have succeeded meanwhile.
+        self.is_out().then_some(turn)
+    }
+}
+
+/// How fetching one kind of things goes, over all sources (see [`super::ReceiveHealth`]).
+#[derive(Debug, Default)]
+pub(super) struct SourceHealth {
+    pub failures: u32,
+    pub failing_since: Option<OffsetDateTime>,
+    pub last_error: Option<ReceiveFailure>,
+}
+
+/// The sources of a consumer.
+#[derive(Debug)]
+pub(super) struct Sources {
+    known: Mutex<HashMap<Need, Arc<Source>>>,
+    run_timeout: Duration,
+}
+
+impl Sources {
+    /// `holding`: whether messages that lack something are held, rather than returned to SQS.
+    pub(super) fn new(holding: bool) -> Self {
+        Self { known: Mutex::default(), run_timeout: if holding { RUN_TIMEOUT } else { RUN_TIMEOUT_RETURNED } }
+    }
+
+    /// Notes that something from `need` was at hand without asking, if asking for it had failed before.
+    pub(super) fn at_hand(&self, need: &Need) {
+        let source = self.known.lock().get(need).cloned();
+        if let Some(source) = source {
+            source.served();
+        }
+    }
+
+    pub(super) fn of(&self, need: &Need) -> Arc<Source> {
+        let mut sources = self.known.lock();
+        if let Some(source) = sources.get(need) {
+            return source.clone();
+        }
+        if sources.len() >= 100 {
+            // With `allowed_buckets=["*"]` messages name what they like.
+            sources.retain(|_, source| Arc::strong_count(source) > 1 || source.failing(&source.state.lock()));
+        }
+        let source = Source {
+            need: need.clone(),
+            state: Mutex::default(),
+            run_timeout: self.run_timeout,
+            turn: Semaphore::new(1),
+        };
+        sources.entry(need.clone()).or_insert_with(|| Arc::new(source)).clone()
+    }
+
+    pub(super) fn health(&self, payloads: bool) -> SourceHealth {
+        let mut health = SourceHealth::default();
+        for (need, source) in &*self.known.lock() {
+            if payloads != matches!(need, Need::Payload(_)) {
+                continue;
+            }
+            let state = source.state.lock();
+            if source.failing(&state) {
+                health.failures = health.failures.saturating_add(state.failures);
+                health.failing_since = [health.failing_since, state.failing_since].into_iter().flatten().min();
+            }
+            if let Some(error) = &state.last_error
+                && health.last_error.as_ref().is_none_or(|last| last.at <= error.at)
+            {
+                health.last_error = Some(error.clone());
+            }
+        }
+        health
+    }
+}
+
+/// What became of decoding a message.
+#[allow(clippy::large_enum_variant, reason = "nearly all are ready: a box would cost each of them")]
+pub(super) enum Decoded {
+    /// To be handed over.
+    Ready(Delivery),
+    /// It was settled.
+    Settled,
+    /// It waits for something.
+    Waits(Waiting),
+}
+
+impl Decoded {
+    fn lease(&self) -> Option<&Lease> {
+        match self {
+            Self::Ready(delivery) => Some(&delivery.lease),
+            Self::Waits(waiting) => Some(&waiting.lease),
+            Self::Settled => None,
+        }
+    }
+
+    fn group(&self) -> Option<&String> {
+        self.lease()?.message().system.message_group_id.as_ref()
+    }
+}
+
+/// A message that lacks something.
+pub(super) struct Waiting {
+    pub lease: Lease,
+    pub source: Arc<Source>,
+    /// Why it could not be fetched; `None` when it was not asked for, since the source is out.
+    pub error: Option<Error>,
+    pub sns: Option<SnsInfo>,
+    pub received_at: OffsetDateTime,
+}
+
+impl Waiting {
+    /// Hands the message over as one that cannot be decoded.
+    fn give_up(self, error: Error) -> Delivery {
+        self.lease.inner.metrics.decode_failures.inc();
+        Delivery {
+            lease: self.lease,
+            sns: self.sns,
+            decoded: Err(error),
+            unwrapped: Unwrapped::NotAttempted,
+            received_at: self.received_at,
+        }
+    }
+}
+
+/// How many messages wait, for as long as it lives.
+struct Places<'a> {
+    held: &'a watch::Sender<usize>,
+    count: usize,
+}
+
+impl<'a> Places<'a> {
+    fn new(held: &'a watch::Sender<usize>, count: usize) -> Self {
+        held.send_modify(|held| *held += count);
+        Self { held, count }
+    }
+
+    /// One message waits no more.
+    fn leave(&mut self) {
+        self.count -= 1;
+        self.held.send_modify(|held| *held -= 1);
+    }
+}
+
+impl Drop for Places<'_> {
+    fn drop(&mut self) {
+        self.held.send_modify(|held| *held -= self.count);
+    }
+}
+
+/// Messages that wait together: one, or those of a FIFO group that were received together.
+struct Chain {
+    before: Before,
+    rest: VecDeque<Decoded>,
+}
+
+/// The messages of a group that were handed over before others: each resolves when it was deleted, and fails when it
+/// went back to the queue.
+#[derive(Default)]
+struct Before(FuturesUnordered<oneshot::Receiver<()>>);
+
+impl Before {
+    /// Waits until all of them were deleted; `false` once one went back.
+    async fn deleted(&mut self) -> bool {
+        while let Some(deleted) = self.0.next().await {
+            if deleted.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits until one of them went back.
+    async fn gone_back(&mut self) {
+        if self.deleted().await {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// How often the engine handed messages back that no handler saw, by their ids: receives that were no attempts.
+#[derive(Debug, Default)]
+pub(super) struct HandBacks(Mutex<HashMap<String, u32>>);
+
+impl HandBacks {
+    fn note(&self, message_id: &str) {
+        let mut counts = self.0.lock();
+        if counts.len() >= 10_000 {
+            counts.clear(); // most of them are long gone
+        }
+        *counts.entry(message_id.to_string()).or_default() += 1;
+    }
+
+    pub(super) fn of(&self, message_id: &str) -> u32 {
+        self.0.lock().get(message_id).copied().unwrap_or_default()
+    }
+
+    pub(super) fn forget(&self, message_id: &str) {
+        self.0.lock().remove(message_id);
+    }
+}
+
+impl EngineInner {
+    /// Records that fetching from `source` failed, and reports it once a minute.
+    pub(super) fn source_failed(&self, source: &Source, lease: &Lease, error: &Error, had_turn: bool) {
+        let Some(failures) = source.failed(error, had_turn) else { return };
+        let (kind, text, name, from) = match &source.need {
+            Need::Payload(from) => (
+                EventKind::PayloadUnavailable,
+                format!(
+                    "cannot fetch the payloads of messages from {from}, so the messages wait and are tried again until \
+                     they can be: check that S3 answers, and that the consumer may read the objects (s3:GetObject, \
+                     kms:Decrypt for their key, and s3:ListBucket on the bucket, without which S3 denies access to an \
+                     object that does not exist)"
+                ),
+                "source",
+                from.clone(),
+            ),
+            Need::Certificate(url) => {
+                let from = url_host(url).unwrap_or_default();
+                (
+                    EventKind::SnsCertificateUnavailable,
+                    format!(
+                        "cannot fetch the certificate SNS signs messages with from {from}, so the messages wait and are \
+                     tried again until it can be: the consumer verifies the signatures of SNS notifications and needs \
+                     outbound HTTPS to the SNS endpoint (give a private subnet a NAT gateway or an SNS interface VPC \
+                     endpoint), or set verify_sns_signatures=False when only your topics may send to the queue (its \
+                     queue policy)"
+                    ),
+                    "host",
+                    from,
+                )
+            }
+        };
+        self.client.events().emit(kind, || {
+            Event::new(kind, text)
+                .field("queue", self.settings.queue_name())
+                .field("sqs_message_id", &lease.message().message_id)
+                .field(name, from)
+                .field("failures", failures)
+                .field("waiting", *self.held.borrow())
+                .error(error)
+        });
+    }
+
+    /// Waits until fewer than [`MAX_HELD`] messages wait. `false`: receiving stopped.
+    pub(super) async fn has_room(&self) -> bool {
+        let mut held = self.held.subscribe();
+        let room = held.wait_for(|held| *held < MAX_HELD);
+        self.receive_token.run_until_cancelled(room).await.is_some_and(|room| room.is_ok())
+    }
+
+    /// Hands over what was received together: at once what is ready, and what waits when it has what it needs.
+    pub(super) async fn hand_over(self: &Arc<Self>, decoded: Vec<Decoded>) {
+        let mut ready: Vec<Delivery> = Vec::with_capacity(decoded.len());
+        let mut chains: Vec<(Option<String>, Chain)> = Vec::new();
+        for decoded in decoded {
+            let group = decoded.group().cloned().filter(|_| self.settings.fifo);
+            if group.is_some()
+                && let Some((_, chain)) = chains.iter_mut().find(|(chained, _)| *chained == group)
+            {
+                chain.rest.push_back(self.without_payload(decoded));
+                continue;
+            }
+            match decoded {
+                Decoded::Ready(delivery) => ready.push(delivery),
+                Decoded::Settled => {}
+                waits => {
+                    let same_group = |delivery: &&Delivery| {
+                        group.is_some() && delivery.lease.message().system.message_group_id == group
+                    };
+                    let before = ready.iter().filter(same_group).map(|delivery| delivery.lease.deleted()).collect();
+                    chains.push((group, Chain { before: Before(before), rest: [waits].into() }));
+                }
+            }
+        }
+        // First, as a chain without heartbeats may end with a message that is handed over.
+        self.deliver(ready).await;
+        for (_, chain) in chains {
+            let inner = self.clone();
+            self.decoders.spawn(async move { inner.hold(chain).await });
+        }
+    }
+
+    /// A message that has its payload, but waits for others: it is fetched again when it is its turn, so that what
+    /// waits does not keep payloads.
+    fn without_payload(&self, decoded: Decoded) -> Decoded {
+        match decoded {
+            Decoded::Ready(Delivery {
+                lease,
+                sns,
+                decoded: Ok(DecodedBody { pointer: Some(pointer), .. }),
+                received_at,
+                ..
+            }) => {
+                let source = self.sources.of(&Need::payload(&pointer));
+                Decoded::Waits(Waiting { lease, source, error: None, sns, received_at })
+            }
+            decoded => decoded,
+        }
+    }
+
+    /// Hands the messages of a chain over, one after another. Those that are left when it ends early are dropped,
+    /// and thereby released.
+    async fn hold(self: Arc<Self>, mut chain: Chain) {
+        if self.can_hold() {
+            self.hand_over_chain(&mut chain).await;
+        } else if let Some(Decoded::Waits(waiting)) = chain.rest.pop_front() {
+            // The first goes back, and so do those behind it.
+            self.return_all([waiting].into()).await;
+        }
+        for lease in chain.rest.iter().filter_map(Decoded::lease) {
+            self.hand_backs.note(&lease.message().message_id);
+        }
+    }
+
+    async fn hand_over_chain(self: &Arc<Self>, chain: &mut Chain) {
+        let mut places = Places::new(&self.held, chain.rest.len());
+        for lease in chain.rest.iter().filter_map(Decoded::lease) {
+            lease.set_permit(None);
+        }
+        while let Some(decoded) = chain.rest.pop_front() {
+            let delivery = match decoded {
+                Decoded::Ready(delivery) => delivery,
+                Decoded::Settled => {
+                    places.leave();
+                    continue;
+                }
+                Decoded::Waits(waiting) => {
+                    let message_id = waiting.lease.message().message_id.clone();
+                    let obtained = tokio::select! {
+                        biased;
+                        // The one before could not be received again while this one is held.
+                        () = chain.before.gone_back() => None,
+                        obtained = self.obtain(waiting) => obtained,
+                    };
+                    let Some(delivery) = obtained else {
+                        self.hand_backs.note(&message_id);
+                        return;
+                    };
+                    delivery
+                }
+            };
+            let lease = &delivery.lease;
+            let turn = async {
+                if !chain.before.deleted().await || !self.wait_unpaused().await {
+                    return None;
+                }
+                if let Some(limiter) = &self.rate_limiter {
+                    // All that waited could be handed over at once otherwise.
+                    limiter.acquire_up_to(1, &self.receive_token).await?;
+                }
+                if !lease.has_permit() {
+                    lease.set_permit(Some(self.permits.clone().acquire_owned().await.ok()?));
+                }
+                Some(())
+            };
+            if self.while_held(lease, turn).await.flatten().is_none() {
+                self.hand_backs.note(&lease.message().message_id);
+                return;
+            }
+            if !chain.rest.is_empty() {
+                chain.before.0.push(lease.deleted());
+            }
+            places.leave();
+            self.deliver(vec![delivery]).await;
+        }
+    }
+
+    /// What is ready of messages that cannot be held, as someone else received them. The others go back, with those
+    /// behind them in their FIFO group.
+    pub(super) async fn take_ready(self: &Arc<Self>, decoded: Vec<Decoded>) -> Vec<Delivery> {
+        let mut ready = Vec::with_capacity(decoded.len());
+        let mut blocked = Vec::new();
+        let mut returned = Vec::new();
+        for decoded in decoded {
+            let group = decoded.group().cloned().filter(|_| self.settings.fifo);
+            if group.as_ref().is_some_and(|group| blocked.contains(group)) {
+                continue;
+            }
+            match decoded {
+                Decoded::Ready(delivery) => ready.push(delivery),
+                Decoded::Settled => {}
+                Decoded::Waits(waiting) if self.returned_enough(&waiting) => {
+                    if let Some(error) = waiting.error.clone() {
+                        ready.push(waiting.give_up(error));
+                    }
+                }
+                Decoded::Waits(waiting) => {
+                    blocked.extend(group);
+                    returned.push(waiting);
+                }
+            }
+        }
+        self.return_all(returned).await;
+        ready
+    }
+
+    /// Whether a message that cannot be held was returned as often as is useful, on a queue whose redrive policy did
+    /// not take it before.
+    fn returned_enough(&self, waiting: &Waiting) -> bool {
+        waiting.lease.message().system.approximate_receive_count >= MAX_RETURNS || self.age_left(waiting).is_zero()
+    }
+
+    /// Hands messages that cannot be held back to SQS, or over with their error.
+    async fn return_all(&self, waiting: Vec<Waiting>) {
+        let returns = waiting.into_iter().map(|waiting| async move {
+            if self.returned_enough(&waiting)
+                && let Some(error) = waiting.error.clone()
+            {
+                self.deliver(vec![waiting.give_up(error)]).await;
+                return;
+            }
+            let message = waiting.lease.message();
+            self.hand_backs.note(&message.message_id);
+            let receives = message.system.approximate_receive_count.max(1);
+            self.give_back(&waiting.lease, RETURNS.ceiling(receives - 1)).await;
+        });
+        futures::future::join_all(returns).await;
+    }
+
+    /// Waits until a message has what it needs. `None`: it went back to SQS.
+    async fn obtain(self: &Arc<Self>, mut waiting: Waiting) -> Option<Delivery> {
+        let too_old = Instant::now() + self.age_left(&waiting);
+        let (mut failures, mut own, mut served) = (0_u32, 0_u32, None);
+        let mut own_since = None;
+        loop {
+            let source = waiting.source.clone();
+            let mut pause = Duration::ZERO;
+            if let Some(error) = &waiting.error {
+                let now = source.state.lock().served;
+                // Without an answer it says nothing of the message, also when others get one now and then.
+                if !error.is_retryable() && served.is_some_and(|before| now > before) {
+                    own += 1;
+                    own_since.get_or_insert_with(Instant::now);
+                }
+                served = Some(now);
+                if own >= OWN_FAILURES && own_since.is_some_and(|since| since.elapsed() >= OWN_TIME) {
+                    let error = error.clone();
+                    return Some(waiting.give_up(error));
+                }
+                pause = if error.is_retryable() { PAUSES.ceiling(failures) } else { REFUSED_PAUSES.delay(failures) };
+                failures = failures.saturating_add(1);
+            }
+            // The one that asks on behalf of all needs no permit: those who have them may wait for its answer.
+            let next = async {
+                tokio::time::sleep(pause).await;
+                let turn = source.turn().await;
+                let permit = if turn.is_none() { self.permits.clone().acquire_owned().await.ok() } else { None };
+                Some((turn, permit))
+            };
+            let too_old = async {
+                tokio::time::sleep_until(too_old).await;
+                if waiting.error.is_none() && !source.is_out() {
+                    // It was never refused: it only waits for its turn.
+                    std::future::pending::<()>().await;
+                }
+            };
+            let next = async {
+                tokio::select! {
+                    biased;
+                    next = next => next,
+                    () = too_old => None,
+                }
+            };
+            let Some((turn, permit)) = self.while_held(&waiting.lease, next).await? else {
+                let error = waiting.error.take().or_else(|| source.last_error())?;
+                return Some(waiting.give_up(error));
+            };
+            waiting.lease.set_permit(permit);
+            let decoded = tokio::select! {
+                biased;
+                decoded = self.decode(waiting.lease, waiting.received_at, turn.is_some()) => decoded,
+                // Nothing is handed over any more.
+                () = self.receive_token.cancelled() => return None,
+            };
+            drop(turn);
+            match decoded {
+                Decoded::Ready(delivery) => return Some(delivery),
+                Decoded::Settled => return None,
+                Decoded::Waits(again) => {
+                    again.lease.set_permit(None);
+                    waiting = again;
+                }
+            }
+        }
+    }
+
+    /// The result of `future`, unless the message cannot be held for so long: `None` when receiving stopped, its lease
+    /// is about to end (then it was given back) or was lost.
+    async fn while_held<T>(&self, lease: &Lease, future: impl Future<Output = T>) -> Option<T> {
+        let mut future = std::pin::pin!(future);
+        loop {
+            let (until, visible_until) = {
+                let leases = self.leases.lock();
+                let entry = leases.get(&lease.id)?;
+                let longest = entry.max_until.saturating_duration_since(entry.received_at);
+                (entry.received_at + longest.mul_f64(HELD_LEASE), entry.visible_until)
+            };
+            tokio::select! {
+                biased;
+                () = self.receive_token.cancelled() => return None,
+                result = &mut future => return Some(result),
+                () = tokio::time::sleep_until(until) => {
+                    self.give_back(lease, Duration::ZERO).await;
+                    return None;
+                }
+                () = tokio::time::sleep_until(visible_until) => {}
+            }
+            // Unless a heartbeat extended the lease meanwhile, someone else has the message by now.
+            let lapsed = {
+                let leases = self.leases.lock();
+                leases.get(&lease.id).is_none_or(|entry| entry.visible_until <= Instant::now())
+            };
+            if lapsed {
+                lease.leave();
+                return None;
+            }
+        }
+    }
+
+    /// How much longer a message may wait, before SQS deletes it.
+    fn age_left(&self, waiting: &Waiting) -> Duration {
+        let sent = waiting.lease.message().system.sent_timestamp.unwrap_or(waiting.received_at);
+        let received_at = self.leases.lock().get(&waiting.lease.id).map(|entry| entry.received_at);
+        let held = received_at.map(|at| at.elapsed()).unwrap_or_default();
+        let age = Duration::try_from(waiting.received_at - sent).unwrap_or_default() + held;
+        self.settings.longest_wait.saturating_sub(age)
+    }
+
+    /// Whether heartbeats keep the messages that the engine holds.
+    pub(super) fn can_hold(&self) -> bool {
+        self.settings.heartbeat_enabled && !self.settings.external
+    }
+
+    /// Hands a message back to SQS that cannot be held (any longer). A stop does not wait for the answer.
+    async fn give_back(&self, lease: &Lease, delay: Duration) {
+        let _ = self.receive_token.run_until_cancelled(lease.nack(delay)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

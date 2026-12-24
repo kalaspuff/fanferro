@@ -157,8 +157,73 @@ async def test_claim_check_uploads_and_downloads_fail_like_s3(broker: fanferro.M
         with broker.fail("s3:GetObject", code="InternalError", resource=bucket, times=1) as fault:
             await consume_until(consumer, lambda: bool(attempts), timeout=30)
         assert fault.failures == 1
-        assert attempts == [2]  # the first download failed: retried, then handled
+        assert attempts == [1]  # the message waited for its payload
         await wait_for(lambda: consumer.stats().engine.messages_acked == 1)
+
+
+async def test_messages_wait_for_their_payloads_until_the_permission_is_back(
+    broker: fanferro.MemoryBroker, name: Any
+) -> None:
+    bucket = name("payloads")
+    payloads = fanferro.LargePayloads(bucket, always=True, create_bucket=True)
+    async with memory_client(broker=broker, large_payloads=payloads) as client:
+        queue = client.queue(name("large"), dead_letter=fanferro.DeadLetterQueue(name("large-dlq")))
+        for order_id in range(5):
+            await queue.send(OrderCreated(order_id=order_id))
+        consumer = client.consumer(queue)
+        handled: list[tuple[int, int]] = []
+        unavailable: list[fanferro.Event] = []
+        client.on("payload.unavailable", unavailable.append)
+
+        @consumer.route(OrderCreated)
+        async def handle(message: fanferro.Message[OrderCreated]) -> None:
+            handled.append((message.body.order_id, message.receive_count))
+
+        denied = broker.fail("s3:GetObject", code="AccessDenied", resource=bucket)
+        async with consumer:
+            await wait_for(lambda: denied.failures >= 6, timeout=30)
+            health = consumer.health()
+            assert health.payload_failures >= 6
+            assert health.payload_failing_since is not None
+            assert health.last_payload_error is not None
+            assert health.last_payload_error.code == "AccessDenied"
+            assert health.healthy()
+            assert not health.ready(max_receive_gap=0.01)
+            assert consumer.stats().decode_failures == 0
+            assert [event.fields["source"] for event in unavailable] == [bucket], "once a minute"
+            denied.clear()
+            await wait_for(lambda: len(handled) == 5, timeout=60)
+            assert sorted(handled) == [(order_id, 1) for order_id in range(5)]
+            assert consumer.health().payload_failures == 0
+
+
+async def test_waiting_behind_a_message_that_is_retried_is_no_attempt(broker: fanferro.MemoryBroker, name: Any) -> None:
+    bucket = name("payloads")
+    payloads = fanferro.LargePayloads(bucket, threshold=1000, create_bucket=True)
+    async with memory_client(broker=broker, large_payloads=payloads) as client:
+        queue = client.queue(name("large") + ".fifo")
+        await queue.send({"n": 1}, group_id="g")
+        await queue.send({"n": 2, "text": "x" * 2000}, group_id="g")
+        consumer = client.consumer(
+            queue, retry=fanferro.RetryPolicy(max_attempts=5, backoff=fanferro.Backoff.constant(0))
+        )
+        attempts: list[tuple[int, int]] = []
+        receives: list[int] = []
+
+        @consumer.default
+        async def handle(message: fanferro.Message[Any]) -> None:
+            attempts.append((message.body["n"], message.attempt))
+            receives.append(message.receive_count)
+            if message.body["n"] == 1 and message.attempt < 4:
+                raise ValueError("not yet")
+
+        with broker.fail("s3:GetObject", code="ServiceUnavailable", resource=bucket):
+            async with consumer:
+                await wait_for(lambda: len(attempts) == 4, timeout=30)
+                broker.clear_faults()
+                await wait_for(lambda: len(attempts) == 5, timeout=30)
+        assert attempts == [(1, 1), (1, 2), (1, 3), (1, 4), (2, 1)]
+        assert receives[-1] > 1
 
 
 def test_faults_are_validated_before_any_call() -> None:

@@ -251,9 +251,20 @@ impl Transport {
     /// `body` is the received text; a body sent inline becomes the wire message's body without
     /// a copy (pass it as `Bytes` over the received message, see `Bytes::from_owner`).
     pub async fn decode(&self, body: Bytes, mut attributes: MessageAttributes) -> Result<DecodedBody> {
-        let pointer = if attributes.contains_key(reserved::CLAIM_CHECK) {
+        match Self::take_pointer(&body, &mut attributes)? {
+            Some(pointer) => self.fetch(pointer, attributes).await,
+            None => {
+                let body = decode_inline(body, &mut attributes)?;
+                Ok(DecodedBody { wire: WireMessage { body, attributes }, pointer: None })
+            }
+        }
+    }
+
+    /// The pointer that a received body is, if its attributes say so; removes them.
+    pub(crate) fn take_pointer(body: &[u8], attributes: &mut MessageAttributes) -> Result<Option<PayloadPointer>> {
+        if attributes.contains_key(reserved::CLAIM_CHECK) {
             attributes.remove(reserved::CLAIM_CHECK);
-            Some(PayloadPointer::parse_fanferro(pointer_text(&body)?)?)
+            Ok(Some(PayloadPointer::parse_fanferro(pointer_text(body)?)?))
         } else if let Some(size) = attributes
             .get(reserved::EXTENDED_PAYLOAD_SIZE)
             .or_else(|| attributes.get(reserved::LEGACY_EXTENDED_PAYLOAD_SIZE))
@@ -261,17 +272,21 @@ impl Transport {
             let size = size.as_text().and_then(|text| text.parse::<u64>().ok());
             attributes.remove(reserved::EXTENDED_PAYLOAD_SIZE);
             attributes.remove(reserved::LEGACY_EXTENDED_PAYLOAD_SIZE);
-            Some(PayloadPointer::parse_aws(pointer_text(&body)?, size)?)
+            Ok(Some(PayloadPointer::parse_aws(pointer_text(body)?, size)?))
         } else {
-            None
-        };
-        if let Some(pointer) = pointer {
-            let data = claim_check::fetch(&self.backend, &self.fetch, &pointer).await?;
-            attributes.remove(reserved::ENCODING);
-            return Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) });
+            Ok(None)
         }
-        let body = decode_inline(body, &mut attributes)?;
-        Ok(DecodedBody { wire: WireMessage { body, attributes }, pointer: None })
+    }
+
+    /// The message whose payload `pointer` names.
+    pub(crate) async fn fetch(
+        &self,
+        pointer: PayloadPointer,
+        mut attributes: MessageAttributes,
+    ) -> Result<DecodedBody> {
+        let data = claim_check::fetch(&self.backend, &self.fetch, &pointer).await?;
+        attributes.remove(reserved::ENCODING);
+        Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) })
     }
 
     /// Deletes an offloaded payload object (only possible for S3 pointers). Refuses buckets

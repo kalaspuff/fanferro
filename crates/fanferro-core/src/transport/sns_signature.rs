@@ -242,6 +242,11 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the certificate at `url` need not be fetched any more.
+pub(crate) fn is_cached(cache: &CertificateCache, url: &str) -> bool {
+    cache.get(url).is_some()
+}
+
 /// Verifies the signature of an SNS document, fetching its signing certificate (once per URL)
 /// through `backend`'s HTTP client.
 pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &SignedDocument) -> Result<()> {

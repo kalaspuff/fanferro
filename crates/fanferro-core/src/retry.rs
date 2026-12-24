@@ -127,7 +127,9 @@ impl RateLimiter {
                     return Some(take);
                 }
                 // Waits are capped (the loop refills and waits again): a tiny rate would overflow.
-                Duration::try_from_secs_f64((1.0 - state.0) / self.rate).map_or(MAX_WAIT, |wait| wait.min(MAX_WAIT))
+                // And not too short: what rounding leaves of a token would take no time at all.
+                Duration::try_from_secs_f64((1.0 - state.0) / self.rate)
+                    .map_or(MAX_WAIT, |wait| wait.clamp(Duration::from_millis(1), MAX_WAIT))
             };
             if !sleep_or_cancel(wait, token).await {
                 return None;

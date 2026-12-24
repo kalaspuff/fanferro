@@ -161,6 +161,16 @@ impl Client {
         sns_signature::verify(&self.inner.backend, &self.inner.sns_certificates, document).await.map(|()| true)
     }
 
+    /// Whether checking a document's signature fetches the certificate it names.
+    pub(crate) fn needs_sns_certificate(&self, document: &SignedDocument) -> bool {
+        self.inner.config.verify_sns_signatures
+            && !document.is_unsigned_fifo_notification()
+            && document
+                .signing_cert_url
+                .as_deref()
+                .is_some_and(|url| !sns_signature::is_cached(&self.inner.sns_certificates, url))
+    }
+
     /// Stops the redrives and deletes in progress and waits until they, and those whose caller went
     /// away (was cancelled) before, finished their current step and released the messages they held.
     /// Those with a caller report [`Error::Shutdown`]. New ones can be started afterwards.

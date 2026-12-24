@@ -823,8 +823,11 @@ class Consumer:
         """
         engine = self._engine
         raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
-        error = raw.get("last_error")
-        certificate_error = raw.get("last_sns_certificate_error")
+
+        def failure(name: str) -> ReceiveFailure | None:
+            error = raw.get(name)
+            return ReceiveFailure._from_error(error, raw[f"{name}_at"]) if error is not None else None
+
         dispatched = self._dispatched
         in_flight = 0
         if engine is not None:
@@ -837,14 +840,13 @@ class Consumer:
             last_receive_at=raw.get("last_receive_at"),
             receive_gap=float(raw.get("receive_gap", 0.0)),
             consecutive_receive_failures=int(raw.get("consecutive_failures", 0)),
-            last_error=ReceiveFailure._from_error(error, raw["last_error_at"]) if error is not None else None,
+            last_error=failure("last_error"),
+            payload_failures=int(raw.get("payload_failures", 0)),
+            payload_failing_since=raw.get("payload_failing_since"),
+            last_payload_error=failure("last_payload_error"),
             sns_certificate_failures=int(raw.get("sns_certificate_failures", 0)),
             sns_certificate_failing_since=raw.get("sns_certificate_failing_since"),
-            last_sns_certificate_error=(
-                ReceiveFailure._from_error(certificate_error, raw["last_sns_certificate_error_at"])
-                if certificate_error is not None
-                else None
-            ),
+            last_sns_certificate_error=failure("last_sns_certificate_error"),
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -1002,6 +1004,7 @@ class Consumer:
             "auto_confirm_subscriptions": self.auto_confirm_subscriptions,
             "subscribed_topics": self._subscribed_topics(),
             "verify_md5": client.verify_md5,
+            **({"message_retention": float(info.message_retention)} if info.message_retention else {}),
             "external": external,
         }
         self._check_configuration(info)
@@ -1621,6 +1624,12 @@ class Consumer:
         if len(handed_back) > _MAX_HANDED_BACK:
             del handed_back[next(iter(handed_back))]
 
+    def _hand_backs(self, delivery: Delivery) -> int:
+        """How many receives of a message were no attempts: the consumer, or its engine, handed it back."""
+        if delivery.receive_count <= 1:
+            return 0
+        return self._handed_back.get(delivery.sqs_message_id, 0) + delivery.hand_backs
+
     def _forget_handed_back(self, delivery: Delivery) -> None:
         """Forgets the hand-backs of a message that left the queue."""
         if self._handed_back:
@@ -1726,8 +1735,7 @@ class Consumer:
         else:
             name = self._envelope_names[index]
         message = Message._received(payload, attributes, visible, name, delivery, self.queue.name, self._settler)
-        if self._handed_back:
-            message._handed_back = self._handed_back.get(delivery.sqs_message_id, 0)
+        message._handed_back = self._hand_backs(delivery)
         return message
 
     def _decode_body(self, message: Message[Any], route: Route) -> Any:
@@ -2331,7 +2339,7 @@ class Consumer:
             queue=self.queue.name,
             settler=self._settler,
         )
-        message._handed_back = self._handed_back.get(delivery.sqs_message_id, 0)
+        message._handed_back = self._hand_backs(delivery)
         return message
 
     async def _after_ack(self, message: Message[Any]) -> None:

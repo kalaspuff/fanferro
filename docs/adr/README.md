@@ -33,3 +33,4 @@ Status values: Accepted, Superseded by NNNN, Deprecated.
 | [0025](0025-outbox-relays-run-like-consumers.md) | `client.run()` runs outbox relays beside consumers; rounds end within a limit, and only a stop, or a store that keeps failing if asked, ends a relay |
 | [0026](0026-credentials-are-renewed-ahead-by-no-call.md) | Temporary credentials are renewed 15 minutes ahead in a task that no call waits for; an outage of their source is not the calls' while they are valid |
 | [0027](0027-prepare-refuses-what-its-client-would.md) | `prepare()` refuses what `publish()` of the same client would refuse before it calls AWS, size included; the relay's client needs the same `large_payloads=` |
+| [0028](0028-messages-wait-for-what-cannot-be-fetched.md) | A message whose payload or SNS certificate cannot be fetched for now waits in the consumer, with heartbeats and without an in-flight permit |

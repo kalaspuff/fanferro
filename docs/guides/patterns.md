@@ -480,7 +480,8 @@ Ordering is per group; throughput scales with the number of groups (enable high 
 
 Run the same consumer in several processes/hosts - SQS distributes messages. Inside a process,
 tune `concurrency`/`prefetch`; protect fragile dependencies with `rate_limit`; stop receiving
-during an outage with `consumer.pause()` (e.g. from a circuit breaker hook) and `resume()` later.
+during an outage with `consumer.pause()` (e.g. from a circuit breaker hook) and `resume()` later. Messages that
+[waited for their payload](failure-handling.md#when-s3-or-sns-cannot-be-reached) reach their handlers at the `rate_limit` too, and not while the consumer is paused.
 
 ## Long-running jobs
 
