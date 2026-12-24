@@ -782,6 +782,7 @@ async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(call: s
         assert len(response["batchItemFailures"]) == 1
 
 
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 async def test_records_that_need_nothing_fetched_are_handled_in_the_order_of_the_event(
     monkeypatch: pytest.MonkeyPatch, batched: bool
 ) -> None:
