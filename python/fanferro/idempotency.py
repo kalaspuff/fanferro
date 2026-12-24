@@ -289,25 +289,35 @@ class IdempotencyMiddleware:
 
     async def _release(self, message: Message[Any], key: str) -> None:
         """Drops the claim; it expires after ``lock_ttl`` if the store fails."""
+        # Not twice when the handler has handed the message back: another worker may have the claim by then.
         await self._tell(
-            message, lambda: self.store.release(key), f"could not release the claim on message {message.id}"
+            message,
+            lambda: self.store.release(key),
+            f"could not release the claim on message {message.id}",
+            repeat=not message.settled,
         )
 
     async def _tell(
-        self, message: Message[Any], call: Callable[[], Awaitable[None]], failure: str, *, again: bool = False
+        self,
+        message: Message[Any],
+        call: Callable[[], Awaitable[None]],
+        failure: str,
+        *,
+        patience: float | None = None,
+        repeat: bool = True,
     ) -> None:
         """Tells the store what became of the message, whose handler is done; errors are reported as ``failure``.
 
         A cancellation (the consumer stops, and its drain is over) may come before the store knows. The message comes
         back then, and without its mark the handler would run again, so the store is told once more, in less time
-        than the consumer gives cancelled handlers.
+        than the consumer gives cancelled handlers by default.
         """
         try:
-            with _after_handler(message, _STORE_TIMEOUT / 2 if again else _STORE_TIMEOUT) as limit:
+            with _after_handler(message, _STORE_TIMEOUT if patience is None else patience) as limit:
                 await _answer(call(), limit)
         except asyncio.CancelledError:
-            if not again:
-                await self._tell(message, call, failure, again=True)
+            if repeat:
+                await self._tell(message, call, failure, patience=_STORE_TIMEOUT / 2, repeat=False)
             raise
         except Exception as error:  # noqa: BLE001 - reported; it must not replace what became of the message
             _report_error(message, failure, error)

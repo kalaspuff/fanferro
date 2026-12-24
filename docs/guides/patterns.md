@@ -422,8 +422,7 @@ minutes, and lasts `lock_ttl` once the next receive is another process's last at
 tried again rather than given up, unless it was at its last attempt or the one before. While the store is out, messages
 [go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back (`message.retry()`,
 `requeue()`, `release()` or `dead_letter()`) leaves the id unclaimed, so the next delivery runs it
-again. A stop that cancels the message then still tells the store that the handler is
-done. When the store fails to mark an id completed after the handler succeeded, the message is
+again. When a stop cancels a message whose handler is done, the store is told all the same, for up to 5 seconds. When the store fails to mark an id completed after the handler succeeded, the message is
 still acknowledged and the error reported (`consumer.error`): its claim then expires after
 `lock_ttl`. `InMemoryIdempotencyStore` suits tests and single-process workers. It forgets
 expired ids (a sweep at most once per `sweep_interval`, 60 s, touches only the expired ones) and

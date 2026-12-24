@@ -504,6 +504,30 @@ async def test_a_stop_while_the_store_is_told_of_a_handled_message_does_not_keep
     assert len(store._completed) == (2 if call == "complete" else 0)
 
 
+async def test_a_claim_that_another_worker_may_have_is_not_released_again() -> None:
+    client, calls, asked = memory_client(), 0, asyncio.Event()
+
+    class Slow(InMemoryIdempotencyStore):
+        async def release(self, key: str) -> None:
+            nonlocal calls
+            calls += 1
+            asked.set()
+            await super().release(key)
+            await asyncio.sleep(0.2)
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await message.retry(delay=0)  # now it is anybody's
+
+    task = asyncio.create_task(
+        dispatch(handler, build_message({"id": 1}), client=client, middleware=[idempotent(Slow())])
+    )
+    await asked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == 1
+
+
 async def test_a_store_that_goes_on_hanging_does_not_swallow_the_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fanferro.idempotency._STORE_TIMEOUT", 0.2)
     client, calls, asked = memory_client(), 0, asyncio.Event()
