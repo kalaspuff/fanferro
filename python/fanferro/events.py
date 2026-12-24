@@ -362,6 +362,9 @@ def _format_fields(fields: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+running_relay: ContextVar[object | None] = ContextVar("fanferro_running_relay", default=None)
+"""The outbox relay that runs what is called: closing its client there cannot wait for it."""
+
 failure_is_due: ContextVar[Callable[[PreparedMessage, BaseException], bool] | None] = ContextVar(
     "fanferro_failure_is_due", default=None
 )
@@ -466,14 +469,16 @@ class EventDispatcher:
         self._log(event)
         for patterns, hook in list(self._hooks):
             if any(fnmatch.fnmatchcase(event.kind.value, pattern) for pattern in patterns):
-                if failure_is_due.get() is None:
+                if failure_is_due.get() is None and running_relay.get() is None:
                     self._call(hook, event)
                     continue
-                token = failure_is_due.set(None)  # what a hook, or a task it starts, publishes is not the relay's
+                # What a hook, or a task it starts, publishes is not the relay's, and it may wait for the relay.
+                token, relay = failure_is_due.set(None), running_relay.set(None)
                 try:
                     self._call(hook, event)
                 finally:
                     failure_is_due.reset(token)
+                    running_relay.reset(relay)
 
     def _log(self, event: Event) -> None:
         target = self._log_target(event.kind)

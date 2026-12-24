@@ -313,6 +313,81 @@ async def test_a_second_cancellation_ends_a_relay_whose_last_marking_hangs(memor
             marking.cancel()
 
 
+@pytest.mark.parametrize("method", ["claim_batch", "mark_published"])
+async def test_a_store_that_closes_the_client_does_not_wait_for_itself(
+    method: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The close waited for the relay, and the relay for the call of the store.
+    store = InMemoryOutbox()
+    original = getattr(store, method)
+    closed: list[str] = []
+
+    async def closing(*args: object) -> object:
+        await memory_client.close()
+        closed.append(relay.state)
+        return await original(*args)
+
+    monkeypatch.setattr(store, method, closing)
+    queue = memory_client.queue("outbox-closes")
+    relay = OutboxRelay(memory_client, store)
+    async with memory_client:
+        store.add(await queue.prepare({"n": 1}))
+        await asyncio.wait_for(relay.run(), 5)
+        assert closed
+        assert closed[0] == "running", "it goes on once the call returned"
+        assert (relay.state, store.claimed) == ("stopped", [])
+        assert memory_client._closing is not None
+        await asyncio.wait_for(memory_client._closing, 5)
+
+
+async def test_a_hook_that_closes_the_client_waits_for_the_relay(memory_client: fanferro.Client) -> None:
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            raise ConnectionError("the database is down")
+
+    states: list[str] = []
+
+    @memory_client.on("outbox.store_failed")
+    async def close(_: fanferro.Event) -> None:
+        await memory_client.close()
+        states.append(relay.state)
+
+    async with memory_client:
+        relay = OutboxRelay(memory_client, Store(), poll_interval=0.01)
+        await asyncio.wait_for(relay.run(), 5)
+        await wait_for(lambda: bool(states), timeout=5)
+    assert states == ["stopped"]
+
+
+def test_a_client_closed_in_another_event_loop_does_not_wait_for_a_relay() -> None:
+    # Its loop is gone, or its own: waiting for a future of another loop raises, or never ends.
+    client = make_client()
+    claiming = asyncio.Event()
+
+    class Store(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            claiming.set()
+            await asyncio.Event().wait()
+            return []
+
+    async def begin() -> None:
+        tasks.append(asyncio.create_task(OutboxRelay(client, Store()).run()))
+        await claiming.wait()
+
+    async def close() -> None:
+        await asyncio.wait_for(client.close(), 5)
+
+    tasks: list[asyncio.Task[None]] = []
+    first = asyncio.new_event_loop()
+    try:
+        first.run_until_complete(begin())
+        asyncio.run(close())
+    finally:
+        tasks[0].cancel()
+        first.run_until_complete(asyncio.wait(tasks))
+        first.close()
+
+
 @pytest.mark.parametrize("cancels", [1, 2])
 async def test_a_relay_cancelled_as_a_round_ends_waits_for_its_marking(
     cancels: int, memory_client: fanferro.Client

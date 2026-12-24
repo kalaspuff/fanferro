@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, PendingRun, optional_seconds, seconds
 from fanferro.errors import ConfigurationError, ShutdownError
-from fanferro.events import EventKind, failure_is_due
+from fanferro.events import EventKind, failure_is_due, running_relay
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 from fanferro.stats import RelayFailure, RelayHealth
 
@@ -1731,6 +1731,7 @@ class OutboxRelay:
 
     async def _run(self) -> None:
         self._task = asyncio.current_task()
+        running_relay.set(self)
         for trouble in self._troubles.values():  # no round has looked since the relay stopped
             trouble.missing = trouble.seen
         pause = self.poll_interval
@@ -1770,6 +1771,7 @@ class OutboxRelay:
                 if all(task.done() for task in self._settling):
                     await self._mark_again(cancelled=cancelled)
             finally:
+                running_relay.set(None)
                 self._end(self._ended)
 
     def _end(self, ended: asyncio.Future[None] | None) -> None:
@@ -1794,9 +1796,9 @@ class OutboxRelay:
         raise error
 
     async def _wait_ended(self) -> None:
-        """Waits until :meth:`run` has ended, unless it is what calls this or belongs to another event loop."""
+        """Waits until :meth:`run` has ended, unless it belongs to another event loop."""
         ended = self._ended
-        if ended is None or asyncio.current_task() is self._task or ended.get_loop() is not asyncio.get_running_loop():
+        if ended is None or ended.get_loop() is not asyncio.get_running_loop():
             return
         await asyncio.wait([ended])
 

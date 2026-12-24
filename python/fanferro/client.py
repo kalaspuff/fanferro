@@ -26,7 +26,16 @@ from fanferro.errors import (
     ResourceUnavailableError,
     ThrottledError,
 )
-from fanferro.events import Event, EventDispatcher, EventHook, EventKind, KindSelector, LoggingConfig, failure_is_due
+from fanferro.events import (
+    Event,
+    EventDispatcher,
+    EventHook,
+    EventKind,
+    KindSelector,
+    LoggingConfig,
+    failure_is_due,
+    running_relay,
+)
 from fanferro.message_types import MessageTypes
 from fanferro.messages import BatchFailure, BatchPublishResult, PreparedMessage, PublishResult
 from fanferro.payloads import LargePayloads, PayloadFetch
@@ -564,9 +573,10 @@ class Client:
 
         Called by a consumer's handler, it begins that consumer's stop, which waits for the
         handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
-        once the consumer stopped. Redrives and deletes in progress stop with a :class:`RedriveError
-        <fanferro.RedriveError>` or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they
-        released their messages. Closes the client also inside nested ``async with client``
+        once the consumer stopped. So it does when the store of a running outbox relay calls it.
+        Redrives and deletes in progress stop with a :class:`RedriveError <fanferro.RedriveError>`
+        or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they released their
+        messages. Closes the client also inside nested ``async with client``
         blocks.
         """
         self._closed = True  # not ready from now on, see health()
@@ -583,7 +593,8 @@ class Client:
             # Before the first await: a close() cancelled at once still stops every consumer (the
             # stops run as tasks of their own), like a cancelled consumer.stop().
             consumer._begin_stop_now()
-        if any(consumer._within_handler() for consumer in consumers):
+        within_relay = running_relay.get() in self.relays
+        if within_relay or any(consumer._within_handler() for consumer in consumers):
             if self._closing is None or self._closing.done():  # one close in the background
                 # Kept: the loop holds tasks weakly.
                 self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
@@ -623,6 +634,7 @@ class Client:
 
     async def _close_after_stops(self) -> None:
         """Closes the client in a task of its own (see :meth:`close` called by a handler)."""
+        running_relay.set(None)
         try:
             await self.close()
         except Exception as error:  # noqa: BLE001 - nobody awaits this task: report the failure
