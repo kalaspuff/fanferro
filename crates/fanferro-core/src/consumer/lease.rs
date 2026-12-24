@@ -30,8 +30,10 @@ use super::settle::{Reply, SettleCommand, SettleKind, gave_up, unless_given_up};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
+use crate::retry::Backoff;
 use crate::transport::SQS_MAX_MESSAGE_SIZE;
 use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
+use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeValue, reserved};
 
 /// Lifecycle state of a lease.
@@ -143,6 +145,14 @@ impl std::fmt::Debug for Lease {
 
 const MAX_DETAIL_LEN: usize = 1024;
 
+/// How long a copy for the dead-letter queue is tried again while nothing answers, or SQS says that it is out: the
+/// message comes back otherwise, without what its handler said of it.
+const COPY_PATIENCE: Duration = Duration::from_secs(120);
+/// The pauses between those tries, each of which has the retries of the AWS SDK. There are six at most: one whose answer
+/// is lost may have left a copy.
+const COPY_PAUSES: Backoff =
+    Backoff { initial: Duration::from_secs(5), max: Duration::from_secs(40), multiplier: 2.0, jitter: false };
+
 fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -152,6 +162,24 @@ fn truncate(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+/// JSON with the characters escaped that JSON allows and SQS refuses (they occur only inside of strings).
+fn sqs_safe_json(json: String) -> String {
+    if is_sqs_safe_text(&json) {
+        return json;
+    }
+    json.replace('\u{fffe}', "\\ufffe").replace('\u{ffff}', "\\uffff")
+}
+
+/// SQS's code for a message that is too large (and others).
+const TOO_LARGE: &str = "InvalidParameterValue";
+
+/// The code of a refusal of the request itself, without the namespace that SQS's query protocol puts before it.
+fn refusal(result: &Result<()>) -> Option<&str> {
+    let error = result.as_ref().err()?.aws().filter(|error| error.kind == AwsErrorKind::InvalidRequest)?;
+    let code = error.code.as_deref().unwrap_or_default();
+    Some(code.rsplit('.').next().unwrap_or(code))
 }
 
 impl Lease {
@@ -452,8 +480,23 @@ impl Lease {
     /// Forwards the message to the dead-letter queue, then deletes it.
     ///
     /// The original body and attributes are preserved (so the message can be redriven),
-    /// and a `fanferro.dead-letter` attribute records why it was dead-lettered.
+    /// and a `fanferro.dead-letter` attribute records why it was dead-lettered. While the dead-letter queue is out,
+    /// this takes up to about two minutes.
     pub async fn dead_letter(&self, reason: &str, details: &BTreeMap<String, String>) -> Result<()> {
+        self.dead_letter_within(reason, details, COPY_PATIENCE).await
+    }
+
+    /// The same, but fails after one call: for a handler that waits for it, and has a slot others could use.
+    pub async fn dead_letter_at_once(&self, reason: &str, details: &BTreeMap<String, String>) -> Result<()> {
+        self.dead_letter_within(reason, details, Duration::ZERO).await
+    }
+
+    async fn dead_letter_within(
+        &self,
+        reason: &str,
+        details: &BTreeMap<String, String>,
+        patience: Duration,
+    ) -> Result<()> {
         let Some(dlq_url) = self.inner.settings.dead_letter_queue_url.clone() else {
             return Err(Error::config(format!(
                 "cannot dead-letter message {}: no dead-letter queue is configured for {}",
@@ -461,7 +504,7 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
-        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details).await;
+        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
         let result = match result {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
@@ -505,6 +548,7 @@ impl Lease {
         dlq_url: &str,
         reason: &str,
         details: &BTreeMap<String, String>,
+        patience: Duration,
     ) -> Result<()> {
         let message = &self.message;
         let mut info = serde_json::Map::new();
@@ -527,7 +571,7 @@ impl Lease {
         let mut plain = attributes.clone();
         plain.remove(reserved::DEAD_LETTER);
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
-            let info = AttributeValue::string(serde_json::Value::Object(info).to_string());
+            let info = AttributeValue::string(sqs_safe_json(serde_json::Value::Object(info).to_string()));
             attributes.insert(reserved::DEAD_LETTER.into(), info);
             if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
                 attributes.clone_from(&plain);
@@ -549,21 +593,45 @@ impl Lease {
         // The dead-letter queue's own MaximumMessageSize, which is not known here, may be lower.
         let without_metadata =
             (request.attributes != plain).then(|| SendRequest { attributes: plain, ..request.clone() });
-        let invalid = |result: &Result<()>| {
-            let error = result.as_ref().err().and_then(Error::aws);
-            error.filter(|error| error.kind == AwsErrorKind::InvalidRequest).map(|error| error.code.clone())
-        };
-        let mut result = self.send_copy(dlq_url, request.clone()).await;
-        let Some(smaller) = without_metadata else { return result };
-        // SQS's code for a message that is too large. Any other is asked about once more first: it may have been in
-        // passing (a proxy's), and without the metadata nobody knows why the message is there, nor where to redrive it.
-        if invalid(&result).is_some_and(|code| code.as_deref() != Some("InvalidParameterValue")) {
-            result = self.send_copy(dlq_url, request).await;
+        let mut result = self.send_dead_letter(dlq_url, &request, patience).await;
+        if refusal(&result).is_some_and(|code| code != TOO_LARGE) {
+            // It may have been in passing. Without the metadata nobody would know why the message is there, nor
+            // where to redrive it: if this fails too, the message stays in its queue instead.
+            result = self.send_dead_letter(dlq_url, &request, patience).await;
         }
-        if invalid(&result).is_some() {
-            result = self.send_copy(dlq_url, smaller).await;
+        match without_metadata {
+            Some(smaller) if refusal(&result) == Some(TOO_LARGE) => {
+                self.send_dead_letter(dlq_url, &smaller, patience).await
+            }
+            _ => result,
         }
-        result
+    }
+
+    /// Sends a copy to the dead-letter queue, for a while if need be: the message has failed for good, and what its
+    /// handler said of it is known only here.
+    async fn send_dead_letter(&self, dlq_url: &str, request: &SendRequest, patience: Duration) -> Result<()> {
+        let settings = &self.inner.settings;
+        let kept = settings.heartbeat_enabled && !settings.external;
+        let until = Instant::now() + patience;
+        let mut attempt = 0;
+        let mut place = None;
+        loop {
+            let result = self.send_copy(dlq_url, request.clone()).await;
+            let pause = COPY_PAUSES.delay(attempt);
+            attempt += 1;
+            let again = result.as_ref().is_err_and(Error::is_retryable) && kept && Instant::now() + pause < until;
+            if place.is_none() && again {
+                place = self.inner.waiting_copies.try_acquire().ok();
+            }
+            // A stop has no time for this, and nor has a message that someone else receives by now.
+            if !again
+                || place.is_none()
+                || self.inner.receive_token.run_until_cancelled(tokio::time::sleep(pause)).await.is_none()
+                || self.remaining_visibility().is_zero()
+            {
+                return result;
+            }
+        }
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter

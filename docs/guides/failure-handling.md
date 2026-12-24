@@ -75,6 +75,16 @@ message has fewer than 100 attributes and room for it within the DLQ's maximum s
 Consuming the DLQ, `message.dead_letter_info` reads it as a `fanferro.DeadLetterInfo`
 (`info.reason`, `info.attempt`, `info.time` as a `datetime`; `info.document` is the whole document).
 
+While the DLQ does not answer, answers with an error of the server or throttles, the consumer keeps the message and tries the
+forward again for two minutes. After that, and at once when SQS refuses it (no permission, no such queue) or the
+consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue, without its error. If it
+has attempts left, its handler runs again. Otherwise it is forwarded as `maximum attempts exceeded`, or SQS moves it by
+itself once it was received `max_receive_count` times, with its source but without a reason.
+The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
+where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
+kept already (twice as many as may be in flight; on a FIFO queue one for every 20, and at least one).
+A copy whose answer was lost may be in the DLQ, so an outage can leave several there, as each receive always could.
+
 Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default) so SQS redrive
 is only the safety net (with `strategy="visibility"`, a consumer emits a `config.warning` when
 `max_attempts` exceeds it). On FIFO queues keep it at least twice `max_attempts`, more where several
