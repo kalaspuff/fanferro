@@ -29,14 +29,34 @@ or hand-over in that path. Only an agent that cannot push hands its work over as
 - **CI** (`ci.yml`) runs on every pull request, also on one based on another branch: lint, types
   and docs consistency (`scripts/check_consistency.py`, actionlint); Rust tests and the Rust
   end-to-end tests on MiniStack; `cargo check` with the minimum Rust version (`rust-version` in
-  `Cargo.toml`, its `.0` release: raise it when a dependency needs a newer one); Python 3.12-3.15 on Linux x86_64 and arm64 (free-threaded 3.14t on x86_64), with the integration
-  tests on both backends and the e2e tests; macOS and Windows on 3.12 and 3.15 without the
-  emulator (`-m "not e2e" -k "not ministack"`); packaging (sdist and a zig cross-built wheel).
-  CodeQL runs too. The `ci-ok` job fails unless every other job of `ci.yml` succeeded: with the
-  title check, it is the check the "main branch" ruleset requires, so a new job only needs to be
-  added to its `needs`. Every job sets `timeout-minutes`, and every action is pinned to a commit
-  with its version in a comment (`uses: owner/action@<sha> # v1.2.3`), which Dependabot updates;
-  zizmor (`make lint`) fails on an action pinned by tag or branch.
+  `Cargo.toml`, its `.0` release: raise it when a dependency needs a newer one); pytest on Linux,
+  with the integration tests on both backends and the e2e tests, and on macOS and Windows without
+  the emulator (`-m "not e2e" -k "not ministack"`), as the table below says; packaging (sdist and a
+  zig cross-built wheel). CodeQL runs too. The `ci-ok` job fails unless every other job of `ci.yml`
+  succeeded, and as many pytest jobs as the run is to have: with the title check, it is the check
+  the "main branch" ruleset requires, so a new job only needs to be added to its `needs`. Every job
+  sets `timeout-minutes`, and every action is pinned to a commit with its version in a comment
+  (`uses: owner/action@<sha> # v1.2.3`), which Dependabot updates; zizmor (`make lint`) fails on an
+  action pinned by tag or branch.
+- **Which pytest jobs run.** GitHub runs about twenty of the repository's jobs at once, so a pull
+  request runs half of the pytest jobs:
+
+  | | Pull request | Main, a release's pull request, `full-ci`, started by hand |
+  | --- | --- | --- |
+  | Linux x86_64 | 3.12.3, 3.13 (with PostgreSQL and coverage), 3.14t | also 3.14, 3.15 |
+  | Linux arm64 | 3.15 | also 3.12.3, 3.13, 3.14 |
+  | macOS | 3.15 | also 3.12 |
+  | Windows | 3.12 | also 3.15 |
+  | uvloop (Linux x86_64) | 3.12 | the same |
+
+  Ask for all of them, once and when the change is ready, if it touches the event loop, the binding
+  (`crates/fanferro-py`), what only a version or platform left out can show, or CI itself:
+  `gh pr edit <n> --add-label full-ci`, then push. The label counts for the runs that later pushes
+  start, and starts none itself: with nothing left to push, push an empty commit
+  (`git commit --allow-empty -m "ci: run every job"`). Remove it (`--remove-label full-ci`) before further
+  pushes that need less. People can also start `ci.yml` by hand on the branch, which runs all jobs.
+  Main runs them after the merge: a job that fails there and not on the pull request is one of
+  those left out, and gets a fix at once, since a release needs a green run of its commit.
 
 ## 2. One pull request
 

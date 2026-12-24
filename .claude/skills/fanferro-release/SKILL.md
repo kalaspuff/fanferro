@@ -41,7 +41,8 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    joins the hand-written group of the same heading). It opens the PR
    `chore(release): v0.2.0` from the branch `release/v0.2.0`. With the `RELEASE_TOKEN` secret
    (see the setup below; without it the release PR runs no workflows at all, and the release is
-   first built after tagging), the PR runs CI and the build and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
+   first built after tagging), the PR runs CI (all pytest jobs, which
+   other pull requests run half of) and the build and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
    is published), and checks that the branch matches the version and that `CHANGELOG.md` has its
    section: merge only when they pass, since a tag can't be moved or reused. `release.yml` builds
    on every pull request that changes `Cargo.toml`, `Cargo.lock`, `pyproject.toml`,
@@ -56,7 +57,8 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    and dispatches the release workflow for it.
 4. **Release** (`release.yml`, also runs when a `v*.*.*` tag is pushed by a person):
    - verifies tag == Cargo version and that CHANGELOG.md has the section;
-   - waits for the CI run of the tagged commit's push to main (up to about 55 minutes), and
+   - waits for the CI run of the tagged commit's push to main (up to about 55 minutes), which has
+     all pytest jobs (its `ci-ok` job fails with fewer; a pull request's run does not count), and
      publishes nothing unless it succeeded: a tag on a commit that is not on main, or whose CI
      failed, stops before the GitHub release;
    - builds wheels with `--profile dist`: Linux x86_64/aarch64 × manylinux2014/musllinux_1_2
