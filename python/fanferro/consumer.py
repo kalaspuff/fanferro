@@ -1027,13 +1027,13 @@ class Consumer:
                     "runs out; their messages are reported as failures",
                     in_flight=len(pending),
                 )
+                # Batches that wait for a slot, too: one may come free during the next invocation.
+                pending |= self._slot_waiters
                 for task in pending:
                     task.cancel()
                 await asyncio.wait(pending)
                 self._tasks.difference_update(pending)
-                # Tasks cancelled before they ran left their counters and message groups behind.
-                self._active = self._waiting = self._blocked = self._group_waits = 0
-                self._sequencer = _GroupSequencer(self)
+                # What still runs (a batch handler that is slow to end) keeps its slot, and counts itself out.
                 self._semaphore = asyncio.Semaphore(self.concurrency)
                 self._close_batchers()
         settled = asyncio.ensure_future(engine.wait_settlements())

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 import fanferro
-from fanferro.testing import memory_client
+from fanferro.testing import memory_client, wait_for
 
 ACCOUNT = "111122223333"
 ARN = f"arn:aws:sqs:us-east-1:{ACCOUNT}:shared-orders"
@@ -148,4 +148,75 @@ async def test_the_smallest_event_buffer_still_delivers_an_event() -> None:
     client.on("resource.created", created.append)
     await client.queue("orders").resolve()
     assert [event.kind for event in created] == ["resource.created"]
+    await client.close()
+
+
+class _Context:
+    def __init__(self, remaining: float) -> None:
+        self.remaining = remaining
+
+    def get_remaining_time_in_millis(self) -> int:
+        return int(self.remaining * 1000)
+
+
+async def test_a_batch_handler_that_ends_late_does_not_slow_the_batches_after_it() -> None:
+    # Its slot counted as free before it was: from then on every batch waited for its max_wait.
+    client = memory_client()
+    client.queue("orders")
+    handled: list[int] = []
+
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        handled.append(len(messages))
+        if len(handled) == 1:
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.6)  # past the grace: it closes a connection
+
+    router = fanferro.Router()
+    router.route(batch=fanferro.Batch(max_wait=60))(handle)
+    handler = fanferro.aws_lambda.sqs_handler(client, router, timeout_margin=0)
+    arn = "arn:aws:sqs:us-east-1:000000000000:orders"
+    response = await handler.handle({"Records": [_record("m-1", arn)]}, _Context(0.3))
+    assert len(response["batchItemFailures"]) == 1
+    consumer = handler.consumers[arn]
+    await wait_for(lambda: not consumer._tasks)
+    assert (consumer._active, consumer._waiting, consumer._blocked, consumer._group_waits) == (0, 0, 0, 0)
+    async with asyncio.timeout(5):
+        response = await handler.handle({"Records": [_record("m-2", arn), _record("m-3", arn)]}, _Context(30))
+    assert (response["batchItemFailures"], handled) == ([], [1, 2])
+    await client.close()
+
+
+async def test_a_batch_that_waits_for_a_slot_is_not_handled_after_its_invocation() -> None:
+    # Its messages were reported as failed, and it ran in the next invocation, once the slot came free.
+    client = memory_client()
+    client.queue("orders")
+    handled: list[str] = []
+    router = fanferro.Router()
+
+    @router.route(batch=fanferro.Batch(max_wait=0), when=lambda message: message.json()["order_id"] == 1)
+    async def slow(messages: list[fanferro.Message[Any]]) -> None:
+        handled.append("slow")
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.6)
+
+    @router.route(batch=fanferro.Batch(max_wait=0), when=lambda message: message.json()["order_id"] == 2)
+    async def waits(messages: list[fanferro.Message[Any]]) -> None:
+        handled.append("waits")
+
+    @router.default
+    async def next_one(message: fanferro.Message[Any]) -> None:
+        handled.append("next")
+        await asyncio.sleep(1)
+
+    handler = fanferro.aws_lambda.sqs_handler(client, router, timeout_margin=0, concurrency=1)
+    arn = "arn:aws:sqs:us-east-1:000000000000:orders"
+    second, third = ({**_record(f"m-{n}", arn), "body": json.dumps({"order_id": n})} for n in (2, 3))
+    response = await handler.handle({"Records": [_record("m-1", arn), second]}, _Context(0.3))
+    assert len(response["batchItemFailures"]) == 2
+    assert await handler.handle({"Records": [third]}, _Context(30)) == {"batchItemFailures": []}
+    assert handled == ["slow", "next"]
     await client.close()
