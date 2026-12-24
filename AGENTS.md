@@ -31,7 +31,8 @@ scripts/                       check_consistency.py, check_snippets.py (the docs
                                checker), generate_reference.py, release.py, release_notes.py,
                                smoke_test.py (run against every built wheel), benchmark.py,
                                performance_page.py (measures releases and writes docs/performance.md's tables),
-                               mutate_python.py (mutation testing), probe_backends.py and probe_aws_cli.sh
+                               third_party_licenses.py (writes THIRD-PARTY-LICENSES; texts that crates lack are
+                               in scripts/licenses/), mutate_python.py (mutation testing), probe_backends.py and probe_aws_cli.sh
                                (real AWS vs MiniStack, LocalStack and memory)
 .github/workflows/             ci.yml, audit.yml, caches.yml, prepare-release.yml, tag-release.yml, release.yml,
                                pr-title.yml
@@ -64,6 +65,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |
 | Run MiniStack manually | `uv run ministack` (port 4566) |
+| Regenerate `THIRD-PARTY-LICENSES`, the licence texts of the crates in a wheel (when CI says that it no longer fits `Cargo.lock`) | `uv run --no-project scripts/third_party_licenses.py` (`make licenses`; needs Cargo, builds nothing; a licence it does not know has to be accepted in the script) |
 | Known vulnerabilities in the locked dependencies | `make audit` (cargo-audit on `Cargo.lock`, `cargo install cargo-audit --locked` first; pip-audit on `uv.lock`). CI runs it on pull requests that change a lock file, and `audit.yml` every Monday, opening an issue when it fails |
 
 `uv run ...` rebuilds the native extension automatically when Rust sources change (see
