@@ -19,6 +19,9 @@ from fanferro.codecs._base import (
 )
 from fanferro.errors import DecodeError, EncodeError
 
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
+
 __all__ = ["PydanticCodec"]
 
 
@@ -80,13 +83,27 @@ def _other_codec(target: Any) -> bool:
     pydantic = _pydantic()
     if pydantic is not None and issubclass(target, pydantic.BaseModel):
         return False
-    if dataclasses.is_dataclass(target) and not _is_pydantic_dataclass(target):
+    if dataclasses.is_dataclass(target) and not is_pydantic_dataclass(target):
         return True
     msgspec = sys.modules.get("msgspec")
     return msgspec is not None and issubclass(target, msgspec.Struct)
 
 
-def _is_pydantic_dataclass(target: type) -> bool:
+def create_dataclass(target: type, fields: dict[str, Any], where: Callable[[], str]) -> Any:
+    """An instance of ``target``, a dataclass of pydantic's, which validates its fields.
+
+    Raises:
+        DecodeError: They are not valid; the error starts with ``where()`` and quotes no values.
+    """
+    import pydantic
+
+    try:
+        return target(**fields)
+    except pydantic.ValidationError as error:
+        raise DecodeError(f"{where()}: validation failed for {target.__name__}: {_errors(error)}") from None
+
+
+def is_pydantic_dataclass(target: type) -> bool:
     return "__pydantic_validator__" in vars(target)
 
 
@@ -178,11 +195,19 @@ def _errors(error: Any) -> str:
     (``input_value=``) is left out, and so is what some messages quote of it. Keys in the
     locations are kept, escaped, like those in the paths of other codecs' errors.
     """
+    count = error.error_count()
+    if count > _MOST_ERRORS_READ:  # pydantic has no way to get only the first of them
+        return f"{count} errors, too many to list"
     details = error.errors(include_url=False, include_input=False)
-    return "; ".join(
+    listed = "; ".join(
         f"{printable('.'.join(str(part) for part in detail['loc'])) or '$'}: {_message(detail)} [type={detail['type']}]"
-        for detail in details
+        for detail in details[:_MOST_ERRORS_LISTED]
     )
+    return listed if count <= _MOST_ERRORS_LISTED else f"{listed}; and {count - _MOST_ERRORS_LISTED} more errors"
+
+
+_MOST_ERRORS_READ = 1000
+_MOST_ERRORS_LISTED = 20
 
 
 def _message(detail: Any) -> str:
