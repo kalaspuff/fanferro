@@ -187,17 +187,68 @@ async def test_a_failing_destination_is_reported_once_a_minute(monkeypatch: pyte
             assert told() == ["events-down"] * 2
 
 
-async def test_failures_without_a_code_differ_by_their_category() -> None:
+def _failure(service: str = "sqs", category: str = "network") -> fanferro.AwsError:
+    error = fanferro.AwsError("no answer")
+    vars(error).update(service=service, category=category, kind=category, retryable=True)
+    return error
+
+
+async def test_failures_without_a_code_differ_by_their_category_and_service() -> None:
     client = memory_client()
     async with client:
         prepared = await client.queue("events-q").prepare({"n": 1})
         relay = OutboxRelay(client, InMemoryOutbox())
-        due: list[bool] = []
-        for category in ("network", "network", "timeout", "transient", "timeout"):
-            error = fanferro.AwsError("no answer")
-            vars(error).update(category=category, kind=category, retryable=True)
-            due.append(relay._failure_is_due(prepared, error))
-    assert due == [True, False, True, True, False]
+        failures = [
+            (_failure(), True),
+            (_failure(), False),
+            (_failure(category="timeout"), True),
+            (_failure(service="s3"), True),
+            (_failure(category="timeout"), False),
+            (_failure(service="s3"), False),
+        ]
+        assert [relay._failure_is_due(prepared, error) for error, _ in failures] == [due for _, due in failures]
+
+
+async def test_a_relay_remembers_a_bounded_number_of_reports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(outbox_module, "_MAX_REPORTED", 2)
+    client = memory_client()
+    async with client:
+        prepared = await client.queue("events-q").prepare({"n": 1})
+        relay = OutboxRelay(client, InMemoryOutbox())
+        for category in ("a", "b", "c"):
+            assert relay._failure_is_due(prepared, _failure(category=category))
+        assert len(relay._publish_reported) == 2
+        assert not relay._failure_is_due(prepared, _failure(category="c")), "the oldest is forgotten first"
+
+
+@pytest.mark.parametrize("starts_a_task", [False, True], ids=["async-hook", "sync-hook"])
+async def test_what_an_event_hook_publishes_is_not_the_relays(starts_a_task: bool) -> None:
+    """Its task inherits the relay's context, but the application's failures are reported each time."""
+    client = memory_client()
+    assert client.broker is not None
+    outbox = InMemoryOutbox()
+    failed: list[str] = []
+    alarms: list[asyncio.Task[None]] = []
+
+    async with client:
+        alarm = await client.queue("events-alarm").prepare({"n": 1})
+        outbox.add(await client.queue("events-out").prepare({"n": 1}))
+
+        async def raise_alarms(event: fanferro.Event) -> None:
+            if event.fields["destination"] == "events-out":
+                for _ in range(3):
+                    with pytest.raises(fanferro.FanferroError):
+                        await client.publish_prepared(alarm)
+
+        client.on("publish.failed", lambda event: failed.append(str(event.fields["destination"])))
+        if starts_a_task:
+            client.on("publish.failed", lambda event: alarms.append(asyncio.create_task(raise_alarms(event))))
+        else:
+            client.on("publish.failed", raise_alarms)
+        with client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503):
+            await OutboxRelay(client, outbox).run_once()
+            await wait_for(lambda: failed == ["events-out", *["events-alarm"] * 3], timeout=30)
+        await asyncio.gather(*alarms)
 
 
 async def test_each_record_that_is_refused_for_what_it_is_gets_reported() -> None:

@@ -28,13 +28,17 @@ import fnmatch
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fanferro._utils import is_async_callable, printable
 from fanferro.errors import ConfigurationError
+
+if TYPE_CHECKING:
+    from fanferro.messages import PreparedMessage
 
 __all__ = [
     "ErrorInfo",
@@ -356,6 +360,13 @@ def _format_fields(fields: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
+failure_is_due: ContextVar[Callable[[PreparedMessage, BaseException], bool] | None] = ContextVar(
+    "fanferro_failure_is_due", default=None
+)
+"""Asked before a prepared message that failed gets its ``publish.failed`` event (an outbox relay fails again and
+again while a destination is out)."""
+
+
 class EventDispatcher:
     """Routes events to logging and hooks. Owned by :class:`fanferro.Client`.
 
@@ -451,7 +462,14 @@ class EventDispatcher:
         self._log(event)
         for patterns, hook in list(self._hooks):
             if any(fnmatch.fnmatchcase(event.kind.value, pattern) for pattern in patterns):
-                self._call(hook, event)
+                if failure_is_due.get() is None:
+                    self._call(hook, event)
+                    continue
+                token = failure_is_due.set(None)  # what a hook, or a task it starts, publishes is not the relay's
+                try:
+                    self._call(hook, event)
+                finally:
+                    failure_is_due.reset(token)
 
     def _log(self, event: Event) -> None:
         target = self._log_target(event.kind)

@@ -39,9 +39,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, optional_seconds, seconds
-from fanferro.client import failure_is_due
 from fanferro.errors import ConfigurationError
-from fanferro.events import EventKind
+from fanferro.events import EventKind, failure_is_due
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
 from fanferro.stats import RelayFailure, RelayHealth
 
@@ -191,6 +190,9 @@ _BATCH = 10
 
 _REPORTED_EVERY = 60.0
 """Seconds between two events about a failing method of a store, and about the same failure of a destination."""
+
+_MAX_REPORTED = 10_000
+"""Failures of destinations and records whose last report a relay remembers."""
 
 _FORGOTTEN_AFTER = 120.0
 """Seconds after which :meth:`OutboxRelay.health` forgets a failure whose records no round saw again.
@@ -1298,13 +1300,13 @@ class OutboxRelay:
             failure_is_due.reset(token)
 
     def _failure_is_due(self, message: PreparedMessage, error: BaseException) -> bool:
-        """Whether a record that failed gets an event: the first, and one a minute while it goes on.
+        """Whether a record that failed gets an event: each failure of a destination does once a minute at most.
 
         A failure that says nothing about the record itself is the same for all of its destination.
         """
         now = time.monotonic()
-        category, code = getattr(error, "category", None), getattr(error, "code", None)
-        name = (_address(message), type(error).__name__, str(category), str(code))
+        about = (str(getattr(error, name, None)) for name in ("service", "category", "code"))
+        name = (_address(message), type(error).__name__, *about)
         if not _may_pass(error) and getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION:
             name = (*name, message.message_id)
         reported = self._publish_reported
@@ -1312,6 +1314,8 @@ class OutboxRelay:
             del reported[oldest]
         if name in reported:
             return False
+        if len(reported) >= _MAX_REPORTED:
+            del reported[next(iter(reported))]
         reported[name] = now
         return True
 

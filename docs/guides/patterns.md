@@ -315,8 +315,9 @@ health.oldest_pending_at                 # when the oldest row that the relay co
 What needs you is also an event, with an entry in the log (`fanferro.outbox`): a destination that refuses every
 message and its recovery, a store that fails, and a row given up.
 [Observability](observability.md#outbox-relays) has their fields and the OpenTelemetry metrics. An outage that
-passes by itself is none of them. It is a `publish.failed` event, at first and once a minute while it goes on, for each
-destination and error, and the relay is not ready after a minute of it.
+passes by itself is none of them. It is a `publish.failed` event, once a minute at most for each destination and
+error, and the relay is not ready after a minute of it. When AWS does not answer at all, the round ends at its
+`round_timeout`: that is a warning in the log for each such round, and no event.
 
 ```python
 @client.on("outbox.*")

@@ -7,13 +7,11 @@ import contextlib
 import inspect
 import itertools
 import json
-import logging
 import os
 import random
 import re
 import signal
 import weakref
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
@@ -29,7 +27,7 @@ from fanferro.errors import (
     ResourceUnavailableError,
     ThrottledError,
 )
-from fanferro.events import Event, EventDispatcher, EventHook, EventKind, KindSelector, LoggingConfig
+from fanferro.events import Event, EventDispatcher, EventHook, EventKind, KindSelector, LoggingConfig, failure_is_due
 from fanferro.message_types import MessageTypes
 from fanferro.messages import BatchFailure, BatchPublishResult, PreparedMessage, PublishResult
 from fanferro.payloads import LargePayloads, PayloadFetch
@@ -59,8 +57,6 @@ if TYPE_CHECKING:
     from fanferro.routing import AnyHandler
 
 __all__ = ["Client"]
-
-_LOGGER = logging.getLogger("fanferro.publish")
 
 
 _NAME_LIMITS = {"queue": ("SQS", 80), "topic": ("SNS", 256)}
@@ -251,13 +247,6 @@ class _Run:
         failed = not task.cancelled() and task.exception() is not None
         if failed or not (self.consumers or [other for other in self.relaying.values() if not other.done()]):
             self.stop()  # never like a second signal
-
-
-failure_is_due: ContextVar[Callable[[PreparedMessage, BaseException], bool] | None] = ContextVar(
-    "fanferro_failure_is_due", default=None
-)
-"""Asked before a prepared message that failed gets its ``publish.failed`` event (an outbox relay fails again and
-again while a destination is out)."""
 
 
 class Client:
@@ -1564,7 +1553,6 @@ class Client:
     def _prepared_failed(self, text: str, prepared: PreparedMessage, error: BaseException, **fields: Any) -> None:
         due = failure_is_due.get()
         if due is not None and not due(prepared, error):
-            _LOGGER.debug("%s: %s", text, error)
             return
         name = prepared.destination_name
         self.events.emit(
