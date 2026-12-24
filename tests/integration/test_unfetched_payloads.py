@@ -115,8 +115,8 @@ async def test_the_dead_letter_queue_gets_it_after_that_with_the_reason(
         else:
             await queue.send({"text": "x" * 2000})
             broker.fail("s3:GetObject", code=what, resource=bucket)
-        # What cannot be decoded is dropped here, which a payload that S3 has for all we know is not.
-        policy = fanferro.DeadLetterPolicy(on_decode_error="discard")
+        # What cannot be decoded, or failed too often, is dropped here, but not what nobody has read.
+        policy = fanferro.DeadLetterPolicy(on_decode_error="discard", on_exhausted="discard")
         consumer = client.consumer(queue, dead_letter=policy)
         consumer.default(_never)
         async with consumer:
