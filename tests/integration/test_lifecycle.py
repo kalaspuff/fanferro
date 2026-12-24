@@ -1326,3 +1326,31 @@ async def test_the_last_seconds_of_settlements_begin_after_the_last_long_poll(
         await consumer.stop()
         assert recorder.active == [0]
         assert recorder.at[0] - stopping > 0.5
+
+
+async def test_the_last_seconds_of_settlements_begin_after_the_middleware_of_a_batch(
+    memory_client: fanferro.Client, name: Any
+) -> None:
+    """The batch gives its slot back as its handler ends; the middleware of its messages may take longer."""
+    queue = memory_client.queue(name("batched"))
+    handled = asyncio.Event()
+
+    async def audit(message: fanferro.Message[Any], call_next: Any) -> None:
+        await call_next(message)
+        handled.set()
+        await asyncio.sleep(0.5)
+
+    async with memory_client:
+        consumer = memory_client.consumer(queue, wait_time=1, middleware=[audit])
+
+        @consumer.route(batch=fanferro.Batch(max_size=1))
+        async def handle(messages: list[fanferro.Message[Any]]) -> None: ...
+
+        await queue.send({"n": 1})
+        await consumer.start()
+        await asyncio.wait_for(handled.wait(), 10)
+        recorder = _GraceRecorder(consumer)
+        stopping = time.monotonic()
+        await consumer.stop()
+        assert recorder.at[0] - stopping > 0.4
+        assert (await queue.approximate_count()).total == 0
