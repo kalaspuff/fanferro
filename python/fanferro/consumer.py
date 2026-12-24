@@ -1275,6 +1275,14 @@ class Consumer:
         elif self._state == "starting":
             self._stop_when_started = True
 
+    def _asked_to_stop(self) -> bool:
+        """Whether a stop was requested or is in progress."""
+        if self._state == "starting":  # the event is an earlier run's
+            return self._stop_when_started
+        return self._state == "stopping" or (
+            self._state == "running" and self._stop_event is not None and self._stop_event.is_set()
+        )
+
     def _within_handler(self) -> bool:
         """Whether the running task is one of the consumer's message or batch tasks."""
         task = asyncio.current_task()
