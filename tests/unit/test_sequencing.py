@@ -44,6 +44,9 @@ class _Consumer:
     def _forget_handed_back(self, delivery: str) -> None:
         self.handed_back.pop(delivery, None)
 
+    def _task_began(self) -> None:
+        pass
+
     def _task_ended(self) -> None: ...
 
     def _task_failed(self, error: Exception) -> None:

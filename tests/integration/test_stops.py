@@ -297,6 +297,29 @@ async def test_a_handler_stops_its_consumer_with_an_eager_task_factory(
     assert _visible(memory_client, queue) == 0
 
 
+async def test_the_task_factory_of_the_application_makes_the_handlers_tasks(memory_client: fanferro.Client) -> None:
+    # Tools that trace or watch tasks install one.
+    made: list[str] = []
+
+    def factory(loop: asyncio.AbstractEventLoop, coroutine: Any, **options: Any) -> asyncio.Task[Any]:
+        made.append(coroutine.__qualname__)
+        return asyncio.Task(coroutine, loop=loop, **options)
+
+    queue, handled = memory_client.queue("stops-factory"), []
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.route(OrderCreated, batch=fanferro.Batch(max_size=1))
+    async def handle_batch(messages: list[fanferro.Message[OrderCreated]]) -> None:
+        handled.extend(messages)
+
+    async with memory_client:
+        asyncio.get_running_loop().set_task_factory(factory)
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.run_until_idle(idle_for=0.1, timeout=5)
+    assert len(handled) == 1
+    assert {"Consumer._run", "Consumer._run_batch"} <= set(made)
+
+
 @pytest.mark.parametrize("release_unfinished", [True, False])
 async def test_a_group_goes_on_after_a_handler_that_cancels_itself(
     release_unfinished: bool, memory_client: fanferro.Client

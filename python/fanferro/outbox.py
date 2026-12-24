@@ -307,6 +307,11 @@ class _Trouble:
         return self.until + max(0.0, 2 * self.took - self.wait)
 
 
+def _note_running_task(known: set[asyncio.Future[Any]] | set[asyncio.Task[None]]) -> None:
+    task: Any = asyncio.current_task()
+    known.add(task)
+
+
 async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyncio.Future[Any]]) -> None:
     """Runs coroutines at once, raising the first error as it is. Their tasks are ``known`` while they run.
 
@@ -316,6 +321,7 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyn
     tasks: list[asyncio.Future[BaseException | None]] = []
 
     async def guarded(coroutine: Coroutine[Any, Any, None]) -> BaseException | None:
+        _note_running_task(known)  # an eager task factory runs this before its task is returned
         try:
             await coroutine
         except asyncio.CancelledError:
@@ -327,9 +333,7 @@ async def _together(coroutines: list[Coroutine[Any, Any, None]], known: set[asyn
             return error
         return None
 
-    loop = asyncio.get_running_loop()
-    # None begins before it is known, whatever the loop's task factory does.
-    tasks.extend(asyncio.Task(guarded(coroutine), loop=loop, eager_start=False) for coroutine in coroutines)
+    tasks.extend(asyncio.ensure_future(guarded(coroutine)) for coroutine in coroutines)
     known.update(tasks)
     for task in tasks:
         task.add_done_callback(known.discard)
@@ -1497,8 +1501,11 @@ class OutboxRelay:
             raise
 
     def _settle(self, work: Callable[[], Coroutine[Any, Any, None]]) -> asyncio.Task[None]:
-        # It does not begin before it is known, whatever the loop's task factory does.
-        task = asyncio.Task(work(), loop=asyncio.get_running_loop(), eager_start=False)
+        async def settle() -> None:
+            _note_running_task(self._settling)  # an eager task factory runs this before its task is returned
+            await work()
+
+        task = asyncio.create_task(settle())
         self._settling.add(task)
         task.add_done_callback(self._settling.discard)
         return task

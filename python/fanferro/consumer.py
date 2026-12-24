@@ -493,6 +493,7 @@ class _GroupSequencer:
     async def _drain(self, group: str) -> None:
         queue = self._pending[group]
         counted = True  # whether the next message is already counted as waiting for a slot
+        self._consumer._task_began()
         try:
             while queue:
                 delivery = queue.popleft()
@@ -1857,9 +1858,18 @@ class Consumer:
     def _spawn(self, coroutine: Any) -> None:
         """Runs ``coroutine`` as a task (it calls :meth:`_task_ended` when it ends: no done callback).
 
-        It does not begin before it is known, whatever the loop's task factory does (see :meth:`_within_handler`).
+        With an eager task factory the task has begun, and maybe ended, before this knows it: one that calls a handler
+        begins with :meth:`_task_began` (see :meth:`_within_handler`).
         """
-        self._tasks.add(asyncio.Task(coroutine, loop=asyncio.get_running_loop(), eager_start=False))
+        self._note_task(asyncio.get_running_loop().create_task(coroutine))
+
+    def _note_task(self, task: asyncio.Task[Any]) -> None:
+        if not task.done():
+            self._tasks.add(task)
+
+    def _task_began(self) -> None:
+        """Notes the running task (called by the task itself, at its very beginning)."""
+        self._tasks.add(asyncio.current_task())  # type: ignore[arg-type]
 
     def _task_ended(self) -> None:
         """Forgets the running task (called by the task itself, at its very end)."""
@@ -1929,6 +1939,8 @@ class Consumer:
 
     async def _run(self, delivery: Delivery, *, counted: bool = False, task: bool = False) -> Outcome | None:
         """Processes one delivery; ``task``: this call is the message's whole task (see :meth:`_spawn`)."""
+        if task:
+            self._task_began()
         try:
             semaphore = self._semaphore
             assert semaphore is not None
@@ -2315,13 +2327,14 @@ class Consumer:
         assert self._batch_context is not None
         context = self._batch_context.copy()
         loop = asyncio.get_running_loop()
-        self._tasks.add(asyncio.Task(self._run_batch(route, entries), loop=loop, context=context, eager_start=False))
+        self._note_task(loop.create_task(self._run_batch(route, entries), context=context))
 
     async def _run_batch(
         self, route: Route, entries: list[tuple[Message[Any], asyncio.Future[_Failure | None]]]
     ) -> None:
         """Calls a batch route's handler in a handler slot and hands each message its outcome."""
         futures = [future for _message, future in entries]
+        self._task_began()
         try:
             # Messages of fanferro.testing.dispatch() have no consumer slots (it need not be started).
             semaphore = self._semaphore if self._semaphore is not None else asyncio.Semaphore(1)
