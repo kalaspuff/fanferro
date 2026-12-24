@@ -431,9 +431,37 @@ async def test_requeued_copies_stop_at_the_last_attempt_however_the_handler_asks
     async with client:
         await client.provision()
         await queue.send({"id": 1})
-        consumer = client.consumer(queue, again, wait_time=0, retry=fanferro.RetryPolicy(max_attempts=3))
+        consumer = client.consumer(queue, again, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=3))
         await consumer.run_until_idle(idle_for=0.5, timeout=20)
         [letter] = await peek(client.queue("orders-dlq"))
     assert attempts == [1, 2, 3]
     assert letter.dead_letter_info is not None
     assert letter.dead_letter_info.reason == "retries exhausted"
+
+
+@pytest.mark.parametrize(
+    ("ask", "processed"),
+    [("requeue", False), ("retry", False), ("dead_letter", False), ("discard", True), ("ack", True)],
+)
+async def test_a_message_that_was_dropped_instead_of_handed_back_is_not_marked_as_processed(
+    ask: str, processed: bool
+) -> None:
+    # Only a handler that drops it itself is done with it: sent again, any other one runs.
+    runs: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        runs.append(message.attempt)
+        await getattr(message, ask)()
+
+    client = memory_client()
+    consumer = client.consumer(
+        client.queue("orders"),
+        handler,
+        middleware=[idempotent(InMemoryIdempotencyStore())],
+        retry=fanferro.RetryPolicy(max_attempts=1),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted="discard", on_missing_queue="discard"),
+    )
+    for _ in range(2):
+        result = await dispatch(consumer, build_message({"id": 1}, id="order-1"))
+        assert processed or result.outcome == "discarded"
+    assert len(runs) == (1 if processed else 2)

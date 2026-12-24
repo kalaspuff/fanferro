@@ -275,7 +275,7 @@ class IdempotencyMiddleware:
         except BaseException:
             await self._release(message, key)
             raise
-        if message.outcome in _PROCESSED_AGAIN:
+        if message.outcome in _PROCESSED_AGAIN or message._settled_as:  # handed back, but dropped
             # The handler handed the message back (or to the dead-letter queue, from where it may be
             # redriven): its next delivery must run the handler again, not be skipped as a duplicate.
             await self._release(message, key)

@@ -345,6 +345,7 @@ class _Settler:
             f"retries exhausted after {message.attempt} attempts; applying {on_exhausted!r}",
             message=message,
         )
+        message._settled_as = f"its last attempt ended, so on_exhausted={on_exhausted!r} applied"
         await self.perform(message, on_exhausted, "retries exhausted", error)
         return True
 

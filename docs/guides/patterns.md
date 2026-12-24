@@ -421,7 +421,7 @@ counts every receive toward `max_receive_count`. So there the delay doubles with
 minutes, and lasts `lock_ttl` once the next receive is another process's last attempt, so that a crashed worker's message is
 tried again before SQS moves it; one whose worker crashed at its last attempt or the one before
 [gets another](failure-handling.md#decision-order). While the store is out, messages
-[go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back (`message.retry()`,
+[go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back, even if `on_exhausted="discard"` then drops it (`message.retry()`,
 `requeue()`, `release()` or `dead_letter()`) leaves the id unclaimed, so the next delivery runs it
 again. When the store fails to mark an id completed after the handler succeeded, the message is
 still acknowledged and the error reported (`consumer.error`): its claim then expires after
