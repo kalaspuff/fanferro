@@ -141,6 +141,27 @@ async def test_a_stop_ends_run_until_idle(how: str, memory_client: fanferro.Clie
         assert handled == [0]
 
 
+@pytest.mark.parametrize("how", ["run", "run_until_idle"])
+async def test_a_second_request_before_the_first_is_seen_skips_the_drain(
+    how: str, memory_client: fanferro.Client
+) -> None:
+    queue, handling = memory_client.queue("stops-twice"), asyncio.Event()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handling.set()
+        await asyncio.sleep(3600)
+
+    consumer = memory_client.consumer(queue, handler, wait_time=1)  # it drains for 30 s
+    await queue.send({"n": 1})
+    running = consumer.run(install_signal_handlers=False) if how == "run" else consumer.run_until_idle(timeout=60)
+    task = asyncio.create_task(running)
+    await asyncio.wait_for(handling.wait(), 5)
+    consumer.request_stop()
+    consumer.request_stop()
+    await asyncio.wait_for(task, 10)
+    assert consumer.state == "stopped"
+
+
 async def test_run_until_idle_raises_what_stopped_the_consumer(memory_client: fanferro.Client) -> None:
     assert memory_client.broker is not None
     consumer = memory_client.consumer("stops-lost", _ignore, wait_time=1, max_receive_failures=1)

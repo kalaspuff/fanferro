@@ -1323,10 +1323,7 @@ class Consumer:
         finally:
             # The handlers stay installed while the consumer drains: a second signal cuts it short.
             try:
-                if self._force_stop:
-                    await self.stop(drain_timeout=0, abort_receives=True)
-                else:
-                    await self.stop()
+                await self._stop_as_requested()
             finally:
                 if remove_signal_handler is not None:
                     remove_signal_handler()
@@ -1386,9 +1383,16 @@ class Consumer:
                     self._last_activity = now
                 await asyncio.sleep(min(0.05, idle_for / 4))
         finally:
-            await self.stop()
+            await self._stop_as_requested()
         if self._failure is not None:
             raise self._failure
+
+    async def _stop_as_requested(self) -> None:
+        """Stops the consumer, without a drain when :meth:`request_stop` was called twice."""
+        if self._force_stop:
+            await self.stop(drain_timeout=0, abort_receives=True)
+        else:
+            await self.stop()
 
     async def _still_busy(self, handlers: int, in_flight: int, pending: bool) -> str:
         """What kept :meth:`run_until_idle` from returning, for its timeout error."""
