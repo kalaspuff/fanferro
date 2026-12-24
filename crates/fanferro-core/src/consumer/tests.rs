@@ -2826,8 +2826,12 @@ async fn an_outage_is_reported_once_a_minute_and_over_within_seconds() {
     fx.broker.clear_faults();
     fx.send("after").await;
     let began = Instant::now();
-    let after = collect_within(&engine, 1, Duration::from_secs(60)).await.remove(0);
-    assert_eq!(body(&after), "after");
+    // The lease of "busy" lapsed in that hour, so a receive may get it again before the heartbeat hides it.
+    let mut received = collect_within(&engine, 1, Duration::from_secs(60)).await;
+    if body(&received[0]) == "busy" {
+        received.extend(collect_within(&engine, 1, Duration::from_secs(60)).await);
+    }
+    assert_eq!(body(received.last().unwrap()), "after");
     assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
     engine.close(true).await;
 }
