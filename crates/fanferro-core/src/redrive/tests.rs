@@ -334,10 +334,10 @@ async fn a_lookup_that_fails_for_a_moment_costs_its_source_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn an_outage_of_a_source_costs_a_few_lookups_and_ends_with_it() {
-    // Five at once and one 30 seconds later, or five every 30 seconds. A refusal is final.
+    // Five at once and one every 30 seconds. A refusal is final.
     let cases = [
-        (6, "ServiceUnavailable", 6..=6, 160..=199),
-        (1000, "ServiceUnavailable", 15..=20, 100..=100),
+        (5, "ServiceUnavailable", 5..=5, 160..=199),
+        (1000, "ServiceUnavailable", 8..=9, 100..=100),
         (1000, "AccessDenied", 1..=1, 100..=100),
     ];
     for (failures, code, failed, moved) in cases {
@@ -354,6 +354,32 @@ async fn an_outage_of_a_source_costs_a_few_lookups_and_ends_with_it() {
         assert_eq!(report.moved + report.not_moved.len(), 200);
         assert!(report.not_moved.iter().all(|not_moved| not_moved.error.to_string().contains(code)));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_sources_that_cannot_be_looked_up_do_not_hold_up_the_others() {
+    // Each took seconds of tries: the first one was due again before the last had failed, and so was every message.
+    let (broker, client) = client();
+    let (dlq, dlq_arn) = queue(&client, "dlq").await;
+    let mut sources = vec![source_queue(&client, "healthy", Some(&dlq_arn)).await.1];
+    let mut faults = Vec::new();
+    for n in 0..14 {
+        let name = format!("source-{n}");
+        sources.push(source_queue(&client, &name, Some(&dlq_arn)).await.1);
+        let fault = Fault { resource: Some(name), ..Fault::new("sqs:GetQueueUrl", "ServiceUnavailable") };
+        faults.push(broker.fail(fault).unwrap());
+    }
+    for _ in 0..20 {
+        for source in &sources {
+            client.backend().sqs.send_message(&dlq, dead_lettered("m", Some(source), None)).await.unwrap();
+        }
+    }
+    let started = Instant::now();
+    let report = client.redrive(&dlq, &options()).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (20, 14 * 20));
+    let lookups: u32 = faults.iter().map(|&fault| broker.fault_state(fault).unwrap().failures).sum();
+    assert_eq!(lookups, 5 + 13);
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
 }
 
 #[test]

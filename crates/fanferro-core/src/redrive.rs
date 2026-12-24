@@ -87,7 +87,7 @@ const COUNTS_INTERVAL: Duration = Duration::from_secs(1);
 /// Times a delete, or a lookup of a source, that failed with an error that may pass is tried.
 const ATTEMPTS: u32 = 5;
 
-/// How long a source whose lookup failed all these times is not looked up again.
+/// How long after a lookup that failed all these times no source is looked up again.
 const LOOKUP_PAUSE: Duration = Duration::from_secs(30);
 
 /// Options of [`Client::peek`].
@@ -755,24 +755,6 @@ fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
     Some(info.get(name)?.as_str()?.to_owned())
 }
 
-/// The outcome of a lookup, which is not repeated for each message.
-struct Lookup {
-    result: Result<String>,
-    /// When to ask again after an error that may pass.
-    again: Option<Instant>,
-}
-
-impl Lookup {
-    fn new(result: Result<String>) -> Self {
-        let passes = result.as_ref().is_err_and(Error::is_retryable);
-        Self { result, again: passes.then(|| Instant::now() + LOOKUP_PAUSE) }
-    }
-
-    fn known(&self) -> Option<Result<String>> {
-        self.again.is_none_or(|again| Instant::now() < again).then(|| self.result.clone())
-    }
-}
-
 struct Redrive<'a> {
     client: &'a Client,
     queue_url: &'a str,
@@ -780,9 +762,12 @@ struct Redrive<'a> {
     scan: Scan<'a>,
     report: RedriveReport,
     /// Queue URLs of sources, by source (or why the source cannot be used).
-    urls: HashMap<DeadLetterOrigin, Lookup>,
+    urls: HashMap<DeadLetterOrigin, Result<String>>,
     /// The ARN of the dead-letter queue, once read (recorded sources are checked against it).
-    arn: Option<Lookup>,
+    arn: Option<Result<String>>,
+    /// When sources whose lookup failed with an error that may pass are looked up again. One time for all of them:
+    /// with one each, the first of many was due again before the last had failed, and so was every message.
+    lookups_again: Option<Instant>,
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
@@ -803,6 +788,7 @@ impl<'a> Redrive<'a> {
             report: RedriveReport::default(),
             urls: HashMap::new(),
             arn: None,
+            lookups_again: None,
             blocked_groups: HashSet::new(),
             refusing: BTreeMap::new(),
             next_send: Instant::now(),
@@ -959,7 +945,7 @@ impl<'a> Redrive<'a> {
                 "the message records no source queue (no fanferro.dead-letter attribute or DeadLetterQueueSourceArn); redrive it to a queue of your choice",
             ));
         };
-        if let Some(url) = self.urls.get(&origin).and_then(Lookup::known) {
+        if let Some(url) = self.known(self.urls.get(&origin)) {
             return url;
         }
         let mut url = self.source_url(&origin.queue).await;
@@ -968,26 +954,37 @@ impl<'a> Redrive<'a> {
         {
             url = self.check_recorded_source(&origin.queue, source_url).await.map(|()| source_url.clone());
         }
-        self.urls.insert(origin, Lookup::new(url.clone()));
+        self.urls.insert(origin, url.clone());
         url
     }
 
+    /// The outcome of a lookup, as long as it is not to be repeated.
+    fn known(&self, lookup: Option<&Result<String>>) -> Option<Result<String>> {
+        let due = self.lookups_again.is_none_or(|again| again <= Instant::now());
+        lookup.filter(|lookup| !(due && lookup.as_ref().is_err_and(Error::is_retryable))).cloned()
+    }
+
     /// The answer to `ask`, which is asked again a few times after errors that may pass: on it depends whether any
-    /// message of a source is moved.
-    async fn look_up<T, F: Future<Output = Result<T>>>(&self, ask: impl Fn() -> F) -> Result<T> {
+    /// message of a source is moved. Only once while another lookup is known to fail, as the healthy sources wait.
+    async fn look_up<T, F: Future<Output = Result<T>>>(&mut self, ask: impl Fn() -> F) -> Result<T> {
+        let failing = self.urls.values().any(|url| url.as_ref().is_err_and(Error::is_retryable));
+        let attempts = if failing { 1 } else { ATTEMPTS };
         let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
         let mut attempt = 0;
         loop {
             attempt += 1;
             let result = ask().await;
-            let again = attempt < ATTEMPTS && result.as_ref().is_err_and(Error::is_retryable);
-            if !again || !sleep_or_cancel(backoff.delay(attempt), &self.scan.cancelled).await {
+            if !result.as_ref().is_err_and(Error::is_retryable) {
+                return result;
+            }
+            if attempt >= attempts || !sleep_or_cancel(backoff.delay(attempt), &self.scan.cancelled).await {
+                self.lookups_again = Some(Instant::now() + LOOKUP_PAUSE);
                 return result;
             }
         }
     }
 
-    async fn source_url(&self, source: &str) -> std::result::Result<String, Error> {
+    async fn source_url(&mut self, source: &str) -> std::result::Result<String, Error> {
         if source.contains("://") {
             return Ok(source.to_owned());
         }
@@ -995,7 +992,8 @@ impl<'a> Redrive<'a> {
         if arn.service != "sqs" {
             return Err(Error::validation(format!("the source {source:?} is not an SQS queue")));
         }
-        let sqs = &self.client.backend().sqs;
+        let client = self.client;
+        let sqs = &client.backend().sqs;
         self.look_up(|| sqs.get_queue_url(arn.resource_name(), Some(&arn.account))).await
     }
 
@@ -1003,15 +1001,16 @@ impl<'a> Redrive<'a> {
     /// this dead-letter queue: the attribute is the sender's to set, so it could otherwise name any
     /// queue the operator may send to.
     async fn check_recorded_source(&mut self, source: &str, source_url: &str) -> Result<()> {
-        let sqs = &self.client.backend().sqs;
-        let dead_letter_arn = match self.arn.as_ref().and_then(Lookup::known) {
+        let (client, queue_url) = (self.client, self.queue_url);
+        let sqs = &client.backend().sqs;
+        let dead_letter_arn = match self.known(self.arn.as_ref()) {
             Some(arn) => arn?,
             None => {
-                let attributes = self.look_up(|| sqs.get_queue_attributes(self.queue_url)).await;
+                let attributes = self.look_up(|| sqs.get_queue_attributes(queue_url)).await;
                 let arn = attributes.and_then(|attributes| {
                     attributes.get("QueueArn").cloned().ok_or_else(|| Error::validation("the queue has no QueueArn"))
                 });
-                self.arn = Some(Lookup::new(arn.clone()));
+                self.arn = Some(arn.clone());
                 arn?
             }
         };
