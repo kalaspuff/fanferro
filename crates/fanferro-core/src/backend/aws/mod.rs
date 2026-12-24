@@ -31,6 +31,8 @@ use aws_types::region::Region;
 use aws_types::sdk_config::SdkConfig;
 use aws_types::service_config::ServiceConfigKey;
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt as _;
+use futures::future::{Shared, WeakShared};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
@@ -349,7 +351,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     let s3_config = service_config!(aws_sdk_s3).force_path_style(force_path_style);
     let sts_client = aws_sdk_sts::Client::from_conf(service_config!(aws_sdk_sts).build());
 
-    let identity = AwsIdentity { client: sts_client, account_id: OnceCell::new() };
+    let identity = AwsIdentity::new(sts_client);
     if let Some(account_id) = &config.account_id {
         identity.account_id.set(account_id.clone()).ok();
     }
@@ -434,28 +436,62 @@ fn timeout_config(settings: &TimeoutSettings) -> Result<TimeoutConfig> {
     Ok(builder.build())
 }
 
+/// A lookup of the account id that several callers may wait for.
+type Lookup = futures::future::BoxFuture<'static, Result<String>>;
+
+/// How long after it began a failed lookup still counts for those who join it.
+const TOGETHER: Duration = Duration::from_secs(1);
+
 /// STS-backed identity with a cached account id.
 #[derive(Debug)]
 struct AwsIdentity {
     client: aws_sdk_sts::Client,
     account_id: OnceCell<String>,
+    /// The lookup in progress, which whoever asks meanwhile joins: one after the other, each would wait for an STS that
+    /// does not answer. Its callers drive it, and it ends with the last of them.
+    lookup: parking_lot::Mutex<Option<(WeakShared<Lookup>, tokio::time::Instant)>>,
+}
+
+impl AwsIdentity {
+    fn new(client: aws_sdk_sts::Client) -> Self {
+        Self { client, account_id: OnceCell::new(), lookup: parking_lot::Mutex::new(None) }
+    }
+
+    /// The lookup in progress, or a new one, and whether it had begun a while ago.
+    fn lookup(&self) -> (Shared<Lookup>, bool) {
+        let mut current = self.lookup.lock();
+        if let Some((lookup, began)) = current.as_ref()
+            && let Some(lookup) = lookup.upgrade().filter(|lookup| lookup.peek().is_none())
+        {
+            return (lookup, began.elapsed() > TOGETHER);
+        }
+        let call = self.client.get_caller_identity();
+        let lookup = async move {
+            let output = call.send().await.map_err(|err| map_sdk_error("sts", "GetCallerIdentity", err))?;
+            Ok(output.account().unwrap_or_default().to_string())
+        }
+        .boxed()
+        .shared();
+        *current = lookup.downgrade().map(|lookup| (lookup, tokio::time::Instant::now()));
+        (lookup, false)
+    }
 }
 
 #[async_trait]
 impl IdentityApi for AwsIdentity {
     async fn account_id(&self) -> Result<String> {
-        self.account_id
-            .get_or_try_init(|| async {
-                let output = self
-                    .client
-                    .get_caller_identity()
-                    .send()
-                    .await
-                    .map_err(|err| map_sdk_error("sts", "GetCallerIdentity", err))?;
-                Ok(output.account().unwrap_or_default().to_string())
-            })
-            .await
-            .cloned()
+        if let Some(account_id) = self.account_id.get() {
+            return Ok(account_id.clone());
+        }
+        let (lookup, late) = self.lookup();
+        let mut found = lookup.await;
+        if late && found.is_err() {
+            // It began long before this caller asked. Its failure would come early here, and look like a quick answer to
+            // those who tell a silent source by the time it takes (`Silences`).
+            found = self.lookup().0.await;
+        }
+        let account_id = found?;
+        Ok(self.account_id.get_or_init(|| async { account_id }).await.clone())
     }
 }
 
@@ -755,6 +791,84 @@ mod tests {
             ..AwsConfig::default()
         };
         connect_for_test(&config).await.unwrap()
+    }
+
+    /// An STS that takes 300 ms for each answer and fails the first; counts the requests.
+    async fn slow_sts(delay: Duration) -> (Backend, Arc<AtomicIsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicIsize::new(0));
+        let counted = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let _ = connection.read(&mut [0u8; 4096]).await;
+                    let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+                    tokio::time::sleep(delay).await;
+                    let (status, body) = if first {
+                        (
+                            "500 Internal Server Error",
+                            "<ErrorResponse><Error><Code>InternalFailure</Code></Error><RequestId>r</RequestId></ErrorResponse>",
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>",
+                        )
+                    };
+                    let length = body.len();
+                    let answer = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{body}"
+                    );
+                    let _ = connection.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        let config = AwsConfig {
+            region: Some("us-east-1".into()),
+            endpoint_url: Some(format!("http://{address}")),
+            credentials: Some(StaticCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }),
+            retry: RetrySettings { max_attempts: 1, ..RetrySettings::default() },
+            ..AwsConfig::default()
+        };
+        (connect_for_test(&config).await.unwrap(), requests)
+    }
+
+    #[tokio::test]
+    async fn whoever_needs_the_account_at_once_shares_one_lookup_and_its_failure() {
+        let (backend, requests) = slow_sts(Duration::from_millis(300)).await;
+        let ask = |callers: usize| futures::future::join_all((0..callers).map(|_| backend.identity.account_id()));
+        assert!(ask(10).await.iter().all(Result::is_err));
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "one after the other, each would wait for STS");
+        // The next ones ask again, and a caller that goes away takes the lookup from nobody.
+        let gone = tokio::time::timeout(Duration::from_millis(100), backend.identity.account_id());
+        let (gone, others) = tokio::join!(gone, ask(5));
+        assert!(gone.is_err());
+        assert!(others.iter().all(|account| account.as_deref().ok() == Some("123456789012")), "{others:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(ask(1).await[0].as_deref().ok(), Some("123456789012"));
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "kept from then on");
+    }
+
+    /// One that comes at the end of a lookup would fail at once, as if STS had answered.
+    #[tokio::test]
+    async fn a_failure_of_the_account_lookup_began_after_whoever_gets_it_asked() {
+        let (backend, requests) = slow_sts(Duration::from_millis(1500)).await;
+        let first = backend.identity.account_id();
+        let later = async {
+            tokio::time::sleep(TOGETHER + Duration::from_millis(100)).await;
+            futures::future::join_all((0..5).map(|_| backend.identity.account_id())).await
+        };
+        let (first, later) = tokio::join!(first, later);
+        assert!(first.is_err());
+        assert!(later.iter().all(|account| account.as_deref().ok() == Some("123456789012")), "{later:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "one more for all of them");
     }
 
     #[tokio::test]

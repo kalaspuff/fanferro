@@ -19,7 +19,7 @@ available as `fanferro events`.
 | `resource.policy_updated` | info | A queue policy was updated to allow an SNS topic to send messages. |
 | `resource.deleted` | info | A resource was deleted (teardown). |
 | `publish.succeeded` | debug | A message was published to a topic or sent to a queue. |
-| `publish.failed` | error | Publishing a message failed after retries. |
+| `publish.failed` | error | Publishing a message failed after retries. An outbox relay reports the same failure of a destination at most once a minute. |
 | `publish.retried` | warning | Failed batch entries are being retried. |
 | `payload.offloaded` | debug | A large payload was stored externally and replaced by a pointer. |
 | `payload.unavailable` | warning | The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute. |
@@ -41,7 +41,7 @@ available as `fanferro events`.
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
 | `message.unroutable` | warning | No route matched a message. |
 | `message.processed` | debug | A handler processed a message successfully. |
-| `message.failed` | warning | A handler raised an error for a message. |
+| `message.failed` | warning | A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out. |
 | `message.duplicate` | info | A message was skipped as an already processed duplicate. |
 | `message.acked` | debug | A message was deleted from the queue. |
 | `message.ack_failed` | warning | Deleting a message failed; it may be redelivered. |

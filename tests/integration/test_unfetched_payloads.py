@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import time
 from typing import Any
 
 import pytest
@@ -13,7 +14,9 @@ import fanferro
 import fanferro.consumer
 from fanferro.aws_lambda import sqs_handler
 from fanferro.envelopes import Raw
-from fanferro.testing import invoke_sqs_handler, memory_client, peek, wait_for
+from fanferro.errors import BatchItemFailuresError
+from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
+from fanferro.testing import invoke_sqs_handler, memory_client, peek, receive_sqs_event, wait_for
 
 DENIED = "AccessDenied"
 KMS = "KMS.DisabledException"
@@ -252,3 +255,124 @@ async def test_a_function_reports_the_record_until_its_payload_can_be_fetched(
         assert delays == [10, 80, 640, 2700]
         assert await invoke_sqs_handler(handler, queue, wait_time=2) == {"batchItemFailures": []}
         assert handled == [5]
+
+
+async def test_the_redrive_policy_does_not_cut_the_attempts_short_where_copies_are_sent(
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float]
+) -> None:
+    # As for a store that is out: SQS moved it after two receives, without a reason.
+    bucket = name("payloads")
+    async with memory_client(broker=broker, large_payloads=_payloads(bucket)) as client:
+        queue = client.queue(
+            name("large"), dead_letter=fanferro.DeadLetterQueue(name("large-dlq"), max_receive_count=2)
+        )
+        handled: list[int] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append(message.attempt)
+
+        broker.fail("s3:GetObject", code=DENIED, resource=bucket, times=4)
+        retry = fanferro.RetryPolicy(strategy="requeue")
+        async with client.consumer(queue, handle, wait_time=1, retry=retry):
+            await queue.send({"text": "x" * 2000})
+            await wait_for(lambda: handled == [5], timeout=20)
+        assert delays == [10, 80, 640, 2700]
+
+
+@pytest.mark.parametrize("strategy", ["visibility", "requeue"])
+async def test_a_function_that_returns_whole_batches_sends_no_copies(
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float], strategy: Any
+) -> None:
+    # The original comes back beside its copy when another record of the batch fails.
+    async with memory_client(broker=broker) as client:
+        queue = client.queue(name("orders"))
+        store = InMemoryIdempotencyStore()
+        await store.claim("claimed", lock_ttl=60)
+
+        class Out(InMemoryIdempotencyStore):
+            async def claim(self, key: str, *, lock_ttl: float) -> Claim:
+                if key == "out":
+                    raise ConnectionError("the store does not answer")
+                return await store.claim(key, lock_ttl=lock_ttl)
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            raise AssertionError(message)
+
+        handler = sqs_handler(
+            client,
+            handle,
+            queue=queue,
+            report_batch_item_failures=False,
+            retry=fanferro.RetryPolicy(strategy=strategy),
+            middleware=[idempotent(Out(), key=lambda message: message.json()["key"], retry_delay=1)],
+        )
+        for key in ("claimed", "out"):
+            await queue.send({"key": key})
+        for _ in range(3):
+            event = await receive_sqs_event(queue, wait_time=5)
+            with pytest.raises(BatchItemFailuresError):
+                await handler.handle(event)
+        assert (await queue.approximate_count()).total == 2
+
+
+async def test_a_consumer_that_may_not_send_to_its_queue_hands_messages_back_themselves(
+    broker: fanferro.MemoryBroker, name: Any
+) -> None:
+    # Before, each waited for its visibility timeout, and was received again and again.
+    async with memory_client(broker=broker) as client:
+        queue = client.queue(name("orders"))
+        store = InMemoryIdempotencyStore()
+        warnings: list[str] = []
+        errors: list[fanferro.Event] = []
+        requeued: list[fanferro.Event] = []
+        scheduled: list[Any] = []
+        client.on("config.warning", lambda event: warnings.append(event.message))
+        client.on("message.requeued", requeued.append)
+        client.on("consumer.error", errors.append)
+        client.on("message.retry_scheduled", lambda event: scheduled.append(event.fields["delay_seconds"]))
+        handled: list[object] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append(message.body)
+
+        claimed = idempotent(store, key=lambda message: "claimed", retry_delay=600)
+        await store.claim("claimed", lock_ttl=600)
+        for number in range(2):
+            await queue.send({"n": number})
+        broker.fail("sqs:SendMessage", code=DENIED)
+        async with client.consumer(
+            queue, handle, wait_time=1, concurrency=1, middleware=[claimed], visibility_timeout=2
+        ) as consumer:
+            await wait_for(lambda: len(scheduled) == 2, timeout=20)
+            # The permission may be granted meanwhile: copies are tried again after ten minutes.
+            broker.clear_faults()
+            assert 500 < consumer._no_copies_until - time.monotonic() <= 600
+            consumer._no_copies_until = 0.0
+            await queue.send({"n": 2})
+            await wait_for(lambda: bool(requeued), timeout=20)
+        assert min(scheduled) >= 600
+        assert len([text for text in warnings if "sqs:SendMessage" in text]) == 1
+        assert (handled, errors) == ([], [])
+
+
+async def test_refused_credentials_do_not_keep_messages_from_going_back_as_copies(
+    broker: fanferro.MemoryBroker, name: Any
+) -> None:
+    # They are access errors as well, but pass, and say nothing about sqs:SendMessage.
+    async with memory_client(broker=broker) as client:
+        queue = client.queue(name("orders"))
+        store = InMemoryIdempotencyStore()
+        await store.claim("claimed", lock_ttl=600)
+        seen: list[str] = []
+        client.on(["consumer.error", "message.requeued"], lambda event: seen.append(str(event.kind)))
+        client.on("config.warning", lambda event: seen.append(event.message))
+        await queue.send({"n": 0})
+        broker.fail("sqs:SendMessage", code="ExpiredToken", status=403, times=1)
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            raise AssertionError(message)
+
+        claimed = idempotent(store, key=lambda message: "claimed", retry_delay=600)
+        async with client.consumer(queue, handle, wait_time=1, middleware=[claimed], visibility_timeout=2):
+            await wait_for(lambda: "message.requeued" in seen, timeout=20)
+        assert [text for text in seen if "dead-letter queue" not in text] == ["consumer.error", "message.requeued"]

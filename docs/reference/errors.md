@@ -31,7 +31,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `AwsError` | An AWS call failed, or something on the way to AWS answered in its place (`kind`: throttling, transient, timeout, network, not_found, access_denied, invalid_request, kms, receipt_handle_invalid, service) | by kind |
 | `ResourceNotFoundError` | Queue/topic/subscription/object does not exist | no |
 | `AccessDeniedError` | Missing permissions; no credentials, or AWS refuses them and their source has no others. A source of credentials that is away for a while raises `AwsError` (network or timeout), and expired credentials that are being replaced one of kind transient, both retryable | no |
-| `AwsError` "Signature expired" / "Signature not yet current" (`kind="transient"`) | The clock of the host is more than five minutes off, was set, or the process slept. Calls are signed by the time of AWS's answers from then on, so the next one succeeds; correct the clock all the same, since presigned URLs go by it | yes |
+| `AwsError` "Signature expired" / "Signature not yet current" (`kind="transient"`) | The clock of the host is more than five minutes off, was set, or the process slept. Calls are signed by the time of AWS's answers from then on, so the next one succeeds; correct the clock all the same, since the times of logs and events go by it | yes |
 | `ThrottledError` | Throttled after SDK retries; also SQS refusing to create a queue again within 60 seconds of deleting it (`QueueDeletedRecently`) or to purge it again within 60 seconds (`PurgeQueueInProgress`) | yes |
 | `TransportError` | Network/HTTP/timeout/checksum failure outside the SDK | yes |
 | `PayloadError` | Storing or fetching a claim-check payload failed (also: URL not allowed) | no |

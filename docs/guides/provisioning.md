@@ -356,7 +356,7 @@ key or `SqsManagedEncryption()`. The in-memory broker drops such deliveries too.
 | --- | --- |
 | Publish to a topic / send to a queue | `sns:Publish` / `sqs:SendMessage` |
 | Consume | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl` |
-| Dead-letter / requeue | `sqs:SendMessage` on the DLQ / the queue |
+| Dead-letter / requeue, and hand back what was not tried (S3 does not answer, or another worker holds the message's idempotency claim; without the permission this counts towards `maxReceiveCount`) | `sqs:SendMessage` on the DLQ / the queue |
 | Lookup and verify | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ListQueueTags`, `sns:GetTopicAttributes`, `sns:ListTagsForResource`, `sns:ListSubscriptionsByTopic`, `sns:GetSubscriptionAttributes`, `sts:GetCallerIdentity` (unless `account_id` is set) |
 | Create / update | `sqs:CreateQueue`, `sqs:SetQueueAttributes`, `sqs:TagQueue`, `sns:CreateTopic`, `sns:SetTopicAttributes`, `sns:TagResource`, `sns:Subscribe`, `sns:SetSubscriptionAttributes` |
 | Large payloads | `s3:PutObject` (publisher), `s3:GetObject` and, on the bucket itself, `s3:ListBucket` (consumer, unless presigned URLs; without the latter S3 answers `AccessDenied` for an object that is gone), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS, `sts:GetCallerIdentity` (the account that must own the bucket, unless `account_id` or `bucket_owner` is set) |
