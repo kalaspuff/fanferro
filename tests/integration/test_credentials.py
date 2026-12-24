@@ -409,18 +409,18 @@ async def test_a_refusal_of_every_credential_does_not_hammer_the_source(
 async def test_retries_for_want_of_credentials_take_nothing_from_the_retry_quota(
     environment: Environment, aws: FakeAws, services: FakeServices
 ) -> None:
-    """The quota of the SDK, which the clients of a process share, is enough for 35 retries at once."""
+    """The quota is enough for about 350 retries, fewer than these calls need in all."""
     environment.use_container()
     async with connect(services, attempts=10) as client:
-        aws.mode = "down"
-        calls = [asyncio.create_task(send(client)) for _ in range(100)]
-        await wait_for(lambda: len(aws.requests) >= 7)  # two failed loads, of three requests each
-        aws.mode = "ok"
-        await asyncio.gather(*calls)
-        # Nor does the retry after a refusal, which every call in flight needs at once.
-        services.revoked.update(services.keys)
-        await asyncio.gather(*(send(client) for _ in range(100)))
-        assert len(services.refused) > 35
+        for _ in range(5):
+            aws.mode = "down"
+            services.revoked.update(services.keys)  # nor does the retry after a refusal
+            loads = len(aws.requests)
+            calls = [asyncio.create_task(send(client)) for _ in range(100)]
+            await wait_for(lambda: len(aws.requests) >= loads + 7)  # two failed loads, of three requests each
+            aws.mode = "ok"
+            await asyncio.gather(*calls)
+        assert len(services.refused) > 350
 
 
 async def test_refused_credentials_that_the_source_repeats_end_the_call(
