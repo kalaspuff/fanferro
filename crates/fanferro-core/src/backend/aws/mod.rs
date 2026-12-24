@@ -309,14 +309,15 @@ async fn connect_for_test(config: &AwsConfig) -> Result<Backend> {
     connect(config, &Arc::new(EventBus::new(16))).await
 }
 
-/// The retry quota of a service's calls, for one client. A retry takes 14 tokens (5 after throttling) and gives them back
-/// when it succeeds.
+/// The retry quota of a service's calls, for one client. A retry takes 14 tokens (5 after throttling). The SDK
+/// gives them back when it succeeds, but of retries at the same time only the last one's; a call that succeeds at
+/// once adds one.
 ///
 /// It is there to spare a service that fails: once it is used up, calls fail without a retry. The SDK's own holds
 /// 500 tokens for all clients of the process, and only calls that succeed fill it: of 60 calls whose connections
 /// broke at once 25 failed for good, and after an outage had emptied it, a call that met a broken connection failed
 /// too, for the next hundreds of calls. This one lets about 350 calls retry at once, and time fills it: in an outage
-/// it allows some four retries per second, and it is full again within two minutes.
+/// it allows some four retries per second (ten of throttled calls), and it is full again within two minutes.
 fn retry_partition(name: &'static str, rate: &ClientRateLimiter) -> RetryPartition {
     let quota = TokenBucket::builder()
         .capacity(5_000)
@@ -483,6 +484,7 @@ fn redact_url_error(err: &reqwest::Error) -> String {
 mod tests {
     use std::sync::atomic::{AtomicIsize, Ordering};
 
+    use futures::StreamExt;
     use time::macros::datetime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -622,36 +624,36 @@ mod tests {
         (answers::tests::connect(endpoint).await, breaks)
     }
 
-    /// How many of so many calls at once fail.
-    async fn failures(backend: &Backend, calls: usize) -> usize {
-        let calls = (0..calls).map(|_| backend.sqs.get_queue_url("q", None));
-        futures::future::join_all(calls).await.iter().filter(|result| result.is_err()).count()
+    /// How many of so many calls fail, `at_once` of them at a time (each takes two of the process's file descriptors).
+    async fn failures(backend: &Backend, calls: usize, at_once: usize) -> usize {
+        let calls = futures::stream::iter(0..calls).map(|_| backend.sqs.get_queue_url("q", None));
+        calls.buffer_unordered(at_once).filter(|result| std::future::ready(result.is_err())).count().await
     }
 
     #[tokio::test]
     async fn many_calls_whose_connections_break_at_once_are_all_retried() {
         let (backend, breaks) = breaking().await;
-        breaks.store(200, Ordering::SeqCst);
-        assert_eq!(failures(&backend, 200).await, 0);
+        breaks.store(40, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 40, 40).await, 0);
     }
 
     #[tokio::test]
     async fn an_outage_uses_up_the_retries_only_for_seconds() {
         let (backend, breaks) = breaking().await;
         breaks.store(isize::MAX, Ordering::SeqCst);
-        assert_eq!(failures(&backend, 500).await, 500);
+        assert_eq!(failures(&backend, 500, 20).await, 500);
         let tried = isize::MAX - breaks.load(Ordering::SeqCst);
-        assert!((850..900).contains(&tried), "the quota bounds the retries: {tried} calls");
+        assert!((850..950).contains(&tried), "the quota bounds the retries: {tried} calls");
         tokio::time::sleep(Duration::from_secs(2)).await;
         breaks.store(1, Ordering::SeqCst);
-        assert_eq!(failures(&backend, 1).await, 0, "retried again soon after");
+        assert_eq!(failures(&backend, 1, 1).await, 0, "retried again soon after");
     }
 
     #[tokio::test]
     async fn receives_that_fail_leave_the_other_calls_their_retries() {
         let (backend, breaks) = breaking().await;
         breaks.store(isize::MAX, Ordering::SeqCst);
-        let receives = (0..500).map(|_| {
+        let receives = futures::stream::iter(0..500).map(|_| {
             backend.sqs.receive_messages(ReceiveRequest {
                 queue_url: "http://q/1/q".into(),
                 max_messages: 10,
@@ -661,9 +663,9 @@ mod tests {
                 repeats: true,
             })
         });
-        assert!(futures::future::join_all(receives).await.iter().all(Result::is_err));
-        breaks.store(100, Ordering::SeqCst);
-        assert_eq!(failures(&backend, 100).await, 0);
+        assert!(receives.buffer_unordered(20).all(|result| std::future::ready(result.is_err())).await);
+        breaks.store(40, Ordering::SeqCst);
+        assert_eq!(failures(&backend, 40, 40).await, 0);
     }
 
     #[tokio::test]

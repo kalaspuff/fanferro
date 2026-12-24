@@ -250,7 +250,7 @@ envelope, AWS trace header), `attribute_keys` (`traceparent`, `tracestate`), `pr
 
 `AwsRetry`: `max_attempts` (5), `mode` (`"standard"`), `initial_backoff` (0.2), `max_backoff` (20.0).
 Each client has a retry quota per service, about 350 retries at once and four per second while calls keep
-failing; a call beyond it fails with the error it met.
+failing, and one of its own for the receives of consumers; a call beyond it fails with the error it met.
 A receive of a consumer is tried at most twice, and once if it got no answer in time: the consumer repeats it.
 
 `Timeouts`: `connect` (3.1), `read` (10.0: until the response starts; long polls get at least

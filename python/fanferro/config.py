@@ -42,8 +42,8 @@ class AwsRetry:
     and only once when it got no answer in time.
 
     Retries have a quota for each client and service, which spares a service that fails: about 350 calls can be
-    retried at once, and while calls keep failing some four per second. A call beyond it fails with the
-    error it met, which still says whether it is ``retryable``.
+    retried at once, and while calls keep failing some four per second (the receives of consumers have a quota of
+    their own). A call beyond it fails with the error it met, which still says whether it is ``retryable``.
 
     Attributes:
         max_attempts: Attempts per call including the first (``1`` disables retries).
