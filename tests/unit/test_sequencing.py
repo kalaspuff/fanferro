@@ -14,12 +14,14 @@ class _Consumer:
     def __init__(self, outcomes: dict[str, str | None]) -> None:
         self.outcomes = outcomes
         self.redeliveries: dict[str, list[str]] = {}  # released message -> what arrives meanwhile
-        self.sequencer = _GroupSequencer(cast(Any, self))
+        self._sequencer = _GroupSequencer(cast(Any, self))
         self.tasks: list[asyncio.Task[None]] = []
         self.ran: list[str] = []
         self.released: list[str] = []
         self.handed_back: dict[str, int] = {}
         self._waiting = 0
+        self._state = "running"
+        self._drain_deadline: float | None = None
 
     def _spawn(self, coroutine: Any) -> None:
         self.tasks.append(asyncio.ensure_future(coroutine))
@@ -33,7 +35,7 @@ class _Consumer:
     async def _release_quietly(self, delivery: str) -> None:
         self.released.append(delivery)
         for redelivered in self.redeliveries.get(delivery, []):
-            self.sequencer.submit("g", cast(Any, redelivered))
+            self._sequencer.submit("g", cast(Any, redelivered))
         await asyncio.sleep(0)
 
     def _note_handed_back(self, delivery: str) -> None:
@@ -49,7 +51,7 @@ class _Consumer:
 
     async def run(self, *deliveries: str) -> None:
         for delivery in deliveries:
-            self.sequencer.submit("g", cast(Any, delivery))
+            self._sequencer.submit("g", cast(Any, delivery))
         while not all(task.done() for task in self.tasks):
             await asyncio.gather(*self.tasks)
 

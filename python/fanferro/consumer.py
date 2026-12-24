@@ -469,8 +469,12 @@ class _GroupSequencer:
         self._consumer._spawn(self._drain(group))
 
     def _over(self) -> bool:
-        """Whether the consumer stopped since it made this sequencer (and maybe started again)."""
-        return self._consumer._sequencer is not self or self._consumer._state == "stopped"
+        """Whether no message may begin any more: the consumer stopped (and maybe started again), or drained enough."""
+        consumer = self._consumer
+        if consumer._sequencer is not self or consumer._state == "stopped":
+            return True
+        deadline = consumer._drain_deadline
+        return consumer._state == "stopping" and deadline is not None and time.monotonic() >= deadline
 
     async def _drain(self, group: str) -> None:
         queue = self._pending[group]
@@ -483,7 +487,9 @@ class _GroupSequencer:
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._consumer._forget_handed_back(delivery)
                 if self._over():
-                    # The handler ignored its cancellation, and outlasted the stop: the rest went back with it.
+                    # The handler ignored its cancellation: the stop hands the rest back, or leaves it.
+                    for other in queue:
+                        self._consumer._note_handed_back(other)
                     queue.clear()
                 elif outcome not in ("acked", "discarded", "dead_lettered"):
                     # The message comes back: hand back the rest of its batch, so that SQS
