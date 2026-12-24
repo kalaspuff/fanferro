@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
+import gc
 import json
+import logging
 import time
-from typing import Annotated, Any
+import weakref
+from typing import Annotated, Any, ClassVar
 
 import pydantic
 import pydantic.dataclasses
@@ -278,3 +281,84 @@ class _AsWritten:
 
     def unwrap(self, wire: fanferro.envelopes.WireMessage) -> None:
         return None
+
+
+class PanicException(BaseException):
+    """Stands in for ``pyo3_runtime.PanicException``, which cannot be imported and is no Exception either."""
+
+
+class _Panicking:
+    name = "panicking"
+
+    def wrap(self, payload: fanferro.Payload) -> fanferro.WireMessage:
+        return fanferro.WireMessage(payload.data, {})
+
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        if wire.body == b"panic":
+            raise PanicException("index 7 is not a char boundary of `hidden`")
+        return fanferro.Payload(wire.body)
+
+
+async def test_messages_whose_decoding_panics_are_dead_lettered(caplog: pytest.LogCaptureFixture) -> None:
+    # Their task ended without a word, and they came back at once: 400 times a second, until SQS moved them.
+    client = memory_client(envelope=_Panicking(), accept_envelopes=[_Panicking()])
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+    assert queue.dead_letter_queue is not None
+    handled = []
+
+    async def handle(message: fanferro.Message[bytes]) -> None:
+        handled.append(message.data)
+
+    def broken_hook(event: fanferro.Event) -> None:
+        raise ValueError("a broken hook")  # logged with its context
+
+    client.events.subscribe("message.decode_failed", broken_hook)
+    async with client:
+        for body in (b"one", b"panic", b"two"):
+            await queue.send(body)
+        consumer = client.consumer(queue, handle, wait_time=1)
+        async with asyncio.timeout(5):
+            await consumer.run_until_idle(pending=True)
+        [dead] = await queue.dead_letter_queue.peek()
+    assert sorted(handled) == [b"one", b"two"]
+    assert consumer.stats().decode_failures == 1
+    assert dead.dead_letter_info is not None
+    # The panic's own text may quote the message.
+    assert dead.dead_letter_info.error_type == "fanferro.errors.EnvelopeError"
+    assert "panicked" in (dead.dead_letter_info.error_message or "")
+    assert "hidden" not in f"{dead.dead_letter_info} {caplog.text}"
+    assert "cannot decode message" in caplog.text
+    assert "a broken hook" in caplog.text
+
+
+class _RefusalError(Exception):
+    raised: ClassVar[list[weakref.ref[_RefusalError]]] = []
+
+    def __init__(self) -> None:
+        self.raised.append(weakref.ref(self))
+
+
+class _Refusing(_Panicking):
+    def unwrap(self, wire: fanferro.WireMessage) -> fanferro.Payload | None:
+        raise _RefusalError
+
+
+async def test_what_cannot_be_decoded_is_freed_without_the_garbage_collector() -> None:
+    # The error refers to the frame that held the delivery, with up to 1 MiB of body.
+    client = memory_client(envelope=_Panicking(), accept_envelopes=[_Refusing()])
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+
+    async def handle(message: fanferro.Message[bytes]) -> None:
+        raise AssertionError(message)
+
+    logging.disable()  # pytest keeps the records, with their errors
+    gc.disable()
+    try:
+        async with client:
+            await queue.send(b"one")
+            async with asyncio.timeout(5):
+                await client.consumer(queue, handle, wait_time=1).run_until_idle(pending=True)
+            assert [error() for error in _RefusalError.raised] == [None]
+    finally:
+        gc.enable()
+        logging.disable(logging.NOTSET)
