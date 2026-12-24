@@ -18,6 +18,10 @@ const EMPTY_RECEIVE_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// slots are back after this instead of after a whole `wait_time`.
 const EXTRA_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long a receive after a failed one waits for messages. Without an answer it is given up 15 s after that: a full
+/// long poll that is sent while the network is gone would find out 35 s later that it has long been back.
+const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One receive loop. Runs until the engine's receive token is cancelled; an `extra` loop (see
 /// [`EngineInner::add_poller`]) ends earlier, at its first receive that does not come back full
 /// or when no full batch of in-flight slots becomes free within `receive_batch_wait`.
@@ -69,7 +73,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
         let request = ReceiveRequest {
             queue_url: inner.settings.queue_url.clone(),
             max_messages: u8::try_from(requested).unwrap_or(10),
-            wait_time,
+            wait_time: if consecutive_failures == 0 { wait_time } else { wait_time.min(PROBE_WAIT_TIME) },
             visibility_timeout: Some(inner.settings.visibility_timeout),
             attempt_id: attempt.as_ref().map(|(id, _)| id.clone()),
             repeats: true,
