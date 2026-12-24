@@ -69,28 +69,30 @@ MAIN = "main"
 
 type Json = dict[str, Any]
 
+SINCE_0_11 = r"(?!0\.10\.).*"  # later releases too, and this checkout
+
 KNOWN = (
     # (writers, readers, what, why): what these readers refuse of what these writers wrote, and why that is right.
     (
-        r"0\.1[12]\..*|main",
+        SINCE_0_11,
         r"0\.10\..*",
         r"(messages|raw|wrapped|outbox): .*dataclass-duration",
         "timedeltas are ISO 8601 durations since 0.11.0 (ADR 0018): upgrade consumers before producers",
     ),
     (
-        r"0\.1[12]\..*|main",
+        SINCE_0_11,
         r"0\.10\..*",
         r"outbox: (raw 30 attributes|every prepared message is accepted|refused messages .*)",
         "relays of 0.10.1 take ten attributes and give a row with more up, which stays in the table: upgrade first",
     ),
     (
         r"0\.10\..*",
-        r"0\.1[12]\..*|main",
+        SINCE_0_11,
         r"idempotency: long id .*",
         "ids over 200 characters are keyed by their hash since 0.11.0: such a message may be processed once more",
     ),
     (
-        r"0\.1[12]\..*|main",
+        SINCE_0_11,
         r"0\.10\..*",
         r"idempotency: long id .*",
         "ids over 200 characters are keyed by their hash since 0.11.0: such a message may be processed once more",
@@ -182,6 +184,16 @@ class Case:
     body: Any
     options: Json = dataclasses.field(default_factory=dict)
     offload: Json | None = None
+
+    @property
+    def through_topic(self) -> bool:
+        """Whether it is published to a topic too."""
+        return self.name.split()[0] in ("raw", "cloudevents") and "300" not in self.name
+
+    @property
+    def prepared(self) -> bool:
+        """Whether it is stored in an outbox too."""
+        return self.name.startswith(("raw", "tomo", "bare")) and not self.offload
 
 
 def cases() -> list[Case]:
@@ -393,9 +405,7 @@ async def send_cases(setup: Setup, name: Callable[[str], str]) -> None:
             mine = [case for case in every if json.dumps(case.offload) == key]
             await client.provision()
             await asyncio.gather(*(queue.send(case.body, id=case.name, **case.options) for case in mine))
-            through = [
-                case for case in mine if case.name.split()[0] in ("raw", "cloudevents") and "300" not in case.name
-            ]
+            through = [case for case in mine if case.through_topic]
             await asyncio.gather(*(topic.publish(case.body, id=case.name, **case.options) for case in through))
     async with setup.client() as client:
         fifo = client.queue(name("messages") + ".fifo")
@@ -513,7 +523,7 @@ async def prepare_rows(setup: Setup, name: Callable[[str], str], *, rows: int = 
         prepared = []
         for case in cases():
             queue = (client if case.offload is None else offloading).queue(name("outbox"))
-            if case.name.startswith(("raw", "tomo", "bare")) and not case.offload:
+            if case.prepared:
                 prepared.append(await queue.prepare(case.body, id=case.name, delay=0, **case.options))
         fifo, topic = client.queue(name("outbox") + ".fifo"), client.topic(name("outbox-topic"))
         client.subscription(topic, name("outbox"))
@@ -914,8 +924,13 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
         own, written = results["read"][writer][writer], results["write"][writer]
         for case in ("messages", "raw", "wrapped"):
             check(writer, writer, f"{case}: every case is read by its own version", [], own[case]["refused"])
-        sent = len(cases()) - (writer == "0.10.1")  # without the one of 30 attributes
-        check(writer, writer, "messages: every case arrives", sent, len(own["messages"]["seen"]))
+        # Each version is compared with what the writer's own reads: that has to be all of it, or nothing is compared.
+        sent = [case for case in cases() if not (writer.startswith("0.10.") and case.name == "raw 30 attributes")]
+        through = sum(case.through_topic for case in sent)
+        for case, count in (("messages", len(sent)), ("raw", through), ("wrapped", through)):
+            check(writer, writer, f"{case}: every case arrives", count, len(own[case]["seen"]))
+        prepared = sum(case.prepared for case in sent) + 1  # and one to a topic
+        check(writer, writer, "outbox: every case arrives", prepared, len(own["outbox"]["json"]["seen"]))
         for reader in versions:
             seen, back = results["read"][reader][writer], results["return"][writer][reader]
             for case in ("messages", "raw", "wrapped"):
@@ -924,7 +939,8 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
                 order = [f"fifo-{n}" for n in range(10) if n % 2 == group]
                 for what, names in (("messages", seen["fifo"]), ("outbox", seen["outbox"]["json fifo"])):
                     check(writer, reader, f"{what}: order in a FIFO group", order, [n for n in names if n in order])
-            for strategy, again in seen["retries"].items():
+            for strategy in STRATEGIES:
+                again = seen["retries"][strategy]
                 check(writer, reader, f"retries: {strategy}: what the second attempt sees",
                       own["retries"][strategy]["seen"], again["seen"])  # fmt: skip
                 check(
@@ -989,13 +1005,22 @@ def compare_outbox(findings: Findings, writer: str, reader: str, own: Json, seen
     compare_reads(findings, writer, reader, "outbox relay", {"seen": expected, "refused": [], "dead": 0}, relayed)
 
 
+def release(version: str) -> str:
+    """The number of a release, as the unit tests sort the samples by it (and none of a checkout)."""
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise argparse.ArgumentTypeError(f"{version!r} is no release such as 0.12.0")
+    return version
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="let releases and this checkout read what each other writes")
-    run.add_argument("versions", nargs="*", default=list(RELEASES), metavar="VERSION", help="releases on PyPI")
+    run.add_argument(
+        "versions", nargs="*", type=release, default=list(RELEASES), metavar="VERSION", help="releases on PyPI"
+    )
     sample = commands.add_parser("sample", help="record what a version writes for the unit tests")
-    sample.add_argument("versions", nargs="+", metavar="VERSION", help="a release on PyPI, or main for this checkout")
+    sample.add_argument("versions", nargs="+", metavar="VERSION", type=release, help="a release on PyPI")
     for command in (run, sample):
         command.add_argument(
             "--keep", type=Path, metavar="DIR", help="keep environments and results here, and reuse them"
@@ -1038,8 +1063,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 def environment(folder: Path, version: str) -> Path:
     """An environment with a release from PyPI and the libraries of this one: its Python."""
-    if version == MAIN:
-        return Path(sys.executable)
     python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.exists():
         libraries = [f"fanferro=={version}", "pydantic", "msgspec", "protobuf"]
