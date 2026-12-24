@@ -102,6 +102,8 @@ idempotency store could not reach what it asks: 10 s, 80 s, 11 minutes
 and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
 _UNASKED_DELAY = 300.0
 """The least that one goes back for whose source was not even asked, since it is silent. That is no attempt."""
+_DENIED_COPIES = 600.0
+"""How long no message goes back as a copy after ``sqs:SendMessage`` on the queue was denied."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
 _DEADLINE_GRACE = 0.25
@@ -731,7 +733,7 @@ class Consumer:
         # while an earlier message of its group was retried (by SQS message id).
         self._handed_back: dict[str, int] = {}
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
-        self._copies_denied = False  # the consumer may not send to its queue
+        self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
         self._settler = _Settler(self)
         self._stats = _Stats()
@@ -2334,7 +2336,7 @@ class Consumer:
         delivery = message.delivery
         attributes = message.raw_attributes
         room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
-        copy = room and self._copies and not self._copies_denied
+        copy = room and self._copies and time.monotonic() >= self._no_copies_until
         message._begin("requeued" if copy else "retried")
         try:
             if copy:
@@ -2359,15 +2361,18 @@ class Consumer:
                 exception=settle_error,
             )
         except FanferroError as settle_error:
-            if copy and isinstance(settle_error, AccessDeniedError):
+            # Refused credentials are access errors too, but they pass, and a receive needs them as well.
+            if copy and isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or ""):
+                self._note_handed_back(delivery)  # its next receive here is not an attempt
                 # The consumer needs no permission to send to its queue otherwise.
-                told, self._copies_denied = self._copies_denied, True
+                now = time.monotonic()
+                told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
                 if not told:
                     self._emit(
                         EventKind.CONFIG_WARNING,
                         f"consumer {self.name} may not send to its queue (sqs:SendMessage), as it does to hand back "
-                        "messages that were not tried: until it is restarted they go back themselves, which counts "
-                        "towards the queue's maxReceiveCount",
+                        "messages that were not tried: for the next ten minutes they go back themselves, which "
+                        "counts towards the queue's maxReceiveCount",
                         message=message,
                         exception=settle_error,
                     )

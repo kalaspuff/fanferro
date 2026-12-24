@@ -121,6 +121,10 @@ handler does not see it, but each time counts as an attempt and as a receive, so
 (`max_attempts` and `max_receive_count` of 5) an outage or a wrong policy may last about an hour before messages reach the
 dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 
+With `RetryPolicy(strategy="requeue")` on a standard queue whose `maxReceiveCount` is lower than `max_attempts`, the messages go
+back as copies, which are no receives, so that SQS does not dead-letter them before their attempts are used up. A copy waits for 15 minutes at most:
+with the default of 5 attempts that makes about 27 minutes in all, so raise `max_attempts` to survive a longer outage.
+
 * It is the same on standard and FIFO queues (where the message's group waits behind it, as behind one whose handler
   failed), with `heartbeat=False` and in AWS Lambda. `RetryPolicy(max_attempts=...)` applies, its backoff does not.
 * Alarm on `payload.unavailable` and `sns.certificate_unavailable`: they tell of it with the first message, and then once a
