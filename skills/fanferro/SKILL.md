@@ -43,6 +43,8 @@ it moves them but leaves requeued ones the attempts they have used.
    on `async def h(messages: list[fanferro.Message[T]])`; return `fanferro.BatchResult(failed=...)` to fail
    only some messages, never buffer messages yourself with `auto_ack=False`.
 7. Business events from DB writes go through the transactional outbox (`topic.prepare()` + `fanferro.outbox.OutboxRelay`).
+   Give the clients of the application and the relay the same `large_payloads=`: without it `prepare()` raises
+   `MessageTooLargeError` for a message over the size limit (before the transaction: nothing is stored).
    Use `fanferro.outbox.SqliteOutbox`, or the PostgreSQL store of `fanferro guide patterns`, rather than a store of
    your own, and test any other with `fanferro.testing.check_outbox_store(...)` on its real database.
 8. ≤ 100 message attributes, for routing and filtering rather than data (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,

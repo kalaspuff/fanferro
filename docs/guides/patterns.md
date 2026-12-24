@@ -9,7 +9,9 @@ database the source of truth:
 1. Encode the message before the transaction, `prepared = await topic.prepare(event)`, and insert
    `prepared.message_id`, `prepared.to_json()` and `prepared.fifo_group` into a table in the
    transaction. `prepare` looks the topic up once, then needs no network: an event that needs a value
-   from the transaction (a new balance) can be prepared inside it once the client is provisioned.
+   from the transaction (a new balance) can be prepared inside it once the client is provisioned. It refuses
+   a message that could not be sent, such as one that is [too large](publishing.md#prepared-messages): tell the
+   user then, since nothing is stored yet.
 2. A relay publishes pending rows and marks them: create `OutboxRelay(client, store)`, and `client.run()`
    [runs it](#running-the-relay). The store is a small class on your database: use the one below for
    PostgreSQL, `SqliteOutbox` for SQLite, or write one and [check it](#checking-a-store).
@@ -183,8 +185,10 @@ The relay needs no topics or queues declared: a row holds the ARN or URL of its 
 region, credentials that may publish there, and the application's `large_payloads=`, `bucket_prefix=`,
 `topic_prefix=` and `queue_prefix=`, since a large payload is uploaded when the row is published. The simplest is
 one function of yours that builds the client for both, with `auto_provision=False` for the relay: else it looks up
-topics and buckets as it starts, and the process ends if AWS is away. Without `large_payloads=`, a message over the
-[size limits](publishing.md#size-limits) is stored, refused when it is published, and given up: give both a bucket.
+topics and buckets as it starts, and the process ends if AWS is away. `prepare` raises
+`MessageTooLargeError` for a message over the [size limits](publishing.md#size-limits) when the application's
+client has no `large_payloads=`, whatever the relay has, before anything is stored. One that the application may
+offload and the relay may not is refused as it is published, and given up: give both the same bucket.
 
 Only a topic or queue with a `large_payloads=` of its own must be declared on the relay's client as well.
 
@@ -253,7 +257,9 @@ spent behind an earlier row of its group, and errors that would refuse any messa
 expired credentials, a KMS key, a topic or queue that does not exist) do not count as attempts. Rows of a
 destination that is gone for good wait too: set `abandoned_at` (`abandoned = 1`) yourself.
 
-**Only a row that is refused for what it is** (an invalid attribute, too large) is given up, after
+**Only a row that is refused for what it is** (`prepare` refuses most of them before they are stored; one is left
+when the relay has no `large_payloads=`, a limit is lower than `prepare` knew, or an earlier version of fanferro
+stored it) is given up, after
 `OutboxRelay(max_attempts=10)` such attempts, with `mark_abandoned`; its FIFO group then goes on with its next
 row. Inspect given-up rows, and reset `abandoned_at` (`abandoned = 0` in a `SqliteOutbox`) to relay them again: a row
 of a FIFO group then goes out after later ones of its group.

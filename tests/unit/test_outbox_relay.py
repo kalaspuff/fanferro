@@ -16,6 +16,7 @@ from fanferro import outbox as outbox_module
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import drain, wait_for
 from fanferro.testing import memory_client as make_client
+from tests.helpers import with_size_limit
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -432,15 +433,13 @@ async def test_a_record_refused_for_itself_does_not_hide_that_its_destination_re
     # The oldest record is too large: trying the destination with it would never succeed.
     broker = fanferro.MemoryBroker()
     client = make_client(broker=broker)
-    queue = client.queue(
-        "outbox-recovers.fifo" if fifo else "outbox-recovers",
-        attributes=fanferro.QueueAttributes(max_message_size=1024),
-    )
+    queue = client.queue("outbox-recovers.fifo" if fifo else "outbox-recovers")
     outbox = InMemoryOutbox()
     async with client:
 
         async def add(body: dict[str, object], group: str) -> str:
-            return outbox.add(await (queue.prepare(body, group_id=group) if fifo else queue.prepare(body)))
+            prepared = await (queue.prepare(body, group_id=group) if fifo else queue.prepare(body))
+            return outbox.add(with_size_limit(prepared, 1024))
 
         too_large = await add({"blob": "x" * 2000}, "a")
         behind = await add({"n": 0}, "a")

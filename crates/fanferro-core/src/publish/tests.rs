@@ -149,6 +149,71 @@ async fn offloads_large_messages() {
     assert_eq!(client.metrics().payloads_offloaded.get(), 1);
 }
 
+/// Whatever publishing refuses before the network, a check refuses with the same error.
+#[tokio::test]
+async fn a_check_refuses_what_a_publish_refuses_before_the_network() {
+    let (_, client) = setup(ClientConfig::default()).await;
+    let queue = |fifo: bool| Destination::Queue {
+        url: "https://sqs/none".into(),
+        fifo,
+        content_based_deduplication: false,
+        max_message_size: Some(20),
+    };
+    let topic = Destination::Topic {
+        arn: "arn:aws:sns:us-east-1:000000000000:none".into(),
+        fifo: false,
+        content_based_deduplication: false,
+        max_message_size: None,
+    };
+    let valid = message("m", "hello");
+    let grouped = OutgoingMessage { group_id: Some("g".into()), ..valid.clone() };
+    let delayed = |seconds| Some(Duration::from_secs(seconds));
+    let cases = [
+        (queue(false), OutgoingMessage { message_id: String::new(), ..valid.clone() }),
+        (queue(false), OutgoingMessage { trace_header: Some("\n".into()), ..valid.clone() }),
+        (queue(false), OutgoingMessage { subject: Some("s".into()), ..valid.clone() }),
+        (queue(false), OutgoingMessage { delay: delayed(901), ..valid.clone() }),
+        (queue(false), OutgoingMessage { deduplication_id: Some("d".into()), ..valid.clone() }),
+        (queue(false), OutgoingMessage { group_id: Some("a b".into()), ..valid.clone() }),
+        (queue(false), message("m", "")),
+        (queue(false), message("m", "longer than twenty bytes")),
+        (queue(true), valid.clone()),
+        (queue(true), OutgoingMessage { delay: delayed(1), ..grouped.clone() }),
+        (queue(true), OutgoingMessage { deduplication_id: Some("a b".into()), ..grouped.clone() }),
+        (queue(true), OutgoingMessage { message_id: "a b".into(), ..grouped.clone() }),
+        (topic.clone(), OutgoingMessage { delay: delayed(1), ..valid.clone() }),
+        (topic.clone(), message("m", &"x".repeat(262_145))),
+    ];
+    for (destination, message) in cases {
+        let checked = client.check(None, &destination, &message).unwrap_err();
+        let published = client.publish(&destination, message.clone()).await.unwrap_err();
+        assert!(published.aws().is_none(), "{published}");
+        assert_eq!(checked.to_string(), published.to_string(), "{message:?}");
+    }
+    for (destination, message) in [
+        (queue(false), OutgoingMessage { delay: delayed(900), ..valid.clone() }),
+        (queue(false), message("m", &"x".repeat(20))),
+        (queue(true), grouped),
+        (topic, OutgoingMessage { subject: Some("s".into()), ..message("m", &"x".repeat(262_144)) }),
+    ] {
+        client.check(None, &destination, &message).unwrap();
+        // It gets as far as the network, where there is no such queue or topic.
+        assert!(client.publish(&destination, message).await.unwrap_err().aws().is_some());
+    }
+    // A destination's own large payload settings count, rather than the client's.
+    let settings = serde_json::from_str(r#"{"bucket": "payloads"}"#).unwrap();
+    let offloading = client.transport().with_offload(Some(settings)).unwrap();
+    let large = message("m", &"x".repeat(2000));
+    let wide = Destination::Queue {
+        url: "https://sqs/none".into(),
+        fifo: false,
+        content_based_deduplication: false,
+        max_message_size: Some(1024),
+    };
+    assert!(client.check(None, &wide, &large).is_err());
+    client.check(Some(&offloading), &wide, &large).unwrap();
+}
+
 #[tokio::test]
 async fn too_large_messages_fail_fast() {
     let (_, client) = setup(ClientConfig::default()).await;

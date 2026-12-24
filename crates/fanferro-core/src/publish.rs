@@ -253,6 +253,22 @@ pub(crate) fn entry_error(service: &'static str, operation: &'static str, error:
 }
 
 impl Client {
+    /// Checks `message` as [`Client::publish_with`] does before it calls AWS, without sending it: a message
+    /// stored to be published later (in an outbox) fails before it is stored.
+    ///
+    /// Tells what this client would refuse, with `transport` (the client's own by default) and with what
+    /// `destination` says about the resource, not what AWS would.
+    pub fn check(
+        &self,
+        transport: Option<&Transport>,
+        destination: &Destination,
+        message: &OutgoingMessage,
+    ) -> Result<()> {
+        validate(destination, message)?;
+        let transport = transport.unwrap_or(&self.inner.transport);
+        transport.check(&message.wire, &message.message_id, destination.max_message_size())
+    }
+
     async fn prepare(
         &self,
         transport: &Transport,

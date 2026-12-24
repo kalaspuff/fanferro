@@ -77,23 +77,12 @@ pub struct DecodedBody {
     pub pointer: Option<PayloadPointer>,
 }
 
-/// Checks the attributes of `wire` as [`Transport::encode`] does for a message sent inline: names,
-/// values, the transport's reserved names and the count, including the encoding attribute a body
-/// that is not SQS-safe text gets.
-///
-/// For messages encoded later, such as prepared ones stored in an outbox, so that they fail where
-/// they are built rather than when they are sent. Offloading a payload adds checks of its own (the pointer takes an attribute).
-pub fn validate_wire(wire: &WireMessage) -> Result<()> {
-    refuse_transport_attributes(&wire.attributes)?;
-    if wire.body.is_empty() {
-        return Err(empty_body());
-    }
-    if as_sqs_safe_text(&wire.body).is_some() {
-        return validate_attributes(&wire.attributes);
-    }
-    let mut attributes = wire.attributes.clone();
-    attributes.insert(reserved::ENCODING.into(), AttributeValue::string("base64"));
-    validate_attributes(&attributes)
+/// How [`Transport::encode`] sends a message, decided before anything is uploaded.
+enum Plan<'a> {
+    /// As it is; a body that is not SQS-safe text in base64.
+    Inline { base64: bool },
+    /// Its body in S3, and a pointer to it in the message.
+    Offload(&'a OffloadSettings),
 }
 
 /// SQS (`MissingParameter`) and SNS (`Empty message`) refuse an empty body: refused before the
@@ -160,19 +149,32 @@ impl Transport {
         Self::new(self.backend.clone(), offload, (*self.fetch).clone())
     }
 
-    /// Encodes `wire` for a destination whose size limit is `limit` bytes. Takes the wire message,
-    /// so that its body and attributes are moved, not copied, into the outgoing body (or the upload
-    /// of an offloaded payload).
-    pub async fn encode(&self, wire: WireMessage, message_id: &str, limit: usize) -> Result<OutgoingBody> {
-        let WireMessage { body, mut attributes } = wire;
-        refuse_transport_attributes(&attributes)?;
-        make_numbers_sendable(&mut attributes);
-        let is_text = as_sqs_safe_text(&body).is_some();
+    /// Checks `wire` as [`Transport::encode`] does before it uploads or returns anything, for messages
+    /// encoded later (prepared ones stored in an outbox), so that they fail where they are built.
+    ///
+    /// What it accepts, `encode` can still refuse for one reason: a presigned URL, whose length is known
+    /// once it is signed, that does not fit into the message.
+    pub fn check(&self, wire: &WireMessage, message_id: &str, limit: usize) -> Result<()> {
+        self.plan(&wire.body, &mut wire.attributes.clone(), message_id, limit).map(|_| ())
+    }
+
+    /// Decides how a message is sent, and refuses one that cannot be. Brings `attributes` into the form in
+    /// which they are sent, except for the pointer's own.
+    fn plan(
+        &self,
+        body: &Bytes,
+        attributes: &mut MessageAttributes,
+        message_id: &str,
+        limit: usize,
+    ) -> Result<Plan<'_>> {
+        refuse_transport_attributes(attributes)?;
+        make_numbers_sendable(attributes);
+        let is_text = as_sqs_safe_text(body).is_some();
         let inline_body_len = if is_text { body.len() } else { base64_len(body.len()) };
         if !is_text {
             attributes.insert(reserved::ENCODING.into(), AttributeValue::string("base64"));
         }
-        let size = inline_body_len + attributes_encoded_len(&attributes);
+        let size = inline_body_len + attributes_encoded_len(attributes);
 
         // Offloading also takes messages the destination could not take inline, however high the
         // threshold is (an SNS topic's 256 KiB, a queue's lower MaximumMessageSize).
@@ -190,36 +192,26 @@ impl Transport {
                     attributes.len(),
                 )));
             }
-            validate_attributes(&attributes)?;
-            let attributes_len = attributes_encoded_len(&attributes);
-            if attributes_len > limit {
-                return Err(Error::MessageTooLarge { size: attributes_len, limit, offloaded: true });
-            }
-            let payload_len = body.len();
+            validate_attributes(attributes)?;
             // Before hashing and uploading: consumers would refuse it, and S3 takes at most 5 GiB.
             let payload_limit = settings.payload_limit();
-            if payload_len as u64 > payload_limit {
-                return Err(Error::PayloadTooLarge { size: payload_len as u64, limit: payload_limit });
+            if body.len() as u64 > payload_limit {
+                return Err(Error::PayloadTooLarge { size: body.len() as u64, limit: payload_limit });
             }
-            let pointer = claim_check::offload(&self.backend, settings, message_id, body).await?;
-            match pointer.format {
-                PointerFormat::Fanferro => {
-                    attributes.insert(reserved::CLAIM_CHECK.into(), AttributeValue::string("v1"));
-                }
-                PointerFormat::AwsExtended => {
-                    attributes.insert(
-                        reserved::EXTENDED_PAYLOAD_SIZE.into(),
-                        AttributeValue::number(payload_len.to_string()),
-                    );
-                }
+            let pointer = PayloadPointer::unsigned(settings, message_id, body.len());
+            let outgoing = pointed(attributes.clone(), &pointer)?;
+            // The pointer names the object, whose key holds the message id.
+            if as_sqs_safe_text(&outgoing.body).is_none() {
+                return Err(Error::validation(format!(
+                    "the payload of message {message_id:?} cannot be offloaded: its id (or the key_prefix of the large \
+                     payloads) is part of the pointer to it and contains characters that SQS/SNS do not accept"
+                )));
             }
-            let outgoing = OutgoingBody { body: Bytes::from(pointer.to_body()?), attributes, offloaded: Some(pointer) };
-            validate_attributes(&outgoing.attributes)?;
             let size = outgoing.encoded_len();
             if size > limit {
                 return Err(Error::MessageTooLarge { size, limit, offloaded: true });
             }
-            return Ok(outgoing);
+            return Ok(Plan::Offload(settings));
         }
         if size > limit {
             return Err(Error::MessageTooLarge { size, limit, offloaded: false });
@@ -227,9 +219,31 @@ impl Transport {
         if body.is_empty() {
             return Err(empty_body());
         }
-        let body = if is_text { body } else { Bytes::from(BASE64.encode(&body)) };
-        validate_attributes(&attributes)?;
-        Ok(OutgoingBody { body, attributes, offloaded: None })
+        validate_attributes(attributes)?;
+        Ok(Plan::Inline { base64: !is_text })
+    }
+
+    /// Encodes `wire` for a destination whose size limit is `limit` bytes. Takes the wire message,
+    /// so that its body and attributes are moved, not copied, into the outgoing body (or the upload
+    /// of an offloaded payload).
+    pub async fn encode(&self, wire: WireMessage, message_id: &str, limit: usize) -> Result<OutgoingBody> {
+        let WireMessage { body, mut attributes } = wire;
+        match self.plan(&body, &mut attributes, message_id, limit)? {
+            Plan::Inline { base64 } => {
+                let body = if base64 { Bytes::from(BASE64.encode(&body)) } else { body };
+                Ok(OutgoingBody { body, attributes, offloaded: None })
+            }
+            Plan::Offload(settings) => {
+                let pointer = claim_check::offload(&self.backend, settings, message_id, body).await?;
+                let outgoing = pointed(attributes, &pointer)?;
+                validate_attributes(&outgoing.attributes)?;
+                let size = outgoing.encoded_len();
+                if size > limit {
+                    return Err(Error::MessageTooLarge { size, limit, offloaded: true });
+                }
+                Ok(outgoing)
+            }
+        }
     }
 
     /// Decodes a received body (already unwrapped from an SNS notification, if any).
@@ -269,6 +283,20 @@ impl Transport {
             _ => Ok(()),
         }
     }
+}
+
+/// The message that carries `pointer` in place of its payload.
+fn pointed(mut attributes: MessageAttributes, pointer: &PayloadPointer) -> Result<OutgoingBody> {
+    match pointer.format {
+        PointerFormat::Fanferro => {
+            attributes.insert(reserved::CLAIM_CHECK.into(), AttributeValue::string("v1"));
+        }
+        PointerFormat::AwsExtended => {
+            let size = pointer.size.unwrap_or_default();
+            attributes.insert(reserved::EXTENDED_PAYLOAD_SIZE.into(), AttributeValue::number(size.to_string()));
+        }
+    }
+    Ok(OutgoingBody { body: Bytes::from(pointer.to_body()?), attributes, offloaded: Some(pointer.clone()) })
 }
 
 /// Whether a received message's body is a pointer to an offloaded payload (fanferro's format or the
@@ -358,6 +386,67 @@ mod tests {
         assert_eq!(transport.decode(out.body, out.attributes).await.unwrap().wire, wire);
     }
 
+    #[tokio::test]
+    async fn a_pointer_that_does_not_fit_is_refused_before_the_upload() {
+        let mut backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        let uploads =
+            Arc::new(crate::backend::testing::SlowUploads::new(backend.objects.clone(), std::time::Duration::ZERO));
+        backend.objects = uploads.clone();
+        backend.objects.create_bucket("payloads").await.unwrap();
+        for format in [PointerFormat::Fanferro, PointerFormat::AwsExtended] {
+            let transport =
+                Transport::new(backend.clone(), Some(offload(100, format)), FetchSettings::default()).unwrap();
+            let attributes = MessageAttributes::from([("a".into(), AttributeValue::string("x".repeat(500)))]);
+            let wire = WireMessage::new(Bytes::from(vec![b'x'; 5000]), attributes);
+            let fits = transport.encode(wire.clone(), "id", 1 << 20).await.unwrap().encoded_len();
+            assert_eq!(uploads.puts.take_peak(), 1);
+            transport.check(&wire, "id", fits).unwrap();
+            assert_eq!(transport.encode(wire.clone(), "id", fits).await.unwrap().encoded_len(), fits);
+            assert_eq!(uploads.puts.take_peak(), 1);
+            let expected = Error::MessageTooLarge { size: fits, limit: fits - 1, offloaded: true }.to_string();
+            assert_eq!(transport.check(&wire, "id", fits - 1).unwrap_err().to_string(), expected);
+            assert_eq!(transport.encode(wire, "id", fits - 1).await.unwrap_err().to_string(), expected);
+            assert_eq!(uploads.puts.take_peak(), 0, "nothing was uploaded");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_leaves_the_length_of_a_presigned_url_to_the_upload() {
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        backend.objects.create_bucket("payloads").await.unwrap();
+        for reference in [ReferenceMode::Url, ReferenceMode::Both] {
+            let settings = OffloadSettings { reference, ..offload(100, PointerFormat::Fanferro) };
+            let transport = Transport::new(backend.clone(), Some(settings), FetchSettings::default()).unwrap();
+            let wire = WireMessage::new(Bytes::from(vec![b'x'; 5000]), MessageAttributes::new());
+            let sent = transport.encode(wire.clone(), "id", 1 << 20).await.unwrap();
+            let fits = sent.encoded_len();
+            let url = sent.offloaded.unwrap().url.unwrap();
+            // Refused too early, it would not be refused by a client that sends it.
+            transport.check(&wire, "id", fits).unwrap();
+            transport.check(&wire, "id", fits - url.len()).unwrap();
+            assert_eq!(transport.encode(wire.clone(), "id", fits).await.unwrap().encoded_len(), fits);
+            let refused = transport.encode(wire.clone(), "id", fits - 1).await.unwrap_err();
+            assert!(matches!(refused, Error::MessageTooLarge { size, offloaded: true, .. } if size == fits));
+            // What the pointer takes without its URL is known.
+            assert!(transport.check(&wire, "id", fits - url.len() - 20).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_that_sqs_does_not_take_in_a_pointer_is_refused_before_the_upload() {
+        let backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        for format in [PointerFormat::Fanferro, PointerFormat::AwsExtended] {
+            let transport =
+                Transport::new(backend.clone(), Some(offload(100, format)), FetchSettings::default()).unwrap();
+            let wire = WireMessage::new(Bytes::from(vec![b'x'; 5000]), MessageAttributes::new());
+            let checked = transport.check(&wire, "a\u{FFFE}", 1 << 20).unwrap_err();
+            assert!(matches!(&checked, Error::Validation(text) if text.contains("its id")), "{checked}");
+            // There is no bucket: an upload would have failed for that.
+            let refused = transport.encode(wire, "a\u{FFFE}", 1 << 20).await.unwrap_err();
+            assert_eq!(refused.to_string(), checked.to_string());
+        }
+    }
+
     #[test]
     fn max_bytes_is_validated_and_defaults_to_what_consumers_download() {
         let settings: OffloadSettings = serde_json::from_str(r#"{"bucket": "b"}"#).unwrap();
@@ -395,7 +484,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn validate_wire_refuses_what_an_inline_encode_refuses() {
+    async fn check_refuses_what_an_inline_encode_refuses() {
         let (transport, _) = transport(None);
         let attributes = |count: usize| -> MessageAttributes {
             (0..count).map(|i| (format!("a{i}"), AttributeValue::string("x"))).collect()
@@ -413,7 +502,7 @@ mod tests {
             ),
             WireMessage::new(Bytes::new(), attributes(1)),
         ];
-        let valid: Vec<bool> = cases.iter().map(|wire| validate_wire(wire).is_ok()).collect();
+        let valid: Vec<bool> = cases.iter().map(|wire| transport.check(wire, "id", 1 << 20).is_ok()).collect();
         assert_eq!(valid, [true, false, true, false, false, false, false, false]);
         for (wire, valid) in cases.iter().zip(valid) {
             assert_eq!(transport.encode(wire.clone(), "id", 1 << 20).await.is_ok(), valid, "{wire:?}");

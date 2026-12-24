@@ -195,6 +195,13 @@ impl OffloadSettings {
         Ok(())
     }
 
+    /// Where a payload is stored. The body's hash is in the key: a message published again with the same id but
+    /// other bytes (CloudEvents stamp the time) must not replace the object an earlier copy points to, while
+    /// retries of the same bytes keep writing the same object.
+    fn object_key(&self, message_id: &str, sha256: &str) -> String {
+        format!("{}{message_id}/{sha256}", self.key_prefix)
+    }
+
     fn put_options(&self, sha256: String) -> PutOptions {
         PutOptions {
             sha256: Some(sha256),
@@ -391,6 +398,24 @@ struct AwsPointerJson {
 }
 
 impl PayloadPointer {
+    /// The pointer to a payload of `size` bytes stored under its `sha256`, without the presigned URL.
+    fn stored(settings: &OffloadSettings, message_id: &str, size: usize, sha256: String) -> Self {
+        let (bucket, key) = match settings.reference {
+            ReferenceMode::Url => (None, None),
+            ReferenceMode::S3 | ReferenceMode::Both => {
+                (Some(settings.bucket.clone()), Some(settings.object_key(message_id, &sha256)))
+            }
+        };
+        let sha256 = (settings.format == PointerFormat::Fanferro).then_some(sha256);
+        Self { bucket, key, url: None, size: Some(size as u64), sha256, format: settings.format }
+    }
+
+    /// A pointer as long as the one [`offload`] will return, before the payload is hashed and uploaded; a
+    /// presigned URL comes on top.
+    pub(super) fn unsigned(settings: &OffloadSettings, message_id: &str, size: usize) -> Self {
+        Self::stored(settings, message_id, size, "0".repeat(64))
+    }
+
     /// Serializes the pointer as a message body.
     pub fn to_body(&self) -> Result<String> {
         match self.format {
@@ -462,15 +487,12 @@ pub async fn offload(
     data: Bytes,
 ) -> Result<PayloadPointer> {
     let sha256 = sha256_hex(&data).await?;
-    // The body's hash in the key: a message published again with the same id but other bytes
-    // (CloudEvents stamp the time) must not replace the object an earlier copy points to, while
-    // retries of the same bytes keep writing the same object.
-    let key = format!("{}{}/{}", settings.key_prefix, message_id, sha256);
-    let size = data.len() as u64;
+    let pointer = PayloadPointer::stored(settings, message_id, data.len(), sha256.clone());
+    let key = settings.object_key(message_id, &sha256);
     let owner = expected_owner(backend, settings.bucket_owner.clone()).await?;
     backend
         .objects
-        .put_object(&settings.bucket, &key, data, &settings.put_options(sha256.clone()), Some(&owner))
+        .put_object(&settings.bucket, &key, data, &settings.put_options(sha256), Some(&owner))
         .await
         .map_err(|err| explain_owner_denied(err, &settings.bucket, &owner, "LargePayloads.bucket_owner"))?;
     let url = match settings.reference {
@@ -482,12 +504,7 @@ pub async fn offload(
                 .await?,
         ),
     };
-    let (bucket, key) = match settings.reference {
-        ReferenceMode::Url => (None, None),
-        ReferenceMode::S3 | ReferenceMode::Both => (Some(settings.bucket.clone()), Some(key)),
-    };
-    let sha256 = (settings.format == PointerFormat::Fanferro).then_some(sha256);
-    Ok(PayloadPointer { bucket, key, url, size: Some(size), sha256, format: settings.format })
+    Ok(PayloadPointer { url, ..pointer })
 }
 
 /// Downloads the payload a pointer refers to, verifying size and checksum.

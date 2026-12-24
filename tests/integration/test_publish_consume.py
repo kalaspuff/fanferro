@@ -18,7 +18,7 @@ from fanferro.envelopes import CloudEvents
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import consume_until, drain, wait_for
 from tests.conftest import ClientFactory
-from tests.helpers import OrderCancelled, OrderCreated
+from tests.helpers import OrderCancelled, OrderCreated, with_size_limit
 
 
 async def test_queue_roundtrip_with_metadata(client_factory: ClientFactory, name: Any) -> None:
@@ -914,6 +914,83 @@ async def test_prepare_refuses_attributes_a_publish_refuses(memory_client: fanfe
             await queue.send(body, attributes=attributes)
 
 
+async def test_prepare_refuses_a_message_too_large_to_be_sent(client_factory: ClientFactory, name: Any) -> None:
+    # An order of 300 kB was committed to the outbox of a service without a bucket, and never announced.
+    client = client_factory()
+    topic, queue = client.topic(name("prepare-topic")), client.queue(name("prepare-queue"))
+    small = client.queue(name("prepare-small"), attributes=fanferro.QueueAttributes(max_message_size=1024))
+    async with client:
+        for destination, limit in ((topic, 256 * 1024), (queue, 1024 * 1024), (small, 1024)):
+            assert isinstance(destination, fanferro.Topic | fanferro.Queue)
+            overhead = (await destination.publish("x", id="1")).size - 1
+            fits = await destination.prepare("x" * (limit - overhead), id="1")
+            assert (await client.publish_prepared(fits)).size == limit
+            for send in (destination.prepare, destination.publish):
+                with pytest.raises(fanferro.MessageTooLargeError, match=r"large_payloads=.* relay's client") as raised:
+                    await send("x" * (limit - overhead + 1), id="1")
+                assert (raised.value.size, raised.value.limit) == (limit + 1, limit)
+
+
+async def test_prepare_counts_the_limit_declared_with_assume(memory_client: fanferro.Client) -> None:
+    # Without a lookup, a client knows what was declared, or else the defaults: what a publish goes by.
+    declared = memory_client.queue(
+        "assumed-declared",
+        provisioning=fanferro.Provisioning.assume(),
+        attributes=fanferro.QueueAttributes(max_message_size=1024),
+    )
+    unknown = memory_client.topic("assumed", provisioning=fanferro.Provisioning.assume())
+    with pytest.raises(fanferro.MessageTooLargeError):
+        await declared.prepare("x" * 1024)
+    await unknown.prepare("x" * 200_000)
+    with pytest.raises(fanferro.MessageTooLargeError):
+        await unknown.prepare("x" * 300_000)
+
+
+async def test_prepare_refuses_what_only_large_payloads_refuse(memory_client: fanferro.Client) -> None:
+    settings = fanferro.LargePayloads("payloads", threshold=1000, max_bytes=5000)
+    queue = memory_client.queue("prepare-offloaded", large_payloads=settings)
+    async with memory_client:
+        await queue.prepare("x" * 4000)
+        with pytest.raises(fanferro.MessageTooLargeError, match="max_bytes"):
+            await queue.prepare("x" * 5001)
+        own = len((await queue.prepare("x")).wire.attributes)
+        with pytest.raises(fanferro.ValidationError, match="payload is offloaded can carry at most 99"):
+            await queue.prepare("x" * 4000, attributes={f"a{n}": "x" for n in range(100 - own)})
+        always = memory_client.queue("prepare-always", large_payloads=fanferro.LargePayloads("payloads", always=True))
+        assert (await client_sends(memory_client, await always.prepare(b""))).offloaded is not None
+
+
+async def client_sends(client: fanferro.Client, prepared: fanferro.PreparedMessage) -> fanferro.PublishResult:
+    return await client.publish_prepared(fanferro.PreparedMessage.from_json(prepared.to_json()))
+
+
+async def test_prepare_refuses_a_delay_an_id_or_a_subject_that_a_publish_refuses(
+    memory_client: fanferro.Client,
+) -> None:
+    queue, fifo = memory_client.queue("prepare-options"), memory_client.queue("prepare-options.fifo")
+    refused: list[tuple[fanferro.Queue | fanferro.Topic, dict[str, Any]]] = [
+        (queue, {"delay": 901}),
+        (queue, {"id": ""}),
+        (queue, {"group_id": "a b"}),
+        (queue, {"deduplication_id": "d"}),
+        (queue, {"trace_header": "\n"}),
+        (queue, {"sns_subject": "s"}),
+        (fifo, {"group_id": "g", "delay": 1}),
+        (fifo, {"group_id": "g", "id": "a b"}),
+        (fifo, {"group_id": "g", "deduplication_id": "a b"}),
+        (fifo, {}),
+        (memory_client.topic("prepare-options"), {"delay": 1}),
+    ]
+    async with memory_client:
+        for destination, options in refused:
+            errors: list[str] = []
+            for send in (destination.prepare, destination.publish):
+                with pytest.raises(fanferro.ValidationError) as raised:
+                    await send(fanferro.OutgoingMessage({"n": 1}, **options))
+                errors.append(str(raised.value))
+            assert errors[0] == errors[1]
+
+
 async def test_prepared_messages_use_the_large_payload_settings_of_their_destination(
     client_factory: ClientFactory, name: Any
 ) -> None:
@@ -930,7 +1007,7 @@ async def test_prepared_messages_use_the_large_payload_settings_of_their_destina
         batch = await client.publish_prepared_batch([await queue.prepare(big)], raise_on_failure=True)
         assert batch.successful[0].offloaded is not None
         with pytest.raises(fanferro.MessageTooLargeError):
-            await client.publish_prepared(await topic.prepare(big))
+            await topic.prepare(big)
         assert [message.json() for message in await drain(queue)] == [big, big]
 
 
@@ -958,10 +1035,10 @@ async def test_the_outbox_relay_looks_past_a_destination_that_is_gone(client_fac
 async def test_the_outbox_relay_keeps_held_back_fifo_records(client_factory: ClientFactory, name: Any) -> None:
     # A FIFO record held back behind a failing earlier one of its group did not fail itself.
     client = client_factory()
-    queue = client.queue(f"{name('outbox-fifo')}.fifo", attributes=fanferro.QueueAttributes(max_message_size=1024))
+    queue = client.queue(f"{name('outbox-fifo')}.fifo")
     outbox = InMemoryOutbox()
     async with client:
-        too_large = outbox.add(await queue.prepare({"blob": "x" * 2000}, group_id="g"))
+        too_large = outbox.add(with_size_limit(await queue.prepare({"blob": "x" * 2000}, group_id="g"), 1024))
         later = outbox.add(await queue.prepare({"n": 1}, group_id="g"))
         relay = OutboxRelay(client, outbox, max_attempts=2)
         for _ in range(5):
