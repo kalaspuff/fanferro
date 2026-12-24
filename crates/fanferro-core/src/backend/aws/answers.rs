@@ -481,8 +481,13 @@ pub(super) mod tests {
         let (endpoint, requests) = answering("404 Not Found", "").await;
         assert!(!connect(endpoint).await.objects.bucket_exists("b", None).await.unwrap());
         assert_eq!(requests.load(Ordering::SeqCst), 1);
-        let (endpoint, _) = answering("404 Not Found\r\ncontent-type: text/html", "").await;
-        let error = connect(endpoint).await.objects.bucket_exists("b", None).await.unwrap_err();
-        assert!(error.is_retryable(), "{error}");
+        for status in ["404 Not Found", "403 Forbidden"] {
+            let (endpoint, _) = answering(&format!("{status}\r\ncontent-type: text/html"), "").await;
+            let error = connect(endpoint).await.objects.bucket_exists("b", None).await.unwrap_err();
+            assert!(error.is_retryable(), "{error}");
+            let said = format!("HTTP {} (text/html) without an error of AWS's, perhaps from a proxy", &status[..3]);
+            assert!(error.to_string().contains(&said), "{error}");
+            eprintln!("{error}");
+        }
     }
 }

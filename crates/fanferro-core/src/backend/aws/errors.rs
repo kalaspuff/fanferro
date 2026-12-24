@@ -77,11 +77,12 @@ fn foreign_answer(
 ) -> Option<String> {
     let status = response.status().as_u16();
     let blank = response.body().bytes().is_none_or(<[u8]>::is_empty);
-    if blank && (has_request_id(response) || head && (400..500).contains(&status)) {
+    if blank && (has_request_id(response) || head && (400..500).contains(&status) && !is_foreign(response, head)) {
         return None;
     }
     let kind = response.headers().get("content-type").map(|kind| format!(" ({kind})")).unwrap_or_default();
-    let cause = if unread { String::new() } else { format!(": {}", describe(error)) };
+    // The SDK reads a `404` to a `HEAD` as `NotFound`, which is what it is not.
+    let cause = if unread || head { String::new() } else { format!(": {}", describe(error)) };
     Some(format!("HTTP {status}{kind} without an error of AWS's, perhaps from a proxy on the way to it{cause}"))
 }
 
