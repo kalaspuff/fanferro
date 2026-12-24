@@ -12,7 +12,10 @@
 
 use std::fmt;
 
+use aws_sdk_s3::operation::create_bucket::CreateBucketOutput;
+use aws_sdk_s3::operation::delete_object::DeleteObjectOutput;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::operation::head_bucket::HeadBucketOutput;
 use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_sns::operation::create_topic::CreateTopicOutput;
 use aws_sdk_sns::operation::get_topic_attributes::GetTopicAttributesOutput;
@@ -24,7 +27,6 @@ use aws_sdk_sqs::operation::create_queue::CreateQueueOutput;
 use aws_sdk_sqs::operation::delete_message_batch::DeleteMessageBatchOutput;
 use aws_sdk_sqs::operation::get_queue_attributes::GetQueueAttributesOutput;
 use aws_sdk_sqs::operation::get_queue_url::GetQueueUrlOutput;
-use aws_sdk_sqs::operation::receive_message::ReceiveMessageOutput;
 use aws_sdk_sqs::operation::send_message::SendMessageOutput;
 use aws_sdk_sqs::operation::send_message_batch::SendMessageBatchOutput;
 use aws_sdk_sts::operation::get_caller_identity::GetCallerIdentityOutput;
@@ -38,7 +40,6 @@ use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_runtime_api::http::Response;
 use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::error::metadata::{ErrorMetadata, ProvideErrorMetadata};
-use aws_types::request_id::RequestId;
 
 use super::credentials::error_chain;
 
@@ -77,9 +78,6 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
     check! {
         SendMessageOutput: |it| text(it.message_id()) => "the message's id",
         SendMessageBatchOutput: |it| it.successful.is_empty() && it.failed.is_empty() => "a result",
-        // `{}` when there is no message: only an answer without anything else is certain to be somebody else's.
-        ReceiveMessageOutput: |it| it.messages.is_none() && it.request_id().is_none() && is_blank(response)
-            => "a body or a request id",
         DeleteMessageBatchOutput: |it| it.successful.is_empty() && it.failed.is_empty() => "a result",
         ChangeMessageVisibilityBatchOutput: |it| it.successful.is_empty() && it.failed.is_empty() => "a result",
         GetQueueUrlOutput: |it| text(it.queue_url()) => "the queue's URL",
@@ -94,12 +92,25 @@ fn missing(output: &Output, response: &Response) -> Option<&'static str> {
         PutObjectOutput: |it| text(it.e_tag()) => "the object's ETag",
         GetObjectOutput: |it| text(it.e_tag()) => "the object's ETag",
         GetCallerIdentityOutput: |it| text(it.account()) => "the account",
+        // Without a body, and other stores than AWS's give no request id: whether it is theirs cannot be told.
+        HeadBucketOutput: |_it| false => "",
+        CreateBucketOutput: |_it| false => "",
+        DeleteObjectOutput: |_it| false => "",
     }
-    None
+    // Of the others some say nothing (`{}` for a queue without messages, or for one whose attributes were set),
+    // but always for which request.
+    (!has_request_id(response) && is_blank_or_page(response)).then_some("a request id")
 }
 
-fn is_blank(response: &Response) -> bool {
-    response.body().bytes().is_some_and(<[u8]>::is_empty)
+/// Whether AWS says for which request an answer is.
+pub(super) fn has_request_id(response: &Response) -> bool {
+    ["x-amzn-requestid", "x-amz-request-id"].iter().any(|name| response.headers().contains_key(*name))
+}
+
+fn is_blank_or_page(response: &Response) -> bool {
+    let body = response.body().bytes().unwrap_or(b"?").trim_ascii();
+    let starts = |tag: &[u8]| body.get(..tag.len()).is_some_and(|start| start.eq_ignore_ascii_case(tag));
+    body.is_empty() || starts(b"<html") || starts(b"<!doctype")
 }
 
 /// Whether an error is no word of AWS's about the call: a status of success with something that the SDK cannot
@@ -231,7 +242,7 @@ pub(super) mod tests {
 
     type Call<'a> = (&'static str, BoxFuture<'a, Result<(), Error>>);
 
-    /// Every operation whose answer always says something.
+    /// Every operation whose answer always says something, if only for which request it is.
     fn calls(backend: &Backend) -> Vec<Call<'_>> {
         fn receive() -> ReceiveRequest {
             ReceiveRequest {
@@ -266,6 +277,14 @@ pub(super) mod tests {
                 async { sqs.create_queue("q", &Default::default(), &Default::default()).await.map(drop) }.boxed(),
             ),
             ("GetQueueAttributes", async { sqs.get_queue_attributes(url).await.map(drop) }.boxed()),
+            (
+                "SetQueueAttributes",
+                async { sqs.set_queue_attributes(url, &[("Policy".to_string(), String::new())].into()).await }.boxed(),
+            ),
+            ("PurgeQueue", async { sqs.purge_queue(url).await }.boxed()),
+            ("DeleteQueue", async { sqs.delete_queue(url).await }.boxed()),
+            ("Unsubscribe", async { sns.unsubscribe(arn).await }.boxed()),
+            ("DeleteTopic", async { sns.delete_topic(arn).await }.boxed()),
             ("Publish", async move { sns.publish(arn, notice()).await.map(drop) }.boxed()),
             ("PublishBatch", async move { sns.publish_batch(arn, vec![notice()]).await.map(drop) }.boxed()),
             ("GetTopicAttributes", async { sns.get_topic_attributes(arn).await.map(drop) }.boxed()),
@@ -304,8 +323,11 @@ pub(super) mod tests {
         let (endpoint, _) = answering("200 OK", "{}").await;
         // A queue without messages.
         let backend = connect(endpoint).await;
+        // What says nothing else is not refused: other services that speak SQS may give no request id.
+        let silent =
+            ["ReceiveMessage", "SetQueueAttributes", "PurgeQueue", "DeleteQueue", "Unsubscribe", "DeleteTopic"];
         for (operation, call) in calls(&backend) {
-            assert_eq!(call.await.is_ok(), operation == "ReceiveMessage", "{operation}");
+            assert_eq!(call.await.is_ok(), silent.contains(&operation), "{operation}");
         }
     }
 
