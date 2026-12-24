@@ -2034,7 +2034,7 @@ async fn one_publish_is_signed_once_for_all_its_notifications() {
                 signing_cert_url: text("SigningCertURL"),
                 ..SignedDocument::default()
             };
-            crate::transport::sns_signature::verify(&backend, &certificates, &signed).await.unwrap();
+            crate::transport::sns_signature::verify(&backend, &certificates, &signed, None).await.unwrap();
         }
     }
 }

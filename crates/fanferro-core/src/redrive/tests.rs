@@ -6,7 +6,7 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends, SlowReceives,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends, SlowReceives, StuckVisibility,
 };
 use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
@@ -1342,8 +1342,92 @@ async fn messages_hidden_by_extensions_without_an_answer_are_counted() {
         let (unreleased, hidden) = unreleased_and_hidden(|sqs| Arc::new(LostVisibilityAnswers::new(sqs, lost))).await;
         assert!(unreleased >= hidden, "{lost} lost, {hidden} hidden, {unreleased} counted");
     }
-    // Refused ones applied nothing: the message is visible, and not counted.
-    assert_eq!(unreleased_and_hidden(|sqs| Arc::new(FailingVisibility::new(sqs))).await, (0, 0));
+}
+
+/// A client whose visibility changes are all denied.
+fn client_without_visibility_changes(broker: &MemoryBroker) -> Client {
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(FailingVisibility::new(backend.sqs.clone()));
+    Client::with_backend(backend, ClientConfig::default()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_whose_extensions_were_refused_are_visible_and_not_counted() {
+    let (broker, plain) = client();
+    let (dlq, _) = filled(&plain, "", mixed()).await;
+    let client = client_without_visibility_changes(&broker);
+    let hold = Hold::new(&client, &dlq, Duration::from_secs(60));
+    let mut scan = Scan::new(&client, &dlq, &hold, CancellationToken::new(), Duration::from_secs(60), Duration::ZERO);
+    let messages = scan.next(BATCH).await.unwrap();
+    assert!(messages.iter().all(|message| hold.is_ours(message)));
+    let _ = tokio::time::timeout(Duration::from_secs(61), hold.keep(&CancellationToken::new())).await;
+    assert!(!messages.iter().any(|message| hold.is_ours(message)));
+    assert_eq!((hold.release().await, in_flight(&broker, &dlq)), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_low_rate_needs_no_extensions() {
+    // Each message was received as the one before it was sent, and then waited for 100 s.
+    let (broker, plain) = client();
+    let (dlq, target) = filled(&plain, "", (0..4).map(|i| typed(&format!("m{i}"), "x"))).await;
+    let client = client_without_visibility_changes(&broker);
+    let started = Instant::now();
+    let slow = RedriveOptions { to: Some(target), max_per_second: Some(0.01), ..options() };
+    let report = client.redrive(&dlq, &slow).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (4, 0), "{report:?}");
+    assert!(started.elapsed() >= Duration::from_secs(300), "{:?}", started.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_that_comes_too_late_does_not_make_a_message_ours_again() {
+    let (broker, plain) = client();
+    let (dlq, _) = filled(&plain, "", mixed()).await;
+    for (took, ours) in [(4, true), (10, false)] {
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(StuckVisibility::slow(backend.sqs.clone(), 1, Duration::from_secs(took)));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let minute = Duration::from_secs(60);
+        let hold = Hold::new(&client, &dlq, minute);
+        let mut scan = Scan::new(&client, &dlq, &hold, CancellationToken::new(), minute, Duration::ZERO);
+        let messages = scan.next(BATCH).await.unwrap();
+        // The extension is sent after 55 s: a standard queue takes it for a message that is visible, or received again.
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(16), hold.keep(&CancellationToken::new())).await;
+        assert!(messages.iter().all(|message| hold.is_ours(message) == ours), "{took}");
+        assert_eq!(in_flight(&broker, &dlq), 10, "the extension was applied");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_another_run_may_have_moved_meanwhile_is_not_moved_again() {
+    // The first run receives them all at once and sends one every 11 s; extensions are denied, so the last ones are
+    // visible again before their turn comes, and the second run takes them.
+    for suffix in ["", ".fifo"] {
+        let (broker, plain) = client();
+        let requests = (0..8).map(|i| {
+            let mut request = typed(&format!("m{i}"), "x");
+            if !suffix.is_empty() {
+                request.group_id = Some("g".into());
+                request.deduplication_id = Some(i.to_string());
+            }
+            request
+        });
+        let (dlq, target) = filled(&plain, suffix, requests).await;
+        let client = client_without_visibility_changes(&broker);
+        let all = RedriveOptions { to: Some(target.clone()), ..options() };
+        let slow = RedriveOptions { filter: only("x"), max_per_second: Some(1.0 / 11.0), ..all.clone() };
+        let (first, second) = tokio::join!(client.redrive(&dlq, &slow), async {
+            tokio::time::sleep(Duration::from_secs(62)).await;
+            plain.redrive(&dlq, &all).await
+        });
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!((first.moved, second.moved), (6, 2), "{first:?}");
+        assert_eq!(first.not_moved.len(), 2);
+        assert!(first.not_moved[0].error.to_string().contains("become visible again"), "{first:?}");
+        assert_eq!(bodies(&broker, &target), ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"], "{suffix}");
+        assert!(bodies(&broker, &dlq).is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

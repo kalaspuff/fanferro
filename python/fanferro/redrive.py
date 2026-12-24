@@ -117,7 +117,7 @@ class RedriveFailure:
     destination: str | None
     """The queue URL it was to be moved to (``None`` when that is not known, or it was to be deleted)."""
     error: FanferroError
-    """Why: a :class:`~fanferro.ValidationError` when no source is known,
+    """Why: a :class:`~fanferro.ValidationError` when no source is known (or its ``visibility_timeout`` ran out),
     :class:`~fanferro.ResourceNotFoundError` when the source queue does not exist, or the AWS error."""
 
     @classmethod
@@ -136,7 +136,8 @@ class RedriveResult:
     """How many messages were moved to each queue URL."""
     not_moved: list[RedriveFailure] = field(default_factory=list)
     """Messages left in the dead-letter queue (visible again), and why: they could not be moved, or
-    were moved (and are counted in :attr:`moved`) and came back because they failed again."""
+    were moved (and are counted in :attr:`moved`) and came back because they failed again. One that could
+    not be kept hidden until its turn came is listed too: another redrive may have moved it meanwhile."""
     not_deleted: list[RedriveFailure] = field(default_factory=list)
     """Messages that were moved but could not be deleted from the dead-letter queue: they are in
     both queues now (and counted in :attr:`moved`)."""
