@@ -455,15 +455,22 @@ async def test_what_has_nothing_to_do_with_a_record_gives_none_up(
     assert refusals == ["outbox.destination_refused", "outbox.destination_recovered"]
 
 
-async def test_a_record_that_sns_refuses_for_itself_is_still_given_up() -> None:
+@pytest.mark.parametrize(
+    ("operation", "code", "message"),
+    [
+        ("sns:Publish", "InvalidParameter", "Invalid parameter: Message too long"),
+        ("s3:PutObject", "KeyTooLongError", "Your key is too long"),  # the key holds the message's id
+    ],
+)
+async def test_a_record_that_aws_refuses_for_itself_is_still_given_up(operation: str, code: str, message: str) -> None:
     broker = fanferro.MemoryBroker()
-    client = make_client(broker=broker)
+    client = make_client(broker=broker, large_payloads=fanferro.LargePayloads("payloads", threshold=1_000))
     topic = client.topic("events")
     outbox = InMemoryOutbox()
     async with client:
-        outbox.add(await topic.prepare({"n": 1}))
+        outbox.add(await topic.prepare({"text": "x" * 2_000}))
         relay = OutboxRelay(client, outbox, max_attempts=2)
-        with broker.fail("sns:Publish", code="InvalidParameter", message="Invalid parameter: Message too long"):
+        with broker.fail(operation, code=code, message=message, status=400):
             for _ in range(3):
                 await relay.run_once()
     assert (outbox.pending, len(outbox.abandoned)) == ([], 1)

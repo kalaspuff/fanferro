@@ -251,8 +251,8 @@ def _refuses_any(error: BaseException) -> bool:
         return False
     if isinstance(error, (ShutdownError, ConfigurationError)):  # a client from before a fork, or without a region
         return True
-    if getattr(error, "service", None) in ("s3", "sts"):  # what they are asked holds nothing of the message
-        return True
+    if getattr(error, "service", None) in ("s3", "sts"):  # of the message they get only its id, in the object's key
+        return getattr(error, "code", None) != "KeyTooLongError"
     # What SNS says to the ARN of a topic in another region (docs/parity S3).
     return getattr(error, "kind", None) == "invalid_request" and "TopicArn" in str(error)
 
