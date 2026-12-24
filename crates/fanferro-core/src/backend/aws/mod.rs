@@ -444,8 +444,8 @@ type Lookup = futures::future::BoxFuture<'static, Result<String>>;
 struct AwsIdentity {
     client: aws_sdk_sts::Client,
     account_id: OnceCell<String>,
-    /// The lookup in progress. Whoever asks meanwhile gets its outcome, also when it fails: one after the other, each
-    /// would wait for an STS that does not answer. Its callers drive it, and it ends with the last of them.
+    /// The lookup in progress, which whoever asks meanwhile joins: one after the other, each would wait for an STS that
+    /// does not answer. Its callers drive it, and it ends with the last of them.
     lookup: parking_lot::Mutex<Option<WeakShared<Lookup>>>,
 }
 
@@ -454,10 +454,11 @@ impl AwsIdentity {
         Self { client, account_id: OnceCell::new(), lookup: parking_lot::Mutex::new(None) }
     }
 
-    fn lookup(&self) -> Shared<Lookup> {
+    /// The lookup in progress, or a new one, and whether it had begun already.
+    fn lookup(&self) -> (Shared<Lookup>, bool) {
         let mut current = self.lookup.lock();
         if let Some(lookup) = current.as_ref().and_then(WeakShared::upgrade).filter(|lookup| lookup.peek().is_none()) {
-            return lookup;
+            return (lookup, true);
         }
         let call = self.client.get_caller_identity();
         let lookup = async move {
@@ -467,7 +468,7 @@ impl AwsIdentity {
         .boxed()
         .shared();
         *current = lookup.downgrade();
-        lookup
+        (lookup, false)
     }
 }
 
@@ -477,7 +478,14 @@ impl IdentityApi for AwsIdentity {
         if let Some(account_id) = self.account_id.get() {
             return Ok(account_id.clone());
         }
-        let account_id = self.lookup().await?;
+        let (lookup, joined) = self.lookup();
+        let mut found = lookup.await;
+        if joined && found.is_err() {
+            // It began before this caller asked. Its failure would come early here, and look like a quick answer to
+            // those who tell a silent source by the time it takes (`Silences`).
+            found = self.lookup().0.await;
+        }
+        let account_id = found?;
         Ok(self.account_id.get_or_init(|| async { account_id }).await.clone())
     }
 }
@@ -841,6 +849,21 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(ask(1).await[0].as_deref().ok(), Some("123456789012"));
         assert_eq!(requests.load(Ordering::SeqCst), 2, "kept from then on");
+    }
+
+    /// One that comes at the end of a lookup would fail at once, as if STS had answered.
+    #[tokio::test]
+    async fn a_failure_of_the_account_lookup_began_after_whoever_gets_it_asked() {
+        let (backend, requests) = slow_sts().await;
+        let first = backend.identity.account_id();
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            futures::future::join_all((0..5).map(|_| backend.identity.account_id())).await
+        };
+        let (first, later) = tokio::join!(first, later);
+        assert!(first.is_err());
+        assert!(later.iter().all(|account| account.as_deref().ok() == Some("123456789012")), "{later:?}");
+        assert_eq!(requests.load(Ordering::SeqCst), 2, "one more for all of them");
     }
 
     #[tokio::test]
