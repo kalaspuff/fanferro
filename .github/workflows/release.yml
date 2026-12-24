@@ -280,7 +280,7 @@ jobs:
         with:
           enable-cache: false
       - run: uvx --from "maturin==$MATURIN_VERSION" maturin sdist --out dist
-      # Before the next step, which runs what PyPI has at that moment (the build backend is not pinned there).
+      # Before the next step, which runs the build backend and what is in the archive.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
@@ -290,7 +290,8 @@ jobs:
         # config-settings-package builds with the editable profile; users build the release profile.
         run: |
           uv venv --python 3.12 smoke
-          uv pip install --no-config --python smoke dist/*.tar.gz
+          echo "maturin==$MATURIN_VERSION" > build-constraints.txt
+          uv pip install --no-config --build-constraints build-constraints.txt --python smoke dist/*.tar.gz
           smoke/bin/python -I scripts/smoke_test.py
 
   smoke-test:
