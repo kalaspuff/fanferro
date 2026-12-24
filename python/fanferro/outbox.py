@@ -254,14 +254,14 @@ class _Trouble:
     """What :meth:`OutboxRelay.health` calls it; empty for a slow record, which is no destination."""
     since: float
     """When it first accepted nothing (monotonic)."""
-    tried_at: float = 0.0
-    """When its last try ended, and before that when the first began (monotonic)."""
     until: float = 0.0
-    """When to try it again, with one record (monotonic)."""
+    """When to try it again, with one record (monotonic), unless others work (:meth:`due`)."""
     wait: float = 0.0
     """The pause after the last try, unless that took long: twice the one before, up to 10 seconds."""
     took: float = 0.0
     """Seconds the last try took, up to the end of the round."""
+    accepted: int = 0
+    """How many records the relay had published when the last try ended."""
     refusing: bool = False
     """Whether it refuses every message (a missing permission, topic or key)."""
     failure: RelayFailure | None = None
@@ -271,6 +271,16 @@ class _Trouble:
     """When a round first had none since."""
     tried: dict[str, bool] = field(default_factory=dict[str, bool])
     """Records and FIFO groups it was tried with, and whether they had no answer: they take turns."""
+
+    def due(self, accepted: int) -> float:
+        """When to try it again (monotonic), by how many records the relay has published so far.
+
+        Once others work after the last try they get twice the time that it took. If none does (the network is gone,
+        or there is no other), waiting longer would only keep back what could go out again.
+        """
+        if accepted == self.accepted:
+            return self.until
+        return self.until + max(0.0, 2 * self.took - self.wait)
 
 
 async def _together(coroutines: list[Coroutine[Any, Any, None]]) -> None:
@@ -330,7 +340,6 @@ class _Round:
         """Held around calls to the store: groups publish at once, but the store sees one call at a time."""
         self.timed_out = False
         """Whether the round ended because of ``round_timeout``."""
-        self._began = time.monotonic()
         self._tried: list[OutboxRecord] = []
         """The records the round chose to publish."""
         self._sending: dict[str, float] = {}
@@ -368,7 +377,9 @@ class _Round:
                 if group is not None:
                     blocked.add(group)
         due = {
-            name for name in waiting if troubles[name].until <= now or self.relay._state not in ("running", "stopping")
+            name
+            for name in waiting
+            if troubles[name].due(self.relay._accepted) <= now or self.relay._state not in ("running", "stopping")
         }
         slow = {name for name in waiting if troubles[name].took >= self.relay._half_a_round()}
         if due & slow:  # together: taking turns, they would hold up every round
@@ -405,7 +416,6 @@ class _Round:
         return record.id
 
     async def run(self) -> None:
-        self._began = time.monotonic()
         standard: dict[str, list[OutboxRecord]] = {}
         groups: dict[str | None, list[OutboxRecord]] = {}
         self._tried = self._attempted()
@@ -502,7 +512,7 @@ class _Round:
         self.published.append(record.id)
         self._unsettled.pop(record.id, None)
         self.relay._note_upload(record, refused=False, uploaded=result.offloaded is not None)
-        self.relay._accepted_at = time.monotonic()
+        self.relay._accepted += 1
         self.relay._works_again(self.relay._destination(record))
 
     async def failed_attempt(self, record: OutboxRecord, error: BaseException) -> None:
@@ -593,7 +603,7 @@ class _Round:
         for destination, (name, error) in errors.items():
             if destination in working:
                 continue
-            trouble = relay._troubles.setdefault(destination, _Trouble(name, now, self._began))
+            trouble = relay._troubles.setdefault(destination, _Trouble(name, now))
             trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
             if isinstance(error, TimeoutError):  # says neither by itself
                 trouble.failure = replace(trouble.failure, category="timeout", retryable=True)
@@ -609,12 +619,7 @@ class _Round:
             trouble.wait = relay._longer(trouble.wait)
             trouble.took = took.get(destination, 0.0)
             trouble.until = now + trouble.wait
-            if relay._accepted_at >= trouble.tried_at:
-                # Others worked since the last try, and get twice the time that trying this one takes. If none does
-                # (the network is gone, or there is no other), waiting longer would only keep back what could go
-                # out again.
-                trouble.until = now + max(trouble.wait, 2 * trouble.took)
-            trouble.tried_at = now
+            trouble.accepted = relay._accepted
         for record in self._tried:
             if record.id in slow and (trouble := relay._troubles.get(relay._destination(record))) is not None:
                 trouble.tried[_turn(record)] = True
@@ -632,7 +637,7 @@ class _Round:
         # Records of others may be behind a claim that came back full: the next one looks further, at once.
         all_seen = len(self.records) < limit or relay._waiting == _MAX_LOOKED_PAST
         waiting_for = {relay._destination(record) for record in self.records} & relay._troubles.keys()
-        relay._due = min((relay._troubles[name].until for name in waiting_for if all_seen), default=0.0)
+        relay._due = min((relay._troubles[name].due(relay._accepted) for name in waiting_for if all_seen), default=0.0)
 
     async def settle(self) -> None:
         """Marks what is published and releases the claims of the records not attempted."""
@@ -1058,8 +1063,8 @@ class OutboxRelay:
 
     A destination that accepted nothing when it was last tried is in trouble, whatever the reason. Its
     records wait, and the relay looks past up to 1,000 of them. It is tried with one record after pauses that
-    double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took if another
-    destination accepted a record since the try before; one accepted record ends that. While many records wait, rounds
+    double from ``poll_interval`` to 10 seconds, and last at least twice as long as the last try took once another
+    destination has accepted a record after it; one accepted record ends that. While many records wait, rounds
     without one to publish are up to 10 seconds apart, to spare the store. A record or FIFO group that had no
     answer while others of its destination had is treated as a destination of its own, and records whose payload
     S3 does not take as one for the bucket.
@@ -1155,8 +1160,8 @@ class OutboxRelay:
 
         Each stands for a destination of its own until it is answered.
         """
-        self._accepted_at = float("-inf")
-        """When a destination last accepted a record (monotonic)."""
+        self._accepted = 0
+        """How many records it published."""
         self._troubles: dict[str, _Trouble] = {}
         """The destinations that accepted nothing when they were last tried."""
         self._waiting = 0
