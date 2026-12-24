@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::hold::HELD_PER_SECOND;
 use super::*;
 use crate::backend::memory::MemoryBroker;
+use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
     DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends, SlowReceives,
 };
@@ -305,6 +306,54 @@ async fn recorded_sources_must_dead_letter_to_the_queue() {
     assert_eq!(report.destinations, BTreeMap::from([(orders.clone(), 2)]), "{report:?}");
     assert_eq!(receive_all(&client, &orders).await.iter().filter(|message| message.body == "e").count(), 1);
     assert!(receive_all(&client, &payments).await.is_empty());
+}
+
+/// A dead-letter queue with `count` messages, by turns of `orders` and `billing`; returns its URL.
+async fn two_sources(client: &Client, count: usize) -> String {
+    let (dlq, dlq_arn) = queue(client, "dlq").await;
+    let (_, orders) = source_queue(client, "orders", Some(&dlq_arn)).await;
+    let (_, billing) = source_queue(client, "billing", Some(&dlq_arn)).await;
+    for i in 0..count {
+        let source = if i % 2 == 0 { &orders } else { &billing };
+        client.backend().sqs.send_message(&dlq, dead_lettered(&format!("m{i}"), Some(source), None)).await.unwrap();
+    }
+    dlq
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_that_fails_for_a_moment_costs_its_source_nothing() {
+    // One failed answer to each call, and nothing was moved.
+    let (broker, client) = client();
+    let dlq = two_sources(&client, 60).await;
+    for action in ["sqs:GetQueueUrl", "sqs:GetQueueAttributes"] {
+        broker.fail(Fault { times: Some(1), ..Fault::new(action, "ServiceUnavailable") }).unwrap();
+    }
+    let report = client.redrive(&dlq, &options()).await.unwrap();
+    assert_eq!((report.moved, report.not_moved.len()), (60, 0), "{:?}", report.not_moved.first());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_of_a_source_costs_a_few_lookups_and_ends_with_it() {
+    // Five at once and one 30 seconds later, or five every 30 seconds. A refusal is final.
+    let cases = [
+        (6, "ServiceUnavailable", 6..=6, 160..=199),
+        (1000, "ServiceUnavailable", 15..=20, 100..=100),
+        (1000, "AccessDenied", 1..=1, 100..=100),
+    ];
+    for (failures, code, failed, moved) in cases {
+        let (broker, client) = client();
+        let dlq = two_sources(&client, 200).await;
+        let fault =
+            Fault { times: Some(failures), resource: Some("orders".into()), ..Fault::new("sqs:GetQueueUrl", code) };
+        let fault = broker.fail(fault).unwrap();
+        // A hundred messages of the other source take 100 seconds.
+        let limited = RedriveOptions { max_per_second: Some(1.0), ..options() };
+        let report = client.redrive(&dlq, &limited).await.unwrap();
+        let failures = broker.fault_state(fault).unwrap().failures;
+        assert!(failed.contains(&failures) && moved.contains(&report.moved), "{code} {failures} {}", report.moved);
+        assert_eq!(report.moved + report.not_moved.len(), 200);
+        assert!(report.not_moved.iter().all(|not_moved| not_moved.error.to_string().contains(code)));
+    }
 }
 
 #[test]

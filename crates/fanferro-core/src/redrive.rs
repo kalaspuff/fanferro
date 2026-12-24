@@ -62,7 +62,7 @@ use crate::consumer::settle::may_have_applied;
 use crate::error::{AwsErrorKind, Error, Result};
 use crate::in_flight::{QueueCounts, is_over_limit};
 use crate::publish::entry_error;
-use crate::retry::Backoff;
+use crate::retry::{Backoff, sleep_or_cancel};
 use crate::transport::SQS_MAX_BATCH_SIZE;
 use crate::types::arn::Arn;
 use crate::types::attributes::{attributes_encoded_len, make_numbers_sendable};
@@ -84,8 +84,11 @@ const COUNTS_PATIENCE: Duration = Duration::from_secs(10);
 /// How often it reads them meanwhile.
 const COUNTS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Times a delete that failed with an error that may pass is tried.
-const DELETE_ATTEMPTS: u32 = 5;
+/// Times a delete, or a lookup of a source, that failed with an error that may pass is tried.
+const ATTEMPTS: u32 = 5;
+
+/// How long a source whose lookup failed all these times is not looked up again.
+const LOOKUP_PAUSE: Duration = Duration::from_secs(30);
 
 /// Options of [`Client::peek`].
 #[derive(Clone, Debug)]
@@ -567,7 +570,7 @@ impl<'a> Scan<'a> {
 
     /// Deletes messages; the results are in their order. Those not deleted stay held.
     ///
-    /// Failures that may pass are tried again, [`DELETE_ATTEMPTS`] times in all: a message that was
+    /// Failures that may pass are tried again, [`ATTEMPTS`] times in all: a message that was
     /// moved is in both queues until it is deleted, and the next run would move it a second time.
     /// Deleting twice changes nothing.
     async fn delete(&self, messages: &[ReceivedMessage]) -> Vec<Result<()>> {
@@ -587,7 +590,7 @@ impl<'a> Scan<'a> {
                 Err(error) => waiting.iter().for_each(|&index| results[index] = Err(error.clone())),
             }
             waiting.retain(|&index| results[index].as_ref().is_err_and(Error::is_retryable));
-            if waiting.is_empty() || attempt >= DELETE_ATTEMPTS {
+            if waiting.is_empty() || attempt >= ATTEMPTS {
                 break;
             }
             tokio::time::sleep(backoff.delay(attempt)).await;
@@ -752,6 +755,24 @@ fn recorded(message: &ReceivedMessage, name: &str) -> Option<String> {
     Some(info.get(name)?.as_str()?.to_owned())
 }
 
+/// The outcome of a lookup, which is not repeated for each message.
+struct Lookup {
+    result: Result<String>,
+    /// When to ask again after an error that may pass.
+    again: Option<Instant>,
+}
+
+impl Lookup {
+    fn new(result: Result<String>) -> Self {
+        let passes = result.as_ref().is_err_and(Error::is_retryable);
+        Self { result, again: passes.then(|| Instant::now() + LOOKUP_PAUSE) }
+    }
+
+    fn known(&self) -> Option<Result<String>> {
+        self.again.is_none_or(|again| Instant::now() < again).then(|| self.result.clone())
+    }
+}
+
 struct Redrive<'a> {
     client: &'a Client,
     queue_url: &'a str,
@@ -759,9 +780,9 @@ struct Redrive<'a> {
     scan: Scan<'a>,
     report: RedriveReport,
     /// Queue URLs of sources, by source (or why the source cannot be used).
-    urls: HashMap<DeadLetterOrigin, std::result::Result<String, Error>>,
+    urls: HashMap<DeadLetterOrigin, Lookup>,
     /// The ARN of the dead-letter queue, once read (recorded sources are checked against it).
-    arn: Option<std::result::Result<String, Error>>,
+    arn: Option<Lookup>,
     /// FIFO message groups (by destination, `None` for every destination) with a message that stays:
     /// later messages of the group are not moved either, to keep the group's order.
     blocked_groups: HashSet<(Option<String>, String)>,
@@ -938,8 +959,8 @@ impl<'a> Redrive<'a> {
                 "the message records no source queue (no fanferro.dead-letter attribute or DeadLetterQueueSourceArn); redrive it to a queue of your choice",
             ));
         };
-        if let Some(url) = self.urls.get(&origin) {
-            return url.clone();
+        if let Some(url) = self.urls.get(&origin).and_then(Lookup::known) {
+            return url;
         }
         let mut url = self.source_url(&origin.queue).await;
         if let Ok(source_url) = &url
@@ -947,8 +968,23 @@ impl<'a> Redrive<'a> {
         {
             url = self.check_recorded_source(&origin.queue, source_url).await.map(|()| source_url.clone());
         }
-        self.urls.insert(origin, url.clone());
+        self.urls.insert(origin, Lookup::new(url.clone()));
         url
+    }
+
+    /// The answer to `ask`, which is asked again a few times after errors that may pass: on it depends whether any
+    /// message of a source is moved.
+    async fn look_up<T, F: Future<Output = Result<T>>>(&self, ask: impl Fn() -> F) -> Result<T> {
+        let backoff = Backoff::new(Duration::from_millis(200), Duration::from_secs(5));
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let result = ask().await;
+            let again = attempt < ATTEMPTS && result.as_ref().is_err_and(Error::is_retryable);
+            if !again || !sleep_or_cancel(backoff.delay(attempt), &self.scan.cancelled).await {
+                return result;
+            }
+        }
     }
 
     async fn source_url(&self, source: &str) -> std::result::Result<String, Error> {
@@ -959,7 +995,8 @@ impl<'a> Redrive<'a> {
         if arn.service != "sqs" {
             return Err(Error::validation(format!("the source {source:?} is not an SQS queue")));
         }
-        self.client.backend().sqs.get_queue_url(arn.resource_name(), Some(&arn.account)).await
+        let sqs = &self.client.backend().sqs;
+        self.look_up(|| sqs.get_queue_url(arn.resource_name(), Some(&arn.account))).await
     }
 
     /// Accepts a source recorded in `fanferro.dead-letter` only when its `RedrivePolicy` names
@@ -967,17 +1004,18 @@ impl<'a> Redrive<'a> {
     /// queue the operator may send to.
     async fn check_recorded_source(&mut self, source: &str, source_url: &str) -> Result<()> {
         let sqs = &self.client.backend().sqs;
-        let dead_letter_arn = match &self.arn {
-            Some(arn) => arn.clone()?,
+        let dead_letter_arn = match self.arn.as_ref().and_then(Lookup::known) {
+            Some(arn) => arn?,
             None => {
-                let arn = sqs.get_queue_attributes(self.queue_url).await.and_then(|attributes| {
+                let attributes = self.look_up(|| sqs.get_queue_attributes(self.queue_url)).await;
+                let arn = attributes.and_then(|attributes| {
                     attributes.get("QueueArn").cloned().ok_or_else(|| Error::validation("the queue has no QueueArn"))
                 });
-                self.arn = Some(arn.clone());
+                self.arn = Some(Lookup::new(arn.clone()));
                 arn?
             }
         };
-        let attributes = sqs.get_queue_attributes(source_url).await?;
+        let attributes = self.look_up(|| sqs.get_queue_attributes(source_url)).await?;
         let target = attributes
             .get("RedrivePolicy")
             .and_then(|policy| serde_json::from_str::<serde_json::Value>(policy).ok())
