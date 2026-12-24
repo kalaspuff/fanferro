@@ -292,3 +292,38 @@ async def test_idle_connections_that_died_cost_one_timeout(
         assert len(proxy.calls) == arrived + 1
         # The others are given up with it.
         await wait_for(lambda: not proxy.silenced(), timeout=10)
+
+
+async def test_a_payload_fetched_by_url_survives_a_fault(
+    ministack_endpoint: str, direct: fanferro.Client, name: Any
+) -> None:
+    """Its message is handled at the first attempt, whatever broke the first download."""
+    kinds: list[Kind] = ["reset", "cut-off", "freeze", "hang", "status-503"]
+    payloads = fanferro.LargePayloads(bucket="network-faults", create_bucket=True, always=True, reference="url")
+    fetch = fanferro.PayloadFetch(allowed_url_hosts=["127.0.0.1"])
+
+    async def fetch_through(kind: Kind) -> None:
+        queue = direct.queue(name(kind))
+        await direct.provision(queue)
+        own = FaultProxy(ministack_endpoint)
+        attempts: list[int] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            assert message.body == {"n": kind}
+            attempts.append(message.attempt)
+
+        try:
+            async with connect(own, large_payloads=payloads, payload_fetch=fetch) as client:
+                await client.queue(queue.name).send({"n": kind})
+                own.fail("s3:GetObject", Fault(kind), times=1)
+                consumer = client.consumer(queue.name, handle, wait_time=1)
+                await consumer.start()
+                await wait_for(lambda: bool(attempts), timeout=30)  # 10 s of silence at most, and then the next attempt
+                await consumer.stop()
+            assert (attempts, len(own.of("s3:GetObject"))) == ([1], 2), kind
+        finally:
+            await asyncio.to_thread(own.close)
+
+    async with asyncio.TaskGroup() as group:
+        for kind in kinds:
+            group.create_task(fetch_through(kind))
