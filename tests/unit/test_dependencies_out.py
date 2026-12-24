@@ -200,7 +200,9 @@ class Hangs(InMemoryIdempotencyStore):
         ("claim", None, "retried", "did not answer within 0.2 s"),
         ("claim", 0.05, "retried", "exceeded"),  # no fault of the handler either
         ("complete", None, "acked", "could not mark"),
+        ("complete", 0.05, "acked", "could not mark"),  # its effects are done: it ran again
         ("release", None, "dead_lettered", "could not release"),
+        ("release", 0.05, "dead_lettered", "could not release"),  # as it decided: it was retried
     ],
 )
 async def test_a_store_that_hangs_has_failed(
@@ -228,6 +230,67 @@ async def test_a_store_that_hangs_has_failed(
     assert any(seen in f"{event.message} {event.exception}" for event in events), events
     if call == "claim":
         assert result.calls == [("nack", {"delay": 10.0})]
+
+
+@pytest.mark.parametrize("after", [0.0, 5.0])
+async def test_the_handlers_time_goes_on_after_the_store_and_does_not_count_it(after: float) -> None:
+    class Slow(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.4)
+            await super().complete(key, ttl=ttl)
+
+    async def outer(message: fanferro.Message[Any], call_next: Any) -> None:
+        await call_next(message)
+        await asyncio.sleep(after)
+
+    async def handler(message: fanferro.Message[Any]) -> None: ...
+
+    client, store = memory_client(), Slow()
+    events: list[fanferro.Event] = []
+    client.on(["message.failed", "consumer.error"], events.append)
+    middleware = [outer, idempotent(store)]
+    result = await dispatch(
+        handler, build_message({"id": 1}), client=client, middleware=middleware, handler_timeout=0.3
+    )
+    await client.events.flush()
+    assert len(store._completed) == 1
+    if after:
+        assert result.outcome == "retried"
+        assert "exceeded 0.3 seconds" in str(events[0].exception)
+    else:
+        assert (result.outcome, events) == ("acked", [])
+
+
+@pytest.mark.parametrize("for_the_handler", [False, True])
+async def test_a_store_that_an_outer_middleware_does_not_wait_for_is_asked(for_the_handler: bool) -> None:
+    # The time limit was over with the call: setting it was reported as an error of the store, or came before it.
+    class Slow(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.2)
+            await super().complete(key, ttl=ttl)
+
+    handled = asyncio.Event()
+    inner: list[asyncio.Task[None]] = []
+
+    async def does_not_wait(message: fanferro.Message[Any], call_next: Any) -> None:
+        inner.append(asyncio.ensure_future(call_next(message)))
+        if for_the_handler:
+            await handled.wait()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(0 if for_the_handler else 0.1)
+        handled.set()
+
+    client, store = memory_client(), Slow()
+    errors: list[fanferro.Event] = []
+    client.on("consumer.error", errors.append)
+    queue = client.queue("orders")
+    middleware = [does_not_wait, idempotent(store)]
+    async with client, client.consumer(queue, handler, handler_timeout=5, middleware=middleware) as consumer:
+        await queue.send({})
+        await wait_for(lambda: consumer.stats().processed == 1)
+        await inner[0]
+    assert (len(store), errors) == (1, [])
 
 
 async def test_a_message_that_waits_does_not_stay_in_memory() -> None:
@@ -388,3 +451,108 @@ async def test_a_store_that_cannot_release_a_claim_does_not_hide_what_the_handle
     else:
         assert "ConnectionError" not in str(failed[0].exception)
     assert ["could not release the claim" in event.message for event in reported] == [True]
+
+
+@pytest.mark.parametrize("cancelled_by", ["the end of the drain", "the application"])
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("call", ["complete", "release"])
+async def test_a_stop_while_the_store_is_told_of_a_handled_message_does_not_keep_it_from_the_store(
+    call: str, batch: bool, cancelled_by: str
+) -> None:
+    # The claim stayed, for 15 minutes, and then the handler ran again although its effects were done.
+    told = asyncio.Event()
+
+    class Slow(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            told.set()
+            await asyncio.sleep(0.2)
+            await super().complete(key, ttl=ttl)
+
+        async def release(self, key: str) -> None:
+            told.set()
+            await asyncio.sleep(0.2)
+            await super().release(key)
+
+    store, client = Slow(), memory_client()
+    drain = 0.05 if cancelled_by == "the end of the drain" else 30.0
+    async with client:
+        queue = client.queue("orders")
+        consumer = client.consumer(
+            queue, wait_time=1, middleware=[idempotent(store)], shutdown=fanferro.ShutdownPolicy(drain_timeout=drain)
+        )
+        if batch:
+
+            @consumer.route(batch=fanferro.Batch(max_size=2, max_wait=0.05))
+            async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+                if call == "release":
+                    raise ValueError("card declined")
+
+        else:
+
+            @consumer.route()
+            async def handle(message: fanferro.Message[Any]) -> None:
+                if call == "release":
+                    raise ValueError("card declined")
+
+        for n in range(2):
+            await queue.send({"n": n})
+        run = asyncio.create_task(consumer.run(install_signal_handlers=False))
+        await asyncio.wait_for(told.wait(), 10)
+        consumer.request_stop()
+        if cancelled_by == "the application":
+            for task in list(consumer._tasks):
+                task.cancel()
+        await asyncio.wait([run], timeout=10)
+        assert run.done()
+    assert store._in_progress == {}
+    assert len(store._completed) == (2 if call == "complete" else 0)
+
+
+async def test_a_claim_that_another_worker_may_have_is_not_released_again() -> None:
+    client, calls, asked = memory_client(), 0, asyncio.Event()
+
+    class Slow(InMemoryIdempotencyStore):
+        async def release(self, key: str) -> None:
+            nonlocal calls
+            calls += 1
+            asked.set()
+            await super().release(key)
+            await asyncio.sleep(0.2)
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await message.retry(delay=0)  # now it is anybody's
+
+    task = asyncio.create_task(
+        dispatch(handler, build_message({"id": 1}), client=client, middleware=[idempotent(Slow())])
+    )
+    await asked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == 1
+
+
+async def test_a_store_that_goes_on_hanging_does_not_swallow_the_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fanferro.idempotency._STORE_TIMEOUT", 0.2)
+    client, calls, asked = memory_client(), 0, asyncio.Event()
+
+    class Counts(Hangs):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            nonlocal calls
+            calls += 1
+            asked.set()
+            await super().complete(key, ttl=ttl)
+
+    async def handler(message: fanferro.Message[Any]) -> None: ...
+
+    events: list[fanferro.Event] = []
+    client.on("consumer.error", events.append)
+    message = build_message({"id": 1})
+    task = asyncio.create_task(dispatch(handler, message, client=client, middleware=[idempotent(Counts("complete"))]))
+    await asked.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await client.events.flush()
+    assert (calls, message.settled) == (2, False)
+    assert "did not answer within 0.1 s" in str(events[0].exception)

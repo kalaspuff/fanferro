@@ -119,6 +119,7 @@ async def misused_outbox_checks(store: InMemoryOutbox) -> None:
 async def misused_runs(client: fanferro.Client, queue: fanferro.Queue) -> None:
     client.run()  # type: ignore[unused-coroutine]  # pyright: ignore[reportUnusedCoroutine]  # ty: ignore[unused-coroutine]  # pyrefly: ignore[unused-coroutine]
     await client.run(queue)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
+    client.remove("orders")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
     OutboxRelay(client, InMemoryOutbox(), max_store_failures="5")  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]  # pyrefly: ignore[bad-argument-type]
 
 

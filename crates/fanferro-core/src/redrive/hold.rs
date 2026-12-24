@@ -82,6 +82,12 @@ impl Hold {
         messages.get(&message.message_id).map_or(&message.receipt_handle, |held| &held.receipt_handle).clone()
     }
 
+    /// Whether a message is hidden from others for sure: another run may have it, and have moved it, once its
+    /// visibility timeout ran out because extensions failed.
+    pub(super) fn is_ours(&self, message: &ReceivedMessage) -> bool {
+        self.messages.lock().get(&message.message_id).is_some_and(|held| held.visible_at > Instant::now())
+    }
+
     /// Forgets a message that was deleted, or released.
     pub(super) fn forget(&self, message_id: &str) {
         self.messages.lock().remove(message_id);
@@ -118,9 +124,13 @@ impl Hold {
                     };
                     match extended {
                         Some(true) => {
-                            held.timeout = timeout;
-                            held.visible_at = started + timeout;
-                            held.hidden_until = held.hidden_until.max(held.visible_at);
+                            held.hidden_until = held.hidden_until.max(started + timeout);
+                            // An answer after that may have come too late: it hides a message from another run
+                            // that has received it meanwhile, too.
+                            if now < held.visible_at {
+                                held.timeout = timeout;
+                                held.visible_at = started + timeout;
+                            }
                         }
                         Some(false) => {}
                         None => held.hidden_until = held.hidden_until.max(now + timeout),

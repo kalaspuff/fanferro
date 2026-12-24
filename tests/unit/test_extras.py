@@ -652,7 +652,7 @@ async def test_an_outbox_round_that_stops_early_leaves_no_coroutine_unawaited() 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with pytest.raises(RuntimeError, match="store went away"):
-            await _together([fails(), publishes()])
+            await _together([fails(), publishes()], set())
         gc.collect()
     assert started == []
 

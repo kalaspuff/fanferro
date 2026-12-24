@@ -173,7 +173,8 @@ async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.Batch
 - Stopping hands the batch being collected back to the queue unprocessed, like prefetched
   messages (`ShutdownPolicy(release_prefetched=False)` hands it to the handler at once instead).
   Messages handed over by AWS Lambda (`fanferro.aws_lambda`) and `fanferro.testing.dispatch_batch`
-  form their batches as soon as all of them joined, without waiting for `max_wait`.
+  form their batches as soon as all of them joined. `max_wait` is only the longest that a batch waits while others of them
+  are still being fetched or handled (in Lambda no longer than for the first half of the invocation's time).
 - The handler runs in the context the consumer started in, not in a message's: its
   OpenTelemetry spans have no message's `process` span as parent. Each message's `process` span
   covers its wait in the batch, and so does the `duration` of its `message.processed` event.
@@ -198,8 +199,8 @@ A receive returns at most ten messages, so one receive at a time caps a consumer
 per round trip. While receives come back full and a full batch of handler slots is free, the
 consumer starts more receive loops (up to `max_pollers`), each ending at its first receive that
 is not full; an idle queue costs `pollers` long polls per `wait_time`, as before. With 15 ms per
-call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,820 of a
-possible 2,000 messages per second, where a single receive loop reaches 390
+call to SQS, `concurrency=100` and handlers that wait 50 ms, this reaches about 1,810 of a
+possible 2,000 messages per second, where a single receive loop reaches 430
 ([Performance](../performance.md)). With the default
 `prefetch`, each extra loop leases one more batch ahead while it runs; an explicit `prefetch` is a
 strict bound, and the extra loops only use its free slots
@@ -225,7 +226,7 @@ The engine never leases more than `concurrency + prefetch` unsettled messages (w
 `prefetch`, plus one batch for each extra receive loop while it runs). A message gives
 its slot back as soon as its settlement starts (the handler returned or raised), so receiving and
 the next handlers do not wait for delete round trips; settlements in progress are bounded
-separately. `consumer.pause()` / `resume()` stop and restart receiving without affecting
+separately. `consumer.pause()` / `resume()` stop and restart receiving (also before the consumer starts) without affecting
 in-flight messages (back-pressure, circuit breaking).
 
 ## Visibility and heartbeats
@@ -394,11 +395,25 @@ Shutdown follows `ShutdownPolicy`:
 A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the drain: handlers
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
-starting, it stops the consumer once it started. `client.close()` stops all consumers at once.
+starting, it stops the consumer once it started. A stop also reaches a `run()` whose task has not begun yet, which then
+starts nothing. `client.close()` stops all consumers at once.
 A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
-begins and the call returns at once, since the stop waits for that handler too.
+begins and the call returns at once, since the stop waits for that handler too. A handler cannot run an outbox relay
+(`RuntimeError`), which would wait for the consumers to stop.
+[What each call does in each state](../reference/life-cycle.md) is in the reference.
 `async with client` blocks may nest or overlap (a component entering the application's client):
 only the exit of the last one open closes the client.
+
+A stopped consumer can be started again, so it stays with the client, which is not
+[ready](deployment.md#health-checks) meanwhile and runs it with the next `client.run()`. When the others go on
+without it, remove it once it has stopped (or failed):
+
+```python
+await consumer.stop()
+client.remove(consumer)               # out of client.consumers, health, metrics and client.run()
+```
+
+A `client.run()` in progress goes on until `client.stop()`, also when nothing is left for it to run.
 
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end
@@ -408,7 +423,8 @@ others running: give everything to one `client.run()` when it should end togethe
 
 A consumer still running when its event loop ends (`asyncio.run()` returned or failed without
 stopping it) closes when the loop cancels its tasks: the long poll is aborted, and its unfinished
-messages are released (`release_unfinished`) instead of staying leased while the process lives.
+messages are released (`release_unfinished`) instead of staying leased while the process lives. The same goes for an
+application that cancels all its tasks to shut down.
 
 ## Consume middleware
 

@@ -423,7 +423,8 @@ tried again before SQS moves it; one whose worker crashed at its last attempt or
 [gets another](failure-handling.md#decision-order). While the store is out, messages
 [go back for longer each time](failure-handling.md#when-a-store-or-a-registry-is-out). A handler that hands its message back, even if `on_exhausted="discard"` then drops it (`message.retry()`,
 `requeue()`, `release()` or `dead_letter()`) leaves the id unclaimed, so the next delivery runs it
-again. When the store fails to mark an id completed after the handler succeeded, the message is
+again. When a stop cancels a message whose handler is done, the store is told all the same, for up to 5 seconds;
+only the release of a message that was handed back is not repeated, so its claim may last until `lock_ttl`. When the store fails to mark an id completed after the handler succeeded, the message is
 still acknowledged and the error reported (`consumer.error`): its claim then expires after
 `lock_ttl`. `InMemoryIdempotencyStore` suits tests and single-process workers. It forgets
 expired ids (a sweep at most once per `sweep_interval`, 60 s, touches only the expired ones) and

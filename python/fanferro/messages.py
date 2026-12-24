@@ -338,6 +338,7 @@ class Message[T]:
 
     __slots__ = (
         "_body",
+        "_clock",
         "_data",
         "_handed_back",
         "_json",
@@ -393,6 +394,7 @@ class Message[T]:
         self._settlement_failed = False  # a settlement call raised (see the consumer's _Settler)
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
+        self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -425,6 +427,7 @@ class Message[T]:
         message._settlement_failed = False
         message._settlements = None
         message._slot = None
+        message._clock = None
         message._unprepared = None
         message._body = _UNSET
         message._data = None
@@ -753,7 +756,7 @@ class OutgoingMessage:
         sns_subject: SNS ``Subject`` (topics only; shown in email notifications).
         codec: Codec (or codec name) to use instead of automatic selection.
         envelope: Envelope to use instead of the destination's.
-        trace_header: AWS X-Ray trace header (set by telemetry).
+        trace_header: AWS X-Ray trace header (telemetry sends that of the current span when there is none).
     """
 
     body: Any
@@ -931,6 +934,9 @@ class PreparedMessage:
     delay: float | None = None
     sns_subject: str | None = None
     trace_header: str | None = None
+    trace_attributes: tuple[str, ...] = ()
+    """Attributes with trace context that are left out, the last one first, if the message is too large with them
+    once the URL of its offloaded payload is signed."""
 
     def to_dict(self) -> dict[str, Any]:
         """A JSON-compatible representation."""
@@ -940,7 +946,7 @@ class PreparedMessage:
             # Control characters such as NUL are valid UTF-8 but not text that every store keeps
             # (PostgreSQL rejects the JSON escape of U+0000 in jsonb): such bodies go as base64.
             text = None
-        return {
+        data: dict[str, Any] = {
             "version": 1,
             "destination": dict(self.destination),
             "destination_name": self.destination_name,
@@ -954,6 +960,9 @@ class PreparedMessage:
             "sns_subject": self.sns_subject,
             "trace_header": self.trace_header,
         }
+        if self.trace_attributes:  # rare; versions of fanferro that do not know them ignore them
+            data["trace_attributes"] = list(self.trace_attributes)
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PreparedMessage:
@@ -1008,6 +1017,7 @@ class PreparedMessage:
             delay=delay,
             sns_subject=text("sns_subject"),
             trace_header=text("trace_header"),
+            trace_attributes=tuple(name for name in data.get("trace_attributes", ()) if name in attributes),
         )
 
     def to_json(self) -> str:
@@ -1051,6 +1061,7 @@ class PreparedMessage:
             "delay": self.delay,
             "subject": self.sns_subject,
             "trace_header": self.trace_header,
+            "trace_attributes": self.trace_attributes,
         }
 
 

@@ -26,6 +26,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use parking_lot::Mutex;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, alg_id};
+use tokio::time::Instant;
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
@@ -263,8 +264,13 @@ pub fn check_signing_cert_url(url: &str, topic_arn: &str) -> Result<()> {
 }
 
 /// Verifies the signature of an SNS document, fetching its signing certificate (once per URL)
-/// through `backend`'s HTTP client.
-pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &SignedDocument) -> Result<()> {
+/// through `backend`'s HTTP client, which has time `until` then.
+pub async fn verify(
+    backend: &Backend,
+    cache: &CertificateCache,
+    document: &SignedDocument,
+    until: Option<Instant>,
+) -> Result<()> {
     let unsigned =
         || Error::Envelope(format!("SNS message is not signed (no Signature or SigningCertURL; {FOR_EMULATORS})"));
     let url = document.signing_cert_url.as_deref().ok_or_else(unsigned)?;
@@ -284,7 +290,7 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
         None => {
             let fetching = backend.http.get(url, MAX_CERTIFICATE_BYTES);
             let endpoint = url_host(url).unwrap_or_default();
-            let pem = cache.silences.ask(&endpoint, fetching).await.map_err(|err| {
+            let pem = cache.silences.ask(&endpoint, until, fetching).await.map_err(|err| {
                 // A network failure, a timeout or an error of the SNS endpoint stays retryable:
                 // the consumer releases the message (see `ConsumerEngine::receive_health`) rather
                 // than failing it as undecodable.

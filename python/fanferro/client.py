@@ -15,12 +15,13 @@ from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overloa
 
 from fanferro import _core
 from fanferro._core import CoreClient, MemoryBroker
-from fanferro._utils import Duration, LoopLocal, maybe_await, seconds
+from fanferro._utils import Duration, LoopLocal, PendingRun, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
 from fanferro.config import AwsRetry, Credentials, Timeouts
-from fanferro.envelopes import Envelope, Raw, as_tuple
+from fanferro.envelopes import Envelope, Raw, WireMessage, as_tuple
 from fanferro.errors import (
     ConfigurationError,
+    ConsumerStateError,
     FanferroError,
     ProvisioningError,
     ResourceUnavailableError,
@@ -42,7 +43,7 @@ from fanferro.provisioning import (
     allows_source,
     attributes_to_aws,
 )
-from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
+from fanferro.resources import _UNSET, MAX_MESSAGE_SIZE, GroupId, Queue, Subscription, Topic, _Unset
 from fanferro.routing import Router
 from fanferro.stats import ClientCounters, ClientHealth, ClientMetrics
 from fanferro.telemetry import Telemetry, TelemetryRuntime, monotonic
@@ -193,6 +194,8 @@ class _Run:
         """Asked twice: nothing is waited for any more."""
         self.consumers: list[Consumer] = []
         """Those it is for, started or not."""
+        self.left_out: weakref.WeakSet[Consumer] = weakref.WeakSet()
+        """Those that were removed or stopped since the call: it does not start them."""
         self._started: list[Consumer] = []
         self.relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
         self.waiting: list[asyncio.Task[None]] = []
@@ -234,9 +237,9 @@ class _Run:
     async def stop_consumer(self, consumer: Consumer) -> None:
         """Stops one of its consumers, hurried when the run was asked twice by the time this begins."""
         if self.forced:
-            await consumer.stop(drain_timeout=0, abort_receives=True)
+            await consumer._stop_for_run(0, True)
         else:
-            await consumer.stop()
+            await consumer._stop_for_run()
 
     def _left_behind(self) -> bool:
         """Whether its event loop was closed while it was pending: nothing of it runs any more."""
@@ -422,6 +425,8 @@ class Client:
         self._subscriptions: list[Subscription] = []
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
+        self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()
+        """Calls of a consumer's ``run()`` that have not begun, also of consumers that others replaced."""
         self._replaced: set[Consumer] = set()
         """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
@@ -429,6 +434,8 @@ class Client:
         takes it along."""
         self._begun_runs: set[_Run] = set()
         """Those whose task has begun, and so the tasks: the event loop holds tasks weakly."""
+        self._trace_warned: set[tuple[str, str, str]] = set()
+        """The destinations (kind and name) and the limits for which trace context was left out of a message."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
         """Outbox relays created with this client: held weakly those that the application drives itself."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
@@ -562,9 +569,10 @@ class Client:
 
         Called by a consumer's handler, it begins that consumer's stop, which waits for the
         handler (see :meth:`Consumer.stop`), and returns: the close completes in the background
-        once the consumer stopped. Redrives and deletes in progress stop with a :class:`RedriveError
-        <fanferro.RedriveError>` or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they
-        released their messages. Closes the client also inside nested ``async with client``
+        once the consumer stopped. So it does when a method of a running outbox relay's store awaits it.
+        Redrives and deletes in progress stop with a :class:`RedriveError <fanferro.RedriveError>`
+        or :class:`DeleteMessagesError <fanferro.DeleteMessagesError>` once they released their
+        messages. Closes the client also inside nested ``async with client``
         blocks.
         """
         self._closed = True  # not ready from now on, see health()
@@ -572,19 +580,23 @@ class Client:
             closed.set()
         for run in list(self._runs):  # one that has not begun, or still starts its consumers, starts nothing more
             run.stop()
+        for pending in list(self._pending_runs):
+            pending.stopped = True
+        for relay in self.relays:
+            relay._stop_pending_runs()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
             # stops run as tasks of their own), like a cancelled consumer.stop().
             consumer._begin_stop_now()
-        if any(consumer._within_handler() for consumer in consumers):
+        relays = [relay for relay in self.relays if relay.state in ("running", "stopping")]
+        if any(consumer._within_handler() for consumer in consumers) or any(relay._within_round() for relay in relays):
             if self._closing is None or self._closing.done():  # one close in the background
                 # Kept: the loop holds tasks weakly.
                 self._closing = asyncio.get_running_loop().create_task(self._close_after_stops())
             return
-        relays = [relay for relay in self.relays if relay.state in ("running", "stopping")]
         try:
-            stops = await asyncio.gather(*(consumer.stop() for consumer in consumers), return_exceptions=True)
+            stops = await asyncio.gather(*(consumer._stop_for_run() for consumer in consumers), return_exceptions=True)
         finally:
             for relay in relays:  # also when this close() is cancelled
                 relay._stop_after_consumers() if consumers else relay.stop()
@@ -1250,9 +1262,50 @@ class Client:
     def consumers(self) -> list[Consumer]:
         """Consumers created by this client.
 
-        One that stopped leaves when another is created for its queue under its name.
+        One that stopped leaves when another is created for its queue under its name, or with :meth:`remove`.
         """
         return list(self._consumers)
+
+    def remove(self, consumer: Consumer) -> None:
+        """Forgets a consumer that is not to run again: a stopped one counts as work that is not done.
+
+        It leaves :attr:`consumers`, :meth:`health` and so the probes of :mod:`fanferro.health`, :meth:`metrics` and
+        what :meth:`run` without arguments runs::
+
+            await consumer.stop()
+            client.remove(consumer)
+
+        So does one that failed, which the client is not live with, and one that never ran. Starting it again makes it
+        count again; a :meth:`run` that was called before does not start it. Removing one that was removed before does
+        nothing.
+
+        Raises:
+            TypeError: It is no consumer.
+            ConsumerStateError: It has not stopped; stop it first.
+            ConfigurationError: It is a consumer of another client.
+        """
+        from fanferro.consumer import Consumer
+
+        if not isinstance(consumer, Consumer):
+            raise TypeError(f"client.remove() takes a consumer, got {type(consumer).__name__}")
+        if consumer._client is not self:
+            raise ConfigurationError(f"consumer {consumer.name!r} belongs to another client; remove it from that one")
+        if consumer.state == "stopping":
+            raise ConsumerStateError(
+                f"consumer {consumer.name!r} is stopping; remove it once it has stopped (await consumer.stop() waits"
+                " for that, but not in its own handler, which the stop waits for)"
+            )
+        if consumer.state not in ("created", "stopped"):
+            raise ConsumerStateError(
+                f"consumer {consumer.name!r} is {consumer.state}; stop it before you remove it: await consumer.stop()"
+            )
+        self._keep_from_starting(consumer)
+        self._forget(consumer)
+
+    def _keep_from_starting(self, consumer: Consumer) -> None:
+        """Keeps every :meth:`run` called so far from starting ``consumer``, if it has not come to it yet."""
+        for run in list(self._runs):
+            run.left_out.add(consumer)
 
     @property
     def relays(self) -> list[OutboxRelay]:
@@ -1275,13 +1328,13 @@ class Client:
         self._relays = [weakref.ref(other) if other._driven else other for other in listed]
 
     def _forget(self, consumer: Consumer) -> None:
-        """Lists a consumer no more: one that was replaced, or that only a helper used (``fanferro.testing.drain``)."""
+        """Lists a consumer no more: replaced, removed, or used by a helper only (``fanferro.testing.drain``)."""
         if consumer in self._consumers:
             self._consumers.remove(consumer)
 
     def _register_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.add(consumer)
-        if consumer not in self._consumers:  # one that was replaced runs again
+        if consumer not in self._consumers:  # one that was replaced or removed runs again
             self._consumers.append(consumer)
         self._telemetry.watch_consumer(consumer)
 
@@ -1340,7 +1393,8 @@ class Client:
             for consumer in consumers:
                 if run.stopping.is_set():
                     break
-                await run.start(consumer)
+                if consumer not in run.left_out:
+                    await run.start(consumer)
             for relay in relays if not run.stopping.is_set() else ():
                 task = relay._start()
                 run.relaying[relay] = task
@@ -1412,7 +1466,7 @@ class Client:
         if not ending:
             return False
         # stop() of a consumer that is asked to stop joins the stop that its own run begins, whichever is first.
-        run.waiting = [asyncio.create_task(consumer.stop()) for consumer in ending]
+        run.waiting = [asyncio.create_task(consumer._stop_for_run()) for consumer in ending]
         try:
             await asyncio.wait(run.waiting)
         finally:
@@ -1475,6 +1529,7 @@ class Client:
                     delay=prepared.delay,
                     subject=prepared.sns_subject,
                     trace_header=prepared.trace_header,
+                    trace_attributes=prepared.trace_attributes,
                     transport=transport,
                 )
             except Exception as error:
@@ -1486,6 +1541,10 @@ class Client:
                 self._drain_core_events()
                 raise
         self._telemetry.record_publish(prepared.destination_name, kind, monotonic() - started, 1, None)
+        if receipt["trace_left_out"]:
+            self._warn_of_trace_size(
+                prepared.destination, prepared.destination_name, prepared.wire, receipt, prepared.trace_header
+            )
         result = PublishResult.from_core(receipt, prepared.destination_name)
         if self.events.is_enabled(EventKind.PUBLISH_SUCCEEDED):
             self.events.emit(
@@ -1557,6 +1616,9 @@ class Client:
                 text = f"failed to publish prepared batch entry {index} to {kind} {name}"
                 self._prepared_failed(text, messages[index], receipt, kind=kind, index=index)
             else:
+                if receipt["trace_left_out"]:
+                    prepared = messages[index]
+                    self._warn_of_trace_size(first.destination, name, prepared.wire, receipt, prepared.trace_header)
                 results[index] = PublishResult.from_core(receipt, name)
                 succeeded += 1
         if succeeded:
@@ -1570,6 +1632,49 @@ class Client:
                     count=succeeded,
                     duration=round(duration, 6),
                 )
+
+    def _warn_of_trace_size(
+        self,
+        destination: Mapping[str, Any],
+        name: str,
+        wire: WireMessage,
+        receipt: Mapping[str, Any],
+        trace_header: str | None,
+    ) -> None:
+        """Reports the trace attributes that the core left out of ``wire`` (see ``PreparedMessage.trace_attributes``).
+
+        Not those whose values its envelope carries too: they reach the consumer.
+        """
+        lost = [
+            key
+            for key in receipt["trace_left_out"]
+            if key in wire.attributes and str(wire.attributes[key].value).encode() not in wire.body
+        ]
+        if lost:
+            kind = destination.get("kind", "queue")
+            limit = destination.get("max_message_size") or MAX_MESSAGE_SIZE[kind]
+            reason = f"it would be larger than {limit} bytes"
+            self._warn_of_trace_left_out(kind, name, lost, trace_header, reason, "the size")
+
+    def _warn_of_trace_left_out(
+        self, kind: str, name: str, dropped: list[str], trace_header: str | None, limit: str, reduce: str
+    ) -> None:
+        if (kind, name, limit) in self._trace_warned:
+            return
+        self._trace_warned.add((kind, name, limit))
+        fallback = (
+            "the trace continues through the AWS trace header"
+            if trace_header is not None
+            else "the trace context is not propagated"
+        )
+        self.events.emit(
+            EventKind.CONFIG_WARNING,
+            f"left trace context {', '.join(dropped)} out of a message to {kind} {name!r}: "
+            f"{limit} and {fallback}; "
+            f"reduce {reduce} of its messages to propagate it (reported once per destination)",
+            destination=name,
+            attributes=dropped,
+        )
 
     def _prepared_failed(self, text: str, prepared: PreparedMessage, error: BaseException, **fields: Any) -> None:
         due = failure_is_due.get()
@@ -1604,7 +1709,7 @@ class Client:
         """
         return ClientMetrics(
             client=ClientCounters._from_core(self._core_client.metrics() if self._core_client is not None else None),
-            consumers={consumer.name: consumer.stats() for consumer in self._consumers},
+            consumers={consumer.name: consumer.stats() for consumer in list(self._consumers)},
         )
 
     def health(self) -> ClientHealth:
