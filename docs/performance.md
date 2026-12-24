@@ -7,7 +7,7 @@ codecs, routing and your handlers.
 ## What to choose
 
 * **Publish in batches when you have several messages.** `send_batch()` and `publish_batch()` take
-  a sixth of the CPU of single sends over HTTP, or less, and a tenth of the calls. Next best are
+  a fifth of the CPU of single sends over HTTP, or less, and a tenth of the calls. Next best are
   concurrent sends, which overlap their round trips; `await queue.send(...)` in a loop waits out a
   whole round trip for each message.
 * **Give an I/O-bound consumer concurrency, and leave the receive loops alone.** A receive returns at
@@ -24,25 +24,25 @@ codecs, routing and your handlers.
 
 <!-- numbers: written by scripts/performance_page.py -->
 
-fanferro 0.12.0 from PyPI, 2026-12-23: medians of 10 runs on
+fanferro 0.13.0 from PyPI, 2026-12-24: medians of 10 runs on
 Python 3.14.8, Linux aarch64 (4 CPUs, a VM on Apple silicon), MiniStack 1.6.4.
 
 | Scenario | CPU per message, in-memory broker | CPU per message, MiniStack over HTTP | Messages per second, in-memory broker |
 | --- | ---: | ---: | ---: |
-| `publish`: `await queue.send(...)`, one after another | 59 µs | 150 µs | 13,000 |
-| `publish-concurrent`: 64 sends at a time | 25 µs | 140 µs | 57,000 |
-| `publish-batch-10`: `send_batch()` of 10 messages | 16 µs | 25 µs | 58,000 |
-| `publish-batch-100`: `send_batch()` of 100 messages | 11 µs | 18 µs | 91,000 |
-| `consume`: handler taking `fanferro.Message`, concurrency 100 | 16 µs | 42 µs | 92,000 |
-| `consume-typed`: body decoded into a dataclass | 20 µs | 46 µs | 70,000 |
-| `consume --sns`: SNS notifications, without raw message delivery | 46 µs | - | 84,000 |
-| `publish --offload`: 1 MB bodies, stored in S3 | 1,300 µs | 940 µs | 790 |
-| `consume --offload`: 1 MB bodies, read from S3 | 530 µs | 1,600 µs | 6,500 |
+| `publish`: `await queue.send(...)`, one after another | 52 µs | 130 µs | 16,000 |
+| `publish-concurrent`: 64 sends at a time | 27 µs | 110 µs | 56,000 |
+| `publish-batch-10`: `send_batch()` of 10 messages | 15 µs | 24 µs | 64,000 |
+| `publish-batch-100`: `send_batch()` of 100 messages | 10 µs | 18 µs | 100,000 |
+| `consume`: handler taking `fanferro.Message`, concurrency 100 | 19 µs | 40 µs | 88,000 |
+| `consume-typed`: body decoded into a dataclass | 22 µs | 43 µs | 72,000 |
+| `consume --sns`: SNS notifications, without raw message delivery | 48 µs | - | 85,000 |
+| `publish --offload`: 1 MB bodies, stored in S3 | 1,200 µs | 850 µs | 850 |
+| `consume --offload`: 1 MB bodies, read from S3 | 490 µs | 1,400 µs | 7,000 |
 
 | Receive loops, 15 ms per call to SQS | Messages per second |
 | --- | ---: |
-| one at a time (`max_pollers=1`) | 391 |
-| default (extra loops while receives come back full) | 1,820 |
+| one at a time (`max_pollers=1`) | 429 |
+| default (extra loops while receives come back full) | 1,810 |
 | `pollers=4` (four always running) | 1,860 |
 
 <!-- /numbers -->
@@ -56,8 +56,8 @@ In the second table a proxy in front of MiniStack adds 15 ms to every call, like
 inside its region. The handlers wait 50 ms with `concurrency=100`, so at most 2,000 messages per second are
 possible, and 3,000 messages are queued (`consume-io`).
 
-Versions 0.9.0 to 0.12.0 hash a payload twice when they read it from S3: later ones do so once, and read
-1 MB for about 1,200 µs over HTTP.
+Versions 0.9.0 to 0.12.0 hash a payload twice when they read it from S3: measured in turns with 0.13.0, which
+does so once, 0.12.0 took about 1,800 µs of CPU to read 1 MB over HTTP.
 
 ## What keeps the cost down
 
@@ -89,8 +89,8 @@ and prints them side by side, which takes as long again for each; `--only` picks
 leaves this page alone:
 
 ```bash
-uv run --no-project scripts/performance_page.py 0.12.0 --machine "4 CPUs, a VM on Apple silicon"
-uv run --no-project scripts/performance_page.py 0.12.0 --against 0.11.0 --only consume-typed
+uv run --no-project scripts/performance_page.py 0.13.0 --machine "4 CPUs, a VM on Apple silicon"
+uv run --no-project scripts/performance_page.py 0.13.0 --against 0.12.0 --only consume-typed
 ```
 
 It runs [`scripts/benchmark.py`](../scripts/benchmark.py), which also measures the source tree. Start

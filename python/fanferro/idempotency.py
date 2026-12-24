@@ -21,7 +21,8 @@ after its ``RetryPolicy.max_attempts``, about an hour by default.
 A store that fails to mark a key completed after the handler succeeded does not fail the message:
 the error is reported (``consumer.error``) and the message is acknowledged; its claim expires after
 ``lock_ttl``. One that fails to release a key is reported too, and the message goes on as its handler
-decided. A store that takes longer than 10 seconds has failed.
+decided. A store that takes longer than 10 seconds has failed. What it takes once the handler is done
+does not count towards ``handler_timeout``; in AWS Lambda it ends with the time of the invocation.
 
 For exactly-once *effects*, record the key in the same database transaction as the handler's
 writes (see ``fanferro guide patterns``); :class:`InMemoryIdempotencyStore` is for tests and
@@ -39,7 +40,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _Postpone, _report_error
+from fanferro.consumer import Duplicate, _after_handler, _Postpone, _report_error
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
@@ -198,16 +199,16 @@ _MAX_ID_LENGTH = 200
 """Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
 
 
-async def _answer[T](call: Awaitable[T]) -> T:
-    """What the store answers, unless it takes longer than ``_STORE_TIMEOUT``."""
-    clock = asyncio.timeout(_STORE_TIMEOUT)
+async def _answer[T](call: Awaitable[T], limit: float) -> T:
+    """What the store answers, unless it takes longer than ``limit`` seconds."""
+    clock = asyncio.timeout(limit)
     try:
         async with clock:
             return await call
     except TimeoutError as error:
         if not clock.expired():
             raise  # the store's own
-        raise TimeoutError(f"the idempotency store did not answer within {_STORE_TIMEOUT:g} s") from error
+        raise TimeoutError(f"the idempotency store did not answer within {limit:.3g} s") from error
 
 
 def _default_key(message: Message[Any]) -> str:
@@ -258,7 +259,7 @@ class IdempotencyMiddleware:
         key = self.key(message)
         try:
             # A store may return strings.
-            claim = Claim(await _answer(self.store.claim(key, lock_ttl=self.lock_ttl)))
+            claim = Claim(await _answer(self.store.claim(key, lock_ttl=self.lock_ttl), _STORE_TIMEOUT))
         except HandlerAction:
             raise  # a store that decides about the message
         except BaseException as error:
@@ -281,7 +282,8 @@ class IdempotencyMiddleware:
             await self._release(message, key)
             return
         try:
-            await _answer(self.store.complete(key, ttl=self.ttl))
+            with _after_handler(message, _STORE_TIMEOUT) as limit:
+                await _answer(self.store.complete(key, ttl=self.ttl), limit)
         except Exception as error:  # noqa: BLE001 - reported; the handler's effects are done
             # Failing the message would run the handler again (or, while the claim is live,
             # postpone it until it expires): the effects are done, so the message is acked.
@@ -290,7 +292,8 @@ class IdempotencyMiddleware:
     async def _release(self, message: Message[Any], key: str) -> None:
         """Drops the claim; a store that fails must not replace what became of the message."""
         try:
-            await _answer(self.store.release(key))
+            with _after_handler(message, _STORE_TIMEOUT) as limit:
+                await _answer(self.store.release(key), limit)
         except Exception as error:  # noqa: BLE001 - reported; the claim expires after lock_ttl
             _report_error(message, f"could not release the claim on message {message.id}", error)
 
