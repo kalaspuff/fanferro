@@ -24,7 +24,7 @@
 //! * Without heartbeats (AWS Lambda, `heartbeat=False`) a message cannot be held: it goes back to SQS, for longer
 //!   each time.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,18 +41,24 @@ use crate::error::{AwsErrorKind, Error};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
 use crate::transport::DecodedBody;
-use crate::transport::claim_check::{FetchPreference, FetchSettings, PayloadPointer, first_way, is_early};
+use crate::transport::claim_check::{FetchPreference, FetchSettings, PayloadPointer, first_way};
 use crate::transport::sns_notification::SnsInfo;
 
 /// How many messages wait before nothing more is received.
 pub(super) const MAX_HELD: usize = 1000;
-/// How many messages wait at most whose failure may be of their sender's making.
-const MAX_DOUBTED: usize = 1000;
-/// How long such a message is held, and holds up its FIFO group: time to mend a policy.
+/// How many messages wait at most that are refused what they lack, beside the others. What a sender can bring about must
+/// not stop the receive loops.
+const MAX_REFUSED: usize = 1000;
+/// How long those beyond them stay at SQS, by their receives: the five of a queue's default `maxReceiveCount` last for
+/// five hours.
+const REFUSED_RETURNS: Backoff =
+    Backoff { initial: Duration::from_secs(1200), max: Duration::from_secs(9600), multiplier: 2.0, jitter: false };
+/// How long a message is held, and holds up its FIFO group, whose failure may be of its sender's making: time to mend a
+/// policy.
 const DOUBTED_FOR: Duration = Duration::from_secs(3600);
-/// Receives after which such a message is handed over with its error where it cannot be held: 40 minutes.
+/// Receives after which such a message is handed over with its error where it cannot be held.
 const MAX_DOUBTED_RETURNS: u32 = 5;
-/// How many hosts are remembered that answered, and FIFO groups whose messages were in doubt.
+/// How many buckets and hosts are remembered that answered, and FIFO groups whose messages were in doubt.
 const MAX_REMEMBERED: usize = 10_000;
 /// Fetches in a row without an answer after which a source is taken to be out.
 const OUT_AFTER: u32 = 5;
@@ -62,10 +68,6 @@ const PAUSES: Backoff =
 /// The pauses of a message that is refused, for which each asks on its own.
 const REFUSED_PAUSES: Backoff =
     Backoff { initial: Duration::from_secs(1), max: Duration::from_secs(60), multiplier: 2.0, jitter: true };
-/// How often a message may fail after its source gave others what they asked for, before it is taken to be at fault.
-const OWN_FAILURES: u32 = 5;
-/// How long that takes at least: a permission that was given back does not count at all of S3's servers at once.
-const OWN_TIME: Duration = Duration::from_secs(300);
 /// How often a source that is out is reported with an event.
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failure a run of them ends without a success: nobody asks any more, as the messages that did
@@ -106,6 +108,13 @@ impl Need {
         !matches!(self, Self::Certificate(_))
     }
 
+    /// Whether what failed is the doing of nobody who sends to the queue: S3 or SNS did not answer, or a key is at
+    /// fault that only the owner of a bucket can choose.
+    fn is_out(&self, error: &Error) -> bool {
+        error.is_retryable()
+            || matches!(self, Self::Bucket(_)) && error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::Kms)
+    }
+
     /// Where it is, whatever it is called there.
     fn host(&self) -> Option<String> {
         match self {
@@ -129,7 +138,7 @@ pub(super) struct Source {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Fetches that got what they asked for, or heard that it does not exist.
+    /// Fetches that got what they asked for.
     served: u64,
     /// Fetches that failed since.
     failures: u32,
@@ -137,21 +146,41 @@ struct State {
     silent: u32,
     /// Those of messages that had the turn.
     turns: u32,
-    failing_since: Option<OffsetDateTime>,
     failed_at: Option<Instant>,
     last_error: Option<ReceiveFailure>,
     reported_at: Option<Instant>,
+    /// The failures among them that no sender can bring about.
+    outage: Option<Outage>,
+}
+
+#[derive(Debug)]
+struct Outage {
+    failures: u32,
+    since: OffsetDateTime,
+    failed_at: Instant,
+    last_error: ReceiveFailure,
 }
 
 impl State {
+    /// It answers.
+    fn answered(&mut self) {
+        (self.silent, self.turns) = (0, 0);
+        self.outage.take_if(|outage| outage.last_error.error.is_retryable());
+    }
+
     /// Starts anew after a run of failures.
     fn reset(&mut self) {
-        (self.failures, self.silent, self.turns, self.failing_since) = (0, 0, 0, None);
+        (self.failures, self.silent, self.turns, self.outage) = (0, 0, 0, None);
     }
 }
 
 impl Source {
-    /// Records that the source gave what it was asked for, or said that it does not exist.
+    /// Records that the source said that it does not have what it was asked for. That says nothing of a policy or a key.
+    pub(super) fn missed(&self) {
+        self.state.lock().answered();
+    }
+
+    /// Records that the source gave what it was asked for.
     pub(super) fn served(&self) {
         let mut state = self.state.lock();
         state.served += 1;
@@ -170,12 +199,17 @@ impl Source {
             state.silent = state.silent.saturating_add(1);
             state.turns = state.turns.saturating_add(u32::from(had_turn));
         } else {
-            // It answers.
-            (state.silent, state.turns) = (0, 0);
+            state.answered();
         }
-        state.failed_at = Some(Instant::now());
-        state.failing_since.get_or_insert(at);
-        state.last_error = Some(ReceiveFailure { error: error.clone(), at });
+        let (now, failure) = (Instant::now(), ReceiveFailure { error: error.clone(), at });
+        state.failed_at = Some(now);
+        if self.need.is_out(error) {
+            state.outage.take_if(|outage| outage.failed_at.elapsed() > self.run_timeout);
+            let (failures, since) = state.outage.as_ref().map_or((0, at), |outage| (outage.failures, outage.since));
+            let failures = failures.saturating_add(1);
+            state.outage = Some(Outage { failures, since, failed_at: now, last_error: failure.clone() });
+        }
+        state.last_error = Some(failure);
         let due = state.reported_at.is_none_or(|at| at.elapsed() >= REPORT_INTERVAL);
         if due {
             state.reported_at = Some(Instant::now());
@@ -217,7 +251,9 @@ impl Source {
     }
 }
 
-/// How fetching one kind of things goes, over all sources (see [`super::ReceiveHealth`]).
+/// How fetching one kind of things goes, over all sources (see [`super::ReceiveHealth`]). Of what may be a sender's
+/// doing, only the error: a place that never was, an object that S3 calls denied, or a URL that is refused would keep the
+/// consumer from being ready otherwise.
 #[derive(Debug, Default)]
 pub(super) struct SourceHealth {
     pub failures: u32,
@@ -228,12 +264,19 @@ pub(super) struct SourceHealth {
 /// The sources of a consumer.
 #[derive(Debug)]
 pub(super) struct Sources {
-    known: Mutex<HashMap<Need, Arc<Source>>>,
+    known: Mutex<Known>,
     run_timeout: Duration,
-    /// Buckets and hosts that messages name and that answered once, so they exist.
-    answered: Mutex<HashSet<String>>,
+    /// Buckets and hosts that messages name and that answered, so they exist, by when the latest answer came.
+    answered: Mutex<HashMap<String, Instant>>,
     /// Those that the application names, which need no such proof.
     configured: Configured,
+}
+
+#[derive(Debug, Default)]
+struct Known {
+    sources: HashMap<Need, Arc<Source>>,
+    /// How many there were after those were dropped that nobody needs any more.
+    kept: usize,
 }
 
 /// The places that the application's settings name rather than a message.
@@ -268,35 +311,40 @@ impl Sources {
         if self.configured.names(need) {
             return;
         }
+        let Some(host) = need.host() else { return };
         let mut answered = self.answered.lock();
-        if answered.len() < MAX_REMEMBERED
-            && let Some(host) = need.host()
-        {
-            answered.insert(host);
+        if answered.len() >= MAX_REMEMBERED && !answered.contains_key(&host) {
+            // Those of which nothing was heard for the longest time, many at once as it takes a while to find them.
+            let mut times: Vec<_> = answered.values().copied().collect();
+            let (_, middle, _) = times.select_nth_unstable(MAX_REMEMBERED / 2);
+            let middle = *middle;
+            answered.retain(|_, at| *at > middle);
         }
+        answered.insert(host, Instant::now());
     }
 
     /// Whether a place exists for all that is known: its silence is an outage, and not the invention of a sender.
     fn exists(&self, need: &Need) -> bool {
-        self.configured.names(need) || need.host().is_some_and(|host| self.answered.lock().contains(&host))
+        self.configured.names(need) || need.host().is_some_and(|host| self.answered.lock().contains_key(&host))
     }
 
     /// Notes that something from `need` was at hand without asking, if asking for it had failed before.
     pub(super) fn at_hand(&self, need: &Need) {
-        let source = self.known.lock().get(need).cloned();
+        let source = self.known.lock().sources.get(need).cloned();
         if let Some(source) = source {
             source.served();
         }
     }
 
     pub(super) fn of(&self, need: &Need) -> Arc<Source> {
-        let mut sources = self.known.lock();
-        if let Some(source) = sources.get(need) {
+        let mut known = self.known.lock();
+        if let Some(source) = known.sources.get(need) {
             return source.clone();
         }
-        if sources.len() >= 100 {
-            // With `allowed_buckets=["*"]` messages name what they like.
-            sources.retain(|_, source| Arc::strong_count(source) > 1 || source.failing(&source.state.lock()));
+        if known.sources.len() >= 100.max(2 * known.kept) {
+            // Messages name what they like.
+            known.sources.retain(|_, source| Arc::strong_count(source) > 1 || source.failing(&source.state.lock()));
+            known.kept = known.sources.len();
         }
         let source = Source {
             need: need.clone(),
@@ -304,29 +352,37 @@ impl Sources {
             run_timeout: self.run_timeout,
             turn: Semaphore::new(1),
         };
-        sources.entry(need.clone()).or_insert_with(|| Arc::new(source)).clone()
+        known.sources.entry(need.clone()).or_insert_with(|| Arc::new(source)).clone()
     }
 
     pub(super) fn health(&self, payloads: bool) -> SourceHealth {
         let mut health = SourceHealth::default();
-        for (need, source) in &*self.known.lock() {
+        let mut refused: Option<ReceiveFailure> = None;
+        let later = |last: &Option<ReceiveFailure>, error: &ReceiveFailure| {
+            last.as_ref().is_none_or(|last| last.at <= error.at)
+        };
+        for (need, source) in &self.known.lock().sources {
             if payloads != need.is_payload() {
                 continue;
             }
             let state = source.state.lock();
-            // Whoever sends to the queue could keep the consumer from being ready otherwise, with a place that never
-            // was or a URL that is refused. (Python leaves denied access to objects out of that by its category.)
-            let refused = matches!(need, Need::Url(_)) && state.silent == 0;
-            if source.failing(&state) && self.exists(need) && !refused {
-                health.failures = health.failures.saturating_add(state.failures);
-                health.failing_since = [health.failing_since, state.failing_since].into_iter().flatten().min();
+            if let Some(outage) = &state.outage
+                && outage.failed_at.elapsed() <= self.run_timeout
+                && self.exists(need)
+            {
+                health.failures = health.failures.saturating_add(outage.failures);
+                health.failing_since = health.failing_since.into_iter().chain([outage.since]).min();
+                if later(&health.last_error, &outage.last_error) {
+                    health.last_error = Some(outage.last_error.clone());
+                }
             }
             if let Some(error) = &state.last_error
-                && health.last_error.as_ref().is_none_or(|last| last.at <= error.at)
+                && later(&refused, error)
             {
-                health.last_error = Some(error.clone());
+                refused = Some(error.clone());
             }
         }
+        health.last_error = health.last_error.or(refused);
         health
     }
 }
@@ -384,104 +440,115 @@ impl Waiting {
 struct Places<'a> {
     inner: &'a EngineInner,
     count: usize,
-    /// While the first message is in doubt, they don't count as held: what it does when others need its place.
-    doubted: Option<(u64, oneshot::Receiver<()>)>,
+    /// Whether the first message is refused what it lacks: they don't count as held then.
+    refused: bool,
+    /// Since when it is in doubt, or its FIFO group.
+    doubted: Option<(Option<String>, Instant)>,
 }
 
 impl<'a> Places<'a> {
     fn new(inner: &'a EngineInner, count: usize) -> Self {
         inner.held.send_modify(|held| *held += count);
-        Self { inner, count, doubted: None }
+        Self { inner, count, refused: false, doubted: None }
     }
 
     /// One message waits no more.
     fn leave(&mut self) {
-        self.doubt(false);
+        self.obtained();
         self.count -= 1;
         self.inner.held.send_modify(|held| *held -= 1);
     }
 
-    fn doubt(&mut self, doubtful: bool) {
-        if doubtful && self.doubted.is_none() {
-            self.doubted = Some(self.inner.doubted.lock().enter(self.count));
-            self.inner.held.send_modify(|held| *held -= self.count);
-        } else if !doubtful && let Some((id, _)) = self.doubted.take() {
-            self.inner.doubted.lock().leave(id);
-            self.inner.held.send_modify(|held| *held += self.count);
+    /// Notes whether the first message is refused what it lacks. `false`: too many are.
+    fn refuse(&mut self, refused: bool) -> bool {
+        if refused != self.refused {
+            let mut count = self.inner.refused.lock();
+            if !refused {
+                *count -= self.count;
+            } else if *count == 0 || *count + self.count <= MAX_REFUSED {
+                *count += self.count;
+            } else {
+                return false;
+            }
+            drop(count);
+            self.refused = refused;
+            self.inner.held.send_modify(|held| if refused { *held -= self.count } else { *held += self.count });
+        }
+        true
+    }
+
+    /// Notes that the first message, of this group, is in doubt. Returns since when.
+    fn doubt(&mut self, group: Option<String>) -> Instant {
+        if let Some((_, since)) = self.doubted {
+            return since;
+        }
+        let since = self.inner.doubted.lock().note(group.as_deref(), DOUBTED_FOR);
+        self.doubted = Some((group, since));
+        since
+    }
+
+    /// The first message is in doubt no more, if it was.
+    fn trust(&mut self) {
+        if let Some((group, since)) = self.doubted.take() {
+            self.inner.doubted.lock().until_now(group.as_deref(), since);
         }
     }
 
-    /// Waits until the message is to give way, which only one in doubt ever is.
-    async fn give_way(&mut self) {
-        match &mut self.doubted {
-            Some((_, others)) => drop(others.await),
-            None => std::future::pending().await,
-        }
+    /// The first message has what it needs, or is given up.
+    fn obtained(&mut self) {
+        self.trust();
+        self.refuse(false);
     }
 }
 
 impl Drop for Places<'_> {
     fn drop(&mut self) {
-        self.doubt(false);
+        self.obtained();
         self.inner.held.send_modify(|held| *held -= self.count);
     }
 }
 
-/// The messages in doubt that wait (see [`EngineInner::is_doubtful`]).
+/// The FIFO groups that messages in doubt hold up (see [`EngineInner::is_doubtful`]), one after another: since when, and
+/// from when on none does.
 #[derive(Debug, Default)]
-pub(super) struct Doubted {
-    /// By age, with how many wait behind each, itself included.
-    waiting: BTreeMap<u64, (usize, oneshot::Sender<()>)>,
-    entered: u64,
-    count: usize,
-    /// FIFO groups: when the first of their messages was in doubt, and when the last.
-    groups: HashMap<String, (Instant, Instant)>,
-}
+pub(super) struct Doubted(HashMap<String, (Instant, Instant)>);
 
 impl Doubted {
-    /// Notes one that waits with `count` messages, for which the oldest may have to give way.
-    fn enter(&mut self, count: usize) -> (u64, oneshot::Receiver<()>) {
-        let (sender, receiver) = oneshot::channel();
-        self.entered += 1;
-        self.waiting.insert(self.entered, (count, sender));
-        self.count += count;
-        while self.count > MAX_DOUBTED
-            && let Some((_, (count, oldest))) = self.waiting.pop_first()
-        {
-            self.count -= count;
-            let _ = oldest.send(());
-        }
-        (self.entered, receiver)
-    }
-
-    fn leave(&mut self, id: u64) {
-        if let Some((count, _)) = self.waiting.remove(&id) {
-            self.count -= count;
-        }
-    }
-
-    /// Since when a group is held up by messages in doubt, now that one more is: together they have no more time than
-    /// one.
-    fn group(&mut self, group: &str) -> Instant {
+    /// Since when a message is in doubt whose group, together, has no more time than one. A group that is not held up
+    /// gets back as much of it as passes.
+    fn since(&self, group: Option<&str>) -> Instant {
         let now = Instant::now();
-        if self.groups.len() >= MAX_REMEMBERED {
-            self.groups.retain(|_, (_, last)| last.elapsed() < DOUBTED_FOR);
-        }
-        if self.groups.len() >= MAX_REMEMBERED {
-            self.groups.clear();
-        }
-        let (since, last) = self.groups.entry(group.to_string()).or_insert((now, now));
-        if last.elapsed() >= DOUBTED_FOR {
-            *since = now;
-        }
-        *last = now;
-        *since
+        group.and_then(|group| self.0.get(group)).map_or(now, |times| Self::left(times, now))
     }
 
-    fn trust(&mut self, group: Option<&str>) {
-        if let Some(group) = group {
-            self.groups.remove(group);
+    fn left((since, until): &(Instant, Instant), now: Instant) -> Instant {
+        // The time that it was held up, less what passed after it.
+        now.min(*since + 2 * now.saturating_duration_since(*until))
+    }
+
+    /// Notes that a group is held up for `time` from now on. Returns since when it is.
+    fn note(&mut self, group: Option<&str>, time: Duration) -> Instant {
+        let since = self.since(group);
+        self.insert(group, since, Instant::now() + time);
+        since
+    }
+
+    /// Notes that a group is not held up any more.
+    fn until_now(&mut self, group: Option<&str>, since: Instant) {
+        self.insert(group, since, Instant::now());
+    }
+
+    fn insert(&mut self, group: Option<&str>, since: Instant, until: Instant) {
+        let Some(group) = group else { return };
+        if self.0.len() >= MAX_REMEMBERED && !self.0.contains_key(group) {
+            // Those that have the most time left, many at once as it takes a while to find them.
+            let now = Instant::now();
+            let mut times: Vec<_> = self.0.values().map(|times| Self::left(times, now)).collect();
+            let (_, middle, _) = times.select_nth_unstable(MAX_REMEMBERED / 2);
+            let middle = *middle;
+            self.0.retain(|_, times| Self::left(times, now) < middle);
         }
+        self.0.insert(group.to_string(), (since, until));
     }
 }
 
@@ -575,7 +642,7 @@ impl EngineInner {
                 .field("sqs_message_id", &lease.message().message_id)
                 .field(name, from)
                 .field("failures", failures)
-                .field("waiting", *self.held.borrow() + self.doubted.lock().count)
+                .field("waiting", *self.held.borrow() + *self.refused.lock())
                 .error(error)
         });
     }
@@ -676,7 +743,7 @@ impl EngineInner {
                         self.hand_backs.note(&message_id);
                         return;
                     };
-                    places.doubt(false);
+                    places.obtained();
                     delivery
                 }
             };
@@ -745,7 +812,7 @@ impl EngineInner {
         let most = if doubtful { MAX_DOUBTED_RETURNS } else { MAX_RETURNS };
         waiting.lease.message().system.approximate_receive_count >= most
             || self.age_left(waiting).is_zero()
-            || doubtful && self.doubted_since(&waiting.lease).is_some_and(|since| since.elapsed() >= DOUBTED_FOR)
+            || doubtful && self.doubted.lock().since(self.group(waiting).as_deref()).elapsed() >= DOUBTED_FOR
     }
 
     /// Whether what a message lacks may be of its sender's making: S3 refuses it, or a place that no setting names and
@@ -753,19 +820,15 @@ impl EngineInner {
     fn is_doubtful(&self, waiting: &Waiting) -> bool {
         let need = &waiting.source.need;
         match &waiting.error {
-            Some(error) if !error.is_retryable() => {
-                let key = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::Kms);
-                !(key && matches!(need, Need::Bucket(_)))
-            }
+            Some(error) if !error.is_retryable() => !need.is_out(error),
             Some(_) => !self.sources.exists(need),
             None => waiting.source.is_out() && !self.sources.exists(need),
         }
     }
 
-    /// Since when the FIFO group of a message in doubt is held up.
-    fn doubted_since(&self, lease: &Lease) -> Option<Instant> {
-        let group = lease.message().system.message_group_id.as_ref().filter(|_| self.settings.fifo)?;
-        Some(self.doubted.lock().group(group))
+    /// The FIFO group that a message holds up.
+    fn group(&self, waiting: &Waiting) -> Option<String> {
+        waiting.lease.message().system.message_group_id.clone().filter(|_| self.settings.fifo)
     }
 
     /// Hands messages that cannot be held back to SQS, or over with their error.
@@ -780,45 +843,55 @@ impl EngineInner {
             let message = waiting.lease.message();
             self.hand_backs.note(&message.message_id);
             let receives = message.system.approximate_receive_count.max(1);
-            let mut delay = RETURNS.ceiling(receives - 1);
-            if self.is_doubtful(&waiting)
-                && let Some(since) = self.doubted_since(&waiting.lease)
-            {
-                delay = delay.min(DOUBTED_FOR.saturating_sub(since.elapsed()));
-            }
+            let delay = RETURNS.ceiling(receives - 1);
+            let delay = if self.is_doubtful(&waiting) { self.until_doubted(&waiting, delay) } else { delay };
             self.give_back(&waiting.lease, delay).await;
         });
         futures::future::join_all(returns).await;
     }
 
+    /// How long a message in doubt that goes back stays away, `delay` at most: its FIFO group waits for it.
+    fn until_doubted(&self, waiting: &Waiting, delay: Duration) -> Duration {
+        let group = self.group(waiting);
+        let mut doubted = self.doubted.lock();
+        let delay = delay.min(DOUBTED_FOR.saturating_sub(doubted.since(group.as_deref()).elapsed()));
+        doubted.note(group.as_deref(), delay);
+        delay
+    }
+
     /// Waits until a message has what it needs. `None`: it went back to SQS.
     async fn obtain(self: &Arc<Self>, mut waiting: Waiting, places: &mut Places<'_>) -> Option<Delivery> {
         let too_old = Instant::now() + self.age_left(&waiting);
-        let (mut failures, mut own, mut served) = (0_u32, 0_u32, None);
-        let (mut own_since, mut doubted_since) = (None, None);
+        let (mut failures, mut served, mut doubted_since) = (0_u32, None, None);
         loop {
             let source = waiting.source.clone();
-            let doubtful = self.is_doubtful(&waiting);
-            places.doubt(doubtful);
-            let doubted_until = doubtful.then(|| {
-                let group = self.doubted_since(&waiting.lease);
-                *doubted_since.get_or_insert_with(|| group.unwrap_or_else(Instant::now)) + DOUBTED_FOR
-            });
+            let (mut refused, mut doubtful) = (false, self.is_doubtful(&waiting));
             let mut pause = Duration::ZERO;
             if let Some(error) = &waiting.error {
+                refused = !error.is_retryable();
                 let now = source.state.lock().served;
-                // Without an answer it says nothing of the message, also when others get one now and then.
-                if !error.is_retryable() && !is_early(error) && served.is_some_and(|before| now > before) {
-                    own += 1;
-                    own_since.get_or_insert_with(Instant::now);
-                }
-                served = Some(now);
-                if own >= OWN_FAILURES && own_since.is_some_and(|since| since.elapsed() >= OWN_TIME) {
-                    let error = explained(error.clone(), &source.need);
-                    return Some(waiting.give_up(error));
-                }
-                pause = if error.is_retryable() { PAUSES.ceiling(failures) } else { REFUSED_PAUSES.delay(failures) };
+                // Others get theirs from the same bucket: it is not its key, or not for all.
+                doubtful |= refused && now > *served.get_or_insert(now);
+                pause = if refused { REFUSED_PAUSES.delay(failures) } else { PAUSES.ceiling(failures) };
                 failures = failures.saturating_add(1);
+            }
+            if !places.refuse(refused || doubtful) {
+                if self.returned_enough(&waiting) {
+                    let error = waiting.error.take().or_else(|| source.last_error())?;
+                    return Some(waiting.give_up(explained(error, &source.need)));
+                }
+                let receives = waiting.lease.message().system.approximate_receive_count.max(1);
+                let delay = REFUSED_RETURNS.ceiling(receives - 1);
+                let delay = if doubtful { self.until_doubted(&waiting, delay) } else { delay };
+                self.give_back(&waiting.lease, delay).await;
+                return None;
+            }
+            let mut doubted_until = None;
+            if doubtful {
+                let since = places.doubt(self.group(&waiting));
+                doubted_until = Some(*doubted_since.get_or_insert(since) + DOUBTED_FOR);
+            } else {
+                places.trust();
             }
             // The one that asks on behalf of all needs no permit: those who have them may wait for its answer.
             let next = async {
@@ -848,7 +921,6 @@ impl EngineInner {
                     () = in_doubt => None,
                     next = next => next,
                     () = too_old => None,
-                    () = places.give_way() => None,
                 }
             };
             let Some((turn, permit)) = self.while_held(&waiting.lease, next).await? else {
@@ -864,13 +936,7 @@ impl EngineInner {
             };
             drop(turn);
             match decoded {
-                Decoded::Ready(delivery) => {
-                    // Whoever denied it changed that. (A URL may become valid by its sender's doing.)
-                    if delivery.decoded.is_ok() && doubted_since.is_some() && matches!(source.need, Need::Bucket(_)) {
-                        self.doubted.lock().trust(delivery.lease.message().system.message_group_id.as_deref());
-                    }
-                    return Some(delivery);
-                }
+                Decoded::Ready(delivery) => return Some(delivery),
                 Decoded::Settled => return None,
                 Decoded::Waits(again) => {
                     again.lease.set_permit(None);

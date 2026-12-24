@@ -259,9 +259,6 @@ def test_consumer_health_reports_payloads_that_cannot_be_fetched() -> None:
     assert failing.healthy(), "a restart repairs no key"
     assert failing.ready(max_receive_gap=120)
     assert _health(last_payload_error=failure).ready()
-    denied = dataclasses.replace(failure, category="access_denied", code="AccessDenied")
-    refused = _health(payload_failures=8, payload_failing_since=since, last_payload_error=denied)
-    assert refused.ready(), "whoever sends to the queue can name an object that S3 says so of"
 
 
 def test_client_health_aggregates_consumers() -> None:

@@ -183,12 +183,11 @@ async def test_messages_wait_for_their_payloads_until_the_permission_is_back(
         async with consumer:
             await wait_for(lambda: denied.failures >= 6, timeout=30)
             health = consumer.health()
-            assert health.payload_failures >= 6
-            assert health.payload_failing_since is not None
             assert health.last_payload_error is not None
             assert health.last_payload_error.code == "AccessDenied"
             assert health.healthy()
             # A sender can name an object that does not exist, which S3 calls denied too.
+            assert (health.payload_failures, health.payload_failing_since) == (0, None)
             assert "payload" not in " ".join(health.not_ready(max_receive_gap=0.01))
             assert consumer.stats().decode_failures == 0
             assert [event.fields["source"] for event in unavailable] == [bucket], "once a minute"

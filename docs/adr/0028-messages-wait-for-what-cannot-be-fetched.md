@@ -27,18 +27,24 @@ long the pauses are, and a pause that would outlast an outage of hours delays ev
   and heartbeat calls (100 in each interval).
 * What only an outage can bring about is told from what a sender can. Whoever may send to the queue writes the pointer:
   to an object that is not there, which S3 calls denied when the caller may not list the bucket, to a URL signed for next
-  year, or to a host that never was. No answer from a bucket that the application's settings name, from a host that
-  answered before or from the SNS endpoint of the client's region is an outage, and so are errors of S3's servers and of a
-  bucket's KMS key. These are waited for.
+  year, or to a host that never was. No answer from a bucket that the application's settings name, from a host and port
+  that answered a request before or from the SNS endpoint of the client's region is an outage, and so are errors of S3's
+  servers and of a bucket's KMS key. These are waited for.
 * Everything else is in doubt: a refusal, or the silence of a place that never answered. A wrong policy looks the same, so
   such a message is held, but for an hour at most, and is then handed over with its error, which names both causes. The
   event tells of the policy at once, an hour is time to mend it, and the dead-letter queue keeps the messages for a
-  redrive after that. The messages of a FIFO group share the hour. At most 1,000 messages in doubt wait, beside the others:
-  the oldest make room for new ones, so receiving never stops for them, and they don't make the consumer unready. A
-  crafted message, or thousands, thus cost others an hour at most, and only in the same group.
-* A message that is refused five times in five minutes or more while others get what they ask for is handed over then. A
-  failure without an answer never counts for that: S3 that fails most calls for an hour fails some messages five times in
-  a row.
+  redrive after that. The messages of a FIFO group share the hour, and get as much of it back as passes without one in
+  doubt: otherwise a few messages, one after another, would block their group for good. They don't make the consumer
+  unready.
+* An error of a KMS key is in doubt too once others get their payloads from the bucket: a sender may know an old object
+  whose key is disabled. What S3 says of objects that do not exist is no sign of that, as a sender can ask for them.
+* A refusal never stops the receive loops. At most 1,000 refused messages wait, beside the others. What comes after them
+  goes back to SQS, for 20 minutes at first and twice as long each time, and is handed over with its error at its fifth
+  receive, after five hours. The alternative, to hand over the oldest at once, would empty a backlog into the
+  dead-letter queue within a minute of a wrong policy.
+* A pointer that S3 could not serve is refused before anything is asked: a key, bucket name or URL that is longer than S3
+  allows, and another port of S3's hosts, which are closed and would take the places in flight for as long as
+  connecting may.
 * What fails is charged to the place that was asked, not to another one that the same pointer names: a crafted URL
   beside the name of a real bucket would mark that as out for all.
 * It ends: at three quarters of the queue's retention, after which SQS would delete the message, it is handed over
@@ -55,7 +61,9 @@ long the pauses are, and a pause that would outlast an outage of hours delays ev
 
 * A breaking change: messages whose payload may not be read show up in the dead-letter queue after an hour, not within
   seconds. `payload.unavailable` and `consumer.health()` say so at once.
-* A FIFO group waits behind such a message, for the same hour.
+* A FIFO group waits behind such a message, for the same hour. Behind an object whose KMS key is disabled it waits
+  until an hour after something else came from the bucket, or for days if nothing does.
+* After an hour in doubt, the next message of the group that is denied has no patience left at first.
 * A consumer that reads by URL only and starts during an outage waits for an hour, as no host answered it yet.
 * A held message takes a permit before each fetch. Where `max_in_flight` is no more than what the receive loops ask
   for, an idle long poll has them all, so on a quiet queue it waits for the end of the poll (20 s).

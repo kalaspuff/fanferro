@@ -126,8 +126,9 @@ messages back after that.
   first answer lets all of them go on. A refusal may be about one object: each message that is refused
   asks again on its own, after pauses that grow to a minute, and holds up none of the others.
 * Waiting messages take none of the places of `concurrency` and `prefetch`, so messages that need nothing
-  of S3 are handled as usual. Once 1,000 messages wait, the consumer receives nothing more until some of
-  them are done.
+  of S3 are handled as usual. Once 1,000 messages wait for an answer, the consumer receives nothing more until some of
+  them are done. Refused messages never stop it: when 1,000 of them wait, others go back to the queue for 20 minutes,
+  and for twice as long each time, which counts as a receive. After five they are handled as ones that cannot be decoded.
 * On a FIFO queue the later messages of the group wait too, and the group keeps its order. When an earlier one is
   retried, those behind it go back to the queue with it. That is no attempt for a consumer that receives them again, but SQS counts it.
 * `payload.unavailable` tells of it (a warning, at most once a minute for each bucket), and
@@ -136,13 +137,11 @@ messages back after that.
 * Whoever can send to the queue can name an object that does not exist, or a host. Messages that S3 denies the
   payload of, or whose URL is refused or names a host that never answered this consumer, are therefore held for an hour
   at most, all of a FIFO group together, and then handled as ones that cannot be decoded: by default they go to the
-  dead-letter queue, with the error. At most 1,000 of them wait, and the oldest make room for new ones. They neither
-  stop the consumer from receiving nor keep it from being ready. Alarm on `payload.unavailable`, which tells of a wrong
-  policy within seconds.
+  dead-letter queue, with the error. So are those whose KMS key S3 cannot use while it delivers other objects of the
+  bucket. They don't keep the consumer from being ready, and `payload_failures` does not count them, but
+  `last_payload_error` has their error. Alarm on `payload.unavailable`, which tells of a wrong policy within seconds.
 * A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
-  is handled as one that cannot be decoded, at once. So is, after five minutes or more, one that S3 refuses
-  again and again while others get theirs from the bucket, such as an object with a key of its own that the
-  consumer may not use.
+  is handled as one that cannot be decoded, at once.
 * Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
   does not exist as well: its message waits for an hour, and holds up its FIFO group, where it is dead-lettered at
   once otherwise.

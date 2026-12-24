@@ -159,8 +159,10 @@ async fn an_outage_of_s3_costs_no_message() {
             assert!(calls < 50 * 500, "{code}: each message asks, about twice a minute: {calls}");
         }
         let health = engine.receive_health();
-        assert_eq!(health.payload_failures, calls, "{code}");
-        assert!(health.payload_failing_since.is_some() && health.last_payload_error.is_some(), "{code}");
+        // Any sender can name an object that S3 denies: that is no reason not to be ready.
+        assert_eq!(health.payload_failures, if code == "AccessDenied" { 0 } else { calls }, "{code}");
+        assert_eq!(health.payload_failing_since.is_some(), code != "AccessDenied", "{code}");
+        assert!(health.last_payload_error.is_some(), "{code}");
         assert_eq!(engine.stats().metrics["decode_failures"], 0, "{code}");
         let events = fx.client.events().drain(1000);
         let told = u64::try_from(events.len()).unwrap();
@@ -235,7 +237,6 @@ async fn a_payload_that_nobody_may_read_is_told_from_an_outage() {
         engine.start().unwrap();
         engine
     };
-    // Nothing tells yet: it is the only one.
     assert!(work(&engine, HOUR / 2).await.is_empty());
     let mut late = Vec::new();
     let mut failed = Vec::new();
@@ -245,8 +246,9 @@ async fn a_payload_that_nobody_may_read_is_told_from_an_outage() {
             if what.starts_with("failed") { failed.push((n, what)) } else { late.push(after) }
         }
     }
-    assert_eq!((late.len(), failed.len()), (45, 1), "{failed:?}");
-    assert!(failed[0].1.contains("AccessDenied"), "{failed:?}");
+    assert_eq!((late.len(), failed.len()), (45, 0), "{failed:?}");
+    let failed = work(&engine, HOUR / 2).await;
+    assert!(failed.len() == 1 && failed[0].0.contains("AccessDenied"), "{failed:?}");
     assert!(late[1..].iter().all(|after| *after < Duration::from_secs(1)), "{late:?}");
     assert_eq!(engine.stats().metrics["decode_failures"], 1);
     engine.close(true).await;
@@ -1125,10 +1127,165 @@ async fn a_sender_does_not_stop_the_queue() {
             }
         }
         failed += handled.iter().filter(|(name, ..)| name.starts_with("failed")).count();
-        assert!(engine.stats().leases <= MAX_DOUBTED + 60, "{}", engine.stats().leases);
+        assert!(engine.stats().leases <= MAX_REFUSED + 60, "{}", engine.stats().leases);
     }
-    assert_eq!((failed, fx.left()), (3000, 0));
+    let failures = work(&engine, HOUR * 2).await;
+    assert_eq!((failed + failures.len(), fx.left(), fx.dead()), (3000, 0, 0));
     engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_that_never_answered_a_request_is_in_doubt() {
+    // One that a URL without a checksum names, for which nobody asks it; another port of one that answers.
+    let unchecked = r#"{"url":"https://h1.example.com/x","size":10}"#;
+    for (first, url) in [(unchecked, "https://h1.example.com/x"), ("", "http://up.example.com:444/x")] {
+        let mut fx = strict(false).await;
+        let mut backend = fx.client.backend().clone();
+        backend.http = Arc::new(Strict(Arc::new(Up)));
+        let mut config = fx.client.config().clone();
+        config.fetch.allow_http = true;
+        fx.client = Client::with_backend(backend, config).unwrap();
+        let sender = Sender(&fx);
+        let engine = fx.engine(|_| {});
+        let first = if first.is_empty() { url_only("http://up.example.com/x") } else { first.to_string() };
+        sender.send(&first, "first", "").await;
+        work(&engine, Duration::from_secs(5)).await;
+        for n in 0..1100 {
+            sender.send(&url_only(url), &n.to_string(), "").await;
+        }
+        work(&engine, HOUR / 6).await;
+        fx.send("good", false, "").await;
+        assert_eq!(work(&engine, Duration::from_secs(5)).await[0].0, "good", "{url}");
+        assert_eq!(engine.receive_health().payload_failures, 0);
+        work(&engine, HOUR * 3).await;
+        assert_eq!(fx.left(), 0, "{url}");
+        engine.close(true).await;
+    }
+}
+
+fn url_only(url: &str) -> String {
+    let sha256 = Some("0".repeat(64));
+    let (url, size) = (Some(url.to_string()), Some(10));
+    PayloadPointer { bucket: None, key: None, url, size, sha256, format: PointerFormat::Fanferro }.to_body().unwrap()
+}
+
+/// A host that refuses what it is asked for, on its usual port only.
+#[derive(Debug)]
+struct Up;
+
+#[async_trait::async_trait]
+impl crate::backend::HttpFetch for Up {
+    async fn get(&self, url: &str, _max_bytes: usize) -> Result<Bytes> {
+        if url.contains(":444") {
+            return Err(Error::Http("connect timeout".into()));
+        }
+        let mut error = AwsError::new("s3", "GetObject", AwsErrorKind::AccessDenied, "no");
+        error.status = Some(403);
+        Err(error.into())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_that_is_mended_within_the_hour_costs_no_message_of_a_backlog() {
+    let fx = fx(false).await;
+    for n in 0..3000 {
+        fx.send(&format!("large{n}"), true, "").await;
+    }
+    let fault = fx.fail("AccessDenied");
+    let engine = fx.engine(|_| {});
+    let handled = work(&engine, HOUR * 5 / 6).await;
+    assert!(handled.is_empty(), "{:?}", handled.first());
+    fx.broker.clear_fault(fault);
+    let handled = work(&engine, HOUR / 2).await;
+    assert_eq!(handled.iter().filter(|(name, ..)| name.starts_with("large")).count(), 3000);
+    assert_eq!((fx.left(), fx.dead()), (0, 0));
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_whose_hour_is_used_up_gets_as_much_of_it_back_as_passes() {
+    let fx = strict(true).await;
+    let engine = fx.engine(|_| {});
+    for (n, (idle, patience)) in [(0, 60), (30, 30), (1, 1), (300, 60)].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_secs(idle * 60)).await;
+        Sender(&fx).send(&no_such_object(n), &n.to_string(), "a").await;
+        let sent = Instant::now();
+        while work(&engine, Duration::from_secs(1)).await.is_empty() {}
+        let minutes = sent.elapsed().as_secs_f64() / 60.0;
+        assert!((minutes - f64::from(patience)).abs() < 1.0, "{minutes} minutes after {idle} without one");
+    }
+    engine.close(true).await;
+}
+
+/// An object whose key is disabled, which a sender may know of, in a bucket whose other objects can be read.
+#[tokio::test(start_paused = true)]
+async fn a_key_that_fails_for_some_objects_only_does_not_stop_the_queue() {
+    for fifo in [false, true] {
+        let mut fx = fx(fifo).await;
+        let mut backend = fx.client.backend().clone();
+        backend.objects = Arc::new(Forbids::key_of("p/none", backend.objects.clone()));
+        fx.client = Client::with_backend(backend, fx.client.config().clone()).unwrap();
+        for n in 0..1100 {
+            Sender(&fx).send(&no_such_object(n), &n.to_string(), if n == 0 { "a" } else { "b" }).await;
+        }
+        let engine = fx.engine(|_| {});
+        work(&engine, HOUR / 6).await;
+        for name in ["small", "large"] {
+            fx.send(name, name == "large", "c").await;
+            assert_eq!(work(&engine, Duration::from_secs(5)).await[0].0, name);
+        }
+        fx.send("behind", false, "a").await;
+        let handled = work(&engine, HOUR + Duration::from_secs(120)).await;
+        assert!(handled.iter().any(|(name, ..)| name == "behind"), "{fifo}");
+        engine.close(true).await;
+    }
+}
+
+/// What a sender names meanwhile, S3 has not: that says nothing of a policy or a key that is wrong.
+#[tokio::test(start_paused = true)]
+async fn an_object_that_is_not_there_costs_others_no_time() {
+    for code in ["KMS.DisabledException", "AccessDenied"] {
+        let mut fx = fx(false).await;
+        for n in 0..20 {
+            fx.send(&format!("large{n}"), true, "").await;
+        }
+        let forbids = fx.forbid_payloads();
+        forbids.with_code(code);
+        let engine = fx.engine(|_| {});
+        for n in 0..50 {
+            Sender(&fx).send(&no_such_object(n), &n.to_string(), "").await;
+            let handled = work(&engine, Duration::from_secs(60)).await;
+            assert!(handled.len() == 1 && handled[0].0.contains("NoSuchKey"), "{code}, minute {n}: {handled:?}");
+        }
+        assert_eq!(engine.receive_health().payload_failures > 100, code != "AccessDenied");
+        forbids.deny_only(0.0);
+        assert_eq!(work(&engine, Duration::from_secs(70)).await.len(), 20);
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_is_told_from_what_a_sender_brings_about() {
+    let fx = strict(false).await;
+    let sender = Sender(&fx);
+    let engine = fx.engine(|_| {});
+    let nowhere = pointer("", Some("https://h1.example.com/x".into()));
+    sender.send(&no_such_object(1), "1", "").await;
+    sender.send(&nowhere, "2", "").await;
+    work(&engine, HOUR / 6).await;
+    let health = engine.receive_health();
+    assert_eq!((health.payload_failures, health.payload_failing_since), (0, None));
+    assert!(health.last_payload_error.is_some());
+    // A key that is disabled is not hidden by objects that are denied meanwhile.
+    let fault = fx.fail("KMS.DisabledException");
+    fx.send("large", true, "").await;
+    work(&engine, HOUR / 6).await;
+    fx.broker.clear_fault(fault);
+    work(&engine, Duration::from_secs(1)).await;
+    let health = engine.receive_health();
+    engine.close(true).await;
+    let kind = health.last_payload_error.unwrap().error.aws().unwrap().kind;
+    assert!(health.payload_failures > 5 && kind == AwsErrorKind::Kms, "{} {kind:?}", health.payload_failures);
 }
 
 #[tokio::test(start_paused = true)]

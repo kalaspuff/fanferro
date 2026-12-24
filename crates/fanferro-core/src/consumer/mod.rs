@@ -222,6 +222,8 @@ pub(crate) struct EngineInner {
     held: tokio::sync::watch::Sender<usize>,
     hand_backs: hold::HandBacks,
     doubted: Mutex<hold::Doubted>,
+    /// How many messages wait that are refused what they lack, beside those that are held.
+    refused: Mutex<usize>,
     /// Where payloads and certificates come from.
     sources: Sources,
     /// Taken by copies that wait for a dead-letter queue that is out: at most half of the settling slots, so that
@@ -342,9 +344,14 @@ struct HealthState {
 /// (`settle::LAST_CALL`), and what is not settled then is received again: about 10 s
 /// in all, and 14 s at most (a copy, the delete of its original and the release of other messages, one after another).
 const SETTLE_GRACE: Duration = Duration::from_secs(8);
-/// The host of a URL, for events.
+/// The host of a URL, with its port unless it is that of HTTPS: another one may be closed while the host is up.
 fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok()?.host_str().map(str::to_string)
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port_or_known_default() {
+        Some(443) | None => host.to_string(),
+        Some(port) => format!("{host}:{port}"),
+    })
 }
 
 impl HealthState {
@@ -709,8 +716,6 @@ impl EngineInner {
             if matches!(verified, Ok(true)) {
                 // Also when another consumer fetched it.
                 self.sources.at_hand(&need);
-            }
-            if source.is_some() && !verified.as_ref().is_err_and(Error::is_retryable) {
                 self.sources.answered(&need);
             }
             match (verified, source) {
@@ -769,7 +774,7 @@ impl EngineInner {
                 // Not that of another place which the same pointer names.
                 let need = Need::payload(&named, way);
                 let source = self.sources.of(&need);
-                if !fetched.as_ref().is_err_and(Error::is_retryable) {
+                if claim_check::has_answered(&fetched) {
                     self.sources.answered(&need);
                 }
                 match &fetched {
@@ -778,8 +783,9 @@ impl EngineInner {
                         let error = Some(error.clone());
                         return Decoded::Waits(Waiting { lease, source, error, sns, received_at });
                     }
-                    Err(error) if !claim_check::is_answer(error) => {}
-                    _ => source.served(),
+                    Err(error) if claim_check::is_answer(error) => source.missed(),
+                    Err(_) => {}
+                    Ok(_) => source.served(),
                 }
                 fetched
             }
@@ -1043,6 +1049,7 @@ impl ConsumerEngine {
                 held: tokio::sync::watch::Sender::new(0),
                 hand_backs: hold::HandBacks::default(),
                 doubted: Mutex::default(),
+                refused: Mutex::default(),
                 sources: Sources::new(
                     settings.heartbeat_enabled && !settings.external,
                     hold::Configured {

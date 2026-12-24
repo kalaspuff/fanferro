@@ -114,7 +114,12 @@ impl ReqwestFetch {
                 // The connections that lie idle are likely as dead (see `connections`).
                 self.start_over(generation);
             }
-            Failure { error: Error::Http(redact_url_error(&err)), passes: true, progressed }
+            // One that cannot even be sent is no good, now or ever.
+            let error = redact_url_error(&err);
+            if err.is_builder() {
+                return Failure::from(Error::Payload(format!("payload URL cannot be requested: {error}")));
+            }
+            Failure { error: Error::Http(error), passes: true, progressed }
         };
         let mut response = client.get(url).timeout(limit).send().await.map_err(|err| broken(err, false))?;
         let status = response.status();
@@ -180,6 +185,8 @@ struct Refusal {
     status: reqwest::StatusCode,
     code: Option<String>,
     message: String,
+    /// Whether its document broke off, or did not come in time.
+    cut: bool,
     /// The store's time, by which it judges a URL: this host's clock may be wrong.
     now: OffsetDateTime,
 }
@@ -197,13 +204,15 @@ impl Refusal {
         // The document is a few hundred bytes long.
         let mut start = Vec::new();
         let reading = async {
-            while start.len() < 1024
-                && let Ok(Some(chunk)) = response.chunk().await
-            {
-                start.extend_from_slice(&chunk);
+            while start.len() < 1024 {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => start.extend_from_slice(&chunk),
+                    end => return end.is_err(),
+                }
             }
+            false
         };
-        let _ = tokio::time::timeout(REFUSAL, reading).await;
+        let cut = tokio::time::timeout(REFUSAL, reading).await.unwrap_or(true);
         let document = String::from_utf8_lossy(&start);
         let element = |name: &str| {
             let (_, rest) = document.split_once(&format!("<{name}>"))?;
@@ -211,12 +220,12 @@ impl Refusal {
         };
         let code = document.contains("<Error").then(|| element("Code")).flatten();
         let message = element("Message").unwrap_or_default();
-        (named || code.is_some()).then(|| Self { status: response.status(), code, message, now })
+        (named || code.is_some()).then(|| Self { status: response.status(), code, message, cut, now })
     }
 
     /// What it means for the payload. The URL itself is left out: it carries credentials.
     fn error(self, url: &str) -> Error {
-        let Self { status, code, message, now } = self;
+        let Self { status, code, message, cut, now } = self;
         let parsed = reqwest::Url::parse(url).ok();
         let parameter = |name: &str| {
             parsed.as_ref()?.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned())
@@ -246,8 +255,8 @@ impl Refusal {
             let text = "the payload URL is not valid yet: it was signed by a clock that is ahead".to_string();
             return refused(AwsErrorKind::AccessDenied, Some(NOT_YET_VALID.to_string()), text);
         }
-        if code.is_none() && !forbidden && status.as_u16() != 404 {
-            return Error::Http(format!("GET returned HTTP {status} without a reason"));
+        if cut && code.is_none() && !forbidden && status.as_u16() != 404 {
+            return Error::Http(format!("GET returned HTTP {status}, and not why"));
         }
         let expired = message.to_ascii_lowercase().starts_with("request has expired")
             || code.as_deref().is_some_and(|code| code.contains("Expired"));
@@ -507,7 +516,7 @@ mod tests {
                    &X-Amz-Expires=3600&X-Amz-Signature=abc";
         let status = reqwest::StatusCode::from_u16(status).unwrap();
         let code = Some(code.to_string()).filter(|code| !code.is_empty());
-        Refusal { status, code, message: message.into(), now }.error(&url_with(url, more))
+        Refusal { status, code, message: message.into(), cut: false, now }.error(&url_with(url, more))
     }
 
     #[test]
@@ -542,15 +551,19 @@ mod tests {
             let error = refused(status, code, message, soon, token);
             assert_eq!(error.aws().map(|aws| aws.kind), Some(kind), "{code}: {error:?}");
         }
-        // Its document did not arrive.
-        assert!(refused(400, "", "", soon, "").is_retryable());
+        // It gives no reason, as for a URL that is far too long.
+        assert!(!refused(400, "", "", soon, "").is_retryable());
+        let status = reqwest::StatusCode::BAD_REQUEST;
+        let error = Refusal { status, code: None, message: String::new(), cut: true, now: soon }.error("https://b/k");
+        assert!(error.is_retryable(), "its document broke off");
         // The clock of the publisher is ahead. That says nothing of S3, which is not out.
         for message in ["Request is not yet valid", "Request is not valid yet"] {
             let error = refused(403, "AccessDenied", message, datetime!(2026-10-16 11:00 UTC), "");
             assert_eq!(error.aws().unwrap().code.as_deref(), Some(NOT_YET_VALID));
             assert!(!error.is_retryable() && error.to_string().contains("not valid yet"), "{error}");
         }
-        let error = Refusal { status: 404_u16.try_into().unwrap(), code: None, message: String::new(), now: soon };
+        let error =
+            Refusal { status: 404_u16.try_into().unwrap(), code: None, message: String::new(), cut: false, now: soon };
         assert!(error.error("not a url").to_string().contains("HTTP 404"));
     }
 

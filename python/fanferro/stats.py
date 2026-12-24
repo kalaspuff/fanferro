@@ -381,15 +381,15 @@ class ConsumerHealth(_HealthSnapshot):
         last_error: The latest failed receive, also after later receives succeeded (``None`` if
             none failed).
         payload_failures: Fetches of offloaded payloads that failed since one of the same bucket
-            succeeded: no answer, an error of S3, denied access (not a payload that does not exist).
-            Their messages wait in the consumer, and are handled once S3 answers (when access is denied, for an
-            hour at most, and the consumer stays ready). The run also ends
+            succeeded, for a reason that no sender can bring about: no answer, an error of S3 or of a KMS key.
+            Their messages wait in the consumer, and are handled once S3 answers. Not denied access, which S3 also
+            says of objects that do not exist: see :attr:`last_payload_error`. The run also ends
             when no fetch failed for 6 minutes, since no message waits for one any more (35 minutes without
             heartbeats, where messages come back after up to 30).
         payload_failing_since: When the current run of :attr:`payload_failures` started (UTC;
             ``None`` while there is none).
-        last_payload_error: The latest failed fetch of a payload, also after later ones succeeded
-            (``None`` if none failed).
+        last_payload_error: The latest of these failures, or if there are none now, the latest failed fetch of a
+            payload, denied access included, also after later ones succeeded (``None`` if none failed).
         sns_certificate_failures: Fetches of the certificate of an SNS signature that failed (a
             network failure, a timeout, an error of the SNS endpoint: see :class:`~fanferro.Client`
             ``verify_sns_signatures``) since one succeeded. Messages wait and runs end as for
@@ -490,14 +490,11 @@ class ConsumerHealth(_HealthSnapshot):
                 f" {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
             )
             findings.append((text, False))
-        # A sender can name objects that are not there, which S3 may call denied: that must not keep a consumer from
-        # being ready. The event and the failures here tell of a policy that is wrong.
-        denied = self.last_payload_error is not None and self.last_payload_error.category == "access_denied"
         # A restart does not repair S3, a key or the network, and gives back the messages that wait.
         for what, failures, since, error, advice in (
             (
                 "a payload of its messages",
-                0 if denied else self.payload_failures,
+                self.payload_failures,
                 self.payload_failing_since,
                 self.last_payload_error,
                 "it needs S3, and the key that the objects are encrypted with",

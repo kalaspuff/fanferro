@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -113,6 +113,10 @@ pub(crate) struct Forbids {
     requests: AtomicUsize,
     /// Whether it says so of an object that does not exist too, as S3 does without `s3:ListBucket`.
     unlisted: bool,
+    /// Objects whose KMS key is disabled, by how their keys begin.
+    keyless: Option<&'static str>,
+    /// Whether it is the KMS key that it denies.
+    kms: AtomicBool,
 }
 
 impl Forbids {
@@ -120,9 +124,18 @@ impl Forbids {
         Self { unlisted: true, ..Self::new(inner, []) }
     }
 
+    pub(crate) fn key_of(prefix: &'static str, inner: Arc<dyn ObjectStoreApi>) -> Self {
+        Self { keyless: Some(prefix), kms: AtomicBool::new(true), ..Self::new(inner, []) }
+    }
+
+    pub(crate) fn with_code(&self, code: &str) {
+        self.kms.store(code.starts_with("KMS."), Ordering::SeqCst);
+    }
+
     pub(crate) fn new(inner: Arc<dyn ObjectStoreApi>, keys: impl IntoIterator<Item = String>) -> Self {
         let keys = parking_lot::Mutex::new(keys.into_iter().collect());
-        Self { inner, keys, denied: AtomicUsize::new(1000), requests: AtomicUsize::new(0), unlisted: false }
+        let (denied, kms) = (AtomicUsize::new(1000), AtomicBool::new(false));
+        Self { inner, keys, denied, requests: AtomicUsize::new(0), unlisted: false, keyless: None, kms }
     }
 
     pub(crate) fn allow(&self, key: &str) {
@@ -165,7 +178,10 @@ impl ObjectStoreApi for Forbids {
         let refused = |kind, code: &str, status| {
             Err(AwsError::new("s3", "GetObject", kind, "Access Denied").with_code(code).with_status(status).into())
         };
-        if self.denies(key) {
+        if self.denies(key) || self.keyless.is_some_and(|prefix| key.starts_with(prefix)) {
+            if self.kms.load(Ordering::SeqCst) {
+                return refused(AwsErrorKind::Kms, "KMS.DisabledException", 400);
+            }
             return refused(AwsErrorKind::AccessDenied, "AccessDenied", 403);
         }
         if self.unlisted && key.is_empty() {

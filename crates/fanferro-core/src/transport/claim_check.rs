@@ -397,6 +397,9 @@ struct AwsPointerJson {
     s3_key: String,
 }
 
+/// The longest presigned URL. One with a key of 1,024 bytes and temporary credentials has about 5,000.
+const MAX_URL_LENGTH: usize = 8192;
+
 impl PayloadPointer {
     /// The pointer to a payload of `size` bytes stored under its `sha256`, without the presigned URL.
     fn stored(settings: &OffloadSettings, message_id: &str, size: usize, sha256: String) -> Self {
@@ -458,7 +461,24 @@ impl PayloadPointer {
         if pointer.url.is_none() && (pointer.bucket.is_none() || pointer.key.is_none()) {
             return Err(Error::Payload("claim check pointer has neither bucket/key nor url".into()));
         }
+        pointer.check_lengths()?;
         Ok(pointer)
+    }
+
+    /// Refuses what S3 would: the sender writes the pointer, and a request for a longer name fails in the client, as if
+    /// S3 did not answer, or worse.
+    fn check_lengths(&self) -> Result<()> {
+        // A bucket may be the ARN of an access point.
+        for (what, value, most) in
+            [("bucket", &self.bucket, 2048), ("key", &self.key, 1024), ("URL", &self.url, MAX_URL_LENGTH)]
+        {
+            if let Some(length) = value.as_ref().map(String::len).filter(|length| *length > most) {
+                return Err(Error::Payload(format!(
+                    "the {what} of a payload pointer has {length} bytes: S3 allows {most} at most"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Parses an AWS extended client pointer body.
@@ -468,14 +488,16 @@ impl PayloadPointer {
         if class != AWS_POINTER_CLASS && class != LEGACY_AWS_POINTER_CLASS {
             return Err(Error::Payload(format!("unsupported extended client pointer class {class:?}")));
         }
-        Ok(Self {
+        let pointer = Self {
             bucket: Some(json.s3_bucket_name),
             key: Some(json.s3_key),
             url: None,
             size,
             sha256: None,
             format: PointerFormat::AwsExtended,
-        })
+        };
+        pointer.check_lengths()?;
+        Ok(pointer)
     }
 }
 
@@ -646,14 +668,19 @@ pub(crate) fn is_out(error: &Error) -> bool {
 /// The code of the error for a presigned URL that S3 will accept later, since the clock that it was signed by is ahead.
 pub(crate) const NOT_YET_VALID: &str = "UrlNotYetValid";
 
-/// Whether an error passes by itself, without anybody's doing: a refusal of [`NOT_YET_VALID`].
-pub(crate) fn is_early(error: &Error) -> bool {
-    error.aws().is_some_and(|aws| aws.code.as_deref() == Some(NOT_YET_VALID))
-}
-
 /// Whether an error is an answer about the payload itself: S3 has it no more, or it is not what was stored.
 pub(crate) fn is_answer(error: &Error) -> bool {
     is_missing_object(error) || matches!(error, Error::PayloadIntegrity(_) | Error::Checksum(_))
+}
+
+/// Whether a fetch heard from S3 rather than from fanferro's own checks, which refuse a pointer before anybody is asked.
+pub(crate) fn has_answered<T>(fetched: &Result<T>) -> bool {
+    match fetched {
+        Ok(_) => true,
+        Err(error) => {
+            is_answer(error) || error.aws().is_some_and(|aws| aws.status.is_some() && !aws.kind.is_retryable())
+        }
+    }
 }
 
 /// Whether S3 answered that the payload object does not exist (deleted, or expired by a lifecycle
@@ -800,9 +827,11 @@ pub fn check_url_allowed(url: &str, settings: &FetchSettings, backend: &Backend)
     }
     if settings.allowed_url_hosts.is_empty() {
         let partition_suffix = arn::dns_suffix(arn::partition_for_region(&backend.region));
-        if !is_s3_endpoint(&host, partition_suffix) {
+        // Another port of S3's hosts is closed: a request for it would take as long as connecting may.
+        if !is_s3_endpoint(&host, partition_suffix) || parsed.port().is_some() {
+            let port = parsed.port().map(|port| format!(":{port}")).unwrap_or_default();
             return Err(Error::Payload(format!(
-                "refusing to fetch a payload from host {host:?}: not an S3 endpoint{} (configure \
+                "refusing to fetch a payload from host \"{host}{port}\": not an S3 endpoint{} (configure \
                  allowed_url_hosts)",
                 if backend.endpoint_url.is_some() { " nor the endpoint_url" } else { "" }
             )));
@@ -981,6 +1010,29 @@ mod tests {
     }
 
     #[test]
+    fn pointers_longer_than_s3_allows_are_refused() {
+        let pointer = |key: usize, url: usize| {
+            let (key, url) = (Some("k".repeat(key)), Some("u".repeat(url)));
+            let pointer = PayloadPointer {
+                bucket: Some("b".into()),
+                key,
+                url,
+                size: Some(1),
+                sha256: None,
+                format: PointerFormat::Fanferro,
+            };
+            PayloadPointer::parse_fanferro(&pointer.to_body().unwrap())
+        };
+        assert!(pointer(1024, 8192).is_ok());
+        for (key, url, what) in [(1025, 1, "key"), (70_000, 1, "key"), (1, 8193, "URL")] {
+            let error = pointer(key, url).unwrap_err().to_string();
+            assert!(error.contains(&format!("the {what} of a payload pointer")), "{error}");
+        }
+        let aws = format!(r#"["{AWS_POINTER_CLASS}",{{"s3BucketName":"b","s3Key":"{}"}}]"#, "k".repeat(1025));
+        assert!(PayloadPointer::parse_aws(&aws, None).unwrap_err().to_string().contains("1025 bytes"));
+    }
+
+    #[test]
     fn url_hosts_match_exactly_or_below_a_wildcard() {
         assert!(host_matches("payloads.example.com", "payloads.example.com"));
         assert!(host_matches(" Payloads.Example.com ", "payloads.example.com"));
@@ -1106,6 +1158,8 @@ mod tests {
         assert!(check_url_allowed("http://bucket.s3.amazonaws.com/k", &defaults, &backend).is_err());
         assert!(check_url_allowed("file:///etc/passwd", &defaults, &backend).is_err());
         assert!(check_url_allowed("memory://s3/b/k", &defaults, &backend).is_err());
+        assert!(check_url_allowed("https://bucket.s3.eu-west-1.amazonaws.com:444/k", &defaults, &backend).is_err());
+
         let custom = FetchSettings { allowed_url_hosts: vec!["*.example.com".into()], ..fetch_settings() };
         assert!(check_url_allowed("https://cdn.example.com/x", &custom, &backend).is_ok());
         assert!(check_url_allowed("https://bucket.s3.amazonaws.com/k", &custom, &backend).is_err());
