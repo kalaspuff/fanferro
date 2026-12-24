@@ -121,8 +121,8 @@ A copy whose answer was lost may be in the DLQ, so an outage can leave several t
 Keep `max_receive_count` at least `RetryPolicy.max_attempts` (both are 5 by default) so SQS redrive
 is only the safety net (with `strategy="visibility"`, a consumer emits a `config.warning` when
 `max_attempts` exceeds it). On FIFO queues keep it at least twice `max_attempts`, more where several
-messages of a group may fail in a row: SQS also counts the receives of messages handed back while an
-earlier message of their group is retried (see [FIFO queues](consuming.md#fifo-queues)). Unset, it
+messages of a group may fail in a row: SQS also counts the receives of messages handed back since an
+earlier message of their group is retried, a few for each process that reads the queue (see [FIFO queues](consuming.md#fifo-queues)). Unset, it
 is 20 for FIFO queues, and a consumer warns when it is below twice `max_attempts`.
 
 The consumer finds the DLQ from `DeadLetterPolicy(queue=...)`, the queue's `DeadLetterQueue`

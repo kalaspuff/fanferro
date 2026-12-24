@@ -288,7 +288,7 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
         sqs.send(wire, groups[n] if plan.fifo else None)
         if rng.random() < 0.5:
             await asyncio.sleep(rng.uniform(0, 4 * plan.lasts / plan.messages))
-    while (sqs.messages or tasks) and clock.now - began < 48 * 3600:  # noqa: ASYNC110 - of a clock that never waits
+    while (sqs.messages or tasks) and clock.now - began < 96 * 3600:  # noqa: ASYNC110 - of a clock that never waits
         await asyncio.sleep(1)
     took = clock.now - began
     await fleet.end()
@@ -312,8 +312,8 @@ def _problems(report: Report) -> list[str]:
         dead = [why for number, why in sqs.dead if number == n]
         if not ledger.effects[n] and not dead and plan.on_exhausted != "discard" and not sqs.messages:
             problem(n, "is lost")
-        if dead == ["SQS"]:
-            continue  # it was received maxReceiveCount times, behind a failing one or by processes that went away
+        if dead == ["SQS"] and (not plan.fifo or plan.crashes or plan.poison):
+            continue  # it was received maxReceiveCount times, by processes that went away
         # Each attempt that a crash cut short is one, too.
         if n in gone and not sqs.messages and not ledger.failed[n] and ledger.began[n] < (plan.max_attempts or 1):
             problem(n, f"is given up ({', '.join(dead) or 'dropped'}), and no handler failed on it")
@@ -334,12 +334,14 @@ def _problems(report: Report) -> list[str]:
     [
         # Those behind a failing message are received, and handed back, with each of its retries.
         Plan(outage=300, lasts=300, messages=120),
+        # Until SQS moves them: each of them is left for five minutes, twenty times.
+        Plan(processes=1, on_exhausted="leave", failing=0.4, failures=(99,), messages=30, groups=3),
         # A stop hands back what its consumer prefetched.
         Plan(fifo=False, max_receive_count=5, max_attempts=1, on_exhausted="discard", deployments=5, concurrency=1),
         # And a crash costs the message, those prefetched and those behind it a receive.
         Plan(crashes=10, store=True, max_attempts=2, failing=0),
     ],
-    ids=["an outage", "deployments", "crashes"],
+    ids=["an outage", "left in the queue", "deployments", "crashes"],
 )
 def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> None:
     # Only the process that handed a message back knows that its receive was no attempt: another one gave it up.

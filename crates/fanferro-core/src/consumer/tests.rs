@@ -2367,6 +2367,28 @@ async fn a_backlog_is_received_by_several_receives_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
+    // With concurrency=5 no loop finds a whole batch of free slots, and a receive of one message needs one.
+    let (fx, slow) = slow_receive_fixture(Duration::from_millis(10), 400).await;
+    let engine = fx.engine(|c| {
+        c.max_in_flight = 10;
+        c.max_pollers = Some(8);
+        c.extra_poller_slots = 5;
+    });
+    engine.inner.receive_one_by_one();
+    let (took, _) = handle(&engine, 300, 5, Duration::from_millis(1)).await;
+    assert_eq!(slow.receives.take_peak(), 8);
+    assert!(took < Duration::from_millis(800), "took {took:?}");
+
+    // While no handler ends, each extra loop leased one message more, not its share of a batch.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let leased = engine.stats().metrics["in_flight"];
+    assert!((10..=17).contains(&leased), "{leased} messages leased at once");
+    let _held = engine.drain_buffered();
+    engine.close(false).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stop_ends_although_nobody_took_what_the_extra_loops_received() {
     // One message for each receive, and more of them than max_in_flight, as extra loops add slots of their own.
     let (fx, _slow) = slow_receive_fixture(Duration::from_millis(10), 50).await;
@@ -2804,8 +2826,12 @@ async fn an_outage_is_reported_once_a_minute_and_over_within_seconds() {
     fx.broker.clear_faults();
     fx.send("after").await;
     let began = Instant::now();
-    let after = collect_within(&engine, 1, Duration::from_secs(60)).await.remove(0);
-    assert_eq!(body(&after), "after");
+    // The lease of "busy" lapsed in that hour, so a receive may get it again before the heartbeat hides it.
+    let mut received = collect_within(&engine, 1, Duration::from_secs(60)).await;
+    if body(&received[0]) == "busy" {
+        received.extend(collect_within(&engine, 1, Duration::from_secs(60)).await);
+    }
+    assert_eq!(body(received.last().unwrap()), "after");
     assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
     engine.close(true).await;
 }
@@ -2820,6 +2846,73 @@ async fn long_polls_that_are_cut_short_do_not_become_a_storm() {
     let engine = Fixture { broker, client, url }.engine(|c| c.wait_time = 20.0);
     tokio::time::sleep(Duration::from_millis(9_500)).await;
     assert_eq!(engine.stats().metrics["receive_requests"], 10);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_behind_one_that_keeps_coming_back_are_not_received_with_it() {
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    for body in ["failing", "second", "third"] {
+        fixture.send(body).await;
+    }
+    let engine = fixture.engine(|_| {});
+    let mut received = Vec::new();
+    for _ in 0..8 {
+        // Its handler fails, and what waited behind it is handed back, as the Python consumer does.
+        let mut deliveries = collect_within(&engine, 1, Duration::from_secs(90)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        deliveries.extend(engine.drain_buffered());
+        received.push(deliveries.len());
+        assert_eq!(deliveries[0].message().body, "failing");
+        for later in &deliveries[1..] {
+            later.lease.release().await.unwrap();
+        }
+        deliveries[0].lease.nack(Duration::from_secs(60)).await.unwrap();
+    }
+    assert_eq!(received, [3, 3, 3, 1, 1, 1, 1, 1]);
+    let counts = |stored: Vec<crate::backend::memory::MessageSnapshot>| -> Vec<u32> {
+        stored.iter().map(|message| message.receive_count).collect()
+    };
+    assert_eq!(counts(fixture.stored()), [8, 3, 3]);
+
+    // Once it is gone, those behind it are received together again after a while.
+    collect_within(&engine, 1, Duration::from_secs(90)).await[0].lease.ack().await.unwrap();
+    for _ in 0..2 {
+        let next = collect_within(&engine, 1, Duration::from_secs(90)).await;
+        assert_eq!(next.len(), 1);
+        next[0].lease.ack().await.unwrap();
+    }
+    tokio::time::sleep(poller::ONE_BY_ONE + Duration::from_secs(25)).await;
+    for body in ["fourth", "fifth", "sixth"] {
+        fixture.send(body).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(engine.drain_buffered().len(), 3);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_keeps_coming_back_alone_leaves_receives_full() {
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    let send = |group: &str, body: String| SendRequest {
+        body: body.clone(),
+        group_id: Some(group.into()),
+        deduplication_id: Some(body),
+        ..SendRequest::default()
+    };
+    let sqs = fixture.client.backend().sqs.clone();
+    sqs.send_message(&fixture.url, send("failing", "failing".into())).await.unwrap();
+    let engine = fixture.engine(|_| {});
+    for _ in 0..5 {
+        collect(&engine, 1).await[0].lease.nack(Duration::from_secs(1)).await.unwrap();
+    }
+    for index in 0..10 {
+        sqs.send_message(&fixture.url, send(&format!("g{index}"), index.to_string())).await.unwrap();
+    }
+    let received = engine.stats().metrics["receive_requests"];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(engine.drain_buffered().len(), 10);
+    assert!(engine.stats().metrics["receive_requests"] - received <= 3, "{:?}", engine.stats());
     engine.close(true).await;
 }
 
