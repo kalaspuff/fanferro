@@ -92,7 +92,8 @@ type ConsumerState = Literal["created", "starting", "running", "stopping", "stop
 _MAX_VISIBILITY_DELAY = 12 * 3600 - 60
 _MAX_REQUEUE_DELAY = 900.0
 _UNFETCHED_BACKOFF = Backoff(initial=10, maximum=2700, multiplier=8, jitter=False)
-"""How long a message whose payload or certificate could not be fetched goes back to the queue: 10 s, 80 s, 11 minutes
+"""How long a message goes back to the queue whose payload or certificate could not be fetched, or whose codec or
+idempotency store could not reach what it asks: 10 s, 80 s, 11 minutes
 and 45 minutes, about an hour in all with the five attempts, and ``maxReceiveCount``, of the defaults."""
 _MAX_HANDED_BACK = 10_000
 """Messages whose hand-backs a consumer remembers (the oldest are forgotten first)."""
@@ -120,6 +121,19 @@ class Duplicate(Discard):
         super().__init__(reason)
 
 
+def _may_pass(error: BaseException) -> bool:
+    """Whether a codec failed because something it asks (a schema registry) could not be reached.
+
+    Codecs may say so with ``retryable = True`` on the error, or raise it from a network error.
+    """
+    cause: BaseException | None = error
+    for _ in range(10):
+        if isinstance(cause, ConnectionError | TimeoutError) or getattr(cause, "retryable", False) is True:
+            return True
+        cause = cause.__cause__ if cause is not None else None
+    return False
+
+
 class _Postpone(HandlerAction):
     """Hands a message back unprocessed for ``delay`` seconds, without spending a processing attempt.
 
@@ -133,6 +147,10 @@ class _Postpone(HandlerAction):
     def __init__(self, reason: str, *, delay: float) -> None:
         super().__init__(reason)
         self.delay = delay
+
+
+class _Unprepared(HandlerAction):
+    """What a message needs before its handler runs is out: the idempotency store, by its ``__cause__``."""
 
 
 class _Release(HandlerAction):
@@ -1882,6 +1900,10 @@ class Consumer:
         try:
             message._set_body(self._decode_body(message, route))
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
+            if _may_pass(error):
+                slot.release()
+                await self._unprepared(message, error)
+                return
             self._stats.decode_failures += 1
             self._emit(
                 EventKind.MESSAGE_DECODE_FAILED,
@@ -2140,6 +2162,9 @@ class Consumer:
         if isinstance(error, _Postpone):
             await self._postpone(message, error.delay)
             return
+        if isinstance(error, _Unprepared):
+            await self._unprepared(message, error.__cause__ or error)
+            return
         if isinstance(error, _Release):
             if not message.settled:
                 await self._settle_safely(message, "release", None)
@@ -2225,6 +2250,8 @@ class Consumer:
                 )
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
+                # But it is one of the queue's ``maxReceiveCount``, which must outlast the claim of a worker that crashed.
+                delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
                 )
@@ -2304,6 +2331,26 @@ class Consumer:
                 message=message,
                 exception=settle_error,
             )
+
+    async def _unprepared(self, message: Message[Any], error: BaseException) -> None:
+        """Tries a message later whose handler could not run, since something it needs is out."""
+        self._stats.failed += 1
+        exhausted = self.retry_policy.exhausted(message.attempt)
+        action = self.dead_letter_policy.on_exhausted if exhausted else "retry"
+        self._emit(
+            EventKind.MESSAGE_FAILED,
+            f"handler could not run ({action}{', retries exhausted' if exhausted else ''})",
+            message=message,
+            exception=error,
+            action=action,
+            exhausted=exhausted,
+            error=str(error),
+            error_type=type(error).__qualname__,
+        )
+        if exhausted:
+            await self._apply_action(message, action, "retries exhausted", error)
+        else:
+            await self._settle_safely(message, "retry", error, delay=_UNFETCHED_BACKOFF.delay(message.attempt))
 
     async def _undecodable(self, delivery: Delivery, error: BaseException) -> Outcome | None:
         message = self._undecoded_message(delivery)
