@@ -273,12 +273,16 @@ pub(crate) async fn unless_given_up<T>(
     tokio::select! {
         biased;
         outcome = call => outcome,
-        () = async { give_up.cancelled().await; tokio::time::sleep(LAST_CALL).await } => Err(Error::Timeout(
-            "the consumer stopped before SQS answered; if the message was not settled, it comes back when its \
-             visibility runs out"
-                .into(),
-        )),
+        () = async { give_up.cancelled().await; tokio::time::sleep(LAST_CALL).await } => Err(gave_up()),
     }
+}
+
+pub(crate) fn gave_up() -> Error {
+    Error::Timeout(
+        "the consumer stopped before SQS answered; if the message was not settled, it comes back when its \
+         visibility runs out"
+            .into(),
+    )
 }
 
 /// Sends one batch (all deletes or all visibility changes), retrying retryable failures.

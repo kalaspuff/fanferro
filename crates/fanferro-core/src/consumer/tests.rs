@@ -1183,6 +1183,66 @@ async fn closing_does_not_wait_for_extensions_that_nobody_answers() {
     assert!(took <= Duration::from_secs(13), "{took:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_an_extension_and_then_for_the_retry_after_it() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let stuck = Arc::new(StuckVisibility::new(backend.sqs.clone(), usize::MAX));
+    backend.sqs = stuck.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("handled").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 120.0;
+        c.heartbeat.interval = Some(40.0);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    engine.stop_receiving(true).await;
+    while stuck.started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    settle_tracked(delivery, Settlement::Retry);
+    let began = Instant::now();
+    engine.close(true).await;
+    let took = began.elapsed();
+    assert!(took <= Duration::from_millis(10_500), "{took:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_does_not_wait_for_settlements_in_turns() {
+    // Deletes that nobody answers hold every settling slot; behind them wait more acks and a requeue.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let calls = Arc::new(SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(6000)).only(Operation::Delete));
+    backend.sqs = calls.clone();
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    for _ in 0..49 {
+        fx.send("x").await;
+    }
+    let engine = fx.engine(|c| c.visibility_timeout = 120.0);
+    let mut acked = 0;
+    while acked < 47 {
+        for delivery in collect(&engine, (47 - acked).min(5)).await {
+            settle_tracked(delivery, Settlement::Ack);
+            acked += 1;
+        }
+    }
+    let mut rest = collect(&engine, 2).await;
+    assert_eq!(rest.len(), 2);
+    engine.stop_receiving(true).await;
+    settle_tracked(rest.remove(0), Settlement::Requeue);
+    let began = Instant::now();
+    engine.close(true).await;
+    let took = began.elapsed();
+    assert!(took <= Duration::from_millis(10_500), "{took:?}");
+    assert_eq!(calls.sends.load(Ordering::SeqCst), 49, "a copy whose original could not be deleted any more");
+    assert_eq!(fx.stored().len(), 49);
+    assert!(fx.stored().iter().any(|message| !message.in_flight), "the message in a handler was not released");
+}
+
 /// A settlement that deletes the message.
 #[derive(Clone, Copy, Debug)]
 enum Deleting {

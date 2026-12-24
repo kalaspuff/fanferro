@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any, get_args
 
@@ -164,3 +165,32 @@ async def test_a_consumer_says_that_its_network_is_gone_and_goes_on_when_it_is_b
         await asyncio.wait_for(handled.wait(), 30)
         assert consumer.health().ready()
         await consumer.stop()
+
+
+async def test_stopping_in_an_outage_does_not_wait_for_one_message_after_the_other(
+    proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """One message is handled and others were received ahead when SQS falls silent: the stop hands them all back at
+    once, instead of waiting for those first."""
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    for n in range(4):
+        await queue.send({"n": n})
+    began, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.set()
+        await finish.wait()
+
+    async with connect(proxy, timeouts=fanferro.Timeouts()) as client:
+        consumer = client.consumer(client.queue(queue.name), handle, wait_time=1, concurrency=1, prefetch=3)
+        await consumer.start()
+        await asyncio.wait_for(began.wait(), 10)
+        await wait_for(lambda: consumer.stats().engine.in_flight == 4, timeout=10)
+        with proxy.outage("blackhole"):
+            stopping = time.monotonic()
+            stopped = asyncio.ensure_future(consumer.stop())
+            await asyncio.sleep(0.2)
+            finish.set()
+            await stopped
+            assert time.monotonic() - stopping < 15
