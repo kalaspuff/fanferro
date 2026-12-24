@@ -232,7 +232,8 @@ class IdempotencyMiddleware:
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
             (postponements do not count as attempts of the retry policy). On FIFO queues, where SQS
-            counts them toward ``maxReceiveCount``, it doubles with each receive, up to 15 minutes.
+            counts them toward ``maxReceiveCount``, it doubles with each receive, up to 15 minutes, and is
+            ``lock_ttl`` before the receive that is the last attempt for a process that has not seen the message.
 
     The durations are given in seconds or as a ``timedelta`` and kept as float seconds.
     """
@@ -266,7 +267,9 @@ class IdempotencyMiddleware:
         if claim == Claim.COMPLETED:
             raise Duplicate(f"message {message.id} was already processed")
         if claim == Claim.IN_PROGRESS:
-            raise _Postpone(f"message {message.id} is being processed elsewhere", delay=self.retry_delay)
+            raise _Postpone(
+                f"message {message.id} is being processed elsewhere", delay=self.retry_delay, claim=self.lock_ttl
+            )
         try:
             await call_next(message)
         except BaseException:
