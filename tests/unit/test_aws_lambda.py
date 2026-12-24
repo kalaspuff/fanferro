@@ -740,14 +740,17 @@ async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why
 
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("call", ["complete", "release"])
-@pytest.mark.parametrize(("stores", "clean_up"), [(1, 0), (2, 0), (1, 0.6)], ids=["one", "two", "slow-clean-up"])
+@pytest.mark.parametrize(
+    ("stores", "clean_up"), [(1, 0), (2, 0), (1, 0.6), (1, 2.8)], ids=["one", "two", "slow", "slower"]
+)
 async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(
     monkeypatch: pytest.MonkeyPatch, call: str, batched: bool, stores: int, clean_up: float
 ) -> None:
     # The time of the invocation ends while it is asked: a record whose handler was done came back and ran again, and
     # one whose handler was cut off came back at once. So it was when a second store, or the handler's clean-up, took
     # of the little time there is after the deadline.
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 1.0)  # not so little: a busy machine takes its share
+    grace = 3.0 if clean_up > 1 else 1.0  # not so little: a busy machine takes its share
+    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", grace)
     client = memory_client()
     queue = client.queue("orders")
     router = fanferro.Router()

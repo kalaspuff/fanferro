@@ -200,7 +200,10 @@ def _after_handler(message: Message[Any], limit: float) -> Generator[float]:
     if deadline is not None:
         late = max(deadline, begun)
         left = deadline + _DEADLINE_GRACE - late
-        if left < _DEADLINE_GRACE / 10:  # cancelled already (timers may be early), or about to be
+        task = asyncio.current_task()
+        # The handler's time limit cancels it, too.
+        cancelled = task is not None and task.cancelling() > (clock is not None and clock.expired())
+        if cancelled or left <= 0:
             left = _DEADLINE_GRACE  # what became of the message is decided, and the claim still worth a try
         limit = min(limit, late + left / 2 - begun)
     ends = None if clock is None or clock.expired() else clock.when()
