@@ -141,6 +141,8 @@ def broken_calls(rng: random.Random, share: float) -> Plan:
 
 def in_order(error: BaseException) -> bool:
     """Whether the error may be given up on only where AWS or the source of the credentials refused the call."""
+    if isinstance(error, fanferro.BatchPublishError):
+        return all(in_order(failure.error) for failure in error.result.failed)
     return bool(getattr(error, "retryable", False)) or "SomethingNew" in str(error) or "answered 403" in str(error)
 
 
@@ -354,6 +356,12 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
                 if not in_order(failure.error):
                     work.wrong.append(f"batch to {target}: {failure.error!r}")
 
+    async def publish_first() -> None:
+        """Before anything breaks: a source of credentials that never gave any is wrong for good."""
+        key = str(next(numbers))
+        await queues["standard"].send(body(key))
+        work.sent["standard"].add(key)
+
     def one_by_one(group: str) -> Callable[[], Awaitable[None]]:
         numbers = iter(range(10**9))
 
@@ -401,11 +409,13 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
         await work.timed(f"stop of {what}", stopping, LONGEST_STOP)
 
     async def deploy() -> None:
-        """Stops a consumer in the middle of its work, and starts it again."""
-        await asyncio.sleep(rng.uniform(2, 6))
-        key = rng.choice(list(consumers))
-        await stop(key, consumers[key].stop())
-        await consumers[key].start()
+        """Stops a consumer in the middle of its work and starts it again, now and then."""
+        while not over.is_set():
+            key = rng.choice(list(consumers))
+            await stop(key, consumers[key].stop())
+            await consumers[key].start()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(over.wait(), rng.uniform(2, 6))
 
     weather = Weather(seed, proxy, aws)
     consumers = {key: consumer(key) for key in queues}
@@ -413,15 +423,21 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
         for each in consumers.values():
             await each.start()
         relaying = asyncio.create_task(relay.run())
+        over = asyncio.Event()
+        await publish_first()
+        deploying = asyncio.create_task(deploy())
         async with background(redrive):
-            async with background(publish, publish, record, deploy, *(one_by_one(f"g{n}") for n in range(GROUPS))):
+            async with background(publish, publish, record, *(one_by_one(f"g{n}") for n in range(GROUPS))):
                 calls = len(proxy.calls)
                 await weather.run(SECONDS)
                 rate = (len(proxy.calls) - calls) / SECONDS
             healed = time.monotonic()
+            over.set()
+            await deploying  # not in the middle of one: a consumer would stay stopped
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: not work.missing(), timeout=RECOVERY)
             recovery = time.monotonic() - healed
+            stuck = {key: consumers[key].stats() for key in work.missing()}
             with contextlib.suppress(TimeoutError):
                 await wait_for(lambda: client.health().healthy() and client.health().ready(), timeout=20)
             health = client.health()
@@ -434,7 +450,8 @@ async def test_nothing_is_lost_or_left_behind_while_the_network_breaks(
     report = (
         f"seed {seed}: {weather.log}\nsent {counts} in {rate:.0f} calls/s, "
         f"recovered in {recovery:.1f} s, {connections} connections, {work.lapsed} leases lapsed, "
-        f"twice at once {work.at_once}\nmissing {work.missing()}\nfailures {dict(work.failures)}\nlog {lines.lines.most_common(12)}"
+        f"twice at once {work.at_once}\nmissing {work.missing()} {stuck or ''}\n"
+        f"failures {dict(work.failures)}\nlog {lines.lines.most_common(12)}"
     )
     print(report)
     assert not work.missing(), report
