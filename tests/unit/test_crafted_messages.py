@@ -306,6 +306,10 @@ async def test_messages_whose_decoding_panics_are_dead_lettered(caplog: pytest.L
     async def handle(message: fanferro.Message[bytes]) -> None:
         handled.append(message.data)
 
+    def broken_hook(event: fanferro.Event) -> None:
+        raise ValueError("a broken hook")  # logged with its context
+
+    client.events.subscribe("message.decode_failed", broken_hook)
     async with client:
         for body in (b"one", b"panic", b"two"):
             await queue.send(body)
@@ -321,3 +325,4 @@ async def test_messages_whose_decoding_panics_are_dead_lettered(caplog: pytest.L
     assert "panicked" in (dead.dead_letter_info.error_message or "")
     assert "hidden" not in f"{dead.dead_letter_info} {caplog.text}"
     assert "cannot decode message" in caplog.text
+    assert "a broken hook" in caplog.text

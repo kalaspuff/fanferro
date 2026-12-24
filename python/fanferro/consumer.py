@@ -1753,24 +1753,28 @@ class Consumer:
 
     async def _process(self, delivery: Delivery, slot: _Slot) -> Outcome | None:
         started = monotonic()
+        failure: BaseException
         try:
             message = self._build_message(delivery)
         except (KeyboardInterrupt, SystemExit, GeneratorExit, asyncio.CancelledError):
             raise
         except BaseException as error:  # noqa: BLE001 - also a PanicException of the core; the error is reported
-            slot.release()
-            if self.delete_offloaded_payloads and _is_missing_payload(error):
-                return self._counted(await self._payload_gone(delivery))
-            self._stats.decode_failures += 1
+            failure = error
             if type(error).__name__ == "PanicException":
                 # A panic in the core, or in another extension written with PyO3: like the core's own
                 # report of one, without its text, which may hold a part of the message.
-                error = EnvelopeError(
+                failure = EnvelopeError(
                     "decoding the message panicked, which is a fault of fanferro's or of an envelope (standard error "
                     "says where)"
                 )
-            return self._counted(await self._undecodable(delivery, error))
-        return await self._process_message(message, slot, started)
+        else:
+            return await self._process_message(message, slot, started)
+        # Out of the except block: an error of an event hook would carry the panic along as its context.
+        slot.release()
+        if self.delete_offloaded_payloads and _is_missing_payload(failure):
+            return self._counted(await self._payload_gone(delivery))
+        self._stats.decode_failures += 1
+        return self._counted(await self._undecodable(delivery, failure))
 
     def _counted(self, outcome: Outcome | None) -> Outcome | None:
         """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""
