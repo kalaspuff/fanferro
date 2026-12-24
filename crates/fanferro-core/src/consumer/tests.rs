@@ -1184,6 +1184,26 @@ async fn closing_does_not_wait_for_extensions_that_nobody_answers() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_receive_after_a_failed_one_is_a_short_one() {
+    let fx = fixture(ClientConfig::default()).await;
+    fx.broker.fail(Fault { times: Some(3), ..Fault::new("sqs:ReceiveMessage", "ServiceUnavailable") }).unwrap();
+    let began = Instant::now();
+    let engine = fx.engine(|c| c.wait_time = 20.0);
+    let empty_after = async |count: i64| {
+        while engine.stats().metrics["empty_receives"] < count {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        began.elapsed()
+    };
+    let first = empty_after(1).await;
+    assert!(first < Duration::from_secs(10), "{first:?}: after at most 7 s of backoff, it waited for one");
+    let second = empty_after(2).await - first;
+    assert!(second >= Duration::from_secs(20), "{second:?}: a full long poll again");
+    engine.stop_receiving(true).await;
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_does_not_wait_for_an_extension_and_then_for_the_retry_after_it() {
     let broker = MemoryBroker::new("us-east-1", "000000000000");
     let mut backend = broker.backend();
