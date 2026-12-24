@@ -23,7 +23,8 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   on a FIFO queue the group waits as it does behind a handler that failed.
 * After its last attempt `on_exhausted` applies, not `on_decode_error`, with the error of the fetch in the dead-letter
   details. `"discard"` counts as `"dead_letter"` here: nobody has read the message.
-* `payload.unavailable` and `sns.certificate_unavailable` tell of it once a minute at most, and `consumer.health()` has
+* `payload.unavailable` and `sns.certificate_unavailable` tell of it once a minute at most (certificates: once for the
+  queue's region and once for others), and `consumer.health()` has
   the figures. Payloads do not make a consumer unready: whoever may send to its queue can name an object that S3 denies.
   Nor do certificates of another region than the queue's, as the message names the region (#557); those of its own do,
   which stops a rollout into a subnet without a way out to SNS.

@@ -498,7 +498,7 @@ class ConsumerHealth(_HealthSnapshot):
                 f" {self.consecutive_receive_failures} receives failed ({self._last_error_text()})"
             )
             findings.append((text, False))
-        since = self.sns_certificate_failing_since  # of the queue's region only, which no sender can choose
+        since = self.sns_certificate_failing_since  # of the queue's own region: a sender can name any other
         if self.sns_certificate_failures and since is not None:
             failing = (datetime.datetime.now(datetime.UTC) - since).total_seconds()
             if failing > receive_limit:

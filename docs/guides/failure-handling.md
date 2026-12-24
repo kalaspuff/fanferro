@@ -124,7 +124,7 @@ dead-letter queue, with the error of the fetch. `redrive()` gets them back.
 * It is the same on standard and FIFO queues (where the message's group waits behind it, as behind one whose handler
   failed), with `heartbeat=False` and in AWS Lambda. `RetryPolicy(max_attempts=...)` applies, its backoff does not.
 * Alarm on `payload.unavailable` and `sns.certificate_unavailable`: they tell of it with the first message, and then once a
-  minute at most. `consumer.health()` has the figures. Only the certificates of the queue's own region count for
+  minute at most (for certificates, once for the queue's region and once for others). `consumer.health()` has the figures. Only the certificates of the queue's own region count for
   `ready()`: which bucket or other region is asked is up to who sends the message.
 * A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
   need it go back for five minutes or more meanwhile (`message.requeued`), which is no attempt, so that messages without a payload in S3

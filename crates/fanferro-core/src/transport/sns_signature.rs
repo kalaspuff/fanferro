@@ -226,8 +226,8 @@ fn endpoint_host(partition: &str, region: &str) -> String {
     format!("sns.{region}.{}", dns_suffix(partition))
 }
 
-/// Whether the certificate at `url` is served by the SNS endpoint of `region`, which is not the sender's to choose when
-/// `region` is the consumer's own: a document may name a topic of any region, also of one that does not exist.
+/// Whether the certificate at `url` is served by the SNS endpoint of `region`. A document may name a topic of any
+/// region, also of one that does not exist; only what the endpoint of the consumer's own does tells of the consumer.
 pub fn is_served_in(url: &str, region: &str) -> bool {
     url_host(url).is_some_and(|host| host == endpoint_host(partition_for_region(region), region))
 }

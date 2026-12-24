@@ -363,9 +363,13 @@ an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), 
 When the certificate cannot be fetched (a timeout, a refused connection, an error of the endpoint),
 the message [goes back to its queue](failure-handling.md#when-s3-or-sns-cannot-be-reached), for about an hour in all before
 it reaches the dead-letter queue; the consumer emits `sns.certificate_unavailable` (a warning, at most
-once a minute) and `consumer.health()` reports the failures. While the endpoint of the queue's own region fails, the consumer
+once a minute for the queue's region and once for all others) and `consumer.health()` reports the failures. While the endpoint of the queue's own region fails, the consumer
 is not [ready](#health-checks) either, so that a rollout into a subnet without a way out to SNS stops there. An interface VPC
 endpoint leads to its own region only: topics of other regions need a NAT gateway.
+
+A queue that gets only direct sends and raw deliveries needs no certificate. Set `sns_unwrap=False` on its consumers where SNS
+cannot be reached: else whoever may send to the queue can make them unready with one message shaped like a
+notification.
 Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
 [consuming](consuming.md#sns-subscriptions)), `Client(verify_sns_signatures=False)` turns the check
 off.

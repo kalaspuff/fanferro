@@ -118,6 +118,19 @@ fn canonical_strings_follow_sns() {
     ));
 }
 
+#[test]
+fn the_endpoint_of_a_region_is_that_of_its_partition() {
+    let served =
+        |host: &str, region: &str| is_served_in(&format!("https://{host}/SimpleNotificationService-1.pem"), region);
+    assert!(served("sns.eu-west-1.amazonaws.com", "eu-west-1"));
+    assert!(served("sns.cn-north-1.amazonaws.com.cn", "cn-north-1"));
+    assert!(served("sns.eusc-de-east-1.amazonaws.eu", "eusc-de-east-1"));
+    assert!(!served("sns.eu-west-1.amazonaws.com", "eu-west-2"));
+    assert!(!served("sns.cn-north-1.amazonaws.com", "cn-north-1"));
+    assert!(!served("sns.eu-west-1.amazonaws.com:8443", "eu-west-1"));
+    assert!(!is_served_in("", "eu-west-1"));
+}
+
 #[tokio::test]
 async fn signatures_of_both_versions_verify() {
     let (backend, certificates) = backend();
