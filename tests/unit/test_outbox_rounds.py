@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
+import math
 import sqlite3
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
+import fanferro
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, SqliteOutbox, _Round, _Trouble
 
 if TYPE_CHECKING:
-    import fanferro
+    from collections.abc import Sequence
 
 
 async def _records(client: fanferro.Client, *of: str) -> list[OutboxRecord]:
@@ -71,6 +74,66 @@ async def test_what_a_destination_in_trouble_is_tried_with(
         _in_trouble(relay, records[0])
         relay._failures = {str(number): 1 for number in refused}
         assert [_tried(relay, records) for _ in expected] == [[number] for number in expected]
+
+
+@pytest.mark.parametrize("names", [["works", "dead"], ["dead", "works"]])
+async def test_a_destination_that_accepts_one_record_and_not_another_is_in_no_trouble(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch, names: list[str]
+) -> None:
+    store = InMemoryOutbox()
+    publish_prepared = memory_client.publish_prepared
+
+    async def publish(message: fanferro.PreparedMessage) -> fanferro.PublishResult:
+        if message.group_id == "refused":
+            raise fanferro.ThrottledError("slow down")
+        return await publish_prepared(message)
+
+    monkeypatch.setattr(memory_client, "publish_prepared", publish)
+    async with memory_client:
+        store.add(await memory_client.queue("works.fifo").prepare({}, group_id="accepted"))
+        for name in names:
+            store.add(await memory_client.queue(f"{name}.fifo").prepare({}, group_id="refused"))
+        relay = OutboxRelay(memory_client, store)
+        assert await relay.run_once() == 1
+        assert [trouble.name for trouble in relay._troubles.values()] == ["dead.fifo"]
+
+
+class _NoRelease:
+    """A store without the optional ``release``, and what it was told of records that were not published."""
+
+    def __init__(self) -> None:
+        self.inner = InMemoryOutbox()
+        self.claim_batch = self.inner.claim_batch
+        self.mark_published = self.inner.mark_published
+        self.mark_abandoned = self.inner.mark_abandoned
+        self.told: list[str] = []
+
+    async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+        self.told.append(record.id)
+        await self.inner.mark_failed(record, error)
+
+
+async def test_a_store_without_release_gets_back_one_record_of_each_destination_in_trouble(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A write for each record that waits, in every round, would be many. The others come back as their claims end.
+    async def hangs(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", hangs)
+    store = _NoRelease()
+    async with memory_client:
+        relay = OutboxRelay(memory_client, store, round_timeout=0.1)
+        ids = [
+            store.inner.add(record.message) for record in await _records(memory_client, "dead", "dead", "slow", "slow")
+        ]
+        _in_trouble(relay, store.inner.pending[0], until=math.inf)
+        relay._state = "running"  # by hand, it would try each destination
+        relay._task = asyncio.current_task()
+        assert await relay.run_once() == 0
+        relay._state = "created"
+    assert store.told == [ids[0], ids[2]]
 
 
 def test_a_pause_is_longer_after_a_slow_try_for_the_sake_of_others() -> None:
