@@ -376,7 +376,9 @@ class Client:
         if large_payloads is not None:
             large_payloads.bucket_name(self.bucket_prefix)  # fail fast on a name S3 rejects
         self.region = region
-        self.endpoint_url = _checked_endpoint(endpoint_url)
+        self.endpoint_url: str | None = endpoint_url
+        # Checked on the way, and kept for repr(): the URL itself may hold a password.
+        self._shown_endpoint = None if endpoint_url is None else _core.endpoint_without_secrets(endpoint_url)
         self.profile = profile
         self.credentials = credentials
         self.account_id = account_id
@@ -1605,21 +1607,8 @@ class Client:
         return await core.account_id()
 
     def __repr__(self) -> str:
-        backend = "memory" if self.broker is not None else _without_secrets(self.endpoint_url or "aws")
+        backend = "memory" if self.broker is not None else (self._shown_endpoint or "aws")
         return f"Client(backend={backend!r}, region={self.region!r})"
-
-
-def _checked_endpoint(url: str | None) -> str | None:
-    if url is not None and not re.match(r"https?://[^/?#]", url, re.IGNORECASE):
-        # Not quoted: it may hold a password.
-        raise ConfigurationError("endpoint_url must be an http:// or https:// URL, such as http://localhost:4566")
-    return url
-
-
-def _without_secrets(url: str) -> str:
-    """``url`` without the user, password and query it may hold."""
-    scheme, separator, rest = url.partition("://")
-    return scheme + separator + re.split(r"[?#]", rest.rpartition("@")[2], maxsplit=1)[0]
 
 
 async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool) -> None:

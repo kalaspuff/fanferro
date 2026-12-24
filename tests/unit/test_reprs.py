@@ -181,15 +181,32 @@ def test_python_reprs_leave_out_bodies_attribute_values_and_presigned_urls() -> 
     [
         ("http://localhost:4566", "http://localhost:4566"),
         ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
-        ("http://user:hidden/?@proxy.example", "http://proxy.example"),
+        ("http://127.0.0.1:9/?token=hidden@hidden", "http://127.0.0.1:9"),
     ],
 )
 def test_clients_show_no_password_of_their_endpoint(endpoint: str, shown: str) -> None:
     assert repr(fanferro.Client(endpoint_url=endpoint)) == f"Client(backend={shown!r}, region=None)"
 
 
-def test_an_endpoint_that_is_no_url_is_not_quoted() -> None:
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "user:hidden@proxy.example",
+        "http://user:hidden@proxy.example:4566\n",
+        "http://user:hidden hidden@proxy.example",
+        "http://user:hidden/hidden@proxy.example",
+    ],
+)
+@pytest.mark.parametrize("variable", ["AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SQS"])
+async def test_an_endpoint_the_sdk_cannot_read_is_not_quoted(
+    endpoint: str, variable: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The AWS SDK quoted it in an error that looked like one of the network, so it was tried again and logged.
     with pytest.raises(fanferro.ConfigurationError) as caught:
-        fanferro.Client(endpoint_url="user:hidden@proxy.example")
+        fanferro.Client(endpoint_url=endpoint)
+    assert "hidden" not in str(caught.value)
+    monkeypatch.setenv(variable, endpoint)
+    credentials = fanferro.Credentials("key", "secret")
+    with pytest.raises(fanferro.ConfigurationError, match="AWS_ENDPOINT_URL") as caught:
+        await fanferro.Client(region="eu-west-1", credentials=credentials).connect()
     assert "hidden" not in str(caught.value)

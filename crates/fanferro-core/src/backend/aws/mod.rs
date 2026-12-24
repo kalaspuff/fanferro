@@ -25,8 +25,11 @@ use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
 use aws_smithy_runtime::client::retries::{ClientRateLimiter, RetryPartition, TokenBucket};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_types::app_name::AppName;
 use aws_types::region::Region;
+use aws_types::sdk_config::SdkConfig;
+use aws_types::service_config::ServiceConfigKey;
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
@@ -213,6 +216,45 @@ pub struct AwsConfig {
     pub s3_force_path_style: Option<bool>,
 }
 
+/// Checks an endpoint URL as the SDK will read it, and returns it without what may be secret: its
+/// user, password, query and fragment.
+///
+/// The error doesn't quote it. The SDK's own does, at every call.
+pub fn endpoint_without_secrets(endpoint: &str) -> Result<String> {
+    let sdk_accepts = HttpRequest::empty().uri_mut().set_endpoint(endpoint).is_ok();
+    let url = reqwest::Url::parse(endpoint).ok();
+    let Some(mut url) = url.filter(|url| sdk_accepts && url.has_host() && matches!(url.scheme(), "http" | "https"))
+    else {
+        return Err(Error::config(
+            "endpoint_url (or AWS_ENDPOINT_URL, or one of its kind for a single service) must be an http:// or https:// URL, such as http://localhost:4566, \
+             with special characters percent-encoded",
+        ));
+    };
+    // These fail only for URLs without a host.
+    url.set_username("").and_then(|()| url.set_password(None)).ok();
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Checks the endpoints the services will use, those of the environment and the profile included.
+fn check_endpoints(config: &AwsConfig, sdk_config: &SdkConfig) -> Result<()> {
+    if let Some(endpoint) = sdk_config.endpoint_url() {
+        endpoint_without_secrets(endpoint)?;
+    }
+    if config.endpoint_url.is_some() {
+        return Ok(()); // the SDK then ignores those of single services
+    }
+    for service in ["SQS", "SNS", "S3", "STS"] {
+        let key = ServiceConfigKey::builder().service_id(service).env("AWS_ENDPOINT_URL").profile("endpoint_url");
+        let endpoint = key.build().ok().and_then(|key| sdk_config.service_config()?.load_config(key));
+        if let Some(endpoint) = endpoint {
+            endpoint_without_secrets(&endpoint)?;
+        }
+    }
+    Ok(())
+}
+
 /// Builds a [`Backend`] from an [`AwsConfig`]. `events` hears of credentials that cannot be loaded.
 pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backend> {
     let provider_http = ProviderHttp::new();
@@ -247,6 +289,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     loader = loader.retry_config(retry_config(&config.retry)?);
     loader = loader.timeout_config(timeout_config(&config.timeouts)?);
     let sdk_config = loader.load().await;
+    check_endpoints(config, &sdk_config)?;
     let region = sdk_config
         .region()
         .map(ToString::to_string)
@@ -411,6 +454,31 @@ mod tests {
         assert_eq!(timeouts.connect_timeout(), Some(Duration::from_millis(3100)));
         let off = timeout_config(&TimeoutSettings { read: None, ..TimeoutSettings::default() }).unwrap();
         assert_eq!(off.read_timeout(), None);
+    }
+
+    #[test]
+    fn endpoints_are_read_as_the_sdk_does_and_shown_without_secrets() {
+        for (endpoint, shown) in [
+            ("http://localhost:4566", "http://localhost:4566"),
+            ("HTTP://my_service:4566/", "http://my_service:4566"),
+            ("http://[::1]:4566/aws/", "http://[::1]:4566/aws"),
+            ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
+            ("http://127.0.0.1:9/?token=hidden@hidden", "http://127.0.0.1:9"),
+            ("http://user:hid%20den@proxy.example", "http://proxy.example"),
+        ] {
+            assert_eq!(endpoint_without_secrets(endpoint).unwrap(), shown, "{endpoint}");
+        }
+        let refused =
+            ["", "localhost:4566", "user:hidden@proxy.example", "//hidden", "ftp://hidden", "http://", "http://:1"];
+        let characters = [" ", "\n", "\u{e9}", "{", "|", "^", "\\", "/", "@"]
+            .map(|character| format!("http://user:hidden{character}hidden@proxy.example:4566"));
+        for endpoint in refused.into_iter().map(str::to_owned).chain(characters).chain([
+            "http://user:hidden@proxy.example:4566\n".to_owned(),
+            " http://user:hidden@proxy.example:4566".to_owned(),
+        ]) {
+            let error = endpoint_without_secrets(&endpoint).expect_err(&endpoint).to_string();
+            assert!(error.contains("must be an http://") && !error.contains("hidden"), "{error}");
+        }
     }
 
     #[test]

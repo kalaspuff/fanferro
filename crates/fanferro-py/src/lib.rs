@@ -52,6 +52,12 @@ fn is_sqs_safe_text(text: &str) -> bool {
     fanferro_core::types::text::is_sqs_safe_text(text)
 }
 
+/// Checks a client's endpoint URL, and returns it without its user, password, query and fragment.
+#[pyfunction]
+fn endpoint_without_secrets(endpoint: &str) -> PyResult<String> {
+    fanferro_core::backend::aws::endpoint_without_secrets(endpoint).map_err(errors::to_py_err)
+}
+
 /// All event kinds as `(name, default level, description)` tuples.
 #[pyfunction]
 fn event_kinds() -> Vec<(&'static str, &'static str, &'static str)> {
@@ -121,6 +127,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(xray_from_traceparent, m)?)?;
     m.add_function(wrap_pyfunction!(traceparent_from_xray, m)?)?;
     m.add_function(wrap_pyfunction!(is_sqs_safe_text, m)?)?;
+    m.add_function(wrap_pyfunction!(endpoint_without_secrets, m)?)?;
     m.add_function(wrap_pyfunction!(event_kinds, m)?)?;
     m.add_function(wrap_pyfunction!(reserved_attributes, m)?)?;
     m.add_function(wrap_pyfunction!(_before_fork, m)?)?;
