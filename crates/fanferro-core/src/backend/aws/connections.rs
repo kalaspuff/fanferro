@@ -19,6 +19,7 @@ use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::runtime_components::{RuntimeComponents, RuntimeComponentsBuilder};
 use aws_smithy_types::config_bag::ConfigBag;
+use aws_smithy_types::timeout::TimeoutConfig;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
@@ -26,13 +27,24 @@ use super::credential_source::http_client;
 use super::credentials::error_chain;
 
 /// How long a call that is abandoned (by an attempt timeout, or a caller that was cancelled) must have waited to
-/// count as one without an answer. AWS answers within milliseconds, other than long polls and big payloads.
+/// count as one without an answer, at most. AWS answers within milliseconds, other than long polls and big payloads.
 const ABANDONED: Duration = Duration::from_secs(1);
+
+/// [`ABANDONED`], or a little less than an attempt may take if that is shorter.
+fn abandoned(timeouts: Option<&TimeoutConfig>) -> Duration {
+    let shortest = timeouts.and_then(|timeouts| {
+        [timeouts.operation_attempt_timeout(), timeouts.operation_timeout()].into_iter().flatten().min()
+    });
+    shortest.map_or(ABANDONED, |timeout| timeout.mul_f64(0.8).min(ABANDONED))
+}
 
 /// The SDK's HTTP client, which starts over with new connections once a call on one of them got no answer: those
 /// that lie idle are likely as dead. Calls in flight keep theirs.
 #[derive(Clone, Debug)]
-pub struct Connections(Arc<Mutex<Current>>);
+pub struct Connections {
+    current: Arc<Mutex<Current>>,
+    abandoned: Duration,
+}
 
 #[derive(Debug)]
 struct Current {
@@ -42,13 +54,15 @@ struct Current {
 }
 
 impl Connections {
-    pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(Current { client: http_client(ProxyConfig::from_env), generation: 0 })))
+    /// For a client with these timeouts.
+    pub fn new(timeouts: Option<&TimeoutConfig>) -> Self {
+        let current = Current { client: http_client(ProxyConfig::from_env), generation: 0 };
+        Self { current: Arc::new(Mutex::new(current)), abandoned: abandoned(timeouts) }
     }
 
     /// Drops the idle connections, unless that happened since `generation`.
     fn start_over(&self, generation: u64) {
-        let mut current = self.0.lock();
+        let mut current = self.current.lock();
         if current.generation == generation {
             *current = Current { client: http_client(ProxyConfig::from_env), generation: generation + 1 };
         }
@@ -58,7 +72,7 @@ impl Connections {
 impl HttpClient for Connections {
     fn http_connector(&self, settings: &HttpConnectorSettings, components: &RuntimeComponents) -> SharedHttpConnector {
         let (client, generation) = {
-            let current = self.0.lock();
+            let current = self.current.lock();
             (current.client.clone(), current.generation)
         };
         let connector = client.http_connector(settings, components);
@@ -70,12 +84,12 @@ impl HttpClient for Connections {
         components: &RuntimeComponentsBuilder,
         config: &ConfigBag,
     ) -> Result<(), BoxError> {
-        let client = self.0.lock().client.clone();
+        let client = self.current.lock().client.clone();
         client.validate_base_client_config(components, config)
     }
 
     fn connector_metadata(&self) -> Option<ConnectorMetadata> {
-        self.0.lock().client.connector_metadata()
+        self.current.lock().client.connector_metadata()
     }
 }
 
@@ -121,8 +135,25 @@ struct Unanswered {
 
 impl Drop for Unanswered {
     fn drop(&mut self) {
-        if self.since.is_some_and(|since| since.elapsed() >= ABANDONED) {
+        if self.since.is_some_and(|since| since.elapsed() >= self.connections.abandoned) {
             self.connections.start_over(self.generation);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_cut_off_by_its_timeout_counts_as_unanswered_however_short_that_is() {
+        let millis = Duration::from_millis;
+        let timeouts = TimeoutConfig::builder();
+        assert_eq!(abandoned(None), ABANDONED);
+        assert_eq!(abandoned(Some(&timeouts.clone().read_timeout(millis(100)).build())), ABANDONED);
+        assert_eq!(abandoned(Some(&timeouts.clone().operation_attempt_timeout(millis(500)).build())), millis(400));
+        assert_eq!(abandoned(Some(&timeouts.clone().operation_timeout(millis(500)).build())), millis(400));
+        let both = timeouts.operation_timeout(millis(9000)).operation_attempt_timeout(millis(5000)).build();
+        assert_eq!(abandoned(Some(&both)), ABANDONED);
     }
 }
