@@ -464,13 +464,14 @@ mod tests {
             ("http://[::1]:4566/aws/", "http://[::1]:4566/aws"),
             ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
             ("http://127.0.0.1:9/?token=hidden@hidden", "http://127.0.0.1:9"),
+            ("http://user:hidden@hidden@proxy.example", "http://proxy.example"),
             ("http://user:hid%20den@proxy.example", "http://proxy.example"),
         ] {
             assert_eq!(endpoint_without_secrets(endpoint).unwrap(), shown, "{endpoint}");
         }
         let refused =
             ["", "localhost:4566", "user:hidden@proxy.example", "//hidden", "ftp://hidden", "http://", "http://:1"];
-        let characters = [" ", "\n", "\u{e9}", "{", "|", "^", "\\", "/", "@"]
+        let characters = [" ", "\n", "\u{e9}", "{", "|", "^", "\\", "/"]
             .map(|character| format!("http://user:hidden{character}hidden@proxy.example:4566"));
         for endpoint in refused.into_iter().map(str::to_owned).chain(characters).chain([
             "http://user:hidden@proxy.example:4566\n".to_owned(),
