@@ -28,7 +28,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `ConfigurationError` | Invalid configuration: client, consumer, resource declarations, policies, codec names (also a `ValueError`) | no |
 | `ValidationError` | A value is invalid before any network call (attributes, FIFO group id, reserved names) | no |
 | `MessageTooLargeError` | Encoded message exceeds the destination limit without offloading (`.size`, `.limit`) | no |
-| `AwsError` | An AWS call failed (`kind`: throttling, transient, timeout, network, not_found, access_denied, invalid_request, kms, receipt_handle_invalid, service) | by kind |
+| `AwsError` | An AWS call failed, or something on the way to AWS answered in its place (`kind`: throttling, transient, timeout, network, not_found, access_denied, invalid_request, kms, receipt_handle_invalid, service) | by kind |
 | `ResourceNotFoundError` | Queue/topic/subscription/object does not exist | no |
 | `AccessDeniedError` | Missing permissions; no credentials, or AWS refuses them and their source has no others. A source of credentials that is away for a while raises `AwsError` (network or timeout), and expired credentials that are being replaced one of kind transient, both retryable | no |
 | `ThrottledError` | Throttled after SDK retries; also SQS refusing to create a queue again within 60 seconds of deleting it (`QueueDeletedRecently`) or to purge it again within 60 seconds (`PurgeQueueInProgress`) | yes |

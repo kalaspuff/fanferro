@@ -17,6 +17,9 @@ description: Run and write fanferro end-to-end tests against MiniStack (AWS emul
   (skips itself without the variable).
 * Use unique names (`name("prefix")`), `wait_time=1`, short visibility timeouts (≥ 2 s) and the
   helpers in `fanferro.testing`. Never sleep for correctness; wait for conditions.
+* Faults of the network and of what answers for AWS: put `FaultProxy(ministack_endpoint)`
+  (`tests/fault_proxy.py`) between a client and MiniStack, `proxy.fail("sqs:SendMessage", Fault("reset"))` or
+  `with proxy.outage("blackhole")`, and look at `proxy.calls` (`tests/e2e/test_network_faults.py`).
 * Inspect MiniStack behaviour by reading its source in the virtualenv
   (`.venv/lib/python*/site-packages/ministack/services/{sqs,sns,s3}.py`) - it mirrors AWS closely
   (e.g. FIFO deduplication returns the original message's MD5).

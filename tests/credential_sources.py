@@ -55,6 +55,7 @@ class Server:
                 self.send_header("content-type", "application/x-amz-json-1.0")
                 self.send_header("content-length", str(len(content)))
                 self.send_header("x-aws-ec2-metadata-token-ttl-seconds", "21600")  # of the metadata service's token
+                self.send_header("etag", '"e"')  # as S3 says of an object
                 self.end_headers()
                 self.wfile.write(content)
 

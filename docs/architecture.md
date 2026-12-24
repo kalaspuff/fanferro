@@ -95,6 +95,9 @@ These are relied upon across layers; tests cover each of them.
    to time out (`auto_ack=False`) or the consumer stops with `release_unfinished=False`. `Drop` is
    the safety net, not the path: a message whose task fails unexpectedly is retried with the
    backoff explicitly, and the dispatcher keeps no delivery in a local across awaits.
+   A message, a copy or a payload counts as stored only with an answer that says what AWS always
+   says (an id, an ETag): one that something on the way gave instead fails the call and is retried
+   (`backend/aws/answers.rs`).
 2. **Bounded in-flight.** A consumer never holds more than `concurrency + prefetch` unsettled
    messages, plus one batch per extra receive loop when `prefetch` is left at its default
    (`extra_poller_slots`, [ADR 0012](adr/0012-receives-follow-the-backlog.md)); pollers acquire

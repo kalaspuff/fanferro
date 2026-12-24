@@ -286,6 +286,9 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
   (a dead connection) fails and is retried, instead of waiting for as long as the connection
   stays open. Long polls get at least their wait time plus 15 s, large uploads more time per
   64 KiB.
+* An answer that is not AWS's never counts as success: a proxy or load balancer on the way that answers
+  `200 OK` with nothing, or with a page of its own, fails the call like a lost connection does. The call is
+  retried, and the error (`kind="transient"`) says what came instead.
 * Batch entries the service reports as failed are retried individually
   (`publish_retry_attempts`); a batch call that fails as a whole is retried by the SDK only, except that the
   entries of one SNS refuses as invalid are sent one by one. With

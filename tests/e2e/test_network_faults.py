@@ -1,0 +1,137 @@
+"""fanferro's AWS client over connections and answers that go wrong (``tests/fault_proxy.py``), against MiniStack.
+
+The table: every operation with every fault, once. A call goes on to succeed when something answered in AWS's
+place, broke the connection or said nothing, and whatever is reported as sent was stored.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from collections.abc import AsyncIterator, Iterator
+from typing import Any, get_args
+
+import pytest
+
+import fanferro
+from fanferro.testing import wait_for
+from tests.conftest import emulator_client
+from tests.fault_proxy import Fault, FaultProxy, Kind
+
+pytestmark = pytest.mark.e2e
+
+KINDS: tuple[Kind, ...] = get_args(Kind.__value__)
+#: Refused by AWS for a reason of its own: nothing to try again, or not before the clock is right.
+REFUSED = {"unknown-code-400", "skewed", "skewed-ahead"}
+BATCHES = [kind for kind in KINDS if kind.startswith("batch-")]
+TIMEOUTS = fanferro.Timeouts(connect=1, read=0.5)
+RETRY = fanferro.AwsRetry(max_attempts=3, initial_backoff=0.01, max_backoff=0.05)
+
+
+@pytest.fixture
+def proxy(ministack_endpoint: str) -> Iterator[FaultProxy]:
+    proxy = FaultProxy(ministack_endpoint)
+    yield proxy
+    proxy.close()
+
+
+@pytest.fixture
+async def direct(ministack_endpoint: str) -> AsyncIterator[fanferro.Client]:
+    """A client that the faults do not reach."""
+    async with emulator_client(ministack_endpoint, large_payloads=offload()) as client:
+        yield client
+
+
+def connect(proxy: FaultProxy, **options: Any) -> fanferro.Client:
+    return emulator_client(proxy.url, **({"aws_retry": RETRY, "timeouts": TIMEOUTS} | options))
+
+
+def offload(*, always: bool = False) -> fanferro.LargePayloads:
+    return fanferro.LargePayloads(bucket="network-faults", create_bucket=True, always=always)
+
+
+async def received(queue: fanferro.Queue, count: int) -> list[Any]:
+    """The bodies of at least ``count`` messages of ``queue``."""
+    bodies: list[Any] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        bodies.append(message.body["n"])
+
+    consumer = queue._client.consumer(queue, handle, wait_time=1)
+    await consumer.start()
+    try:
+        await wait_for(lambda: len(set(bodies)) >= count, timeout=20)
+    finally:
+        await consumer.stop()
+    return bodies
+
+
+@pytest.mark.parametrize("applied", [True, False], ids=["answer-lost", "call-lost"])
+@pytest.mark.parametrize("operation", ["sqs:SendMessage", "sqs:SendMessageBatch", "s3:PutObject"])
+async def test_what_is_reported_sent_was_stored(
+    operation: str, applied: bool, ministack_endpoint: str, direct: fanferro.Client, name: Any
+) -> None:
+    kinds = [kind for kind in KINDS if kind not in REFUSED and (applied or kind not in BATCHES)]
+    queue = direct.queue(name("q"))
+    await direct.provision(queue)
+    payloads = offload(always=True) if operation == "s3:PutObject" else None
+
+    async def send(kind: Kind) -> None:
+        # One client for each, as they run side by side: the fault of one is not to hit another's call.
+        own = FaultProxy(ministack_endpoint)
+        try:
+            async with connect(own, large_payloads=payloads) as client:
+                target = client.queue(queue.name)
+                await client.provision(target)
+                own.fail(operation, Fault(kind, applied=applied, delay=0.01 if kind != "slow" else 1), times=1)
+                if operation == "sqs:SendMessageBatch":
+                    result = await target.send_batch([{"n": kind}, {"n": f"{kind}-2"}])
+                    assert all(each.transport_message_id for each in result.successful), kind
+                else:
+                    assert (await target.send({"n": kind})).transport_message_id, kind
+                assert any(call.fault for call in own.calls), f"{kind} did not happen"
+        finally:
+            await asyncio.to_thread(own.close)
+
+    async with asyncio.TaskGroup() as group:
+        for kind in kinds:
+            group.create_task(send(kind))
+    expected = set(kinds) | ({f"{kind}-2" for kind in kinds} if operation == "sqs:SendMessageBatch" else set())
+    assert set(await received(queue, len(expected))) == expected
+
+
+async def test_the_copy_of_a_dead_letter_is_stored_before_the_original_is_deleted(
+    proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """Something on the way answers the forward with a blank ``200``, for as long as the SDK tries."""
+    dead_letter = fanferro.DeadLetterQueue(name("dlq"), max_receive_count=50)
+    source = direct.queue(name("q"), dead_letter=dead_letter)
+    await direct.provision(source)
+    await source.send({"n": 1})
+
+    async def refuse(message: fanferro.Message[Any]) -> None:
+        raise fanferro.Reject("no")
+
+    async with connect(proxy) as client:
+        proxy.fail("sqs:SendMessage", Fault("empty", applied=False), times=RETRY.max_attempts)
+        queue = client.queue(source.name, dead_letter=dead_letter)
+        consumer = client.consumer(queue, refuse, wait_time=1, visibility_timeout=2)
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().engine.messages_dead_lettered == 1, timeout=20)
+        await consumer.stop()
+    assert len(proxy.of("sqs:SendMessage")) == RETRY.max_attempts + 1
+    assert len(await direct.queue(dead_letter.name).peek()) == 1
+
+
+@pytest.mark.parametrize("kind", ["empty", "html-200", "bad-json", "html-502", "html-429"])
+async def test_errors_name_what_answered_instead_of_aws(kind: Kind, proxy: FaultProxy, name: Any) -> None:
+    async with connect(proxy, aws_retry=dataclasses.replace(RETRY, max_attempts=1)) as client:
+        topic = client.topic(name("t"))
+        await topic.resolve()
+        proxy.fail("sns:Publish", Fault(kind, applied=False))
+        with pytest.raises(fanferro.AwsError) as caught:
+            await topic.publish({"n": 1})
+    assert caught.value.retryable
+    status = kind[5:] if kind.startswith("html-") else "200"
+    assert f"HTTP {status}" in str(caught.value)
+    assert "AWS's" in str(caught.value)
