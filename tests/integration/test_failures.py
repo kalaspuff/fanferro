@@ -533,7 +533,8 @@ async def test_messages_claimed_elsewhere_wait_without_using_up_attempts(
         queue,
         wait_time=1,
         retry=fanferro.RetryPolicy(max_attempts=2, backoff=FAST_RETRY),
-        middleware=[idempotent(store, key=lambda message: message.id, lock_ttl=60, retry_delay=1)],
+        # On a FIFO queue it waits for as long as its own claims last before what may be the last attempt.
+        middleware=[idempotent(store, key=lambda message: message.id, lock_ttl=1, retry_delay=1)],
     )
     attempts: list[int] = []
 
