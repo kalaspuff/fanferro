@@ -20,6 +20,9 @@ use crate::retry::Backoff;
 /// The code of the error for a presigned URL that S3 will accept later, since the clock that it was signed by is ahead.
 const NOT_YET_VALID: &str = "UrlNotYetValid";
 
+/// How far ahead the clock of who signed a request may be for S3.
+const CLOCK_SKEW: time::Duration = time::Duration::minutes(15);
+
 /// How often a URL is asked for: calls of the AWS SDK have five attempts.
 const ATTEMPTS: u32 = 5;
 
@@ -252,7 +255,7 @@ impl Refusal {
             error.code = code;
             Error::from(error.with_status(status.as_u16()))
         };
-        if forbidden && signed_at.is_some_and(|at| at > now) {
+        if forbidden && signed_at.is_some_and(|at| at - now > CLOCK_SKEW) {
             // It will be: the clock of who signed it is ahead.
             let text = "the payload URL is not valid yet: it was signed by a clock that is ahead".to_string();
             return refused(AwsErrorKind::AccessDenied, Some(NOT_YET_VALID.to_string()), text);
@@ -564,6 +567,9 @@ mod tests {
             assert_eq!(error.aws().unwrap().code.as_deref(), Some(NOT_YET_VALID));
             assert!(!error.is_retryable() && error.to_string().contains("not valid yet"), "{error}");
         }
+        // By less than S3 minds: it was refused for what S3 says.
+        let error = refused(403, "SignatureDoesNotMatch", "", datetime!(2026-10-16 11:50 UTC), "");
+        assert!(matches!(error, Error::Payload(_)) && error.to_string().contains("SignatureDoesNotMatch"), "{error}");
         let error =
             Refusal { status: 404_u16.try_into().unwrap(), code: None, message: String::new(), cut: false, now: soon };
         assert!(error.error("not a url").to_string().contains("HTTP 404"));
