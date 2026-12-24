@@ -3240,6 +3240,27 @@ async fn messages_near_the_size_limit_are_dead_lettered() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_dead_letter_copy_refused_in_passing_keeps_its_metadata() {
+    // Refused once, each time that it has the metadata, and as too large, which it would be again.
+    for (code, times, metadata) in
+        [("InvalidAddress", 1, true), ("InvalidAddress", 2, false), ("InvalidParameterValue", 1, false)]
+    {
+        let fx = fixture(ClientConfig::default()).await;
+        let sqs = fx.client.backend().sqs.clone();
+        let dlq = sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+        fx.send("m").await;
+        let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+        let delivery = collect(&engine, 1).await.remove(0);
+        fx.broker.fail(Fault { times: Some(times), ..Fault::new("sqs:SendMessage", code) }).unwrap();
+        delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let [dead] = <[_; 1]>::try_from(fx.broker.queue_messages(&dlq).unwrap()).ok().unwrap();
+        assert_eq!(dead.attributes.contains_key("fanferro.dead-letter"), metadata, "{code}, {times} times");
+        assert!(fx.stored().is_empty());
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_lease_is_settled_only_once() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
