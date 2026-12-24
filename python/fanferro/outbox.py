@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, optional_seconds, seconds
+from fanferro.client import failure_is_due
 from fanferro.errors import ConfigurationError
 from fanferro.events import EventKind
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -46,7 +47,7 @@ from fanferro.stats import RelayFailure, RelayHealth
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Awaitable, Callable, Coroutine, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 
     from fanferro.client import Client
 
@@ -189,7 +190,7 @@ _BATCH = 10
 
 
 _REPORTED_EVERY = 60.0
-"""Seconds between two events about a failing method of a store."""
+"""Seconds between two events about a failing method of a store, and about the same failure of a destination."""
 
 _FORGOTTEN_AFTER = 120.0
 """Seconds after which :meth:`OutboxRelay.health` forgets a failure whose records no round saw again.
@@ -203,10 +204,14 @@ _PAYLOADS = " payloads"
 """Ends the name of what stands for a destination's records whose payload S3 did not take."""
 
 
+def _address(message: PreparedMessage) -> str:
+    """What tells a message's destination from others (its ARN or URL, or else its name)."""
+    return str(message.destination.get("arn") or message.destination.get("url") or message.destination_name)
+
+
 def _destination(record: OutboxRecord) -> str:
-    """What tells a record's destination from others (its ARN or URL, or else its name)."""
-    destination = record.message.destination
-    return str(destination.get("arn") or destination.get("url") or record.message.destination_name)
+    """The :func:`_address` of a record's message."""
+    return _address(record.message)
 
 
 def _prepared_at(record: OutboxRecord) -> datetime:
@@ -462,7 +467,8 @@ class _Round:
             async with limit:
                 self._sending.update(dict.fromkeys((record.id for record in records), time.monotonic()))
                 try:
-                    batch = await self.relay.client.publish_prepared_batch([r.message for r in records])
+                    with self.relay._publishing():
+                        batch = await self.relay.client.publish_prepared_batch([r.message for r in records])
                 except Exception as error:  # noqa: BLE001 - every record of the batch failed
                     self._unrecorded.extend((self._answered(record), error) for record in records)
                     return
@@ -491,7 +497,8 @@ class _Round:
                 return  # released, not attempted: another group was refused for a reason that holds for this one
             self._sending[record.id] = time.monotonic()
             try:
-                result = await self.relay.client.publish_prepared(record.message)
+                with self.relay._publishing():
+                    result = await self.relay.client.publish_prepared(record.message)
             except Exception as error:  # noqa: BLE001 - record and hold back the rest of the group
                 self.relay._progressed()
                 await self.failed_attempt(record, error)
@@ -1175,6 +1182,8 @@ class OutboxRelay:
         """When records were reported as given up, although the call that told the store was cut off (monotonic)."""
         self._store_reported: dict[str, float] = {}
         """When a failure of each method of the store was last reported (monotonic)."""
+        self._publish_reported: dict[tuple[str, ...], float] = {}
+        """When a failure of each kind and destination, or of a record of its own, was last reported (monotonic)."""
         self._marks_fail: float | None = None
         """When marking published records last failed, unless it worked since (monotonic)."""
         self._driven = False
@@ -1278,6 +1287,32 @@ class OutboxRelay:
             consecutive_failures=self._store_failures + 1,
             **fields,
         )
+
+    @contextlib.contextmanager
+    def _publishing(self) -> Generator[None]:
+        """Has the client report what fails meanwhile as :meth:`_failure_is_due` says."""
+        token = failure_is_due.set(self._failure_is_due)
+        try:
+            yield
+        finally:
+            failure_is_due.reset(token)
+
+    def _failure_is_due(self, message: PreparedMessage, error: BaseException) -> bool:
+        """Whether a record that failed gets an event: the first, and one a minute while it goes on.
+
+        A failure that says nothing about the record itself is the same for all of its destination.
+        """
+        now = time.monotonic()
+        name = (_address(message), type(error).__name__, str(getattr(error, "code", None)))
+        if not _may_pass(error) and getattr(error, "kind", None) not in _REFUSED_BY_DESTINATION:
+            name = (*name, message.message_id)
+        reported = self._publish_reported
+        while reported and now - reported[oldest := next(iter(reported))] >= _REPORTED_EVERY:
+            del reported[oldest]
+        if name in reported:
+            return False
+        reported[name] = now
+        return True
 
     def _emit(self, kind: EventKind, text: str, *, exception: BaseException | None = None, **fields: Any) -> None:
         events = getattr(self.client, "events", None)  # a stand-in for the client may lack it

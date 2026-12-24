@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import Coroutine, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ import fanferro
 from fanferro import outbox as outbox_module
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import memory_client, wait_for
+from tests.helpers import with_size_limit
 
 
 def _events(client: fanferro.Client) -> list[fanferro.Event]:
@@ -145,6 +147,59 @@ async def test_a_failing_store_is_reported_once_a_minute_for_each_method(monkeyp
         with pytest.raises(sqlite3.OperationalError):
             await relay.run_once()
         assert len(seen) == 3
+
+
+async def test_a_failing_destination_is_reported_once_a_minute(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(outbox_module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    client = memory_client()
+    assert client.broker is not None
+    failed: list[fanferro.Event] = []
+    client.on("publish.failed", failed.append)
+    outbox = InMemoryOutbox()
+
+    def told() -> list[str]:
+        destinations = sorted(str(event.fields["destination"]) for event in failed)
+        failed.clear()
+        return destinations
+
+    async with client:
+        for name in ("events-down", "events-denied", "events-down.fifo"):
+            for n in range(3):
+                group = {"group_id": str(n)} if name.endswith(".fifo") else {}
+                outbox.add(await client.queue(name).prepare({"n": n}, **group))
+        relay = OutboxRelay(client, outbox, max_attempts=None)
+        with (
+            client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="events-down"),
+            client.broker.fail("sqs:SendMessage", code="ServiceUnavailable", status=503, resource="events-down.fifo"),
+            client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403, resource="events-denied"),
+        ):
+            for _ in range(11):  # 110 seconds
+                await relay.run_once()
+                now[0] += 10.0
+            assert told() == sorted(["events-down", "events-denied", "events-down.fifo"] * 2)
+        with client.broker.fail("sqs:SendMessage", code="InternalError", status=500, resource="events-down"):
+            await relay.run_once()
+            assert told() == ["events-down"], "another error is news"
+            for _ in range(2):  # what the application publishes itself is reported each time
+                with pytest.raises(fanferro.FanferroError):
+                    await client.publish_prepared(await client.queue("events-down").prepare({"n": 4}))
+            assert told() == ["events-down"] * 2
+
+
+async def test_each_record_that_is_refused_for_what_it_is_gets_reported() -> None:
+    client = memory_client()
+    failed: list[fanferro.Event] = []
+    client.on("publish.failed", failed.append)
+    outbox = InMemoryOutbox()
+    async with client:
+        for n in range(2):
+            prepared = await client.queue("events-large").prepare({"n": n, "text": "x" * 2000})
+            outbox.add(with_size_limit(prepared, 1024))
+        relay = OutboxRelay(client, outbox)
+        for _ in range(3):
+            await relay.run_once()
+    assert len(failed) == len({event.fields["message_id"] for event in failed}) == 2
 
 
 async def test_a_relay_that_ends_for_good_says_so() -> None:

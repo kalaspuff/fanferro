@@ -315,7 +315,8 @@ health.oldest_pending_at                 # when the oldest row that the relay co
 What needs you is also an event, with an entry in the log (`fanferro.outbox`): a destination that refuses every
 message and its recovery, a store that fails, and a row given up.
 [Observability](observability.md#outbox-relays) has their fields and the OpenTelemetry metrics. An outage that
-passes by itself is none, apart from a `publish.failed` for each try: the relay is not ready after a minute of it.
+passes by itself is none of them. It is a `publish.failed` event, at first and once a minute while it goes on, for each
+destination and error, and the relay is not ready after a minute of it.
 
 ```python
 @client.on("outbox.*")

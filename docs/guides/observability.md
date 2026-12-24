@@ -194,4 +194,6 @@ A relay reports little, since it goes on by itself: what it cannot mend needs yo
 They reach `client.on("outbox.*", hook)` and the log (`fanferro.outbox`), with the exception. OpenTelemetry gets
 metrics for them: `fanferro.outbox.oldest_pending_age` (seconds since the oldest record that could not be
 published was prepared) and `store_failures` (rounds in a row), the two to alert on, `refusing` and
-`abandoned`, by relay (`fanferro.relay`). A publish that failed is a `publish.failed` event too.
+`abandoned`, by relay (`fanferro.relay`). A publish that failed is a
+`publish.failed` event too, but not each time: a relay tries a destination that is out again and again, and reports the
+same error of it once a minute (`messaging.client.sent.messages` with `error.type` counts them all).

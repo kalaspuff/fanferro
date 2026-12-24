@@ -7,11 +7,13 @@ import contextlib
 import inspect
 import itertools
 import json
+import logging
 import os
 import random
 import re
 import signal
 import weakref
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
@@ -57,6 +59,8 @@ if TYPE_CHECKING:
     from fanferro.routing import AnyHandler
 
 __all__ = ["Client"]
+
+_LOGGER = logging.getLogger("fanferro.publish")
 
 
 _NAME_LIMITS = {"queue": ("SQS", 80), "topic": ("SNS", 256)}
@@ -247,6 +251,13 @@ class _Run:
         failed = not task.cancelled() and task.exception() is not None
         if failed or not (self.consumers or [other for other in self.relaying.values() if not other.done()]):
             self.stop()  # never like a second signal
+
+
+failure_is_due: ContextVar[Callable[[PreparedMessage, BaseException], bool] | None] = ContextVar(
+    "fanferro_failure_is_due", default=None
+)
+"""Asked before a prepared message that failed gets its ``publish.failed`` event (an outbox relay fails again and
+again while a destination is out)."""
 
 
 class Client:
@@ -1459,12 +1470,8 @@ class Client:
             except Exception as error:
                 self._telemetry.mark_error(span, error)
                 self._telemetry.record_publish(prepared.destination_name, kind, monotonic() - started, 1, error)
-                self.events.emit(
-                    EventKind.PUBLISH_FAILED,
-                    f"failed to publish prepared message to {prepared.destination_name}",
-                    exception=error,
-                    destination=prepared.destination_name,
-                    message_id=prepared.message_id,
+                self._prepared_failed(
+                    f"failed to publish prepared message to {prepared.destination_name}", prepared, error
                 )
                 self._drain_core_events()
                 raise
@@ -1537,15 +1544,8 @@ class Client:
             if isinstance(receipt, BaseException):
                 results[index] = BatchFailure(index, messages[index], receipt)
                 self._telemetry.record_publish(name, kind, duration, 1, receipt)
-                self.events.emit(
-                    EventKind.PUBLISH_FAILED,
-                    f"failed to publish prepared batch entry {index} to {kind} {name}",
-                    exception=receipt,
-                    destination=name,
-                    kind=kind,
-                    index=index,
-                    message_id=messages[index].message_id,
-                )
+                text = f"failed to publish prepared batch entry {index} to {kind} {name}"
+                self._prepared_failed(text, messages[index], receipt, kind=kind, index=index)
             else:
                 results[index] = PublishResult.from_core(receipt, name)
                 succeeded += 1
@@ -1560,6 +1560,21 @@ class Client:
                     count=succeeded,
                     duration=round(duration, 6),
                 )
+
+    def _prepared_failed(self, text: str, prepared: PreparedMessage, error: BaseException, **fields: Any) -> None:
+        due = failure_is_due.get()
+        if due is not None and not due(prepared, error):
+            _LOGGER.debug("%s: %s", text, error)
+            return
+        name = prepared.destination_name
+        self.events.emit(
+            EventKind.PUBLISH_FAILED,
+            text,
+            exception=error,
+            destination=name,
+            message_id=prepared.message_id,
+            **fields,
+        )
 
     async def _transport_for_destination(self, prepared: PreparedMessage) -> Any:
         # A topic and a queue may share a name (``orders`` and its subscriber queue ``orders``),
