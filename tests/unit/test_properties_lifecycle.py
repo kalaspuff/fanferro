@@ -175,8 +175,8 @@ class LifecycleMachine(RuleBasedStateMachine):
             for kind in kinds:
                 number = len(self.sent)
                 self.sent[number] = index
-                group = {"group_id": f"g{number % 2}"} if index == 2 else {}
-                await self.queues[index].send({"n": number, "kind": kind}, **group)
+                group = f"g{number % 2}" if index == 2 else None
+                await self.queues[index].send({"n": number, "kind": kind}, group_id=group)
 
         self._in_loop(send())
 

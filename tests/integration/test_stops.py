@@ -133,7 +133,7 @@ async def test_a_stop_ends_run_until_idle(how: str, memory_client: fanferro.Clie
     consumer = memory_client.consumer(queue, handler, concurrency=1, prefetch=0, batch_size=1, wait_time=1)
     for n in range(3):
         await queue.send({"n": n})
-    await asyncio.wait_for(consumer.run_until_idle(timeout=60), 5)
+    await asyncio.wait_for(consumer.run_until_idle(idle_for=30, timeout=60), 5)
     assert consumer.state == "stopped"
     if how != "request_stop":  # seen at the next look, up to 50 ms later
         assert handled == [0]
@@ -225,7 +225,7 @@ async def test_a_stop_that_is_cancelled_with_every_task_ends_for_those_who_wait(
         await memory_client.close()
 
 
-def test_a_consumer_whose_event_loop_ends_at_once_lets_go_of_its_queue() -> None:
+def test_a_consumer_cancelled_as_it_started_lets_go_of_its_queue() -> None:
     # Its dispatcher had not begun, and was cancelled before it ran any code: the consumer received on, without anyone
     # to handle the messages.
     client = new_memory_client()
@@ -233,6 +233,8 @@ def test_a_consumer_whose_event_loop_ends_at_once_lets_go_of_its_queue() -> None
 
     async def start() -> None:
         await consumer.start()
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
 
     asyncio.run(start())
     assert consumer.state == "stopped"

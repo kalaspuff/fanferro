@@ -1,0 +1,60 @@
+# Life cycle reference
+
+What each call does in each state of a consumer, an outbox relay and a client. How a shutdown goes, step by step, is in
+[consuming](../guides/consuming.md#lifecycle).
+
+Three rules hold for all of them:
+
+* A stop reaches every `run()` **from its call on**, also one whose task has not begun yet (it then starts nothing), and
+  one that still starts. It says nothing about a `run()` that is called later.
+* A stop that has begun **goes on** when whoever waits for it is cancelled.
+* After a stop returned, no handler begins, and what was received and not finished is back in its queue
+  (`release_unfinished`).
+
+## Consumer
+
+`consumer.state` is `created`, `starting`, `running`, `stopping` or `stopped`. A consumer that failed is `stopped` with
+`consumer.health().failed`: its start raised, or `max_receive_failures` stopped it. A stopped one can be started again.
+
+| Call | `created`, `stopped` | `starting` | `running` | `stopping` |
+| --- | --- | --- | --- | --- |
+| `start()`, `run()`, `async with` | starts it | `ConsumerStateError` | `ConsumerStateError` | `ConsumerStateError` |
+| `run_until_idle()` | starts it, stops it once idle | `ConsumerStateError` | stops it once idle | `ConsumerStateError` |
+| `request_stop()` | a `run()` that has not begun starts nothing | `run()` stops it once it started | `run()` or `run_until_idle()` stops it; one that `start()` started goes on | cancels the handlers and aborts the long poll |
+| `stop()` | a `run()` that has not begun starts nothing | stops it once it started | drains and stops it | waits for the stop in progress; an earlier `drain_timeout` or `abort_receives=True` cuts it short |
+| `pause()`, `resume()` | it starts paused | it starts paused | receiving pauses or goes on | kept for the next start |
+
+* `request_stop()` twice before the consumer runs also cancels the handlers at once.
+* `stop()` called by one of the consumer's own handlers begins the stop and returns at once, as the stop waits for that
+  handler. So does `client.close()`.
+* `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
+* A stop ends `run()` and `run_until_idle()`, which raise the error that stopped the consumer if there was one.
+* A handler that ignores its cancellation is left behind after `cancel_timeout` (`consumer.error`). A later run of the
+  consumer does not wait for it, nor count it.
+* An application that cancels every task (`asyncio.run()` does at its end) stops its consumers without a drain: their
+  handlers are cancelled, unfinished messages go back.
+
+## Outbox relay
+
+`relay.state` is `created`, `running`, `stopping` (until the round in progress ended) or `stopped`.
+
+| Call | `created`, `stopped` | `running` | `stopping` |
+| --- | --- | --- | --- |
+| `run()`, `client.run(relay)` | runs it | `RuntimeError` | `RuntimeError` |
+| `run_once()` | one round | `RuntimeError` | `RuntimeError` |
+| `stop()` | a `run()` that has not begun does nothing | ends it after its round | nothing more |
+
+A handler cannot run a relay (`RuntimeError`): relays stop after the consumers, which wait for their handlers. Run it beside
+the consumers (`client.run()` without arguments runs both), or in a task of its own.
+
+## Client
+
+| Call | Nothing runs | A `client.run()` whose task has not begun | Its consumers start | It runs | It ends |
+| --- | --- | --- | --- | --- | --- |
+| `client.stop()` | nothing | it starts nothing | no more consumers start; those started stop | stops the consumers, then the relays | the second call cancels handlers and cuts rounds off |
+| `client.close()` | closes the client | it starts nothing | as `stop()`, and waits | stops everything, and waits | waits |
+
+* `client.stop()` ends the calls of `client.run()`. Consumers and relays that the application runs itself
+  (`consumer.run()`, `consumer.start()`, `relay.run()`) end with their own `stop()` or with `client.close()`.
+* `client.close()` may be called by a handler or by an event hook. It ends the client also inside nested
+  `async with client` blocks; leaving one of them closes it only when it is the last one open.

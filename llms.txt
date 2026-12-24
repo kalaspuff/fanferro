@@ -25,7 +25,7 @@ Usage guide for AI agents (also `fanferro guide`): python/fanferro/AGENT_GUIDE.m
 - [Deployment](docs/guides/deployment.md)
 - [Type checkers](docs/guides/type-checkers.md)
 - [Configuration reference](docs/reference/configuration.md)
-- [Events](docs/reference/events.md) · [Attributes](docs/reference/attributes.md) · [Errors](docs/reference/errors.md)
+- [Events](docs/reference/events.md) · [Attributes](docs/reference/attributes.md) · [Errors](docs/reference/errors.md) · [Life cycle](docs/reference/life-cycle.md)
 
 ## Development
 

@@ -257,7 +257,7 @@ into and encodes from your own models:
 * [Examples](examples/README.md): runnable examples for every feature.
 * [Reference](docs/reference/configuration.md): configuration,
   [events](docs/reference/events.md), [metrics](docs/reference/metrics.md),
-  [attributes](docs/reference/attributes.md), [errors](docs/reference/errors.md).
+  [attributes](docs/reference/attributes.md), [errors](docs/reference/errors.md), [life cycle](docs/reference/life-cycle.md).
 * [Architecture](docs/architecture.md): how it is built and why, with
   [decision records](docs/adr/README.md).
 
