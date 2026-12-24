@@ -685,7 +685,7 @@ class Consumer:
         self._dispatched: tuple[float, float] | None = None  # when the dispatcher last ran: monotonic, wall
         self._failure: BaseException | None = None  # why it stopped by itself: a failed start or receive
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
-        self._starts = 0  # a run() tells by it whether the consumer still runs for it
+        self._run_by: object = None  # the latest client.run() that started it, which stops it too
         self._stop_when_started = False  # a stop began while the consumer was starting
         self._stopped: asyncio.Future[None] | None = None  # the stop in progress (or the last one)
         self._drain_deadline: float | None = None  # when the stop in progress stops waiting for handlers
@@ -876,7 +876,6 @@ class Consumer:
         if not len(self.router):
             raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
         self._state = "starting"
-        self._starts += 1
         self._failure = None
         self._dispatched = None
         self._stop_when_started = False

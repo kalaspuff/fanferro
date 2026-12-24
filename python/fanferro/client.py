@@ -193,8 +193,7 @@ class _Run:
         """Asked twice: nothing is waited for any more."""
         self.consumers: list[Consumer] = []
         """Those it is for, started or not."""
-        self._starts: dict[Consumer, int] = {}
-        """Which start of each consumer is this run's: another run may have started it again since."""
+        self._started: list[Consumer] = []
         self.relaying: dict[OutboxRelay, asyncio.Task[None]] = {}
         self.waiting: list[asyncio.Task[None]] = []
         """The stops of consumers that are not its own, awaited before its relays end."""
@@ -217,19 +216,20 @@ class _Run:
                 consumer._hurry_stop(0, True)
             for waiting in self.waiting:
                 waiting.cancel()
-            for task in self.relaying.values():
-                if not task.cancelling():  # by the end of run(): once more would leave its marking behind
-                    task.cancel()
+            for relay, task in self.relaying.items():
+                relay._hurry(task)
         self._asked = True
         self.stop()
 
     async def start(self, consumer: Consumer) -> None:
-        self._starts[consumer] = consumer._starts + 1
+        if consumer.state in ("created", "stopped"):  # else its start is refused, and another run may have it
+            consumer._run_by = self
+            self._started.append(consumer)
         await consumer.start()
 
     def started(self) -> list[Consumer]:
-        """The consumers it starts or started, without those that were stopped and started again elsewhere."""
-        return [consumer for consumer, start in self._starts.items() if consumer._starts == start]
+        """The consumers it starts or started, without those that another run has started since."""
+        return [consumer for consumer in self._started if consumer._run_by is self]
 
     async def stop_consumer(self, consumer: Consumer) -> None:
         """Stops one of its consumers, hurried when the run was asked twice by the time this begins."""
@@ -1616,9 +1616,8 @@ async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one
         try:
             await asyncio.wait(tasks)
         except asyncio.CancelledError:
-            for task in tasks:
-                if not task.cancelling():  # a second time would leave the marking of the round behind
-                    task.cancel()
+            for relay, task in relaying.items():
+                relay._hurry(task)
             await asyncio.wait(tasks)
             raise
 

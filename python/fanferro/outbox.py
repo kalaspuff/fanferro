@@ -1109,6 +1109,7 @@ class OutboxRelay:
         """Whether :meth:`run` ended with an error."""
         self._stopped = asyncio.Event()
         self._one_more = False
+        self._hurried = False
         """Whether to run a last round once :meth:`stop` was called."""
         self._state: RelayState = "created"
         self._waiting_since: float | None = None
@@ -1556,6 +1557,17 @@ class OutboxRelay:
         task.add_done_callback(lambda _: self._end(ended))  # a task cancelled before it began runs no code
         return task
 
+    def _hurry(self, task: asyncio.Task[None]) -> None:
+        """Ends the round in progress of ``task``, which :meth:`_start` returned, and with it the relay.
+
+        Cancels the task once: a second time would leave the marking of its last round behind. While a timeout
+        of the relay's own cancels it, what it waited for ends anyway, and no round follows.
+        """
+        if not task.done():  # else it may run again by now
+            self._hurried = True
+            if not task.cancelling():
+                task.cancel()
+
     def _check_idle(self) -> None:
         if self._state in ("running", "stopping"):
             raise RuntimeError(
@@ -1572,6 +1584,7 @@ class OutboxRelay:
         self._register()
         self._stopped = asyncio.Event()  # of this event loop
         self._one_more = False
+        self._hurried = False
         self._ended = asyncio.get_running_loop().create_future()
 
     async def _run(self) -> None:
@@ -1582,7 +1595,7 @@ class OutboxRelay:
         cancelled = False
         try:
             self._check_lease()
-            while not self._stopped.is_set() or self._one_more:
+            while not self._hurried and (not self._stopped.is_set() or self._one_more):
                 if self._stopped.is_set():
                     self._one_more = False
                 try:

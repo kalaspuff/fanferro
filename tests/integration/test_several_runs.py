@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 import fanferro
-from fanferro.outbox import InMemoryOutbox, OutboxRelay
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
 from fanferro.testing import memory_client as new_memory_client
 from fanferro.testing import wait_for
 
@@ -430,6 +430,42 @@ async def test_a_second_stop_hurries_however_soon_it_comes(turns: int, memory_cl
         assert done
 
 
+@pytest.mark.parametrize("how", ["stop", "cancel"])
+async def test_a_relay_is_cut_off_also_while_a_timeout_of_its_own_ends(
+    how: str, memory_client: fanferro.Client
+) -> None:
+    # asyncio.timeout() cancels the relay's task too, for a moment: a second stop() then did not, and was lost.
+    class Store(InMemoryOutbox):
+        hangs = False
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if self.hangs:
+                await asyncio.sleep(3600)
+            return []
+
+    store = Store()
+    relay = OutboxRelay(memory_client, store, poll_interval=0.001, round_timeout=None)
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        task = next(task for task in asyncio.all_tasks() if task.get_name() == "fanferro-outbox-outbox")
+        async with asyncio.timeout(20):
+            while not task.cancelling():  # noqa: ASYNC110 - the very step in which the pause ends
+                await asyncio.sleep(0)
+        store.hangs = True
+        if how == "stop":
+            memory_client.stop()
+            memory_client.stop()
+        else:
+            run.cancel()
+            await asyncio.sleep(0)
+            run.cancel()
+        done, _ = await asyncio.wait([run], timeout=3)
+        task.cancel()  # not to hang here if it was lost
+        assert done
+        assert relay.state == "stopped"
+
+
 @pytest.mark.parametrize("how", ["cancel", "fail", "stop"])
 async def test_a_run_lets_go_of_a_consumer_that_another_one_started_again(
     how: str, memory_client: fanferro.Client
@@ -458,6 +494,30 @@ async def test_a_run_lets_go_of_a_consumer_that_another_one_started_again(
         if how != "cancel":
             await first
         assert {moved.state, stays.state} == {"stopped"}
+
+
+@pytest.mark.parametrize("how", ["stop", "fail"])
+async def test_a_consumer_that_the_application_restarts_stays_with_its_run(
+    how: str, memory_client: fanferro.Client
+) -> None:
+    consumer, other = _consumer(memory_client, "runs-restarted"), _consumer(memory_client, "runs-restarted-beside")
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: consumer.state == other.state == "running")
+        await consumer.stop()
+        await consumer.start()
+        with pytest.raises(fanferro.ConsumerStateError):  # a run that is refused does not take it over
+            await memory_client.run(consumer, install_signal_handlers=False)
+        if how == "stop":
+            memory_client.stop()
+            await asyncio.wait_for(run, 10)
+        else:
+            consumer._failure = fanferro.ResourceNotFoundError("the queue is gone")
+            consumer._begin_stop_now()
+            memory_client._consumer_failed(consumer)
+            with pytest.raises(fanferro.ResourceNotFoundError):
+                await asyncio.wait_for(run, 10)
+        assert (consumer.state, other.state) == ("stopped", "stopped")
 
 
 def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
