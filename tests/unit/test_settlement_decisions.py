@@ -431,7 +431,7 @@ async def test_requeued_copies_stop_at_the_last_attempt_however_the_handler_asks
     async with client:
         await client.provision()
         await queue.send({"id": 1})
-        consumer = client.consumer(queue, again, wait_time=0, retry=fanferro.RetryPolicy(max_attempts=3))
+        consumer = client.consumer(queue, again, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=3))
         await consumer.run_until_idle(idle_for=0.5, timeout=20)
         [letter] = await peek(client.queue("orders-dlq"))
     assert attempts == [1, 2, 3]
