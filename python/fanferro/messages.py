@@ -61,6 +61,8 @@ type Outcome = Literal["acked", "retried", "requeued", "dead_lettered", "release
 _INTERNAL_PREFIX = "fanferro."
 MAX_ATTRIBUTES = 100
 """Message attributes SQS and SNS accept per message (``MAX_ATTRIBUTES`` of the core)."""
+_MAX_REQUEUED = 1_000_000_000
+"""Most attempts ``fanferro.attempt`` counts: requeued copies carry the number in 32 bits."""
 _HIDDEN_ATTRIBUTES = frozenset({"ExtendedPayloadSize", "SQSLargePayloadSize"})
 
 
@@ -515,9 +517,9 @@ class Message[T]:
         previous = 0
         if requeued is not None:
             try:
-                # Never below 0: senders can set the attribute, and a negative count would keep a
-                # failing message from ever running out of attempts.
-                previous = max(0, int(str(requeued.value)))
+                # Bounded, as senders can set the attribute: a negative count would keep a failing message from
+                # ever running out of attempts, and one that no counter holds from being settled.
+                previous = min(max(0, int(str(requeued.value))), _MAX_REQUEUED)
             except ValueError:
                 previous = 0
         return max(1, previous + self.receive_count - self._handed_back)

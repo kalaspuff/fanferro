@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import datetime
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -13,7 +14,7 @@ import fanferro
 from fanferro.codecs import CodecRegistry
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import DeadLetterInfo
-from fanferro.testing import build_message
+from fanferro.testing import build_message, memory_client
 
 DEEP = b"[" * 100_000 + b"]" * 100_000
 
@@ -95,3 +96,52 @@ async def test_idempotency_keys_are_bounded() -> None:
     assert len(key) <= 256
     await idempotent(store)(build_message({}, id="short"), handler)
     assert ":short" in "".join(store._completed)
+
+
+@pytest.mark.parametrize("attempt", ["9" * 4300, str(2**64)])
+@pytest.mark.parametrize("on_exhausted", ["dead_letter", "retry"])
+async def test_huge_attempt_attributes_do_not_keep_a_message_from_being_settled(
+    attempt: str, on_exhausted: Literal["dead_letter", "retry"]
+) -> None:
+    # fanferro.attempt is the sender's to set. One more than 4,300 nines has more digits than Python writes: the
+    # message could not be dead-lettered, and came back at once, for ever. (2**64 could not be requeued.)
+    client = memory_client()
+    queue = client.queue("work", dead_letter=fanferro.DeadLetterQueue("dead"))
+    assert queue.dead_letter_queue is not None
+    calls = 0
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("fails once")
+
+    async with client:
+        await queue.send("x", envelope=_AsWritten({"fanferro.attempt": attempt}))
+        consumer = client.consumer(
+            queue,
+            fail,
+            wait_time=1,
+            retry=fanferro.RetryPolicy(strategy="requeue", backoff=fanferro.Backoff.constant(0)),
+            dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+        )
+        async with asyncio.timeout(5):
+            await consumer.run_until_idle(pending=True)
+        dead = (await queue.dead_letter_queue.approximate_count()).visible
+    assert (dead, calls) == ((1, 0) if on_exhausted == "dead_letter" else (0, 2))
+
+
+class _AsWritten:
+    """Puts attributes on the wire that ``send()`` refuses, as a producer without fanferro can."""
+
+    name = "as-written"
+
+    def __init__(self, attributes: dict[str, str]) -> None:
+        self.attributes = attributes
+
+    def wrap(self, payload: fanferro.envelopes.Payload) -> fanferro.envelopes.WireMessage:
+        attributes = {name: fanferro.AttributeValue.string(value) for name, value in self.attributes.items()}
+        return fanferro.envelopes.WireMessage(payload.data, attributes)
+
+    def unwrap(self, wire: fanferro.envelopes.WireMessage) -> None:
+        return None
