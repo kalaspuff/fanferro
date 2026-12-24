@@ -19,6 +19,9 @@ from fanferro.codecs._base import (
 )
 from fanferro.errors import DecodeError, EncodeError
 
+if typing.TYPE_CHECKING:
+    from collections.abc import Callable
+
 __all__ = ["PydanticCodec"]
 
 
@@ -80,31 +83,27 @@ def _other_codec(target: Any) -> bool:
     pydantic = _pydantic()
     if pydantic is not None and issubclass(target, pydantic.BaseModel):
         return False
-    if dataclasses.is_dataclass(target) and not _is_pydantic_dataclass(target):
+    if dataclasses.is_dataclass(target) and not is_pydantic_dataclass(target):
         return True
     msgspec = sys.modules.get("msgspec")
     return msgspec is not None and issubclass(target, msgspec.Struct)
 
 
-def constructor(target: type) -> Any:
-    """What creates instances of the dataclass ``target``, for the dataclass codec.
+def create_dataclass(target: type, fields: dict[str, Any], where: Callable[[], str]) -> Any:
+    """An instance of ``target``, a dataclass of pydantic's, which validates its fields.
 
-    One of pydantic's own validates its fields then: its errors become a ``DecodeError`` without values.
+    Raises:
+        DecodeError: They are not valid; the error starts with ``where()`` and quotes no values.
     """
-    if not _is_pydantic_dataclass(target):
-        return target
     import pydantic
 
-    def create(**fields: Any) -> Any:
-        try:
-            return target(**fields)
-        except pydantic.ValidationError as error:
-            raise DecodeError(f"validation failed for {target.__name__}: {_errors(error)}") from None
-
-    return create
+    try:
+        return target(**fields)
+    except pydantic.ValidationError as error:
+        raise DecodeError(f"{where()}: validation failed for {target.__name__}: {_errors(error)}") from None
 
 
-def _is_pydantic_dataclass(target: type) -> bool:
+def is_pydantic_dataclass(target: type) -> bool:
     return "__pydantic_validator__" in vars(target)
 
 
@@ -207,7 +206,7 @@ def _errors(error: Any) -> str:
     return listed if count <= _MOST_ERRORS_LISTED else f"{listed}; and {count - _MOST_ERRORS_LISTED} more errors"
 
 
-_MOST_ERRORS_READ = 10_000
+_MOST_ERRORS_READ = 1000
 _MOST_ERRORS_LISTED = 20
 
 

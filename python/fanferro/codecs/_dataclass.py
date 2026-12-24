@@ -490,10 +490,10 @@ def _mapping_converter(args: tuple[Any, ...]) -> _Converter:
 
 
 def _dataclass_converter(target: type, types_by_parameter: Mapping[Any, Any] | None = None) -> _Converter:
-    from fanferro.codecs._pydantic import constructor
+    from fanferro.codecs._pydantic import create_dataclass, is_pydantic_dataclass
 
     compiled: list[tuple[str, str, _Converter, bool]] | None = None
-    create = constructor(target)
+    validates = is_pydantic_dataclass(target)
 
     def fields() -> list[tuple[str, str, _Converter, bool]]:
         # On first use: the hints may refer to classes defined later, or to this class itself.
@@ -517,7 +517,9 @@ def _dataclass_converter(target: type, types_by_parameter: Mapping[Any, Any] | N
                 kwargs[name] = convert_field(value[name], (path, segment, _FIELD))
             elif required:
                 raise DecodeError(f"{_render(path)}: missing required field {name!r} for {target.__name__}")
-        return create(**kwargs)
+        if validates:
+            return create_dataclass(target, kwargs, lambda: _render(path))
+        return target(**kwargs)
 
     return convert_dataclass
 

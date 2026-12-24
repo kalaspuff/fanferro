@@ -120,6 +120,11 @@ class Crate:
 
 
 @dataclasses.dataclass
+class Truck:
+    crates: list[Crate]
+
+
+@dataclasses.dataclass
 class Span:
     span: datetime.timedelta
 
@@ -147,7 +152,7 @@ def test_errors_of_many_wrong_items_stay_short() -> None:
 def test_errors_of_pydantic_show_no_values(target: Any) -> None:
     # Those of its dataclasses, which the dataclass codec creates, escaped as they were: with values, and megabytes.
     text = _decode_error(b'{"counts": {"a": [' + b",".join([b"-424242"] * 1000) + b"]}}", target)
-    assert text.startswith(f"validation failed for {target.__name__}: counts.a.0: Input should be")
+    assert f"validation failed for {target.__name__}: counts.a.0: Input should be" in text
     assert text.endswith("and 980 more errors")
     assert "424242" not in text
 
@@ -170,6 +175,19 @@ def test_durations_with_many_digits_are_refused_at_once() -> None:
         assert CodecRegistry().decode(body, Span, "application/json").span == longest
     zeros = json.dumps({"span": "PT" + "0" * 1000 + "1,5S"}).encode()
     assert CodecRegistry().decode(zeros, Span, "application/json").span == datetime.timedelta(seconds=1.5)
+
+
+def test_errors_of_pydantic_dataclasses_say_where_they_are() -> None:
+    text = _decode_error(b'{"crates": [{"counts": {}}, {"counts": {"a": [0]}}]}', Truck)
+    assert text.startswith("$.crates[1]: validation failed for Crate: counts.a.0: ")
+
+
+def test_a_payload_replaced_after_its_body_was_no_json_is_parsed() -> None:
+    # As a decrypting middleware does, after a matcher looked at the encrypted body.
+    message = build_message(b"encrypted", content_type="application/json")
+    assert fanferro.matchers.body("a").exists()(message) is False
+    message.payload = message.payload.replace(data=b'{"a": 1}')
+    assert message.json() == {"a": 1}
 
 
 def test_a_body_that_is_no_json_is_parsed_once(monkeypatch: pytest.MonkeyPatch) -> None:
