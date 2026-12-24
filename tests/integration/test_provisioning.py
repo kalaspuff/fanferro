@@ -737,3 +737,22 @@ async def test_queue_policies_keep_every_topic_when_reads_lag_writes(name: Any) 
         broker.lag_queue_attributes(0)  # the policies as SQS stores them once the changes propagated
         assert _topics_allowed_by_fanferro(await queue.get_attributes()) == {topic.arn for topic in topics}
         assert _topics_allowed_by_fanferro(await dead_letter.get_attributes()) == {topic.arn for topic in topics[:2]}
+
+
+async def test_the_order_of_a_policys_lists_is_no_reason_to_write_it(client_factory: ClientFactory, name: Any) -> None:
+    # A list made from a set comes in another order in each process.
+    queue_name = name("listed")
+
+    def attributes(actions: list[str]) -> fanferro.QueueAttributes:
+        statement = {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": actions, "Resource": "*"}
+        return fanferro.QueueAttributes(policy={"Version": "2012-10-17", "Statement": [statement]})
+
+    await client_factory().queue(queue_name, attributes=attributes(["sqs:SendMessage", "sqs:GetQueueUrl"])).resolve()
+    again = client_factory().queue(queue_name, attributes=attributes(["sqs:GetQueueUrl", "sqs:SendMessage"]))
+    await again.resolve()
+    assert again.last_report is not None
+    assert (again.last_report.status, again.last_report.drift, again.last_report.actions) == ("found", (), ())
+    changed = client_factory().queue(queue_name, attributes=attributes(["sqs:SendMessage"]))
+    await changed.resolve()
+    assert changed.last_report is not None
+    assert changed.last_report.status == "updated"

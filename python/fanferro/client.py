@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import inspect
 import itertools
-import json
 import os
 import random
 import re
@@ -40,6 +39,7 @@ from fanferro.provisioning import (
     QueueAttributes,
     QueueInfo,
     TopicAttributes,
+    allows_source,
     attributes_to_aws,
 )
 from fanferro.resources import _UNSET, GroupId, Queue, Subscription, Topic, _Unset
@@ -1198,7 +1198,7 @@ class Client:
         name = queue_url.rpartition("/")[2] if queue_url else report.name
         arn = f"{dead_letter.resource.arn.rpartition(':')[0]}:{name}"
         declared = next((d.expected for d in dead_letter.drift if d.attribute == "RedriveAllowPolicy"), None)
-        if declared is not None and _allows_source(declared, arn):
+        if declared is not None and allows_source(declared, arn):
             return (
                 f"{description}; the redrive_allow_policy of {dead_letter.name} differs from its spec, which allows "
                 "this queue: enable Provisioning(update=True) to apply it"
@@ -1696,14 +1696,3 @@ def _sharing_queues(subscriptions: list[Subscription]) -> list[list[Subscription
         group_of.update(dict.fromkeys(queues, key))
     order = {id(subscription): index for index, subscription in enumerate(subscriptions)}
     return [sorted(group, key=lambda s: order[id(s)]) for group in groups.values()]
-
-
-def _allows_source(redrive_allow_policy: str, arn: str) -> bool:
-    """Whether a ``RedriveAllowPolicy`` lets the queue ``arn`` use the queue as its dead-letter queue."""
-    try:
-        policy = json.loads(redrive_allow_policy)
-    except ValueError:
-        return False
-    if not isinstance(policy, dict):
-        return False
-    return policy.get("redrivePermission") == "allowAll" or arn in (policy.get("sourceQueueArns") or ())

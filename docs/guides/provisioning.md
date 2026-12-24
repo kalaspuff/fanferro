@@ -299,7 +299,8 @@ what SNS delivers there: a longer message published to a topic arrives all the s
 `TopicAttributes`: `display_name`, `encryption`, `content_based_deduplication`, `tracing`
 (`"Active"` for X-Ray), `signature_version`, `max_message_size`, `fifo_throughput_scope`,
 `policy`, `delivery_policy`, `archive_policy`, `extra`.
-Durations accept seconds or `timedelta`. JSON-valued attributes are compared semantically;
+Durations accept seconds or `timedelta`. JSON-valued attributes are compared semantically (in policies, the order
+of statements, actions, principals and other lists makes no difference);
 `FifoQueue`/`FifoTopic` are immutable and reported as drift instead of updated.
 
 A dead-letter queue's `redrive_allow_policy` says which queues may name it in their
@@ -313,7 +314,8 @@ A queue that names the dead-letter queue already keeps its `RedrivePolicy` when 
 until the policy allows it, and so does changing its `max_receive_count` (with `update`); the error says
 which ARN to add.
 
-**SQS no longer moves that queue's messages, though, and says so nowhere.** One received `max_receive_count` times
+**SQS no longer moves that queue's messages, though, and says so nowhere** (a consumer of the queue does, with a
+`config.warning` when it starts). One received `max_receive_count` times
 stays in its queue and is received again and again, until it is deleted or its retention ends. A
 fanferro consumer still forwards what it gives up on, since it sends the message to the dead-letter queue itself. Whatever
 is left to SQS no longer gets there: `DeadLetterPolicy(on_exhausted="leave")` and the other `"leave"` actions, the
