@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import pytest
 
@@ -12,9 +12,6 @@ import fanferro.consumer
 from fanferro.aws_lambda import sqs_handler
 from fanferro.envelopes import Raw
 from fanferro.testing import invoke_sqs_handler, memory_client, peek, wait_for
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 DENIED = "AccessDenied"
 KMS = "KMS.DisabledException"
@@ -28,7 +25,7 @@ def broker() -> fanferro.MemoryBroker:
 
 
 @pytest.fixture
-def delays(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[float]]:
+def delays(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Messages come back after a second; what the delays would have been is noted."""
     noted: list[float] = []
 
