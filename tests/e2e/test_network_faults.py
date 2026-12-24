@@ -453,7 +453,7 @@ async def test_an_invocation_handles_what_needs_nothing_of_a_silent_s3(kind: str
         handled.extend(sorted(message.body["n"] for message in messages))
 
     if kind == "batch":
-        # Not waited for: the handler gets half of the time at least.
+        # Not waited for: it gets what it has after half of the time.
         router.route(batch=fanferro.Batch(max_wait=60))(handle_batch)
     else:
         router.default(handle)
@@ -514,3 +514,25 @@ async def test_an_invocation_reports_in_time_when_sqs_takes_no_retry(proxy: Faul
         assert invocation.get_remaining_time_in_millis() > 0
         assert len(response["batchItemFailures"]) == 1
         assert proxy.of("sqs:ChangeMessageVisibilityBatch")
+
+
+async def test_the_batches_of_a_group_do_not_each_wait_for_a_silent_s3(proxy: FaultProxy, name: Any) -> None:
+    # One message of a group is in a batch, and each batch waited again: the last ones were cut off.
+    handled: list[int] = []
+    router = fanferro.Router()
+
+    @router.route(batch=fanferro.Batch(max_wait=60))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        await asyncio.sleep(0.1)
+        handled.extend(message.body["n"] for message in messages)
+
+    async with emulator_client(proxy.url, large_payloads=offload()) as client:
+        queue = client.queue(name("fn") + ".fifo")
+        await queue.send({"n": 100, "text": "x" * 300_000}, group_id="silent")
+        for n in range(8):
+            await queue.send({"n": n}, group_id="g")
+        event = await _event(queue, 9)
+        proxy.fail("s3:GetObject", Fault("hang"))
+        response = await fanferro.aws_lambda.sqs_handler(client, router, queue=queue).handle(event, _Invocation(5))
+        assert handled == list(range(8))
+        assert len(response["batchItemFailures"]) == 1
