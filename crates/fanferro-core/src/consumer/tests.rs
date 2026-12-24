@@ -2367,6 +2367,27 @@ async fn a_backlog_is_received_by_several_receives_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
+    // With concurrency=5 no loop finds a whole batch of free slots, and a receive of one message needs one.
+    let (fx, slow) = slow_receive_fixture(Duration::from_millis(10), 400).await;
+    let engine = fx.engine(|c| {
+        c.max_in_flight = 10;
+        c.max_pollers = Some(8);
+        c.extra_poller_slots = 5;
+    });
+    engine.inner.receive_one_by_one();
+    let (took, _) = handle(&engine, 300, 5, Duration::from_millis(1)).await;
+    assert_eq!(slow.receives.take_peak(), 8);
+    assert!(took < Duration::from_millis(800), "took {took:?}");
+
+    // While no handler ends, each extra loop leased one message more, not its share of a batch.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let leased = engine.stats().metrics["in_flight"];
+    assert!((10..=17).contains(&leased), "{leased} messages leased at once");
+    engine.close(false).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn receives_settle_back_to_one_long_poll_once_the_backlog_is_gone() {
     let (fx, slow) = slow_receive_fixture(Duration::from_millis(15), 500).await;
     let engine = fx.engine(|c| {

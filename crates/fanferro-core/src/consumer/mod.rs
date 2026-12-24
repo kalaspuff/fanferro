@@ -585,7 +585,7 @@ impl EngineInner {
         *self.one_by_one_until.lock() = Some(Instant::now() + poller::ONE_BY_ONE);
     }
 
-    /// Starts another receive loop after a full receive, if a full batch of in-flight slots is
+    /// Starts another receive loop after a full receive, if the in-flight slots of another one are
     /// free and fewer than `max_pollers` loops run. It stops at its first receive that does not
     /// come back full.
     pub(crate) fn add_poller(self: &Arc<Self>) {
@@ -597,10 +597,11 @@ impl EngineInner {
                 return;
             }
             self.take_back_surplus(&mut pollers);
-            if self.permits.available_permits() < usize::from(self.settings.batch_size) {
+            let size = self.receive_size();
+            if self.permits.available_permits() < size {
                 return;
             }
-            self.poller_slot(&mut pollers, self.settings.extra_poller_slots)
+            self.poller_slot(&mut pollers, self.settings.extra_poller_slots.min(size))
         };
         tasks.retain(|task| !task.is_finished());
         tasks.push(self.runtime.spawn(poller::poll_loop(slot, true)));
