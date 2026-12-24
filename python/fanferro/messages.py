@@ -753,7 +753,7 @@ class OutgoingMessage:
         sns_subject: SNS ``Subject`` (topics only; shown in email notifications).
         codec: Codec (or codec name) to use instead of automatic selection.
         envelope: Envelope to use instead of the destination's.
-        trace_header: AWS X-Ray trace header (set by telemetry).
+        trace_header: AWS X-Ray trace header (telemetry sends that of the current span when there is none).
     """
 
     body: Any
