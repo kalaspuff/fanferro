@@ -367,6 +367,7 @@ fn chunking_respects_count_and_size() {
         subject: None,
         trace_header: None,
         message_id: "m".into(),
+        trace_left_out: Vec::new(),
     };
     let entries: Vec<(usize, Prepared)> = (0..25).map(|i| (i, prepared(10))).collect();
     let chunks = chunk_by_size(entries, 1_000_000);
@@ -519,6 +520,7 @@ fn fifo_lanes_keep_each_group_in_one_lane_in_order() {
         subject: None,
         trace_header: None,
         message_id: "m".into(),
+        trace_left_out: Vec::new(),
     };
     let entries = |count: usize, groups: usize| -> Vec<(usize, Prepared)> {
         (0..count).map(|i| (i, prepared(&format!("g{}", i % groups)))).collect()

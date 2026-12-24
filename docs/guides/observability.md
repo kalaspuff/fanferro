@@ -107,7 +107,8 @@ transport where it may need one: a binary body's `fanferro.encoding` attribute, 
 payload offloaded to S3 when the destination has large payloads enabled. Only messages with more
 than 90 attributes of their own come near this. The same goes for a message that would be larger than the
 destination takes with the trace context (about 100 bytes with `traceparent` alone) and not without it, also in the
-envelope (`Carrier.ENVELOPE`). Only the length of a presigned pointer (`reference="url"`) is not known in time.
+envelope (`Carrier.ENVELOPE`). The pointer to an offloaded payload counts with its
+presigned URL (`reference="url"`), also when the message is prepared for an outbox and signed as the relay sends it.
 
 Context is injected from the current span (your web request's span if tracing is off for
 fanferro), so `Telemetry(tracing=False)` still propagates. `Telemetry.disabled()` turns everything off.
