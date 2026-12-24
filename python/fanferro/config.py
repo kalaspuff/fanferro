@@ -38,6 +38,9 @@ class Credentials:
 class AwsRetry:
     """Retries of individual AWS API calls (performed by the AWS SDK for Rust).
 
+    A consumer repeats its receives by itself, with a backoff up to 10 seconds: each is tried at most twice,
+    and only once when it got no answer in time.
+
     Attributes:
         max_attempts: Attempts per call including the first (``1`` disables retries).
         mode: ``"standard"`` (jittered exponential backoff with a retry quota) or ``"adaptive"``
@@ -80,7 +83,8 @@ class Timeouts:
     Attributes:
         connect: TCP/TLS connect timeout.
         read: Time until the response starts to arrive, counted from when the request is sent. A
-            call that gets no response (a dead connection) fails after it, and the SDK retries it.
+            call that gets no response (a dead connection) fails after it, and the SDK retries it
+            (a consumer its receives).
         operation: Total time for a call including retries.
         attempt: Time for a single attempt.
     """

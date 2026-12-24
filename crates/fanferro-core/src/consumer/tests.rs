@@ -2517,21 +2517,32 @@ async fn long_polls_that_are_cut_short_do_not_become_a_storm() {
 
 #[tokio::test(start_paused = true)]
 async fn a_fifo_receive_whose_answer_was_lost_is_repeated_with_its_attempt_id() {
-    // Its messages are in flight: only the same attempt gets them again before their visibility runs out.
-    let broker = MemoryBroker::new("us-east-1", "000000000000");
-    let mut backend = broker.backend();
-    backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::LosesAnswer));
-    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
-    let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
-    let url = client.backend().sqs.create_queue("work.fifo", &fifo, &StringMap::new()).await.unwrap();
-    let fx = Fixture { broker, client, url };
-    fx.send("first").await;
-    let engine = fx.engine(|c| c.visibility_timeout = 600.0);
-    let delivery = collect_within(&engine, 1, Duration::from_secs(10)).await.remove(0);
-    assert_eq!(body(&delivery), "first");
-    assert_eq!(engine.stats().metrics["receive_errors"], 1);
-    delivery.lease.ack().await.unwrap();
-    engine.close(true).await;
+    // Its messages are in flight: only the same attempt gets them again before their visibility runs out. The
+    // later ones are receives of extra loops, which end with a failure.
+    for after in 0..3 {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::LosesAnswer(after)));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let sqs = client.backend().sqs.clone();
+        let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
+        let url = sqs.create_queue("work.fifo", &fifo, &StringMap::new()).await.unwrap();
+        for n in 0..30 {
+            let id = Some(n.to_string());
+            let request =
+                SendRequest { body: n.to_string(), group_id: id.clone(), deduplication_id: id, ..Default::default() };
+            sqs.send_message(&url, request).await.unwrap();
+        }
+        let engine = Fixture { broker, client, url }.engine(|c| {
+            c.visibility_timeout = 600.0;
+            c.max_in_flight = 30;
+        });
+        let deliveries = collect_within(&engine, 30, Duration::from_secs(10)).await;
+        assert_eq!(deliveries.len(), 30, "after {after}");
+        assert_eq!(engine.stats().metrics["receive_errors"], 1);
+        ack_all(deliveries).await;
+        engine.close(true).await;
+    }
 }
 
 /// Receives up to ten messages of `fx`'s queue directly and converts them into the records an

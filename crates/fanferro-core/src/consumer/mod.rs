@@ -234,6 +234,8 @@ pub(crate) struct EngineInner {
     /// down, spawning drops the loop on the spot, and its [`PollerSlot`] takes that lock.
     /// (`poller_tasks` before `pollers` where both are held.)
     poller_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Attempt ids of the receives of a FIFO queue that failed, for those that repeat them (at most one per loop).
+    failed_attempts: Mutex<Vec<String>>,
     /// Receive calls in flight (see [`EngineInner::begin_receive`]).
     receives: Mutex<ReceivesInFlight>,
     /// Leases dropped without a settlement are left to time out instead of released (see
@@ -1060,6 +1062,7 @@ impl ConsumerEngine {
                 state: Mutex::new(EngineState::Created),
                 pollers: Mutex::new(Pollers::default()),
                 poller_tasks: Mutex::new(Vec::new()),
+                failed_attempts: Mutex::default(),
                 receives: Mutex::new(ReceivesInFlight::default()),
                 // Messages received by someone else are left to them (see `ConsumerConfig::external`).
                 leave_dropped: AtomicBool::new(settings.external),
