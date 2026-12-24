@@ -13,6 +13,7 @@
 //! resolved, base64 bodies decoded, and transport attributes removed again.
 
 pub mod claim_check;
+mod silence;
 pub mod sns_notification;
 pub mod sns_signature;
 
@@ -28,6 +29,7 @@ use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numb
 use crate::types::text::as_sqs_safe_text;
 use crate::types::{AttributeValue, MessageAttributes, WireMessage, reserved};
 pub use claim_check::{FetchSettings, OffloadSettings, PayloadPointer, PointerFormat};
+use silence::Silences;
 
 /// Maximum SQS message size (body plus attributes).
 pub const SQS_MAX_MESSAGE_SIZE: usize = 1_048_576;
@@ -111,6 +113,7 @@ pub struct Transport {
     backend: Backend,
     offload: Option<Arc<OffloadSettings>>,
     fetch: Arc<FetchSettings>,
+    silences: Silences,
 }
 
 impl Transport {
@@ -123,7 +126,7 @@ impl Transport {
             fetch.own_buckets.add(&settings.bucket, settings.bucket_owner.as_deref());
         }
         fetch.validate()?;
-        Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch) })
+        Ok(Self { backend, offload: offload.map(Arc::new), fetch: Arc::new(fetch), silences: Silences::default() })
     }
 
     /// Allows pointers to name `bucket` when [`FetchSettings::allowed_buckets`] is empty: a bucket
@@ -266,7 +269,8 @@ impl Transport {
             None
         };
         if let Some(pointer) = pointer {
-            let data = claim_check::fetch(&self.backend, &self.fetch, &pointer).await?;
+            let fetching = claim_check::fetch(&self.backend, &self.fetch, &pointer);
+            let data = self.silences.ask(&pointer.source(), fetching).await?;
             attributes.remove(reserved::ENCODING);
             return Ok(DecodedBody { wire: WireMessage { body: data, attributes }, pointer: Some(pointer) });
         }

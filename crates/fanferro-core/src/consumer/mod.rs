@@ -60,7 +60,7 @@ use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
 use crate::transport::DecodedBody;
-use crate::transport::claim_check::may_pass;
+use crate::transport::claim_check::{may_pass, url_host};
 use crate::transport::sns_notification::{self, SnsInfo, SnsMessageKind};
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
@@ -380,11 +380,6 @@ const FETCH_REPORT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after the last failed fetch a run of them ends without one that succeeds: the message may have been
 /// dead-lettered or deleted, and a consumer is not ready while certificates fail (one crafted message is enough).
 const FETCH_RUN_TIMEOUT: Duration = Duration::from_secs(360);
-
-/// The host of a URL, for events.
-fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url).ok()?.host_str().map(str::to_string)
-}
 
 impl HealthState {
     fn new() -> Self {

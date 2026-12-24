@@ -29,6 +29,8 @@ use rustls_pki_types::{CertificateDer, alg_id};
 
 use crate::backend::Backend;
 use crate::error::{Error, Result};
+use crate::transport::claim_check::url_host;
+use crate::transport::silence::Silences;
 use crate::types::arn::{Arn, dns_suffix};
 
 /// The largest signing certificate fetched (SNS's are about 2 KiB).
@@ -194,15 +196,18 @@ fn der_element(input: &[u8]) -> Option<(u8, &[u8])> {
 
 /// Signing keys by certificate URL, shared by a client's consumers.
 #[derive(Debug, Default)]
-pub struct CertificateCache(Mutex<HashMap<String, Arc<SigningKey>>>);
+pub struct CertificateCache {
+    keys: Mutex<HashMap<String, Arc<SigningKey>>>,
+    silences: Silences,
+}
 
 impl CertificateCache {
     fn get(&self, url: &str) -> Option<Arc<SigningKey>> {
-        self.0.lock().get(url).cloned()
+        self.keys.lock().get(url).cloned()
     }
 
     fn insert(&self, url: &str, key: Arc<SigningKey>) {
-        let mut keys = self.0.lock();
+        let mut keys = self.keys.lock();
         if keys.len() >= MAX_CACHED_CERTIFICATES {
             keys.clear();
         }
@@ -266,7 +271,9 @@ pub async fn verify(backend: &Backend, cache: &CertificateCache, document: &Sign
     let key = match cache.get(url) {
         Some(key) => key,
         None => {
-            let pem = backend.http.get(url, MAX_CERTIFICATE_BYTES).await.map_err(|err| {
+            let fetching = backend.http.get(url, MAX_CERTIFICATE_BYTES);
+            let endpoint = url_host(url).unwrap_or_default();
+            let pem = cache.silences.ask(&endpoint, fetching).await.map_err(|err| {
                 // A network failure, a timeout or an error of the SNS endpoint stays retryable:
                 // the consumer releases the message (see `ConsumerEngine::receive_health`) rather
                 // than failing it as undecodable.

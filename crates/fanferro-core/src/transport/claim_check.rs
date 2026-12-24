@@ -467,6 +467,13 @@ impl PayloadPointer {
         Ok(pointer)
     }
 
+    /// Who has the payload: the bucket, and the host of the URL. A sender can name a host that never answers, which
+    /// says nothing about the bucket alone.
+    pub(crate) fn source(&self) -> String {
+        let host = self.url.as_deref().and_then(url_host);
+        [self.bucket.clone(), host].into_iter().flatten().collect::<Vec<_>>().join(" at ")
+    }
+
     /// Refuses what S3 would: the sender writes the pointer, and a request for a longer name fails in the client, as if
     /// S3 did not answer, or worse.
     fn check_lengths(&self) -> Result<()> {
@@ -648,6 +655,11 @@ pub(crate) fn may_pass(error: &Error) -> bool {
         }
         error => error.is_retryable(),
     }
+}
+
+/// The host of a URL, which says where it leads without its credentials.
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url).ok()?.host_str().map(str::to_string)
 }
 
 /// How likely an error is to pass on its own: a retry helps, somebody has to repair something, or it is final.
