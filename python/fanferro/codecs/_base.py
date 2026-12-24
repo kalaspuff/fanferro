@@ -84,7 +84,12 @@ class Codec(Protocol):
         ...
 
     def decode(self, data: bytes, target: Any, content_type: str | None, /) -> Any:
-        """Decodes ``data`` into an instance of ``target``."""
+        """Decodes ``data`` into an instance of ``target``.
+
+        An error means that the data is no good, and the message goes to the dead-letter queue, unless it is, or was
+        raised from, a ``ConnectionError``, a ``TimeoutError`` or an error with ``retryable = True``: then something
+        that the codec asks (a schema registry) is out, and the message is tried again later.
+        """
         ...
 
     def type_name(self, target: Any, /) -> str | None:

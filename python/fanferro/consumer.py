@@ -2250,7 +2250,7 @@ class Consumer:
                 )
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
-                # But it is one of the queue's ``maxReceiveCount``, which must outlast the claim of a worker that crashed.
+                # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
                 delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
                 await self._settler_of(message)._call(
                     message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))

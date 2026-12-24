@@ -25,6 +25,9 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   details.
 * `payload.unavailable` and `sns.certificate_unavailable` tell of it once a minute at most, and `consumer.health()` has
   the figures. Payloads do not make a consumer unready: whoever may send to its queue can name an object that S3 denies.
+* The same goes for what else a message needs before its handler runs: an idempotency store that fails to claim it (which
+  used up the attempts in 12 seconds), and a codec that cannot reach its schema registry (dead-lettered at once), which says so with a
+  `ConnectionError`, a `TimeoutError` or `retryable = True`.
 * A source (a bucket, the host of a URL, the SNS endpoint) that gave no answer three times in a row, after five
   seconds or more each, is asked once in 15 seconds; the messages that need it go back at once meanwhile. With that, all
   the messages without a payload were handled in 50 to 100 seconds, where 0.2 to 2 a second were before.
