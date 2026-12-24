@@ -273,7 +273,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
         ($service:ident, $rate:expr) => {
             $service::config::Builder::from(&sdk_config)
                 .retry_partition(retry_partition(stringify!($service), &$rate))
-                .http_client(Connections::new())
+                .http_client(Connections::new(sdk_config.timeout_config()))
                 .interceptor(refusals.clone())
                 .retry_classifier(refusals.clone())
                 .interceptor(Answers)
