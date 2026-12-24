@@ -240,10 +240,12 @@ json.dumps(health.as_dict())            # times as ISO 8601 strings
 
 `max_receive_gap`, `max_dispatch_gap` and, for relays, `max_relay_gap` are arguments of all four, and of
 `serve` and `touch_file`.
-The certificate of SNS signatures has its own figures: `sns_certificate_failures`, since
-`sns_certificate_failing_since`, and `last_sns_certificate_error`. That run of failures ends when a
-signature is checked again, or when no fetch failed for 6 minutes (the released messages were
-dead-lettered or deleted).
+What messages need from elsewhere has its own figures: `payload_failures`, since
+`payload_failing_since`, and `last_payload_error` for payloads in S3, and `sns_certificate_failures`,
+`sns_certificate_failing_since` and `last_sns_certificate_error` for the certificate of SNS signatures. A run of failures
+ends when a fetch succeeds, or when none failed for 6 minutes. Payloads that cannot be fetched do not make a
+consumer unready, as anybody who may send to its queue can name an object that S3 denies: alarm on the
+`payload.unavailable` event.
 
 ### Consumers that give up
 
@@ -354,10 +356,9 @@ which they then cache. In a private subnet without internet access, give the sub
 an SNS interface VPC endpoint (`com.amazonaws.<region>.sns`, with private DNS), as for SNS API calls.
 
 When the certificate cannot be fetched (a timeout, a refused connection, an error of the endpoint),
-the consumer releases the message to be received again after 30 s, doubling up to 5 minutes, and
-does not count it as a decode failure; it emits `sns.certificate_unavailable` (a warning, at most
-once a minute) and `consumer.health()` reports the failures. A message released this way still
-counts towards the queue's `maxReceiveCount`, after which SQS moves it to the dead-letter queue.
+the message [goes back to its queue](failure-handling.md#when-s3-or-sns-cannot-be-reached), for about an hour in all before
+it reaches the dead-letter queue; the consumer emits `sns.certificate_unavailable` (a warning, at most
+once a minute) and `consumer.health()` reports the failures.
 Where SNS cannot be reached and only your topics may send to the queue (its queue policy, see
 [consuming](consuming.md#sns-subscriptions)), `Client(verify_sns_signatures=False)` turns the check
 off.

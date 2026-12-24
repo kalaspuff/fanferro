@@ -98,7 +98,7 @@ it moves them but leaves requeued ones the attempts they have used.
     not publish); a relay or consumer that is created but not run is not ready.
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
     private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
-    released and retried (`sns.certificate_unavailable`, `consumer.health()`). SNS does not sign the
+    retried for about an hour, then dead-lettered (`sns.certificate_unavailable`, `consumer.health()`). SNS does not sign the
     notifications of FIFO topics: `message.topic_verified` is `False`, and any sender to the queue can
     have written `message.topic_arn`.
 

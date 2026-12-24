@@ -127,7 +127,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Task | API |
 | --- | --- |
 | Connect | `fanferro.Client(region=..., endpoint_url=..., credentials=fanferro.Credentials(...))`; without `endpoint_url=` the SDK reads `AWS_ENDPOINT_URL` like boto3; an emulator (MiniStack, LocalStack) also needs `verify_sns_signatures=False`: it does not sign SNS notifications |
-| Network | consumers fetch the certificate of SNS signatures over HTTPS from `sns.<region>.amazonaws.com`: a private subnet needs a NAT gateway or an SNS interface VPC endpoint, else SNS-wrapped messages are released and retried (`sns.certificate_unavailable` event, `consumer.health()`); `verify_sns_signatures=False` only when nothing but your topics may send to the queue |
+| Network | consumers fetch the certificate of SNS signatures over HTTPS from `sns.<region>.amazonaws.com`: a private subnet needs a NAT gateway or an SNS interface VPC endpoint, else SNS-wrapped messages are retried for about an hour, then dead-lettered (`sns.certificate_unavailable` event, `consumer.health()`); `verify_sns_signatures=False` only when nothing but your topics may send to the queue |
 | Declare | `client.topic(name, attributes=TopicAttributes(...))`, `client.queue(name, attributes=QueueAttributes(...), dead_letter=DeadLetterQueue(...))`, `client.subscription(topic, queue, filter_policy=...)` (raw message delivery by default: the queue gets the message as published, attributes included) |
 | Provision now | `async with client:` (waits while AWS throttles, up to `startup_patience`, 5 minutes: no retry loop of your own) or `await client.provision()` |
 | Publish | `await topic.publish(obj, **options)`, `await queue.send(obj, **options)` (typed: `TopicPublishOptions`/`QueuePublishOptions`; not with an `OutgoingMessage`) |
@@ -375,10 +375,11 @@ to decode. S3 calls for payloads require the bucket to belong to the client's ow
 `LargePayloads(bucket_owner="111122223333")` on publishers and
 `PayloadFetch(bucket_owners={"their-bucket": "111122223333"})` on consumers, or they get
 `AccessDenied`. Grant consumers `s3:GetObject` and `s3:ListBucket` on the payload buckets only (without
-the latter S3 calls a missing object denied). A payload a consumer
-cannot read for good (access denied, a bucket it does not allow, a missing object) is a decode
-failure: the message is dead-lettered at once, without retries (S3 throttling and network errors
-are retried); fix the permission and `await dlq.redrive()` them back.
+the latter S3 calls a missing object denied). A payload that is
+gone, or in a bucket the consumer does not allow, is a decode failure: the message is dead-lettered at once. When S3 cannot be reached, fails
+or denies access (KMS too), the message goes back to its queue for longer each time and is dead-lettered after its
+`max_attempts`, about an hour by default: alarm on the `payload.unavailable` event, and
+`await dlq.redrive()` what an outage of hours left there.
 
 ## Transactional outbox
 

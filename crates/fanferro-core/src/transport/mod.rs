@@ -364,6 +364,48 @@ mod tests {
         }
     }
 
+    /// S3 that never answers.
+    #[derive(Debug, Default)]
+    struct Silent(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::backend::HttpFetch for Silent {
+        async fn get(&self, _: &str, _: usize) -> Result<Bytes> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+            Err(Error::Http("operation timed out".into()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn payloads_of_a_silent_source_do_not_all_wait_for_it() {
+        let mut backend = MemoryBroker::new("us-east-1", "000000000000").backend();
+        let http = Arc::new(Silent::default());
+        backend.http = http.clone();
+        let fetch = FetchSettings { allowed_url_hosts: vec!["*.example.com".into()], ..FetchSettings::default() };
+        let transport = Transport::new(backend, None, fetch).unwrap();
+        let decode = async |host: &str| {
+            let body = format!(
+                r#"{{"fanferro":"claim-check/v1","url":"https://{host}.example.com/k?secret=1","sha256":"00"}}"#
+            );
+            let attributes = MessageAttributes::from([(reserved::CLAIM_CHECK.into(), AttributeValue::string("v1"))]);
+            transport.clone().decode(body.into(), attributes).await.unwrap_err()
+        };
+        for _ in 0..3 {
+            let error = decode("a").await;
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
+        let begun = tokio::time::Instant::now();
+        for _ in 0..20 {
+            let error = decode("a").await;
+            assert!(error.is_retryable() && error.to_string().contains("a.example.com did not answer"), "{error}");
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        assert!(begun.elapsed().is_zero());
+        assert!(decode("b").await.to_string().contains("timed out"), "another source is asked");
+        assert_eq!(http.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
     #[tokio::test]
     async fn payloads_over_max_bytes_fail_before_anything_is_uploaded() {
         let broker = MemoryBroker::new("us-east-1", "000000000000");

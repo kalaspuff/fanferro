@@ -104,12 +104,32 @@ found no dead-letter queue.
 | Situation | Action (configurable) | Event |
 | --- | --- | --- |
 | Envelope/transport/codec cannot decode | `on_decode_error` (dead-letter) | `message.decode_failed` |
-| Transient decode failure (S3 download error) | retried with backoff | `message.decode_failed` |
+| Payload, or certificate of an SNS signature, cannot be fetched for now | [goes back for about an hour in all](#when-s3-or-sns-cannot-be-reached), then `on_exhausted` | `payload.unavailable`, `sns.certificate_unavailable` |
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Attempt > `max_attempts` on receipt | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed | `message.duplicate` |
+
+### When S3 or SNS cannot be reached
+
+A consumer fetches the payload of a [large message](large-payloads.md) from S3, and the certificate of
+an SNS signature from SNS. When that fails for a reason that may pass (no answer, an error of S3, denied access, a
+disabled KMS key), the message goes back to its queue for 10 seconds, then 80 seconds, 11 minutes and 45 minutes. Its
+handler does not see it, but each time counts as an attempt and as a receive, so with the defaults
+(`max_attempts` and `max_receive_count` of 5) an outage or a wrong policy may last about an hour before messages reach the
+dead-letter queue, with the error of the fetch. `redrive()` gets them back.
+
+* It is the same on standard and FIFO queues (where the message's group waits behind it, as behind one whose handler
+  failed), with `heartbeat=False` and in AWS Lambda. `RetryPolicy(max_attempts=...)` applies, its backoff does not.
+* Alarm on `payload.unavailable` and `sns.certificate_unavailable`: they tell of it with the first message, and then once a
+  minute at most. `consumer.health()` has the figures.
+* A bucket or endpoint that gave no answer several times in a row is asked by one message every 15 seconds. The others that
+  need it go back meanwhile, so that messages without a payload in S3 find a place.
+* A payload that is gone (`NoSuchKey`, or a presigned URL that expired) or damaged is no outage: the message
+  fails to decode, at once.
+* Give consumers `s3:ListBucket` on the bucket. Without it S3 answers `AccessDenied` for an object that
+  does not exist as well, and its message is tried for an hour.
 
 ## Poison messages and redrive
 
