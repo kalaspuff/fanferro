@@ -66,9 +66,10 @@ release the rest; a second signal skips the drain. Make sure `ShutdownPolicy.dra
 about 10 s (14 at most) for the last acks and releases while SQS does not answer (milliseconds otherwise), and the
 last rounds of an outbox relay: `client.run()` ends its relays once the consumers (of every run of the client) have drained, each after the
 round in progress and one more for what the last handlers added, which take milliseconds while AWS answers and
-at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay always waits
-for its store to mark what was published: set a timeout in your database driver, so that a database that hangs
-does not hold up the shutdown. What did not go out stays in the outbox:
+at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay then still waits
+for its store to mark what was published. A database that hangs holds up the shutdown for 30 s (then the relay gives up
+the call, and publishes these records again after the next start): set a shorter timeout in your database driver. What did
+not go out stays in the outbox:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))

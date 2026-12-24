@@ -29,7 +29,8 @@ Three rules hold for all of them:
   says nothing to them.
 * `stop()` called by one of the consumer's own handlers begins the stop and returns at once, as the stop waits for that
   handler. So does `client.close()`, also when a method of a running outbox relay's store awaits it. Await them there
-  directly: a task made for the call (`asyncio.gather()`) waits for the handler or the store, which waits for the task.
+  directly. Through a task made for the call (`asyncio.gather()`, a task group) it waits for itself, since fanferro cannot
+  tell that anyone waits for that task: a handler until the `drain_timeout` cancels it, a store for 30 seconds.
 * `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
 * A stop ends `run()` and `run_until_idle()`, which raise the error that stopped the consumer if there was one.
 * A handler that ignores its cancellation is left behind after `cancel_timeout` (`consumer.error`). A later run of the
@@ -46,6 +47,10 @@ Three rules hold for all of them:
 | `run()`, `client.run(relay)` | runs it | `RuntimeError` | `RuntimeError` |
 | `run_once()` | one round | `RuntimeError` | `RuntimeError` |
 | `stop()` | a `run()` that has not begun does nothing, a `client.run()` that has not come to it does without it | ends it after its round | nothing more |
+
+A relay that is to stop gives its store 30 seconds for each call, or 5 seconds more than twice the store's own `timeout` if
+that is longer. Then it cancels the call, reports it (`outbox.store_failed`) and ends; what it could not mark is published
+again when the claims run out. (A method that ignores its cancellation holds it up nevertheless.)
 
 A handler cannot run a relay (`RuntimeError`): relays stop after the consumers, which wait for their handlers. Run it beside
 the consumers (`client.run()` without arguments runs both), or in a task of its own.
