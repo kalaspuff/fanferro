@@ -74,6 +74,9 @@ pub(crate) struct SettleCommand {
     /// while fewer are pending, some of them were sent already, and their completion will soon
     /// make room for handlers that settle more.
     pub waiting_handlers: Option<usize>,
+    /// When the message becomes visible by itself, if known. A retry or release that SQS did not take until then is
+    /// given up: another consumer may hold the message, and the change would make it visible for a third.
+    pub visible_until: Option<Instant>,
     /// When the command was queued (the linger counts from the oldest pending command).
     pub queued_at: Instant,
 }
@@ -87,6 +90,7 @@ impl SettleCommand {
             urgent: false,
             awaited: false,
             waiting_handlers: None,
+            visible_until: None,
             queued_at: Instant::now(),
         }
     }
@@ -100,12 +104,12 @@ pub(crate) struct SettleQueue {
 }
 
 impl SettleQueue {
-    /// Queues a settlement (hands it back when the consumer is closed).
-    pub(crate) fn push(&self, command: SettleCommand) -> std::result::Result<(), SettleCommand> {
+    /// Queues a settlement (hands back where its outcome goes when the consumer is closed).
+    pub(crate) fn push(&self, command: SettleCommand) -> std::result::Result<(), Option<Reply>> {
         let wake = {
             let mut pending = self.pending.lock();
             if pending.closed {
-                return Err(command);
+                return Err(command.reply);
             }
             let first = pending.is_empty();
             let hurry = command.urgent || command.awaited || command.waiting_handlers.is_some();
@@ -287,6 +291,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
     let SettleContext { client, queue_url, metrics, retry, backoff, give_up, .. } = context;
     let max_attempts = retry.max_attempts.max(1);
     let mut attempt = 0;
+    let mut refused = None;
     while !pending.is_empty() {
         let is_delete = pending[0].kind == SettleKind::Delete;
         let operation = if is_delete { "DeleteMessageBatch" } else { "ChangeMessageVisibilityBatch" };
@@ -322,6 +327,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                             let error = entry_error(operation, &entry);
                             let safe = !matches!(command.kind, SettleKind::Visibility(_)) || !may_have_applied(&error);
                             if error.is_retryable() && !last_attempt && safe {
+                                refused = Some(error);
                                 retry_later.push(command);
                             } else {
                                 reply(command, Err(error));
@@ -331,7 +337,9 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
                 }
                 pending = retry_later;
             }
-            Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {}
+            Err(error) if error.is_retryable() && !last_attempt && (is_delete || !may_have_applied(&error)) => {
+                refused = Some(error);
+            }
             Err(error) if error.is_retryable() && !last_attempt => {
                 // Retries and releases that may have been applied fail; extensions are sent again.
                 let (extensions, others): (Vec<_>, Vec<_>) =
@@ -356,6 +364,16 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
             () = give_up.cancelled() => {}
         }
         attempt += 1;
+        let now = Instant::now();
+        let (late, in_time): (Vec<_>, Vec<_>) = pending.into_iter().partition(|command| {
+            matches!(command.kind, SettleKind::Visibility(_)) && command.visible_until.is_some_and(|until| until <= now)
+        });
+        for command in late {
+            let refused = refused.as_ref().map(ToString::to_string).unwrap_or_default();
+            let text = format!("SQS did not take the change before the visibility of the message ran out: {refused}");
+            reply(command, Err(Error::Lease(text)));
+        }
+        pending = in_time;
     }
 }
 

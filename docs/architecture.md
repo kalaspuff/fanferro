@@ -129,7 +129,8 @@ These are relied upon across layers; tests cover each of them.
    (a lost connection, a timeout, a server error; not throttling, nor a refusal of its credentials or of the time it was signed at) is not sent again, by the settle
    loop or the AWS SDK: a standard queue takes earlier receipt handles, so the change sent again
    could make the message visible while a consumer that received it since processes it. The
-   message comes back when its visibility runs out instead. The lease stays tracked until its settlement completed.
+   message comes back when its visibility runs out instead. Nor is one that SQS refused unread sent again after that
+   time, where the consumer knows it (AWS Lambda received its messages itself). The lease stays tracked until its settlement completed.
 4. **Stable message ids.** The fanferro message id is generated once per message and reused on
    retries; FIFO destinations use it as the deduplication id; idempotency keys default to it.
 5. **Transport details are invisible to handlers.** Base64, claim checks and SNS wrapping are

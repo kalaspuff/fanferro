@@ -129,6 +129,8 @@ pub struct Lease {
     permit: Mutex<Option<OwnedSemaphorePermit>>,
     /// Settling slot: held while the settlement is in progress.
     settling: Mutex<Option<OwnedSemaphorePermit>>,
+    /// When the message becomes visible by itself, once the lease was left (see [`Lease::leave`]).
+    left: Mutex<Option<Instant>>,
     settled: AtomicBool,
     /// The next settlement is awaited by a handler (see [`Lease::mark_awaited`]).
     awaited: AtomicBool,
@@ -195,6 +197,7 @@ impl Lease {
             message,
             permit: Mutex::new(permit),
             settling: Mutex::new(None),
+            left: Mutex::new(None),
             settled: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
@@ -233,8 +236,12 @@ impl Lease {
         if self.is_settled() {
             return;
         }
-        if self.inner.leases.lock().remove(&self.id).is_some() {
-            self.inner.metrics.in_flight.add(-1);
+        {
+            let mut leases = self.inner.leases.lock();
+            if let Some(entry) = leases.remove(&self.id) {
+                *self.left.lock() = self.inner.visible_until(&entry);
+                self.inner.metrics.in_flight.add(-1);
+            }
         }
         self.permit.lock().take();
     }
@@ -357,11 +364,14 @@ impl Lease {
             return;
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
+        if matches!(kind, SettleKind::Visibility(_)) {
+            let left = *self.left.lock();
+            let held = self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
+            command.visible_until = held.or(left);
+        }
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
-        if let Err(command) = queue.push(command)
-            && let Some(reply) = command.reply
-        {
+        if let Err(Some(reply)) = queue.push(command) {
             reply.send(Err(Error::Shutdown("the consumer is closed".into())));
         }
     }
@@ -461,10 +471,8 @@ impl Lease {
         }
         let timeout = self.cap_visibility(timeout);
         let started = Instant::now();
-        let result = self.settle(SettleKind::Extend(timeout)).await;
-        if result.is_ok()
-            && let Some(entry) = self.inner.leases.lock().get_mut(&self.id)
-        {
+        self.settle(SettleKind::Extend(timeout)).await?;
+        if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
             let settings = &self.inner.settings;
             entry.visible_until = started + timeout;
             // A heartbeat sets the visibility to `extend_by`: it must not shorten a longer extension,
@@ -473,8 +481,10 @@ impl Lease {
                 (started + timeout).checked_sub(settings.extend_by).map(|at| at + settings.heartbeat_interval);
             entry.next_heartbeat =
                 (started + settings.heartbeat_interval.min(timeout / 2)).max(takeover.unwrap_or(started));
+        } else if let Some(left) = self.left.lock().as_mut() {
+            *left = started + timeout;
         }
-        result
+        Ok(())
     }
 
     /// Forwards the message to the dead-letter queue, then deletes it.
@@ -696,6 +706,7 @@ impl Drop for Lease {
         // Dropped without settlement: stop heartbeating and make the message visible again, once
         // an extension in flight ended (it would hide the message again).
         let inner = self.inner.clone();
+        let visible_until = inner.visible_until(&entry);
         let receipt_handle = self.message.receipt_handle.clone();
         let release = move || {
             if let Some(queue) = inner.settle_queue() {
@@ -703,7 +714,9 @@ impl Drop for Lease {
                 let metrics = inner.metrics.clone();
                 let counted = Reply::Callback(Box::new(move |result| metrics.count_release(result.is_ok())));
                 let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
-                let _ = queue.push(SettleCommand::new(receipt_handle, timeout, Some(counted)));
+                let mut command = SettleCommand::new(receipt_handle, timeout, Some(counted));
+                command.visible_until = visible_until;
+                let _ = queue.push(command);
             }
         };
         match entry.extending.filter(|extension| !extension.is_cancelled()) {

@@ -897,6 +897,8 @@ pub(crate) struct FailingVisibility {
     until: Option<tokio::time::Instant>,
     /// Only that many calls fail, and the later ones are passed through.
     failing_calls: Option<usize>,
+    /// Only the calls after that many fail.
+    passing_calls: usize,
     /// The calls answer, failing each entry with `error`'s code instead of failing as a whole.
     failing_entries: bool,
     /// `ChangeMessageVisibilityBatch` calls.
@@ -912,7 +914,15 @@ impl FailingVisibility {
             "User is not authorized to perform: sqs:changemessagevisibility",
         )
         .with_code("AccessDenied");
-        Self { inner, error, until: None, failing_calls: None, failing_entries: false, calls: AtomicUsize::new(0) }
+        Self {
+            inner,
+            error,
+            until: None,
+            failing_calls: None,
+            passing_calls: 0,
+            failing_entries: false,
+            calls: AtomicUsize::new(0),
+        }
     }
 
     pub(crate) fn with_error(mut self, kind: AwsErrorKind, code: &str) -> Self {
@@ -929,6 +939,12 @@ impl FailingVisibility {
     /// Fails the first `calls` calls only (an outage that ends, whatever the backoff between calls).
     pub(crate) fn failing_calls(mut self, calls: usize) -> Self {
         self.failing_calls = Some(calls);
+        self
+    }
+
+    /// Passes the first `calls` calls through (an outage that begins).
+    pub(crate) fn passing_calls(mut self, calls: usize) -> Self {
+        self.passing_calls = calls;
         self
     }
 
@@ -961,6 +977,7 @@ impl SqsApi for FailingVisibility {
         let earlier = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.until.is_some_and(|until| tokio::time::Instant::now() >= until)
             || self.failing_calls.is_some_and(|failing| earlier >= failing)
+            || earlier < self.passing_calls
         {
             return self.inner.change_visibility_batch(queue_url, entries).await;
         }
