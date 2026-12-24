@@ -18,7 +18,7 @@ options shared by several calls: `options: fanferro.ConsumerOptions = {"concurre
 | Parameter | Default | Description |
 | --- | --- | --- |
 | `region` | provider chain | AWS region |
-| `endpoint_url` | `None` | Custom endpoint (MiniStack: `http://localhost:4566`) |
+| `endpoint_url` | `None` | Custom endpoint, an `http://` or `https://` URL (MiniStack: `http://localhost:4566`) |
 | `profile` | `None` | Named AWS profile |
 | `credentials` | provider chain | `Credentials(access_key_id, secret_access_key, session_token)`; see [Deployment → Credentials and regions](../guides/deployment.md#credentials-and-regions) |
 | `account_id` | STS lookup | Account id used to derive topic ARNs and assumed queue URLs. With `broker`, the account the client acts as (default: the broker's) |

@@ -25,8 +25,11 @@ use aws_config::retry::RetryConfig;
 use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
 use aws_smithy_runtime::client::retries::{ClientRateLimiter, RetryPartition, TokenBucket};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_types::app_name::AppName;
 use aws_types::region::Region;
+use aws_types::sdk_config::SdkConfig;
+use aws_types::service_config::ServiceConfigKey;
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
@@ -218,8 +221,59 @@ pub struct AwsConfig {
     pub s3_force_path_style: Option<bool>,
 }
 
+/// Checks an endpoint URL as the SDK will read it, and returns it without its user, password, query
+/// and fragment: the SDK sends none of them, but quotes them in errors.
+///
+/// The error here doesn't quote it.
+pub fn endpoint_without_secrets(endpoint: &str) -> Result<String> {
+    let refusal = || {
+        Error::config(
+            "endpoint_url must be an http:// or https:// URL, such as http://localhost:4566, with special characters \
+             in a user name or password percent-encoded",
+        )
+    };
+    HttpRequest::empty().uri_mut().set_endpoint(endpoint).map_err(|_| refusal())?;
+    let url = endpoint.split(['?', '#']).next().unwrap_or(endpoint);
+    let (scheme, rest) = url.split_once("://").ok_or_else(refusal)?;
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) if !port.ends_with(']') => (name, port),
+        _ => (host, ""),
+    };
+    // No number for a port, or an @ behind the host: a password with a slash, a question mark or a #,
+    // which ended the host too early.
+    let behind = if path.is_empty() { &endpoint[url.len()..] } else { path };
+    let port_is_valid = port.is_empty() || port.parse::<u16>().is_ok();
+    let is_http = ["http", "https"].iter().any(|http| scheme.eq_ignore_ascii_case(http));
+    if !is_http || name.is_empty() || !port_is_valid || behind.contains('@') {
+        return Err(refusal());
+    }
+    Ok(format!("{scheme}://{host}{path}"))
+}
+
+/// The endpoint for one service (`aws_sdk_sqs`) of the environment or the profile.
+///
+/// One that is no URL does no harm until the service is used. The SDK then says so, and quotes what
+/// is returned here in its place.
+fn environment_endpoint(service: &str, sdk_config: &SdkConfig) -> Option<String> {
+    let service = service.trim_start_matches("aws_sdk_").to_uppercase();
+    let key = ServiceConfigKey::builder().service_id(&service).env("AWS_ENDPOINT_URL").profile("endpoint_url");
+    let endpoint = key
+        .build()
+        .ok()
+        .and_then(|key| sdk_config.service_config()?.load_config(key))
+        .or_else(|| sdk_config.endpoint_url().map(str::to_owned))?;
+    Some(
+        endpoint_without_secrets(&endpoint).unwrap_or_else(|_| {
+            format!("<AWS_ENDPOINT_URL, AWS_ENDPOINT_URL_{service} or endpoint_url of the AWS profile: no http:// or https:// URL>")
+        }),
+    )
+}
+
 /// Builds a [`Backend`] from an [`AwsConfig`]. `events` hears of credentials that cannot be loaded.
 pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backend> {
+    let endpoint_url = config.endpoint_url.as_deref().map(endpoint_without_secrets).transpose()?;
     let provider_http = ProviderHttp::new();
     // Its HTTP client asks the instance metadata service for the region; the services get the SDK's own.
     let mut loader = aws_config::defaults(BehaviorVersion::latest()).http_client(provider_http.clone());
@@ -229,7 +283,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     if let Some(profile) = &config.profile {
         loader = loader.profile_name(profile);
     }
-    if let Some(endpoint) = &config.endpoint_url {
+    if let Some(endpoint) = &endpoint_url {
         loader = loader.endpoint_url(endpoint);
     }
     if let Some(credentials) = &config.credentials {
@@ -275,15 +329,18 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
         ($service:ident) => {
             service_config!($service, rate_limiter())
         };
-        ($service:ident, $rate:expr) => {
-            $service::config::Builder::from(&sdk_config)
+        ($service:ident, $rate:expr) => {{
+            let mut builder = $service::config::Builder::from(&sdk_config);
+            let endpoint = endpoint_url.clone().or_else(|| environment_endpoint(stringify!($service), &sdk_config));
+            builder.set_endpoint_url(endpoint);
+            builder
                 .retry_partition(retry_partition(stringify!($service), &$rate))
                 .http_client(Connections::new(sdk_config.timeout_config()))
                 .interceptor(refusals.clone())
                 .retry_classifier(refusals.clone())
                 .interceptor(Answers)
                 .retry_classifier(Answers)
-        };
+        }};
     }
     let sqs_rate = rate_limiter();
     let sqs_client = aws_sdk_sqs::Client::from_conf(service_config!(aws_sdk_sqs, sqs_rate).build());
@@ -299,7 +356,7 @@ pub async fn connect(config: &AwsConfig, events: &Arc<EventBus>) -> Result<Backe
     Ok(Backend {
         kind: BackendKind::Aws,
         region,
-        endpoint_url: config.endpoint_url.clone(),
+        endpoint_url,
         orphaned_polls: true,
         in_flight_limit: IN_FLIGHT_LIMIT,
         sqs: Arc::new(AwsSqs::new(sqs_client, retry_partition("sqs-receives", &sqs_rate))),
@@ -423,6 +480,46 @@ mod tests {
         assert_eq!(own.operation_attempt_timeout(), Some(Duration::from_secs(5)));
         let off = timeout_config(&TimeoutSettings { read: None, ..TimeoutSettings::default() }).unwrap();
         assert_eq!((off.read_timeout(), off.operation_attempt_timeout()), (None, None));
+    }
+
+    #[test]
+    fn endpoints_are_read_as_the_sdk_does_and_shown_without_secrets() {
+        for (endpoint, shown) in [
+            ("http://localhost:4566", "http://localhost:4566"),
+            ("HTTP://my_service:4566/", "HTTP://my_service:4566/"),
+            ("http://[::1]:4566/aws/", "http://[::1]:4566/aws/"),
+            ("http://[::1]", "http://[::1]"),
+            ("https://user:hidden@proxy.example:8443/aws?key=hidden#hidden", "https://proxy.example:8443/aws"),
+            ("http://127.0.0.1:9/?token=hidden@hidden", "http://127.0.0.1:9/"),
+            ("http://user:hidden@hidden@proxy.example", "http://proxy.example"),
+            ("http://queue.1:4566", "http://queue.1:4566"),
+            ("http://user:hid%20den@proxy.example", "http://proxy.example"),
+        ] {
+            assert_eq!(endpoint_without_secrets(endpoint).unwrap(), shown, "{endpoint}");
+        }
+        let refused = [
+            "",
+            "http://user:12/hidden@proxy.example",
+            "http://user:hidden?hidden@proxy.example",
+            "http://hidden#hidden@proxy.example",
+            "http://proxy.example:99999",
+            "http://user:hidden@",
+            "localhost:4566",
+            "user:hidden@proxy.example",
+            "//hidden",
+            "ftp://hidden",
+            "http://",
+            "http://:1",
+        ];
+        let characters = [" ", "\n", "\u{e9}", "{", "|", "^", "\\", "/"]
+            .map(|character| format!("http://user:hidden{character}hidden@proxy.example:4566"));
+        for endpoint in refused.into_iter().map(str::to_owned).chain(characters).chain([
+            "http://user:hidden@proxy.example:4566\n".to_owned(),
+            " http://user:hidden@proxy.example:4566".to_owned(),
+        ]) {
+            let error = endpoint_without_secrets(&endpoint).expect_err(&endpoint).to_string();
+            assert!(error.contains("must be an http://") && !error.contains("hidden"), "{error}");
+        }
     }
 
     #[test]

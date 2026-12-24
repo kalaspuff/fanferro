@@ -376,7 +376,7 @@ pub struct Backend {
     pub kind: BackendKind,
     /// Region the clients are bound to.
     pub region: String,
-    /// Custom endpoint (emulators), if any.
+    /// Custom endpoint (emulators), if any, without a user, password or query.
     pub endpoint_url: Option<String>,
     /// Whether a `ReceiveMessage` long poll that the client aborts goes on until its wait time
     /// ends and takes messages that arrive meanwhile (SQS does; the in-memory broker when asked
