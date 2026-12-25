@@ -920,7 +920,7 @@ async def test_a_message_whose_store_is_silent_goes_back_for_longer_and_says_why
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("call", ["complete", "release"])
 @pytest.mark.parametrize(
-    ("stores", "clean_up"), [(1, 0), (2, 0), (1, 0.6), (1, 2.8)], ids=["one", "two", "slow", "slower"]
+    ("stores", "clean_up"), [(1, 0), (2, 0), (1, 0.6), (1, 0.93)], ids=["one", "two", "slow", "slower"]
 )
 async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(
     monkeypatch: pytest.MonkeyPatch, call: str, batched: bool, stores: int, clean_up: float
@@ -928,51 +928,52 @@ async def test_a_silent_store_changes_nothing_of_what_became_of_a_record(
     # The time of the invocation ends while it is asked: a record whose handler was done came back and ran again, and
     # one whose handler was cut off came back at once. So it was when a second store, or the handler's clean-up, took
     # of the little time there is after the deadline.
-    grace = 3.0 if clean_up > 1 else 1.0  # not so little: a busy machine takes its share
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", grace)
-    client = memory_client()
-    queue = client.queue("orders")
-    router = fanferro.Router()
+    async def invoke(grace: float, events: list[fanferro.Event]) -> Any:
+        client = memory_client()
+        queue = client.queue("orders")
+        router = fanferro.Router()
 
-    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
-        async def complete(self, key: str, *, ttl: float) -> None:
-            await asyncio.sleep(3600)
+        class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+            async def complete(self, key: str, *, ttl: float) -> None:
+                await asyncio.sleep(3600)
 
-        async def release(self, key: str) -> None:
-            await asyncio.sleep(3600)
+            async def release(self, key: str) -> None:
+                await asyncio.sleep(3600)
 
-    async def handle(message: fanferro.Message[Any]) -> None:
-        if call == "complete" and not clean_up:
-            return
-        try:
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            await asyncio.sleep(clean_up)
-            if call == "release":
-                raise
+        async def handle(message: fanferro.Message[Any]) -> None:
+            if call == "complete" and not clean_up:
+                return
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                await asyncio.sleep(clean_up * grace)
+                if call == "release":
+                    raise
 
-    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
-        await handle(messages[0])
+        async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+            await handle(messages[0])
 
-    if batched:
-        router.route(batch=fanferro.Batch())(handle_batch)
-    else:
-        router.default(handle)
-    handler = fanferro.aws_lambda.sqs_handler(
-        client,
-        router,
-        queue=queue,
-        middleware=[
-            fanferro.idempotency.idempotent(Store(), key=lambda message, n=n: f"{n}:{message.id}")
-            for n in range(stores)
-        ],
-        retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60)),
-    )
-    events: list[fanferro.Event] = []
-    client.on(["message.retry_scheduled", "message.released", "message.processed", "consumer.error"], events.append)
-    async with client:
-        await queue.send({"n": "1"})
-        response = await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=1.5))
+        if batched:
+            router.route(batch=fanferro.Batch())(handle_batch)
+        else:
+            router.default(handle)
+        handler = fanferro.aws_lambda.sqs_handler(
+            client,
+            router,
+            queue=queue,
+            middleware=[
+                fanferro.idempotency.idempotent(Store(), key=lambda message, n=n: f"{n}:{message.id}")
+                for n in range(stores)
+            ],
+            retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60)),
+        )
+        client.on(["message.retry_scheduled", "message.released", "message.processed", "consumer.error"], events.append)
+        async with client:
+            await queue.send({"n": "1"})
+            return await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=1.5))
+
+    # On a busy machine the clean-up ends after the message was cut off, which is rightly reported as another error.
+    response, events = await _on_a_fast_enough_machine(monkeypatch, invoke)
     # The store's error may be reported after what became of the record, which does not wait for the store any more.
     outcome, *errors = sorted(events, key=lambda event: event.kind == "consumer.error")
     assert ["did not answer" in str(error.exception) for error in errors] == [True] * stores
