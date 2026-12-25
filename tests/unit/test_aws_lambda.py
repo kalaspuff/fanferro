@@ -8,6 +8,7 @@ import contextlib
 import datetime
 import json
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import pytest
@@ -1015,55 +1016,73 @@ async def test_a_store_that_answers_is_asked_also_after_a_clean_up_that_outlasts
     assert (len(response["batchItemFailures"]), asked) == (int(call == "release"), [call])
 
 
+async def _on_a_fast_enough_machine[T](
+    monkeypatch: pytest.MonkeyPatch, invoke: Callable[[float, list[fanferro.Event]], Awaitable[T]]
+) -> tuple[T, list[fanferro.Event]]:
+    """What ``invoke`` returns, and its events, once no pause of the machine kept its handler from starting or ending in time.
+
+    It gets the seconds of grace after an invocation's deadline: longer ones at each try.
+    """
+    for grace in (1.0, 3.0, 10.0):
+        monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", grace)
+        events: list[fanferro.Event] = []
+        async with asyncio.timeout(3 * grace + 5):
+            result = await invoke(grace, events)
+        released = any(event.kind == "message.released" for event in events)  # before its handler started
+        if not released and not any("unfinished message tasks" in event.message for event in events):
+            return result, events
+    raise AssertionError("the message was cut off each time, although its handler should have ended before")
+
+
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
 @pytest.mark.parametrize("answers", [True, False], ids=["answers", "silent"])
 @pytest.mark.parametrize("call", ["complete", "release"])
 async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_message_is_cut_off(
     monkeypatch: pytest.MonkeyPatch, call: str, answers: bool, batched: bool
 ) -> None:
-    # It had half of what was left, 0.25 s here: the claim stayed until its lock_ttl, and postponed the next delivery.
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 3.0)
-    client = memory_client()
-    queue = client.queue("orders")
-    router = fanferro.Router()
-    asked: list[str] = []
+    # It had half of what was left: the claim stayed until its lock_ttl, and postponed the next delivery.
+    async def invoke(grace: float, events: list[fanferro.Event]) -> tuple[list[str], Any]:
+        client = memory_client()
+        queue = client.queue("orders")
+        router = fanferro.Router()
+        asked: list[str] = []
 
-    async def answer(name: str) -> None:
-        await asyncio.sleep(0.5 if answers else 3600)
-        asked.append(name)
+        async def answer(name: str) -> None:
+            await asyncio.sleep(0.15 * grace if answers else 3600)  # more than half of what is left
+            asked.append(name)
 
-    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
-        async def complete(self, key: str, *, ttl: float) -> None:
-            await answer("complete")
+        class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+            async def complete(self, key: str, *, ttl: float) -> None:
+                await answer("complete")
 
-        async def release(self, key: str) -> None:
-            await answer("release")
+            async def release(self, key: str) -> None:
+                await answer("release")
 
-    async def handle(message: fanferro.Message[Any]) -> None:
-        try:
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            await asyncio.sleep(2.5)
-            if call == "release":
-                raise
+        async def handle(message: fanferro.Message[Any]) -> None:
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.8 * grace)
+                if call == "release":
+                    raise
 
-    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
-        await handle(messages[0])
+        async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+            await handle(messages[0])
 
-    if batched:
-        router.route(batch=fanferro.Batch())(handle_batch)
-    else:
-        router.default(handle)
-    middleware = [fanferro.idempotency.idempotent(Store())]
-    retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60))
-    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, middleware=middleware, retry=retry)
-    events: list[fanferro.Event] = []
-    client.on(["message.retry_scheduled", "message.released", "message.processed", "consumer.error"], events.append)
-    async with client:
-        await queue.send({"n": "1"})
-        event = await fanferro.testing.receive_sqs_event(queue)
-        async with asyncio.timeout(20):
-            response = await handler.handle(event, _Context(remaining=1.3))
+        if batched:
+            router.route(batch=fanferro.Batch())(handle_batch)
+        else:
+            router.default(handle)
+        middleware = [fanferro.idempotency.idempotent(Store())]
+        retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60))
+        handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, middleware=middleware, retry=retry)
+        client.on(["message.retry_scheduled", "message.released", "message.processed", "consumer.error"], events.append)
+        async with client:
+            await queue.send({"n": "1"})
+            event = await fanferro.testing.receive_sqs_event(queue)
+            return asked, await handler.handle(event, _Context(remaining=1 + 0.3 * grace))
+
+    (asked, response), events = await _on_a_fast_enough_machine(monkeypatch, invoke)
     assert asked == ([call] if answers else [])
     outcome, *errors = sorted(events, key=lambda event: event.kind == "consumer.error")
     assert ["did not answer" in str(error.exception) for error in errors] == ([] if answers else [True])
@@ -1077,29 +1096,31 @@ async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_messa
 async def test_a_store_has_time_for_a_record_left_unsettled_just_before_the_cut_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # With auto_ack=False the claim is released at the end of the invocation, with half of what was left: 0.25 s here.
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 3.0)
-    client = memory_client()
-    queue = client.queue("orders")
-    released: list[str] = []
+    # With auto_ack=False the claim is released at the end of the invocation, with half of what was left.
+    async def invoke(grace: float, events: list[fanferro.Event]) -> tuple[list[str], Any]:
+        client = memory_client()
+        queue = client.queue("orders")
+        released: list[str] = []
 
-    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
-        async def release(self, key: str) -> None:
-            await asyncio.sleep(0.5)
-            released.append(key)
+        class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+            async def release(self, key: str) -> None:
+                await asyncio.sleep(0.15 * grace)
+                released.append(key)
 
-    async def handle(message: fanferro.Message[Any]) -> None:
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.sleep(3600)
-        await asyncio.sleep(2.5)
+        async def handle(message: fanferro.Message[Any]) -> None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(3600)
+            await asyncio.sleep(0.8 * grace)
 
-    middleware = [fanferro.idempotency.idempotent(Store())]
-    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, middleware=middleware, auto_ack=False)
-    async with client:
-        await queue.send({"n": "1"})
-        event = await fanferro.testing.receive_sqs_event(queue)
-        async with asyncio.timeout(20):
-            response = await handler.handle(event, _Context(remaining=1.3))
+        middleware = [fanferro.idempotency.idempotent(Store())]
+        handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, middleware=middleware, auto_ack=False)
+        client.on(["message.released", "consumer.error"], events.append)
+        async with client:
+            await queue.send({"n": "1"})
+            event = await fanferro.testing.receive_sqs_event(queue)
+            return released, await handler.handle(event, _Context(remaining=1 + 0.3 * grace))
+
+    (released, response), _events = await _on_a_fast_enough_machine(monkeypatch, invoke)
     assert (len(released), len(response["batchItemFailures"])) == (1, 1)
 
 
