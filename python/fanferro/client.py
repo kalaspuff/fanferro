@@ -436,6 +436,8 @@ class Client:
         """Those whose task has begun, and so the tasks: the event loop holds tasks weakly."""
         self._trace_warned: set[tuple[str, str, str]] = set()
         """The destinations (kind and name) and the limits for which trace context was left out of a message."""
+        self._consumers_ended = 0
+        """How often a consumer stopped: its handlers may have added to an outbox since the relay last looked."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
         """Outbox relays created with this client: held weakly those that the application drives itself."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
@@ -601,7 +603,7 @@ class Client:
         # handlers add.
         stops = await asyncio.shield(_begun_task(_stop_in_order(consumers, relays), "fanferro-client-close"))
         for relay in relays:  # also one that ended and was run again meanwhile
-            relay._stop_for_run(one_more=bool(consumers))
+            relay._stop_for_run(one_more=bool(consumers) or None)
         await asyncio.gather(*(relay._wait_ended() for relay in relays))
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         await self._stop_redrives()
@@ -1370,6 +1372,7 @@ class Client:
 
     def _unregister_consumer(self, consumer: Consumer) -> None:
         self._running_consumers.discard(consumer)
+        self._consumers_ended += 1
         if consumer in self._replaced:
             self._replaced.discard(consumer)
             self._forget(consumer)
@@ -1446,7 +1449,8 @@ class Client:
                     others = await self._other_consumers_ended(run)
             finally:
                 try:
-                    await _end_relays(run.relaying, one_more=(bool(consumers) or others) and not run.forced)
+                    one_more = False if run.forced else bool(consumers) or others or None
+                    await _end_relays(run.relaying, one_more=one_more)
                 finally:
                     if remove_signal_handler is not None:
                         remove_signal_handler()
@@ -1777,10 +1781,10 @@ async def _stop_in_order(consumers: list[Consumer], relays: list[OutboxRelay]) -
     finally:
         for relay, run in runs:
             if relay._ended is run:  # not one that ended and was run again meanwhile
-                relay._stop_for_run(one_more=bool(consumers))
+                relay._stop_for_run(one_more=bool(consumers) or None)
 
 
-async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool) -> None:
+async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool | None) -> None:
     """Stops relays after their rounds, or cuts the rounds off when it is cancelled, and waits for their end."""
     tasks = relaying.values()
     for relay, task in relaying.items():
