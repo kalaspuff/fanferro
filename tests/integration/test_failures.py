@@ -1203,8 +1203,8 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
     client_factory: ClientFactory, name: Any, way: str
 ) -> None:
     # Its id is SQS's, and so is its default key. A copy keeps that one: else the handler would run beside the one of
-    # the worker that holds the message. Only 99 attributes leave no place for what a copy says of itself: such a message
-    # goes back itself, which SQS counts.
+    # the worker that holds the message. Only 99 attributes leave no place for what a copy says of itself: such a
+    # message goes back itself, which SQS counts.
     client = client_factory()
     count, itself = int(way[:2]) if way[0] == "9" else 0, way.startswith("99")
     receives = 50 if itself else 1
