@@ -208,7 +208,7 @@ AWS's error codes and texts.
 
 * **Real AWS**, for production: it is the reference.
 * **In-memory broker** (`fanferro.testing.memory_client()`), for tests without AWS or Docker:
-  no credentials, and other accounts' queues and topics are just missing; filter policy
+  no credentials, and queues of accounts that do not exist are just missing; filter policy
   errors leave out the parser position SNS appends; long polls that a stopping consumer
   aborts end at once (`MemoryBroker(orphaned_polls=True)` serves them as SQS does).
 * **MiniStack**, for end-to-end tests without Docker: accepts many queue and SNS attributes,

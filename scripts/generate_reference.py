@@ -39,9 +39,14 @@ ATTRIBUTE_DESCRIPTIONS = {
     ),
     "fanferro.encoding": ("`base64` when the transport base64-encoded a binary body.", "transport"),
     "fanferro.claim-check": ("Marks a claim-check pointer body (`v1`); the payload is stored externally.", "transport"),
-    "fanferro.attempt": ("Attempt counter carried across re-enqueues (`RetryPolicy(strategy='requeue')`).", "consumer"),
+    "fanferro.attempt": (
+        "Attempt counter of copies sent back to the queue (`strategy='requeue'`, `Requeue`, messages handed back"
+        " untried).",
+        "consumer",
+    ),
     "fanferro.dead-letter": (
-        "JSON describing why fanferro dead-lettered the message (reason, source, receive count, error, time).",
+        "JSON describing why fanferro dead-lettered the message (reason, source, receive count, error, time);"
+        " left out where the message has no room for it.",
         "consumer",
     ),
     "ExtendedPayloadSize": (
@@ -84,7 +89,8 @@ def render_attributes() -> str:
         "",
         "SQS and SNS allow at most **100 message attributes** per message. These are the attributes",
         "fanferro reads or writes; everything else is yours. Names starting with `fanferro.` are reserved",
-        "and hidden from `message.attributes` (they remain in `message.raw_attributes`).",
+        "and hidden from `message.attributes` (`message.raw_attributes` has them, but for those of the transport,",
+        "which decoding takes off).",
         "",
         "| Attribute | Written by | Meaning |",
         "| --- | --- | --- |",
@@ -94,12 +100,13 @@ def render_attributes() -> str:
         lines.append(f"| `{name}` | {writer} | {description} |")
     lines += [
         "",
-        "A raw message (the default envelope) uses 1-2 attributes (`fanferro.id`, plus",
+        "A raw message (the default envelope) uses 1-3 attributes (`fanferro.id`, plus",
         "`fanferro.type` for typed messages and `content-type` for non-JSON payloads); a CloudEvents message",
-        "uses 2 (`content-type`, `fanferro.type`). Trace context with message-attribute propagation adds 1-2,",
+        "uses 2 (`content-type`, `fanferro.type`). A binary body adds `fanferro.encoding`, and trace context with",
+        "message-attribute propagation 1-2,",
         "a message whose payload is offloaded one for the pointer (`fanferro.claim-check` or",
         "`ExtendedPayloadSize`), a requeue and dead-lettering one each. For a system that reads the messages",
-        "and cannot take them, they can be turned off (`Raw(type_attribute=None)`,",
+        "and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,",
         "`CloudEvents(content_type_attribute=False, type_attribute=None)`,",
         "`Propagation(inject=(Carrier.AWS_TRACE_HEADER,))`).",
     ]

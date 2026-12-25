@@ -29,7 +29,7 @@ During 0.x only the latest minor release receives fixes.
 * **Integrity**: offloaded payloads are verified against the size and SHA-256 recorded in the pointer;
   SQS MD5 digests of message bodies and attributes are verified.
 * **Secrets**: fanferro never logs message bodies or credentials. Decode errors, which are logged
-  and recorded in `fanferro.dead-letter`, name paths and types, not the values of a body. Reprs show
+  and recorded in `fanferro.dead-letter`, name paths and types, not the values of a body (keys of a dict are part of a path, and the texts of your own validators are kept). Reprs show
   the size of bodies and the names of attributes and headers, not their values, and the host of a
   presigned URL, not the URL; presigned URLs are redacted from HTTP error messages too.
   `Credentials.__repr__` hides the secret key.
