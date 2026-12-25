@@ -1366,6 +1366,7 @@ async def test_a_fifo_group_stops_at_a_message_that_cannot_be_encoded(
         ("context", "codec"),
         ("context", "next middleware"),
         ("restored", "codec"),
+        ("restored", "next middleware"),
     ],
 )
 async def test_a_fifo_group_that_middleware_gave_stops_at_a_message_that_fails(way: str, fault: str) -> None:

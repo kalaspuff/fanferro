@@ -536,11 +536,11 @@ class _Destination(_Resource):
             return False  # refused for something else, with or without the trace
 
     async def _prepare_message(
-        self, message: OutgoingMessage, info: Any, given: list[Any] | None = None
+        self, message: OutgoingMessage, info: Any, failed: list[OutgoingMessage] | None = None
     ) -> PreparedMessage:
         """Runs the publish middleware and encodes.
 
-        ``given`` gets the context that each middleware is called with, and at last the message to encode.
+        ``failed`` gets what the middleware had made of the message where it failed.
         """
         if not self._client.publish_middleware:
             return self._encode_now(message, info)
@@ -548,17 +548,22 @@ class _Destination(_Resource):
         middleware = self._client.publish_middleware
 
         async def final(ctx: PublishContext) -> PreparedMessage:
-            if given is not None:
-                given.append(ctx.message)
             return await self._encode(ctx, info)
 
-        if given is not None:
+        if failed is not None:
 
             async def note(ctx: PublishContext, call_next: PrepareNext) -> PreparedMessage:
-                given.append(ctx)
-                return await call_next(ctx)
+                failed.clear()  # of a call that a middleware makes again
+                try:
+                    return await call_next(ctx)
+                except Exception:
+                    # Here, as the middleware before may put another message back; it may also have passed on anything.
+                    given: object = getattr(ctx, "message", None)
+                    if not failed and isinstance(given, OutgoingMessage):
+                        failed.append(given)
+                    raise
 
-            middleware = [step for item in middleware for step in (note, item)]
+            middleware = [note, *(step for item in middleware for step in (item, note))]
         return await chain_publish(middleware, final)(context)
 
     async def _prepare(self, body: Any, options: Mapping[str, Any]) -> PreparedMessage:
@@ -689,16 +694,16 @@ class _Destination(_Resource):
             # not sent, so that sending it again does not put it after them.
             failed_groups: dict[str, Exception] = {}
             for index, message in enumerate(outgoing):
-                given: list[Any] | None = [] if self.fifo else None
+                failed: list[OutgoingMessage] | None = [] if self.fifo else None
                 try:
                     if prepare_now:
                         prepared = self._encode_now(message, info)
                     else:
-                        prepared = await self._prepare_message(message, info, given)
+                        prepared = await self._prepare_message(message, info, failed)
                     group = prepared.group_id
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
-                    if self.fifo and isinstance(group := self._group_of(_last_given(message, given)), str):
+                    if self.fifo and isinstance(group := self._group_of(failed[0] if failed else message), str):
                         failed_groups.setdefault(group, error)
                 else:
                     if isinstance(group, str) and group in failed_groups:
@@ -753,14 +758,6 @@ class _Destination(_Resource):
         if raise_on_failure:
             batch.raise_for_failures()
         return batch
-
-
-def _last_given(message: OutgoingMessage, given: list[Any] | None) -> OutgoingMessage:
-    """What publish middleware had made of ``message`` when it failed (see ``_prepare_message``)."""
-    last = given[-1] if given else message
-    if isinstance(last, PublishContext):
-        last = last.message  # as it is now: the middleware that failed may have put another one there
-    return last if isinstance(last, OutgoingMessage) else message
 
 
 class Topic(_Destination):
