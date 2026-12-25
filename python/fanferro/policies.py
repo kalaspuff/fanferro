@@ -5,8 +5,9 @@ Failure handling, in order of precedence for a handler error:
 1. A handler action exception (:class:`fanferro.Retry`, :class:`fanferro.Requeue`,
    :class:`fanferro.Reject`, :class:`fanferro.Discard`) decides explicitly.
 2. :attr:`RetryPolicy.dead_letter_on` exceptions are dead-lettered immediately.
-3. Otherwise, if the attempt number reached :attr:`RetryPolicy.max_attempts`, the message is
-   dead-lettered ("exhausted"); else it is retried after the :class:`Backoff` delay, either by
+3. Otherwise, if the attempt number reached :attr:`RetryPolicy.max_attempts`,
+   :attr:`DeadLetterPolicy.on_exhausted` applies (by default the message is dead-lettered); else it
+   is retried after the :class:`Backoff` delay, either by
    changing its visibility (``strategy="visibility"``: cheap, keeps the SQS receive count, delays up
    to 12 hours) or by sending a copy with an attempt counter (``strategy="requeue"``: resets SQS'
    receive count so a queue ``RedrivePolicy`` never cuts a retry sequence short; delays up to 15

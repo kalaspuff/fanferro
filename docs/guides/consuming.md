@@ -281,8 +281,10 @@ with `concurrency=100` (eleven). A higher `max_pollers` raises it, up to
 the 300 receive calls a second that SQS allows a FIFO queue without high throughput, from all its consumers.
 
 The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
-so have fewer attempts than `max_attempts`, but
-[always one](failure-handling.md#decision-order). Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
+so have fewer attempts than `max_attempts`, but it gets
+[at least one](failure-handling.md#decision-order), unless it was received 20 times (or the queue's `maxReceiveCount`) before its turn came.
+That happens behind a message that [crashes its workers](failure-handling.md#a-message-that-crashes-its-workers): each new
+process receives the group together, and after 20 crashes all of it that came along is dead-lettered. Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
 a consumer warns below twice),
 or use `batch_size=1`, which never receives a group's later messages before its earlier ones are
 settled (one receive call per message, always).
@@ -413,7 +415,8 @@ await consumer.stop()
 client.remove(consumer)               # out of client.consumers, health, metrics and client.run()
 ```
 
-A `client.run()` in progress goes on until `client.stop()`, also when nothing is left for it to run.
+A `client.run()` with consumers goes on until `client.stop()`, also when nothing is left for it to run; one that runs relays
+alone ends with the last of them.
 
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end

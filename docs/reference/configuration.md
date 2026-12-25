@@ -103,7 +103,7 @@ created.
 | `name` | queue name | Name used in events and metrics |
 | `concurrency` | `10` | Handlers running at the same time (with `prefetch`, at most 10,000,000 messages in flight) |
 | `prefetch` | `min(batch_size, concurrency) × pollers` | Extra messages leased ahead (a receive batch per poller; by default each extra receive loop adds one batch while it runs); at least the largest `Batch.max_size` of the batch routes when not set |
-| `batch_size` | `10` | Messages per receive call (1-10) |
+| `batch_size` | `10` | Messages per receive call (1-10); one at a time on a FIFO queue [while a message of it keeps failing](../guides/consuming.md#fifo-queues) |
 | `min_receive_batch` | `batch_size` (FIFO: 1) | Free slots a poller waits for before receiving (1 to `batch_size`) |
 | `receive_batch_wait` | `0.1` | Seconds a poller waits for `min_receive_batch` free slots before receiving fewer (0-20) |
 | `wait_time` | `20` | Long polling wait in seconds (0-20; fractions round up; `0` short-polls, pausing a second while the queue is empty) |

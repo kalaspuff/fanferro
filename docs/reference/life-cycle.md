@@ -20,7 +20,7 @@ Three rules hold for all of them:
 | --- | --- | --- | --- | --- |
 | `start()`, `run()`, `async with` | starts it | `ConsumerStateError` | `ConsumerStateError` | `ConsumerStateError` |
 | `run_until_idle()` | starts it, stops it once idle | `ConsumerStateError` | stops it once idle | `ConsumerStateError` |
-| `request_stop()` | a `run()` that has not begun starts nothing | `run()` stops it once it started | `run()` or `run_until_idle()` stops it; one that `start()` started goes on | cancels the handlers and aborts the long poll |
+| `request_stop()` | a `run()` that has not begun starts nothing | `run()` stops it once it started | `run()` or `run_until_idle()` stops it; one that `start()` or `client.run()` started goes on | cancels the handlers and aborts the long poll |
 | `stop()` | a `run()` that has not begun starts nothing, a `client.run()` that has not come to it leaves it out | stops it once it started | drains and stops it | waits for the stop in progress; an earlier `drain_timeout` or `abort_receives=True` cuts it short |
 | `pause()`, `resume()` | it starts paused | it starts paused | receiving pauses or goes on | kept for the next start |
 | `client.remove(consumer)` | the client forgets it | `ConsumerStateError` | `ConsumerStateError` | `ConsumerStateError` |

@@ -45,10 +45,12 @@ it. So it comes back after its visibility timeout and crashes the next process, 
 (At a visibility timeout of 30 seconds and processes that are back within a minute.) SQS ends it earlier where the queue
 has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
-minutes). On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
+minutes): over two hours in all. It takes 10 crashes on a standard queue then, also with a lower `maxReceiveCount`, since what waits for a
+claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. With `on_exhausted="retry"` or
+`max_attempts=None` only SQS ends it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
 give up messages that no handler has run. On a standard queue that can still happen to a message that waits in the same
-process behind the crashing one each time (`concurrency=1`, and more receives allowed than the table's crashes):
+process behind the crashing one each time (`concurrency=1`): the consumer gives it up at the table's bound, and SQS moves it at a lower `maxReceiveCount`.
 `prefetch=0` avoids it, as the consumer then receives only what it can handle at once. Without a dead-letter queue, a message that is given up stays in its queue
 (`on_missing_queue`) but is not run any more.
 
