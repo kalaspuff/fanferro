@@ -2286,6 +2286,30 @@ async fn without_a_poll_in_flight_an_abort_does_not_hide_released_messages() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_graceful_stop_says_that_it_is_stopping_and_does_not_hide_what_it_releases() {
+    // It waits for its long poll, which no queue serves on afterwards: what it hands back meanwhile is for others at once.
+    let fx = aws_fixture().await;
+    fx.send("held").await;
+    let engine = fx.engine(|c| {
+        c.wait_time = 20.0;
+        c.min_receive_batch = Some(1);
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    tokio::time::sleep(Duration::from_secs(1)).await; // the next long poll has 19 s to go
+    let graceful = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.stop_receiving(false).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.stats().state, EngineState::Stopping);
+    delivery.lease.release().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!fx.stored()[0].in_flight, "hidden as if the poll had been aborted");
+    graceful.await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_aborted_poll_hides_released_messages_until_its_wait_time_ends() {
     let fx = aws_fixture().await;
     fx.send("held").await;
