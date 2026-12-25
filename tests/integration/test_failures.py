@@ -1329,3 +1329,63 @@ async def test_a_message_too_large_for_a_copy_is_retried_with_its_delay(
         await consume_until(consumer, lambda: len(attempts) == 2, timeout=15)  # not after the visibility timeout
     assert attempts == [1, 2]
     assert outcomes == (["retried"] if by == "call" else [])
+
+
+@pytest.mark.parametrize(
+    "how", ["automatic", "sequenced", "offloaded", "awaited", "not awaited", "discarded", "retries exhausted"]
+)
+async def test_a_delete_that_fails_is_reported_once(how: str) -> None:
+    # The engine reports it, and the consumer did a second time, so that twice as many seemed to fail.
+    broker = fanferro.testing.MemoryBroker()
+    client = fanferro.testing.memory_client(broker=broker)
+    payloads = fanferro.LargePayloads("payloads", always=True, create_bucket=True) if how == "offloaded" else None
+    queue = client.queue("orders.fifo" if how == "sequenced" else "orders", large_payloads=payloads)
+    failures: list[fanferro.Event] = []
+    client.on("message.ack_failed", failures.append)
+    consumer = client.consumer(
+        queue,
+        wait_time=1,
+        delete_offloaded_payloads=how == "offloaded",
+        retry=fanferro.RetryPolicy(max_attempts=1),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted="discard"),
+    )
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if how == "awaited":
+            await message.ack()
+        elif how == "not awaited":
+            message.ack()
+        elif how == "discarded":
+            raise fanferro.Discard("not needed")
+        elif how == "retries exhausted":
+            raise ValueError("broken")
+
+    async with client:
+        await client.provision()
+        broker.fail("sqs:DeleteMessage", code="AccessDenied")
+        await queue.send({"n": 1}, group_id="g" if how == "sequenced" else None)
+        async with consumer:
+            await wait_for(lambda: consumer.stats().engine.ack_failures == 1, timeout=20)
+        await wait_for(lambda: bool(failures))
+        await asyncio.sleep(0.2)
+        assert consumer.stats().engine.ack_failures == 1
+    assert len(failures) == 1, failures
+
+
+async def test_an_extension_that_fails_and_is_not_awaited_is_reported() -> None:
+    # The engine reports deletes only, and the message is acked by then.
+    broker = fanferro.testing.MemoryBroker()
+    client = fanferro.testing.memory_client(broker=broker)
+    queue = client.queue("orders")
+    failures: list[fanferro.Event] = []
+    client.on("message.ack_failed", failures.append)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        message.extend(60)
+
+    async with client, client.consumer(queue, handle, wait_time=1) as consumer:
+        broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied")
+        await queue.send({"n": 1})
+        await wait_for(lambda: bool(failures) and consumer.stats().engine.messages_acked == 1, timeout=20)
+    assert [event.message for event in failures] == ["could not settle message (extend); it will be redelivered"]
