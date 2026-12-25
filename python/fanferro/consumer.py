@@ -238,7 +238,10 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
     until the message's task is cancelled and what became of the message is lost (another middleware may ask, too).
     """
     if isinstance(message, _Held):  # its handler's time limit is over
-        yield _within_invocation(message._consumer, limit)
+        within = _within_invocation(message._consumer, limit)
+        # The invocation waits for these at the end, for its grace at least: also when they are asked just before it is
+        # over (see Consumer._process_records).
+        yield min(limit, max(within, _DEADLINE_GRACE / 2))
         return
     loop = asyncio.get_running_loop()
     begun = loop.time()
