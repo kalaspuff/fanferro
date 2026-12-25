@@ -120,6 +120,7 @@ def test_declarations_have_their_types() -> None:
     assert_type(client.topics, dict[str, fanferro.Topic])
     assert_type(client.consumers, list[fanferro.Consumer])
     client.remove(second)
+    client.remove(OutboxRelay(client, InMemoryOutbox()))
     assert_type(client.codecs, fanferro.CodecRegistry)
     assert_type(client.types, fanferro.MessageTypes)
     assert_type(client.provisioning, fanferro.Provisioning)

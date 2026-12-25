@@ -51,6 +51,11 @@ Three rules hold for all of them:
 | `run()`, `client.run(relay)` | runs it | `RuntimeError` | `RuntimeError` |
 | `run_once()` | one round | `RuntimeError` | `RuntimeError` |
 | `stop()` | a `run()` that has not begun does nothing, a `client.run()` that has not come to it does without it | ends it after its round | nothing more |
+| `client.remove(relay)` | the client forgets it | `RuntimeError` | the client forgets it once it ended |
+
+`client.remove()` is for a relay that is not to run again: a stopped one keeps the client not ready. It leaves
+`client.relays` and `client.health()`, and a `client.run()` called before does not start it. Running it again makes it
+count again.
 
 A relay that is to stop gives its store 30 seconds for each call, or 5 seconds more than twice the store's own `timeout` if
 that is longer. Then it cancels the call, reports it (`outbox.store_failed`), gives all calls that are left 5 seconds
