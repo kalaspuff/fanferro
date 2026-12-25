@@ -44,13 +44,22 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error, _warn
+from fanferro.consumer import (
+    Duplicate,
+    _after_handler,
+    _cut_short,
+    _Held,
+    _hold,
+    _Postpone,
+    _processed_again,
+    _report_error,
+    _warn,
+)
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from fanferro.consumer import _Held
     from fanferro.messages import Message
     from fanferro.middleware import HandlerNext
 
@@ -359,7 +368,10 @@ class IdempotencyMiddleware:
         """
         try:
             with _after_handler(message, _STORE_TIMEOUT if patience is None else patience) as limit:
-                await _answer(call(), limit)
+                if isinstance(message, _Held) or (consumer := _cut_short(message, limit)) is None:
+                    await _answer(call(), limit)
+                else:
+                    await consumer._ask_late(message, lambda limit: _answer(call(), limit), limit, failure)
         except asyncio.CancelledError:
             if repeat:
                 await self._tell(message, call, failure, patience=_STORE_TIMEOUT / 2, repeat=False)
