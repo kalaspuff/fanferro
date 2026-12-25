@@ -658,8 +658,9 @@ def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
 @pytest.mark.parametrize("locked", [1, 2])
 @pytest.mark.parametrize("timeout", [0.6, 30])  # the store's, or the round's cuts the call off
 @pytest.mark.parametrize("release", ["goes on", "waits as well", "missing"])
+@pytest.mark.parametrize("arriving", [False, True])  # else the next rounds claim nothing until the leases end
 def test_rows_that_stay_locked_keep_no_others_from_being_given_up(
-    monkeypatch: pytest.MonkeyPatch, name: str, locked: int, timeout: float, release: str
+    monkeypatch: pytest.MonkeyPatch, name: str, locked: int, timeout: float, release: str, arriving: bool
 ) -> None:
     clock = _Clock()
 
@@ -691,17 +692,22 @@ def test_rows_that_stay_locked_keep_no_others_from_being_given_up(
 
     async def main(client: fanferro.Client) -> tuple[float, list[str]]:
         outbox = RowsLocked(lease=120)
+
+        def add(n: int) -> None:
+            outbox.add(replace(prepared, message_id=str(n), group_id=f"g{n}" if prepared.group_id else None))
+
         for n in range(6):
-            group = f"g{n}" if prepared.group_id else None
-            outbox.add(replace(prepared, message_id=str(n), group_id=group))
+            add(n)
         relay = OutboxRelay(client, outbox, max_attempts=3)
         longest = 0.0
-        for _ in range(60):
+        for turn in range(100):
             began = clock.now
             await relay.run_once()
             longest = max(longest, clock.now - began)
             await asyncio.sleep(10)
-        return longest, [record.message.message_id for record in outbox.pending]
+            if arriving:
+                add(100 + turn)
+        return longest, [record.message.message_id for record in outbox.pending if len(record.message.message_id) < 3]
 
     prepared = _prepared(name)[name]
     longest, left = _on_a_clock(monkeypatch, refuse, main, clock)

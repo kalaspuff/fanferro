@@ -749,6 +749,7 @@ class _Round:
                     for part in (first, unsettled_records[len(first) :]):
                         if part:
                             await self.relay._answer(release(part))
+                            del unsettled_records[: len(part)]
                             self.relay._progressed()
                 else:
                     # The claims of records that wait run out by themselves (a write for each, every round,
@@ -1289,10 +1290,10 @@ class OutboxRelay:
         self._untold: list[str] = []
         """The records whose own calls of the store failed in this round."""
         self._slow: set[str] = set()
+        """Those of rounds that waited too long for them: the store is told of the others first, until a round that
+        claimed them goes without (one row may be locked for long, and the others would never be given up)."""
         self._skipped_slow = False  # in this round
-        self._claimed = False  # whether this round had records
-        """Those of rounds that waited too long for them: the store is told of the others first, until a round goes
-        without (one row may be locked for long, and the others would never be given up)."""
+        self._claimed: set[str] = set()  # by this round
         self._answers_left: float | None = None
         """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
         self._cancelled = False
@@ -1454,10 +1455,13 @@ class OutboxRelay:
             self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
-        if self._claimed:  # else all wait for their leases to end, those records too
-            waited = self._waited >= _FAILING_CALLS and len(self._slow) <= _MAX_FAILING_RECORDS
-            self._slow = self._held_up() if waited else set()
-        self._claimed = False
+        if len(self._slow) > _MAX_FAILING_RECORDS:
+            self._slow = set()
+        elif self._waited >= _FAILING_CALLS:
+            self._slow = self._held_up()
+        else:
+            self._slow = self._slow - self._claimed
+        self._claimed = set()
         self._waited = 0.0
         self._untold.clear()
         self._skipped_slow = False
@@ -1510,7 +1514,7 @@ class OutboxRelay:
                 f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
             ) from error
         self._progressed()
-        self._claimed = bool(records)
+        self._claimed = {record.id for record in records}
         if not records:
             self._emptied_after = self._round_after
             self._waiting = self._further = 0
