@@ -229,7 +229,7 @@ pub fn is_aws_managed_sqs_key(key_id: &str) -> bool {
 
 /// Whether AWS refused a call because the caller, or its account, may not make it.
 fn is_denied(error: &Error) -> bool {
-    error.aws().is_some_and(|aws| aws.kind == crate::error::AwsErrorKind::AccessDenied)
+    error.aws().is_some_and(crate::error::AwsError::lacks_permission)
 }
 
 /// Adds `note` in front of the message of an AWS error (others are returned as they are).

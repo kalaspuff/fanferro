@@ -26,7 +26,7 @@ use super::config::MAX_VISIBILITY;
 use super::lease::{LeaseEntry, LeaseStatus, is_lost};
 use super::reports::Reports;
 use crate::backend::{ReceivedMessage, VisibilityChange};
-use crate::error::{AwsErrorKind, Error};
+use crate::error::{AwsError, AwsErrorKind, Error};
 use crate::events::{Event, EventKind};
 use crate::publish::MAX_BATCH_ENTRIES;
 
@@ -101,7 +101,7 @@ impl RoundReport {
         if self.error.is_none() {
             self.error = Some(error.clone());
         }
-        if self.access_denied.is_none() && error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied) {
+        if self.access_denied.is_none() && error.aws().is_some_and(AwsError::lacks_permission) {
             self.access_denied = Some(error.clone());
         }
     }
