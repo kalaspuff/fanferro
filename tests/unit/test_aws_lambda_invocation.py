@@ -253,6 +253,30 @@ async def test_a_batch_handler_that_still_ends_does_not_hold_up_the_next_invocat
     await client.close()
 
 
+async def test_a_handler_that_ignores_its_cancellation_does_not_hold_the_invocation() -> None:
+    # The invocation waited for it until its own time limit, and what it had handled came again.
+    client = memory_client()
+    client.queue("orders")
+    ends = asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        while message.sqs_message_id == "m-1" and not ends.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await ends.wait()
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle)
+    arn = "arn:aws:sqs:us-east-1:000000000000:orders"
+    async with asyncio.timeout(10):
+        response = await handler.handle({"Records": [_record(f"m-{n}", arn) for n in (1, 2)]}, _Context(1.3))
+        assert response == {"batchItemFailures": [{"itemIdentifier": "m-1"}]}
+        assert await handler.handle({"Records": [_record("m-3", arn)]}, _Context(30)) == {"batchItemFailures": []}
+    consumer = handler.consumers[arn]
+    ends.set()
+    await wait_for(lambda: not consumer._left_running)
+    assert (consumer._active, consumer._waiting, consumer._blocked, consumer._group_waits) == (0, 0, 0, 0)
+    await client.close()
+
+
 async def test_a_handler_that_outlives_its_consumers_stop_is_not_counted_after_a_restart() -> None:
     # Its end counted for the message handled then: the consumer seemed idle.
     client = memory_client()
