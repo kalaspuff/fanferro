@@ -950,8 +950,7 @@ class PreparedMessage:
 
     Produced by ``topic.prepare(...)`` / ``queue.prepare(...)`` (codec, envelope, attributes and
     trace context applied; only the destination is looked up, or created if ``provisioning`` says so, on first
-    use) and sent with
-    ``client.publish_prepared(...)``.
+    use) and sent with ``client.publish_prepared(...)``.
     :meth:`to_json`/:meth:`from_json` round-trip it through a database column. Large payloads
     are offloaded at send time, not at prepare time, so the client that sends it needs the
     ``large_payloads`` of the one that prepared it.
