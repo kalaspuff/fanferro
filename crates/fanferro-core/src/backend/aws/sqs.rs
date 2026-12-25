@@ -1,6 +1,8 @@
 //! SQS adapter.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,7 +13,8 @@ use aws_sdk_sqs::types::{
     SendMessageBatchRequestEntry,
 };
 use aws_smithy_runtime::client::retries::RetryPartition;
-use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
+use aws_smithy_runtime_api::client::interceptors::context::{Error as ContextError, InterceptorContext};
+use aws_smithy_runtime_api::client::orchestrator::{HttpResponse, OrchestratorError};
 use aws_smithy_runtime_api::client::result::ConnectorError;
 use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority};
 use aws_smithy_types::Blob;
@@ -20,6 +23,7 @@ use bytes::Bytes;
 use time::OffsetDateTime;
 use tokio::time::Instant;
 
+use super::answers::is_foreign;
 use super::errors::map_sdk_error;
 use super::{ARRIVAL, upload_timeouts};
 use crate::backend::{
@@ -60,7 +64,7 @@ const ANSWER: Duration = Duration::from_secs(15);
 const MARGIN: Duration = Duration::from_secs(5);
 
 /// Whether a receive that failed is tried again, besides what others say of the failure.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Repeats {
     /// Not after this moment.
     until: Option<Instant>,
@@ -68,6 +72,8 @@ struct Repeats {
     /// the SDK's five attempts, a receive loop whose network is gone would know, and say, nothing of it for three
     /// minutes, and whoever called `peek()` would wait as long.
     after_silence: Option<Instant>,
+    /// See [`ReceiveRequest::unanswered`].
+    unanswered: Option<Arc<AtomicBool>>,
 }
 
 impl Repeats {
@@ -79,8 +85,14 @@ impl Repeats {
         let soon = repeats.then(|| now + SOON);
         // Time for one attempt without an answer, not for two.
         let after_silence = (!repeats).then(|| now + timeouts.read_timeout().unwrap_or(wait + ANSWER).mul_f64(1.5));
-        Self { until: enough.into_iter().chain(soon).min(), after_silence }
+        Self { until: enough.into_iter().chain(soon).min(), after_silence, unanswered: None }
     }
+}
+
+/// Whether SQS itself says that it did not do what it was asked: not a proxy on the way to it, nor a server error.
+fn is_refusal(error: &OrchestratorError<ContextError>, response: Option<&HttpResponse>) -> bool {
+    error.is_operation_error()
+        && response.is_some_and(|response| response.status().is_client_error() && !is_foreign(response, false))
 }
 
 impl ClassifyRetry for Repeats {
@@ -97,6 +109,11 @@ impl ClassifyRetry for Repeats {
 
     fn classify_retry(&self, context: &InterceptorContext) -> RetryAction {
         let Some(Err(error)) = context.output_or_error() else { return RetryAction::NoActionIndicated };
+        if let Some(unanswered) = &self.unanswered
+            && !is_refusal(error, context.response())
+        {
+            unanswered.store(true, Ordering::SeqCst);
+        }
         let silence = error.is_timeout_error() || error.as_connector_error().is_some_and(ConnectorError::is_timeout);
         let now = Instant::now();
         if self.until.is_some_and(|until| now > until) || silence && self.after_silence.is_none_or(|until| now > until)
@@ -326,7 +343,7 @@ impl SqsApi for AwsSqs {
     async fn receive_messages(&self, request: ReceiveRequest) -> Result<Vec<ReceivedMessage>> {
         let wait = request.wait_time.min(Duration::from_secs(20));
         let timeouts = receive_timeouts(self.client.config().timeout_config(), wait);
-        let repeats = Repeats::new(request.repeats, wait, &timeouts);
+        let repeats = Repeats { unanswered: request.unanswered, ..Repeats::new(request.repeats, wait, &timeouts) };
         let mut override_config =
             aws_sdk_sqs::config::Builder::default().timeout_config(timeouts).retry_classifier(repeats);
         if request.repeats {
@@ -730,9 +747,36 @@ mod tests {
                 visibility_timeout: None,
                 attempt_id: None,
                 repeats,
+                unanswered: None,
             };
             connect(endpoint).await.sqs.receive_messages(request).await.unwrap_err();
             assert_eq!(requests.load(Ordering::SeqCst), attempts, "repeats: {repeats}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_receive_tells_whether_sqs_may_have_taken_messages_without_an_answer() {
+        const DENIED: &str = r#"{"__type": "com.amazonaws.sqs#AccessDeniedException", "message": "no"}"#;
+        for (status, body, lost) in [
+            ("503 Service Unavailable", "", true),
+            ("200 OK", "<html>", true),
+            ("403 Forbidden", "<html>", true), // a proxy's
+            ("400 Bad Request", DENIED, false),
+            ("200 OK", "{}", false),
+        ] {
+            let (endpoint, _) = answering(status, body).await;
+            let unanswered = Arc::new(AtomicBool::new(false));
+            let request = ReceiveRequest {
+                queue_url: "http://sqs/1/q".into(),
+                max_messages: 10,
+                wait_time: Duration::ZERO,
+                visibility_timeout: None,
+                attempt_id: None,
+                repeats: false,
+                unanswered: Some(unanswered.clone()),
+            };
+            let _ = connect(endpoint).await.sqs.receive_messages(request).await;
+            assert_eq!(unanswered.load(Ordering::SeqCst), lost, "{status} {body}");
         }
     }
 

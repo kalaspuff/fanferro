@@ -156,6 +156,7 @@ async fn redrive_follows_the_source_sqs_recorded() {
         visibility_timeout: Some(Duration::from_secs(1)),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     assert_eq!(sqs.receive_messages(receive(&source)).await.unwrap().len(), 1);
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -294,6 +295,7 @@ async fn recorded_sources_must_dead_letter_to_the_queue() {
             visibility_timeout: Some(Duration::ZERO),
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         };
         sqs.receive_messages(receive).await.unwrap();
     }
@@ -804,6 +806,7 @@ async fn hold_one(client: &Client, queue_url: &str) {
         visibility_timeout: Some(Duration::from_secs(300)),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     assert_eq!(client.backend().sqs.receive_messages(request).await.unwrap().len(), 1);
 }
@@ -1210,6 +1213,7 @@ async fn hold_elsewhere(client: &Client, url: &str, count: usize) {
             visibility_timeout: Some(Duration::from_secs(3600)),
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         };
         assert_eq!(client.backend().sqs.receive_messages(request).await.unwrap().len(), 1);
     }
@@ -1359,6 +1363,7 @@ fn short_poll(queue_url: &str) -> ReceiveRequest {
         visibility_timeout: Some(Duration::from_secs(60)),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     }
 }
 
@@ -1610,6 +1615,7 @@ impl Rejected {
                 visibility_timeout: None,
                 attempt_id: None,
                 repeats: false,
+                unanswered: None,
             };
             for message in sqs.receive_messages(request).await.unwrap() {
                 handled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1702,6 +1708,7 @@ async fn messages_that_only_say_the_same_are_moved() {
         visibility_timeout: Some(Duration::ZERO),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     let (report, ()) = tokio::join!(fx.client.redrive(&fx.dlq, &options), async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1761,6 +1768,7 @@ async fn messages_received_before_the_run_are_not_taken_for_copies() {
                     visibility_timeout: Some(Duration::ZERO),
                     attempt_id: None,
                     repeats: false,
+                    unanswered: None,
                 };
                 sqs.receive_messages(request).await.unwrap();
             }

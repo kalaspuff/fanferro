@@ -46,6 +46,8 @@ mod filter;
 mod hold;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -208,7 +210,8 @@ pub struct RedriveReport {
     /// stayed or is in flight elsewhere (a consumer has it), or because the queue had as many messages in flight as SQS allows (`None` when SQS
     /// did not say). Whether the filter takes them is not known. An estimate from the queue's
     /// approximate counts, which can lag: messages the run has just moved, deleted or received may be in
-    /// it. `None` too when the counts are out of date and would say that there are none.
+    /// it. `None` too when the counts are out of date and would say that there are none, and when the answer to a
+    /// receive was lost shortly before the end: SQS may still hide what it took for that.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
@@ -274,6 +277,7 @@ impl Client {
                 visibility_timeout: Some(options.visibility_timeout),
                 attempt_id: None,
                 repeats: false,
+                unanswered: None,
             };
             match sqs.receive_messages(request).await {
                 Ok(batch) => {
@@ -416,6 +420,8 @@ struct Scan<'a> {
     /// About how many messages were out of reach when a receive returned nothing (see
     /// [`RedriveReport::unreached`]).
     unreached: Option<usize>,
+    /// Until when messages may be hidden that SQS gave to a receive whose answer was lost: nobody has them.
+    hidden_until: Option<Instant>,
     /// The run's deletes, those of moved messages included, once it made one.
     removals: Mutex<Option<Removals>>,
 }
@@ -446,6 +452,7 @@ impl<'a> Scan<'a> {
             max_held: MAX_HELD,
             repeats: 0,
             unreached: Some(0),
+            hidden_until: None,
             removals: Mutex::new(None),
         }
     }
@@ -469,6 +476,8 @@ impl<'a> Scan<'a> {
                      stay first"
                 )));
             }
+            let unanswered = Arc::new(AtomicBool::new(false));
+            let hidden = self.hidden_until.is_some_and(|until| until > Instant::now());
             let request = ReceiveRequest {
                 queue_url: self.queue_url.to_owned(),
                 max_messages: max.clamp(1, BATCH) as u8,
@@ -476,10 +485,22 @@ impl<'a> Scan<'a> {
                 visibility_timeout: Some(self.visibility_timeout),
                 attempt_id: None,
                 repeats: false,
+                unanswered: Some(unanswered.clone()),
             };
-            let mut batch = match self.client.backend().sqs.receive_messages(request).await {
+            let result = self.client.backend().sqs.receive_messages(request).await;
+            let unanswered = unanswered.load(Ordering::SeqCst);
+            if unanswered {
+                self.hidden_until = Some(Instant::now() + self.visibility_timeout);
+            }
+            let mut batch = match result {
                 Ok(batch) if !batch.is_empty() => batch,
-                Ok(nothing) => return self.end(None).await.map(|()| nothing),
+                Ok(nothing) => {
+                    self.end(None).await?;
+                    if (hidden || unanswered) && self.unreached == Some(0) {
+                        self.unreached = None; // they come back, but this run ends
+                    }
+                    return Ok(nothing);
+                }
                 Err(error) if is_over_limit(&error) => return self.end(Some(error)).await.map(|()| Vec::new()),
                 Err(error) => return Err(error),
             };
