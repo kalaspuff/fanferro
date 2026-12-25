@@ -1453,8 +1453,9 @@ class Client:
                 look.cancel()
             # The handlers stay installed while consumers drain: a second signal cuts it short.
             others = False
+            stops: list[BaseException | None] = []
             try:
-                await asyncio.gather(*map(run.stop_consumer, run.started()), return_exceptions=True)
+                stops = await asyncio.gather(*map(run.stop_consumer, run.started()), return_exceptions=True)
                 if not cancelled:
                     others = await self._other_consumers_ended(run)
             finally:
@@ -1469,6 +1470,9 @@ class Client:
         for consumer in run.started():
             if consumer._failure is not None:
                 raise consumer._failure
+        for outcome in stops:
+            if isinstance(outcome, Exception):
+                raise outcome
         for task in run.relaying.values():
             if not task.cancelled() and (error := task.exception()) is not None:
                 raise error

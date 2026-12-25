@@ -553,3 +553,25 @@ def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
                 with contextlib.suppress(RuntimeError):
                     coroutine.close()
         gc.collect()
+
+
+async def test_a_run_raises_what_the_stop_of_a_consumer_raised(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As consumer.run() and client.close() do: the run returned as if all had been handed back. The others still stop.
+    consumers = [memory_client.consumer(name, _ignore, wait_time=1) for name in ("runs-broken", "runs-beside")]
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    shut_down = consumers[0]._shut_down
+
+    async def breaks() -> None:
+        await shut_down()
+        raise RuntimeError("the stop failed")
+
+    monkeypatch.setattr(consumers[0], "_shut_down", breaks)
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        memory_client.stop()
+        with pytest.raises(RuntimeError, match="the stop failed"):
+            await asyncio.wait_for(run, 20)
+        assert [target.state for target in (*consumers, relay)] == ["stopped"] * 3
