@@ -107,7 +107,10 @@ def _fits(value: object, annotation: Any) -> bool:
         return False  # seconds() has checked it, or it is None
     kind, arguments = typing.get_origin(annotation) or annotation, typing.get_args(annotation)
     if kind is Literal:
-        return any(value == choice and type(value) is type(choice) for choice in arguments)
+        # A member of an application's own StrEnum is its text. True is an int that equals 1, and no option's choice.
+        return not isinstance(value, bool) and any(
+            value == item and isinstance(value, type(item)) for item in arguments
+        )
     if _is_function(annotation):
         return callable(value) and not (isinstance(value, type) and _protocol(kind))
     if isinstance(value, type) and kind is not type and not _protocol(kind):

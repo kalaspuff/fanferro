@@ -373,7 +373,7 @@ class QueueAttributes:
         if self.receive_wait_time is not None:
             out["ReceiveMessageWaitTimeSeconds"] = _seconds_attribute(self.receive_wait_time, "receive_wait_time")
         if self.max_message_size is not None:
-            out["MaximumMessageSize"] = str(self.max_message_size)
+            out["MaximumMessageSize"] = str(int(self.max_message_size))
         if isinstance(self.encryption, Kms):
             out["KmsMasterKeyId"] = self.encryption.key_id
             if self.encryption.data_key_reuse is not None:
@@ -441,9 +441,9 @@ class TopicAttributes:
         if self.tracing is not None:
             out["TracingConfig"] = self.tracing
         if self.signature_version is not None:
-            out["SignatureVersion"] = str(self.signature_version)
+            out["SignatureVersion"] = str(int(self.signature_version))
         if self.max_message_size is not None:
-            out["MaximumMessageSize"] = str(self.max_message_size)
+            out["MaximumMessageSize"] = str(int(self.max_message_size))
         if self.fifo_throughput_scope is not None:
             out["FifoThroughputScope"] = self.fifo_throughput_scope
         if self.policy is not None:

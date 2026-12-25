@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import enum
 import functools
 import inspect
 import logging
@@ -226,6 +227,35 @@ def test_subclasses_are_checked_as_what_they_extend() -> None:
     assert _Policy(max_attempts=2).max_attempts == 2
     with pytest.raises(fanferro.ConfigurationError, match="strategy must be"):
         _Policy(strategy="bogus")  # type: ignore[arg-type]
+
+
+class _Setting(enum.StrEnum):
+    """Of an application's settings."""
+
+    REQUEUE = "requeue"
+    FIFO = "fifo"
+    ADAPTIVE = "adaptive"
+    BOGUS = "bogus"
+
+
+class _Number(int, enum.Enum):
+    TWO = 2
+    KIB = 1024
+
+
+def test_members_of_an_enum_whose_text_is_a_choice_are_taken() -> None:
+    policy = fanferro.RetryPolicy(strategy=_Setting.REQUEUE)  # type: ignore[arg-type]
+    consumer = memory_client().consumer("orders", _noop, retry=policy, ordering=_Setting.FIFO)  # type: ignore[arg-type]
+    assert (consumer.retry_policy.strategy, consumer.ordering) == ("requeue", "fifo")
+    fanferro.Client(aws_retry=fanferro.AwsRetry(mode=_Setting.ADAPTIVE), region="eu-west-1")  # type: ignore[arg-type]
+    with pytest.raises(fanferro.ConfigurationError, match="strategy must be 'visibility' or 'requeue'"):
+        fanferro.RetryPolicy(strategy=_Setting.BOGUS)  # type: ignore[arg-type]
+    with pytest.raises(fanferro.ConfigurationError, match="signature_version must be 1 or 2"):
+        fanferro.TopicAttributes(signature_version=True)  # type: ignore[arg-type]  # which equals 1
+    # SNS and SQS get the number, not the name that such a member has as its text.
+    topic = fanferro.TopicAttributes(signature_version=_Number.TWO, max_message_size=_Number.KIB)  # type: ignore[arg-type]
+    assert (topic.to_aws()["SignatureVersion"], topic.to_aws()["MaximumMessageSize"]) == ("2", "1024")
+    assert fanferro.QueueAttributes(max_message_size=_Number.KIB).to_aws()["MaximumMessageSize"] == "1024"
 
 
 def test_mocks_and_objects_of_ones_own_are_taken() -> None:
