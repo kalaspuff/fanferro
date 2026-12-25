@@ -113,6 +113,8 @@ _UNSEEN_RECEIVES = 5
 """Receives past ``max_attempts`` after which a standard queue's message is taken for one that crashes its workers."""
 _DEADLINE_GRACE = 0.25
 """Seconds after an invocation's deadline in which the retries of the handlers it cut off are sent."""
+_ANSWER_ON_ITS_WAY = 0.1
+"""Seconds that ``run_until_idle()`` waits for the answer to a receive that SQS may have counted already."""
 _DECODED_TOGETHER = 0.05
 """Seconds an invocation waits for all of its records to be decoded, before it handles those that are."""
 _DELIVERY_WAIT = 0.5
@@ -499,6 +501,12 @@ def _begun_task(coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task
     return asyncio.Task(coroutine, loop=asyncio.get_running_loop(), name=name, eager_start=True)
 
 
+def _cancelled() -> bool:
+    """Whether the current task was cancelled, although what it ran went on."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 class _GroupSequencer:
     """Processes messages of the same FIFO group one at a time, in order.
 
@@ -557,6 +565,8 @@ class _GroupSequencer:
                     for other in queue:
                         self._consumer._note_handed_back(other)
                     queue.clear()
+                elif _cancelled():
+                    break  # settled all the same (its batch had ended), but nothing would cancel the next one
                 elif outcome not in ("acked", "discarded", "dead_lettered"):
                     # The message comes back: hand back the rest of its batch, so that SQS
                     # redelivers the group in order. What arrives meanwhile is that redelivery.
@@ -633,7 +643,9 @@ class _Batcher:
     def flush(self) -> None:
         """Hands the batch being collected to its handler (no-op when it is empty)."""
         self._cancel_timer()
-        entries, self._entries = self._entries, []
+        # Without those whose tasks were cancelled and have not run since, to call discard().
+        entries = [(message, future) for message, future in self._entries if not future.done()]
+        self._entries = []
         if entries:
             self._consumer._spawn_batch(self._route, entries)
 
@@ -1210,7 +1222,7 @@ class Consumer:
                 outcome = await self._run(delivery, counted=counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
                     self._forget_handed_back(delivery)
-                if outcome not in ("acked", "discarded", "dead_lettered"):
+                if _cancelled() or outcome not in ("acked", "discarded", "dead_lettered"):
                     later, records = records, []
                     await asyncio.gather(*map(self._hand_back, later))
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
@@ -1534,17 +1546,20 @@ class Consumer:
             while not stop_event.is_set():
                 now = time.monotonic()
                 self._forget_finished_tasks()
-                engine_in_flight = 0
-                if self._engine is not None:
-                    engine_in_flight = int(self._engine.stats().get("metrics", {}).get("in_flight", 0))
+                engine_in_flight = self._engine_in_flight()
                 idle = not self._tasks and engine_in_flight == 0
                 if idle and now - self._last_activity >= idle_for:
                     # Locally idle: make sure the queue has nothing visible (or pending) left either.
+                    last = self._last_activity
                     counts = await self.queue.approximate_count()
                     if (counts.total if pending else counts.visible) == 0:
-                        break
+                        if counts.in_flight:  # perhaps received by this consumer just now
+                            await asyncio.sleep(_ANSWER_ON_ITS_WAY)
+                        # What was received since the look above is not visible to SQS any more.
+                        if not self._tasks and self._engine_in_flight() == 0 and self._last_activity == last:
+                            break
                     self._last_activity = time.monotonic()
-                if now >= deadline:
+                if now >= deadline and not stop_event.is_set():
                     busy = await self._still_busy(len(self._tasks), engine_in_flight, pending)
                     raise TimeoutError(f"consumer {self.name!r} did not become idle within {timeout} seconds: {busy}")
                 if not idle:
@@ -1554,6 +1569,10 @@ class Consumer:
             await self._stop_as_requested()
         if self._failure is not None:
             raise self._failure
+
+    def _engine_in_flight(self) -> int:
+        """Messages that the engine holds, dispatched to a handler or not."""
+        return 0 if self._engine is None else int(self._engine.stats().get("metrics", {}).get("in_flight", 0))
 
     async def _stop_as_requested(self) -> None:
         """Stops the consumer, without a drain when :meth:`request_stop` was called twice."""
@@ -2457,7 +2476,9 @@ class Consumer:
             failure = await future
         except asyncio.CancelledError:
             batcher.discard(future)
-            raise
+            if not future.done() or future.cancelled():
+                raise
+            failure = future.result()  # the batch was handled just before: the message is settled as it says
         if failure is not None:
             error, traceback = failure
             # The batch's messages share the error: each raises it with the handler's traceback.
@@ -2508,6 +2529,11 @@ class Consumer:
                 return
             self._active += 1
             slot = _Slot(self, semaphore)
+            # Without those whose tasks were cancelled while the batch waited for its slot.
+            entries = [(message, future) for message, future in entries if not future.done()]
+            if not entries:
+                slot.release()
+                return
             messages = [message for message, _future in entries]
             for message in messages:
                 # Settlements the handler awaits count as waits of the batch's handler call.
@@ -2543,7 +2569,7 @@ class Consumer:
             finally:
                 self._stats.handler_seconds += monotonic() - started
                 slot.release()
-            for future, outcome in zip(futures, outcomes, strict=True):
+            for (_message, future), outcome in zip(entries, outcomes, strict=True):
                 if not future.done():
                     future.set_result(outcome)
         except BaseException:

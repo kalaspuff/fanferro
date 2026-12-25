@@ -484,10 +484,9 @@ class DeadLetterQueue:
         """``max_receive_count``, or its default: 5, or 20 when the dead-letter queue is FIFO.
 
         On a FIFO queue a message that waits behind an earlier message of its group is received,
-        and handed back unprocessed, each time that message is retried: one message that uses up
-        ``RetryPolicy.max_attempts`` (5 by default) adds up to ``max_attempts - 1`` receives to each
-        message behind it before they get their own attempts. 20 leaves room for three such
-        messages in a row.
+        and handed back unprocessed, when that message is retried: two or three times by each consumer
+        process, which then receives one message at a time for a while. 20 leaves room for some
+        processes, and for messages that fail one after another.
         """
         return self._max_receive_count(fifo=self.name.endswith(".fifo"))
 

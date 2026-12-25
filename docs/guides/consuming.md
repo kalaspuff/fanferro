@@ -270,14 +270,22 @@ group's later messages.
 A message that was released unprocessed because an earlier message of its group was retried is
 received again, which SQS counts, but it was not a processing attempt: the consumer remembers its
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
-`maxReceiveCount` counts them, and so does another consumer process that receives the group next:
-one message that uses up `max_attempts` adds up to `max_attempts - 1` receives to each message
-behind it. Where several processes read the queue, such a message may so have fewer attempts than `max_attempts`, but
+`maxReceiveCount` counts them, and so does another consumer process that receives the group next.
+So a consumer that receives a message for the third time or more together with others of its group asks for one message
+at a time from then on, until for 15 minutes no message (of any group) came for the third time or more: SQS then hands out
+nothing behind the failing message, whose retries no longer add receives to the others (retries 15 minutes or more apart
+still add one each: a consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
+message, of any group. That limits a consumer whose handlers are quick to one message per receive loop and round trip: at
+10 ms a receive to about 200 messages a second instead of 2,000 at the defaults (two loops), and to 1,100 instead of 10,000
+with `concurrency=100` (eleven). A higher `max_pollers` raises it, up to
+the 300 receive calls a second that SQS allows a FIFO queue without high throughput, from all its consumers.
+
+The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
+so have fewer attempts than `max_attempts`, but
 [always one](failure-handling.md#decision-order). Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
-room for three such messages in a row with the default 5 attempts; a consumer warns below twice),
+a consumer warns below twice),
 or use `batch_size=1`, which never receives a group's later messages before its earlier ones are
-settled (one receive call per message). Otherwise SQS moves the messages behind a failing one to
-the dead-letter queue without their handler ever running.
+settled (one receive call per message, always).
 
 ## SNS subscriptions
 

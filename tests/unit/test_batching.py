@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import timedelta
@@ -13,7 +15,7 @@ import pytest
 
 import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
-from fanferro.testing import build_message, dispatch, dispatch_batch, memory_client
+from fanferro.testing import build_message, dispatch, dispatch_batch, memory_client, wait_for
 
 
 @fanferro.message_type("unit.batch_order.v1")
@@ -245,3 +247,155 @@ async def test_dispatch_batch_rejects_a_message_given_twice() -> None:
     message = build_message(Order(1))
     with pytest.raises(TypeError, match="each message once"):
         await dispatch_batch(fanferro.Router(), [message, message])
+
+
+async def test_a_batch_is_not_handled_for_messages_whose_tasks_were_cancelled() -> None:
+    # The first one's end handed the others over: cancelled as well, but not run since.
+    client, handled = memory_client(), []
+    arrived, never = asyncio.Event(), asyncio.Event()
+
+    async def slow(message: fanferro.Message[Any], call_next: Any) -> None:
+        if message.json()["n"] == 0:
+            arrived.set()
+            await never.wait()
+        await call_next(message)
+
+    consumer = client.consumer(client.queue("orders"), middleware=[slow])
+
+    @consumer.router.route(batch=fanferro.Batch(max_size=5, max_wait=30))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        handled.extend(message.json()["n"] for message in messages)
+
+    tasks = [asyncio.create_task(dispatch(consumer, build_message({"n": n}))) for n in range(3)]
+    await arrived.wait()
+    await wait_for(lambda: consumer._batched == 3 and len(next(iter(consumer._batchers.values()))._entries) == 2)
+    for task in tasks:
+        task.cancel()
+    await asyncio.wait(tasks)
+    await asyncio.sleep(0.05)
+    assert (handled, consumer._tasks) == ([], set())
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_message_cancelled_as_its_batch_ends_is_settled_as_the_batch_ended(fails: bool) -> None:
+    # It went back to its queue, and was handled again.
+    client = memory_client()
+    consumer = client.consumer(client.queue("orders"), retry=fanferro.RetryPolicy(max_attempts=1))
+
+    @consumer.router.route(batch=fanferro.Batch(max_size=1))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        asyncio.get_running_loop().call_soon(task.cancel)
+        if fails:
+            raise ValueError("card declined")
+
+    task = asyncio.create_task(dispatch(consumer, build_message({"n": 1}), dead_letter_queue=True))
+    assert (await task).outcome == ("dead_lettered" if fails else "acked")
+
+
+@pytest.mark.parametrize("cancelled", [1, 2])
+async def test_a_batch_that_waited_for_a_slot_leaves_out_the_messages_cancelled_meanwhile(cancelled: int) -> None:
+    handled: list[int] = []
+    limits: list[asyncio.Timeout] = []
+    busy, free = asyncio.Event(), asyncio.Event()
+
+    async def limited(message: fanferro.Message[Any], call_next: Any) -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(None) as limit:
+                if message.type == "item":
+                    limits.append(limit)
+                await call_next(message)
+
+    async with memory_client() as client:
+        queue = client.queue("orders")
+        consumer = client.consumer(queue, concurrency=1, middleware=[limited])
+
+        @consumer.router.route("block")
+        async def block(message: fanferro.Message[Any]) -> None:
+            busy.set()
+            await free.wait()
+
+        @consumer.router.route("item", batch=fanferro.Batch(max_size=5, max_wait=30))
+        async def handle(messages: list[fanferro.Message[Any]]) -> None:
+            handled.extend(message.json()["n"] for message in messages)
+
+        async with consumer:
+            for n in range(2):
+                await queue.send({"n": n}, type="item")
+            await wait_for(lambda: len(limits) == 2)
+            await queue.send({}, type="block")
+            await busy.wait()
+            next(iter(consumer._batchers.values())).flush()  # as its max_wait does
+            await asyncio.sleep(0)
+            for limit in limits[:cancelled]:
+                limit.reschedule(asyncio.get_running_loop().time())
+            await wait_for(lambda: consumer.stats().processed == cancelled)
+            free.set()
+            await wait_for(lambda: consumer.stats().processed == 3)
+    assert len(handled) == 2 - cancelled
+
+
+@pytest.mark.parametrize("strict_ordering", [True, False])
+async def test_a_stop_that_cancels_a_message_as_its_batch_ends_does_not_begin_the_next_of_its_group(
+    strict_ordering: bool,
+) -> None:
+    handled: list[int] = []
+    begun, stopping = asyncio.Event(), asyncio.Event()
+    async with memory_client() as client:
+        queue = client.queue("orders.fifo")
+        shutdown = fanferro.ShutdownPolicy(drain_timeout=0.2, release_prefetched=False)
+        consumer = client.consumer(queue, shutdown=shutdown, strict_ordering=strict_ordering)
+
+        @consumer.router.route(batch=fanferro.Batch(max_size=1))
+        async def handle(messages: list[fanferro.Message[Any]]) -> None:
+            handled.append(messages[0].json()["n"])
+            begun.set()
+            await stopping.wait()
+            time.sleep(0.3)  # noqa: ASYNC251 - the drain is over before the event loop goes on
+            for task in consumer._tasks - {asyncio.current_task()}:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        for n in range(3):
+            await queue.send({"n": n}, group_id="a")
+        await consumer.start()
+        await begun.wait()
+        stop = asyncio.create_task(consumer.stop())
+        await asyncio.sleep(0.05)
+        stopping.set()
+        await asyncio.wait_for(stop, 10)
+        assert handled == [0]
+        assert (await queue.approximate_count()).visible == 2
+
+
+@pytest.mark.parametrize("stops", [True, False])
+async def test_a_message_cancelled_as_its_batch_ends_is_the_last_that_its_task_handles(stops: bool) -> None:
+    # The application cancels every task (which stops the consumer) or this one: the group's rest is handed back.
+    handled: list[bool] = []
+    async with memory_client() as client:
+        queue = client.queue("orders.fifo")
+        consumer = client.consumer(queue, strict_ordering=False)
+        cancelled: list[asyncio.Task[Any]] = []
+
+        @consumer.router.route("batch", batch=fanferro.Batch(max_size=1))
+        async def batch(messages: list[fanferro.Message[Any]]) -> None:
+            cancelled.extend(consumer._tasks - {asyncio.current_task()})
+            if stops:
+                assert consumer._dispatcher is not None
+                cancelled.append(consumer._dispatcher)
+            for task in cancelled:
+                asyncio.get_running_loop().call_soon(task.cancel)
+
+        @consumer.router.route("single")
+        async def single(message: fanferro.Message[Any]) -> None:
+            handled.append(asyncio.current_task() in cancelled)
+
+        await queue.send({}, type="batch", group_id="a")
+        await queue.send({}, type="single", group_id="a")
+        await consumer.start()
+        if stops:
+            await wait_for(lambda: consumer.state == "stopped")
+            left = await queue.approximate_count()
+            assert (handled, left.visible, left.in_flight) == ([], 1, 0)
+        else:
+            await wait_for(lambda: bool(handled))
+            assert handled == [False]
+        await consumer.stop()

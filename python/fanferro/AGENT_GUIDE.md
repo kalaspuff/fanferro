@@ -343,10 +343,10 @@ deduplication id by default) must be 1-128 ASCII letters, digits and punctuation
 others raise `ValidationError` before sending.
 
 A failing message holds its group back while it is retried: the group's later messages, received
-with it, are handed back unprocessed each time, and SQS counts those receives toward the queue's
-`maxReceiveCount`. A FIFO queue's `DeadLetterQueue` therefore defaults to `max_receive_count=20`
-(consumers warn below twice `RetryPolicy.max_attempts`); raise it where several messages of a group
-may fail in a row, or SQS moves the messages behind them to the dead-letter queue unprocessed. A
+with it, are handed back unprocessed, and SQS counts those receives toward the queue's
+`maxReceiveCount` (from its third receive on, the consumer therefore receives one message at a time for 15 minutes). A FIFO queue's `DeadLetterQueue` therefore defaults to `max_receive_count=20`
+(consumers warn below twice `RetryPolicy.max_attempts`); raise it where many consumer processes come and go while
+messages of a group fail, or SQS may move the messages behind them to the dead-letter queue unprocessed. A
 message whose retries run out is dead-lettered and its group goes on without it: where later
 messages depend on it (balances, state machines), retry it for longer (`max_attempts`, `Backoff`)
 and alert on `message.dead_lettered`.
@@ -454,7 +454,9 @@ look at the queues (`peek`, `drain`) to see what the relay published.
 A relay that dies between publishing and marking publishes those records again (at least once, with
 the same `message.id`), and the records it had claimed wait until its lease ends. A round ends after
 `OutboxRelay(round_timeout=30)` seconds, also when AWS or the database hangs: keep it below the
-store's lease. A destination that accepts nothing is tried less and less often (up to
+store's lease. Marking has no such limit until the relay is to stop: it then cancels a call of the store after
+30 seconds, or 5 more than twice the store's `timeout` attribute if that is longer (set it on a slow store of your
+own), so set a timeout in the database driver. A destination that accepts nothing is tried less and less often (up to
 10 seconds apart, or twice the time a try takes while others work), and the others go on. A record that is
 refused for what it is (invalid, too large) `OutboxRelay(max_attempts=10)` times is given up and
 kept. Everything else waits until it can be published, a missing permission or topic included.
