@@ -74,10 +74,10 @@ _PROVISION_CONCURRENCY = 8
 _PUBLISH_CONCURRENCY = 8
 """Destinations of one ``publish_prepared_batch`` sent at once."""
 _REDRIVE_STOP_TIMEOUT = 30.0
-# How long after a run with targets began the client's other relays may start in a run of their own, before a warning.
-_RELAYS_START_WITHIN = 10.0
 """Seconds ``client.close()`` waits for redrives and deletes to stop and release their messages: they
 let a receive in progress finish (up to 20 seconds of long polling), which would take messages otherwise."""
+_RELAYS_START_WITHIN = 10.0
+"""Seconds after a run with targets began before the client's other relays, if nothing runs them, are warned of."""
 
 
 type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
@@ -441,8 +441,9 @@ class Client:
         self._consumers_ended = 0
         """How often a consumer stopped: its handlers may have added to an outbox since the relay last looked."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
-        self._idle_relays_told: weakref.WeakSet[OutboxRelay] = weakref.WeakSet()
         """Outbox relays created with this client: held weakly those that the application drives itself."""
+        self._idle_relays_told: weakref.WeakSet[OutboxRelay] = weakref.WeakSet()
+        """The relays that a warning has said nobody runs."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
         self._telemetry.watch_relays(lambda: client.relays if (client := this()) is not None else ())
         self._pump_users = 0
@@ -1510,7 +1511,8 @@ class Client:
                 EventKind.CONFIG_WARNING,
                 f"outbox relay {relay.name!r} does not run, so nothing publishes what its store holds: client.run() was"
                 " given other consumers or relays and runs only those. Call it without arguments, which runs all of the"
-                " client's, or pass the relay too; client.remove(relay) if another process publishes for it",
+                " client's, or pass the relay too; client.remove(relay) if another process publishes for it."
+                " Ignore this for a relay whose run_once() you call yourself",
                 relay=relay.name,
             )
 

@@ -658,6 +658,7 @@ async def test_a_relay_that_no_run_starts_is_told_once(
         await asyncio.wait_for(asyncio.gather(*runs), 10)
     [warning] = warnings
     assert "'forgotten' does not run" in warning
+    assert "run_once()" in warning  # a job that first calls it later than this is not wrong
 
 
 async def test_a_second_run_of_a_relay_is_told_when_nobody_awaits_it(memory_client: fanferro.Client) -> None:
