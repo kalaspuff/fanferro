@@ -102,13 +102,13 @@ async def test_cancelled_redrives_and_deletes(memory_client: fanferro.Client, na
     other = memory_client.queue(name("other"))
     created = 0
 
-    async def redrive() -> Any:  # hides messages for 30 seconds
+    async def redrive() -> Any:  # hides messages for 60 seconds
         if delete:
             return await dlq.delete_messages(types=[OrderCreated], wait_time=0)
         return await dlq.redrive(target, types=[OrderCreated], wait_time=0)
 
     async def settled() -> bool:
-        # In one look: the receive of a run cancelled before may still be answered between two of them, and the run
+        # One look at both: the receive of a run cancelled before may still be answered between two of them, and the run
         # releases its messages then.
         nonlocal left, moved
         left, moved = await dlq.approximate_count(), await target.approximate_count()
@@ -122,7 +122,7 @@ async def test_cancelled_redrives_and_deletes(memory_client: fanferro.Client, na
 
     async def wait_until(condition: Callable[[], Awaitable[bool]]) -> None:
         try:
-            await wait_for(condition, timeout=10, interval=0.001)  # a third of the visibility timeout
+            await wait_for(condition, timeout=10, interval=0.001)  # far less than messages stay hidden
         except TimeoutError:
             raise AssertionError(f"of 3 and {created} messages: {left} are left, {moved} were moved") from None
 
@@ -130,6 +130,12 @@ async def test_cancelled_redrives_and_deletes(memory_client: fanferro.Client, na
     async with memory_client:
         await target.resolve()
         await dlq.send_batch([OrderCancelled(order_id=index) for index in range(3)])
+        # One complete run takes them all: checked first, while no cancelled run can hold any of them.
+        await dlq.send_batch([OrderCreated(order_id=index) for index in range(25)])
+        await redrive()
+        created = 0 if delete else 25
+        assert await settled(), (left, moved)
+        assert left.visible == 3
         for steps in range(MAX_STEPS):
             await dlq.send_batch([OrderCreated(order_id=created + index) for index in range(2)])
             created += 2
