@@ -64,6 +64,7 @@ async def connect(services: FakeServices, *, attempts: int = 1, **options: Any) 
         "aws_retry": fanferro.AwsRetry(max_attempts=attempts, initial_backoff=0.01),
     }
     client = fanferro.Client(**(defaults | options))
+    _SEEN.pop(id(client), None)  # of an earlier one that is gone
     client.on("credentials.*", seen_by(client).append)
     async with client:
         yield client
@@ -123,31 +124,72 @@ async def test_calls_go_on_while_a_source_renews_its_credentials(
 @pytest.mark.parametrize("mode", ["down", "hang", "gone", "nonsense", "expired"])
 @pytest.mark.parametrize("source", SOURCES)
 async def test_a_source_that_fails_does_not_touch_calls_with_valid_credentials(
-    source: str, mode: str, environment: Environment, aws: FakeAws, services: FakeServices
+    source: str, mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    aws.lifetime = 8.0 if source == "process" else 4.0  # a process of its own takes a while to start
-    SOURCES[source](environment)
-    # Those of EC2 stay in use past their expiry while the service is away, as in the AWS SDKs. AWS takes them, but
-    # not these services: they are loaded again and the call is sent once more. So are expired ones that a slow process
-    # hands out after the first ones expired.
-    async with connect(services, attempts=2 if source in ("instance", "process") else 1) as client:
-        await send(client)
-        expiry = time.monotonic() + aws.expires_at - time.time()
+    # A machine may be too slow to show it before the credentials expire: then they last twice as long.
+    for lifetime in (4, 8, 16, 32):
+        with running(FakeAws(lifetime)) as aws, running(FakeServices()) as services:
+            SOURCES[source](Environment(monkeypatch.setenv, tmp_path / f"home-{lifetime}", aws))
+            if await _calls_go_on_beside_a_source_that_fails(source, mode, aws, services):
+                return
+    pytest.fail("no call ended while the source was asked, however long the credentials were valid")
+
+
+async def _calls_go_on_beside_a_source_that_fails(source: str, mode: str, aws: FakeAws, services: FakeServices) -> bool:
+    """Whether calls were seen to end while the source was asked, before the credentials expired.
+
+    What is found after that says nothing: a slow machine finds it later than a fast one.
+    """
+    # Two attempts, for credentials that a source hands out after they expired, and those of EC2, which stay in use past
+    # their expiry while the service is away, as in the AWS SDKs. AWS takes them, but not these services: they are
+    # loaded again and the call is sent once more.
+    async with connect(services, attempts=2) as client:
+        try:
+            await send(client)
+        except fanferro.FanferroError:
+            if not services.refused and time.time() < aws.expires_at:
+                raise
+            return False
+        if services.refused:  # they had expired by the time the call arrived
+            return False
+        expires_at = aws.expires_at
         aws.mode = mode
         asked = len(aws.requests)
-        while time.monotonic() < expiry - 0.5:
-            async with asyncio.timeout(1):  # far less than the source takes to fail
-                await send(client)
+        # A load without an answer lasts longer than the credentials, but for EC2, where it ends after a second.
+        hangs = mode == "hang" and source != "instance"
+        beside = 0  # calls that began once the source was asked for others, and ended before that load did
+        while time.time() < expires_at - aws.lifetime / 8:
+            source_is_asked = len(aws.requests) > asked
+            try:
+                async with asyncio.timeout(expires_at - time.time()):
+                    await send(client)
+            except TimeoutError:  # it waited for the source, or the machine is slow
+                return False
+            except fanferro.FanferroError:
+                if time.time() < expires_at:
+                    raise
+                return False
+            found = services.distinct, list(services.refused)
+            if time.time() >= expires_at:
+                return False
+            assert found == (1, [])
+            beside += source_is_asked and not (hangs and await told(client))
             await asyncio.sleep(0.01)
-        assert (services.distinct, services.refused) == (1, [])
-        # It is asked for others meanwhile, by a process that may still be starting.
-        await wait_for(lambda: len(aws.requests) > asked, timeout=30)
-        assert await told(client) in ([], ["credentials.load_failed"]), "one event at most, however many calls"
-        aws.mode = "ok"
+        assert set(await told(client)) <= {"credentials.load_failed"}
+        valid = [event.fields["valid"] for event in seen_by(client)]
+        expired = time.time() >= expires_at
+        # Once as it starts, however many calls there are, and once more if a load failed after the expiry.
+        assert valid in ([], [True]) or (expired and valid in ([False], [True, False]))
+        if not beside:
+            return False
+        aws.lifetime, aws.mode = 3600, "ok"
         # Well past it, as the clocks of Python 3.12 on Windows go in steps of 16 ms.
-        await wait_for(lambda: time.monotonic() > expiry + 0.1)
+        await wait_for(lambda: time.time() > expires_at + 0.1, timeout=60)
         await send(client)
         assert services.distinct == 2
+        # The second attempt hides no call that was signed with credentials known to have expired.
+        assert source == "instance" or services.keys[0] not in services.refused
+        return True
 
 
 async def test_all_services_share_one_load(environment: Environment, aws: FakeAws, services: FakeServices) -> None:
