@@ -463,6 +463,8 @@ Other changes of 0.14 that an application may notice:
   when it is cancelled no longer holds it either.
 * `handler_timeout` no longer covers the time in which an idempotency store marks a message as processed.
 * `redrive()` lists messages whose visibility ran out before they were moved in `not_moved`: run it again for them.
+* A message that the dead-letter queue refused, and that comes back without attempts left, is forwarded again with the reason and
+  error of its last attempt. It got `maximum attempts exceeded` as its reason, and `on_exhausted="discard"` deleted it.
 * A message that is too large for its trace context goes out without that instead of raising `MessageTooLargeError`.
 
 Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
