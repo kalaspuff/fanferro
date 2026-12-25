@@ -143,7 +143,8 @@ or until `client.remove(relay)`.
 
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while
   the server goes on answering until handlers have drained;
-* when the first receives fail, so that a rollout with a wrong queue or permission stops there;
+* when the first receives fail, so that a rollout with a wrong queue or permission stops there (one that gets no
+  answer fails only after `wait_time` + 15 seconds, and the consumer counts as ready until then);
 * when nothing was received for `max_receive_gap`, whatever the reason, or the certificate SNS signs
   notifications with could not be fetched for that long from the SNS endpoint of the queue's own region (see
   [Network access](#network-access));

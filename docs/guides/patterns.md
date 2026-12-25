@@ -294,8 +294,9 @@ the relay looks past up to 1,000 of them for those of other destinations. It is 
 double from `poll_interval` to 10 seconds; one row that is accepted ends the trouble. A row (or FIFO group) that gets no answer
 while others of its destination do is treated as a destination of its own from then on, and so is a bucket that does not take large payloads.
 
-* What waits goes out at most 10 seconds after the trouble ends, or twice as long as the last try took if that is longer and other
-  destinations have rows: up to three `round_timeout`s where tries got no answer (four when another destination gives none then).
+* What waits goes out at most 10 seconds after the trouble ends (plus one `round_timeout` if a try without an answer is under way
+  then), or twice as long as the last try took if that is longer and other destinations have rows: up to three `round_timeout`s
+  where tries got no answer (four when another destination gives none then).
 * Rows for destinations that work may wait 10 seconds as well, or one `round_timeout` while a try gets no answer.
 
 **An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after
