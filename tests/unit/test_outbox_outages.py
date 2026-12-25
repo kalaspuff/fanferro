@@ -612,6 +612,68 @@ async def test_the_failures_of_a_round_that_was_cut_off_count(
         assert len(relay._failures) == 10
 
 
+@pytest.mark.parametrize("name", ["orders", "orders.fifo"])
+def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Each record of a batch that failed had the store told of it, for as long as the store's timeout: 50 records
+    # at 30 s held up a round, and the shutdown that waited for it, for 25 minutes.
+    clock = _Clock()
+
+    class Locked(InMemoryOutbox):
+        calls: list[str]
+
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            self.calls.append("mark_failed")
+            await asyncio.sleep(30)
+            raise TimeoutError("database is locked")
+
+        async def release(self, records: Sequence[OutboxRecord]) -> None:
+            self.calls.append(f"release {len(records)}")
+            await super().release(records)
+
+    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> None:
+        raise fanferro.ValidationError("refused")
+
+    async def main(client: fanferro.Client) -> tuple[float, list[str], int]:
+        outbox = Locked(lease=600)
+        outbox.calls = []
+        for n in range(50):
+            outbox.add(replace(prepared, message_id=str(n)))
+        relay = OutboxRelay(client, outbox)
+        began = clock.now
+        await relay.run_once()
+        return clock.now - began, outbox.calls, len(relay._failures)
+
+    prepared = _prepared(name)[name]
+    took, calls, counted = _on_a_clock(monkeypatch, refuse, main, clock)
+    assert took < 40
+    assert calls == ["mark_failed", "release 50"]
+    assert counted == (1 if name.endswith(".fifo") else 50)  # towards max_attempts all the same
+
+
+async def test_a_store_that_refuses_one_record_at_once_is_told_of_the_others(memory_client: fanferro.Client) -> None:
+    class Picky(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            if record.id == first.id:
+                raise ValueError("cannot store this error")
+            await super().mark_failed(record, error)
+
+    outbox = Picky()
+    queue = memory_client.queue("outbox-picky")
+
+    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        raise fanferro.ValidationError("refused")
+
+    async with memory_client:
+        for n in range(3):
+            outbox.add(await queue.prepare({"n": n}))
+        first = outbox.pending[0]
+        memory_client.publish_prepared_batch = refuse  # type: ignore[method-assign]
+        await OutboxRelay(memory_client, outbox).run_once()
+    assert [record.attempts for record in outbox.pending] == [0, 1, 1]
+
+
 @pytest.mark.parametrize("reason", ["no answer", "throttled"])
 async def test_more_waiting_records_than_a_batch_hide_no_other_destination(
     reason: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
