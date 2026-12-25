@@ -34,5 +34,5 @@ timestamp format.
 * A consumer's messages of these shapes now have a type: routes with conditions on a missing type
   or on the `raw` envelope no longer match them. Default routes still receive them when no route
   of their type exists.
-* Other AWS notifications (EventBridge events, other services) are not recognised; the envelope
-  can learn them the same way.
+* Other AWS notifications were not recognised at first; EventBridge events are since
+  [0015](0015-eventbridge-events-are-an-envelope.md), and more in the [guide](../guides/aws-notifications.md).

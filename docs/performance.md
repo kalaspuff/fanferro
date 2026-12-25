@@ -85,8 +85,8 @@ does so once, 0.12.0 took about 1,800 µs of CPU to read 1 MB over HTTP.
 
 [`scripts/performance_page.py`](../scripts/performance_page.py) measures a release from PyPI and writes the
 tables above, in about four minutes. With `--against` it measures other versions or wheels in turns with it
-and prints them side by side, which takes as long again for each; `--only` picks scenarios and
-leaves this page alone:
+and prints them side by side, which takes as long again for each. It rewrites the tables then too, unless `--only` picks
+scenarios:
 
 ```bash
 uv run --no-project scripts/performance_page.py 0.13.0 --machine "4 CPUs, a VM on Apple silicon"

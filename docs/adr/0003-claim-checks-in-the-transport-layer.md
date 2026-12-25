@@ -13,7 +13,7 @@ Python ones) should not need to care about either.
   (`fanferro.encoding=base64`) and offloads bodies above the threshold to S3, replacing them with a
   pointer (`fanferro.claim-check`) that carries bucket/key and/or a presigned URL, size and SHA-256.
 * The AWS SQS/SNS Extended Client pointer format (`ExtendedPayloadSize`) is supported for reading
-  always and for writing on request, for interoperability with Java/Python services.
+  without a setting (from the client's own bucket and those in `allowed_buckets`) and for writing on request, for interoperability with Java/Python services.
 * Receiving resolves pointers before envelopes see the message. URL fetches are restricted to an
   allow-list of hosts to prevent SSRF via crafted messages, and size-capped. By default the list
   holds the endpoints of S3 (until 0.7 any host under AWS's domains, which included load balancers
