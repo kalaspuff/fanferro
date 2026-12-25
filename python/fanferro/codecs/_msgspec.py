@@ -65,6 +65,8 @@ class MsgspecCodec(SettingsEquality):
         except msgspec.DecodeError as error:
             name = getattr(target, "__name__", target)
             raise DecodeError(f"cannot decode {name}: {_without_values(error)}") from None
+        except RecursionError:
+            raise DecodeError("message body is nested too deeply to decode") from None
 
     def type_name(self, target: Any) -> str | None:
         return None
