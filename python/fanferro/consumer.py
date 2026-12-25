@@ -454,6 +454,15 @@ class _Slot:
             self._consumer._blocked -= 1
 
 
+def _reported(message: Message[Any], error: BaseException) -> bool:
+    """Whether the engine emitted ``message.ack_failed`` for ``error`` itself, as it does for each delete that fails.
+
+    Not when nothing was deleted: a message settled twice, or a claim on it that could not be kept.
+    """
+    deleted = message.outcome in ("acked", "discarded") and isinstance(message.delivery, Delivery)
+    return deleted and not isinstance(error, LeaseError)
+
+
 class _Settler:
     """Settles messages for the consumer (used by :class:`Message` methods)."""
 
@@ -2735,7 +2744,8 @@ class Consumer:
                     message._begin("acked")
                     message.delivery.ack_in_background()
             except (LeaseError, FanferroError) as error:
-                self._emit(EventKind.MESSAGE_ACK_FAILED, "failed to ack message", message=message, exception=error)
+                if not _reported(message, error):
+                    self._emit(EventKind.MESSAGE_ACK_FAILED, "failed to ack message", message=message, exception=error)
                 return
         elif message.outcome not in ("acked", "discarded"):
             self._note_tried(message)
@@ -2921,12 +2931,13 @@ class Consumer:
             try:
                 await asyncio.shield(task)
             except FanferroError as settle_error:  # LeaseError, ShutdownError and AWS errors
-                self._emit(
-                    EventKind.MESSAGE_ACK_FAILED,
-                    f"could not settle message ({settlement.operation}); it will be redelivered",
-                    message=message,
-                    exception=settle_error,
-                )
+                if settlement.operation == "extend" or not _reported(message, settle_error):
+                    self._emit(
+                        EventKind.MESSAGE_ACK_FAILED,
+                        f"could not settle message ({settlement.operation}); it will be redelivered",
+                        message=message,
+                        exception=settle_error,
+                    )
             except Exception as settle_error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                 self._emit(
                     EventKind.CONSUMER_ERROR,
@@ -3144,12 +3155,13 @@ class Consumer:
         try:
             await self._settler_of(message).perform(message, action, reason, error, delay, failure)
         except (LeaseError, ShutdownError) as settle_error:
-            self._emit(
-                EventKind.MESSAGE_ACK_FAILED,
-                f"could not settle message ({action}); it will be redelivered",
-                message=message,
-                exception=settle_error,
-            )
+            if not _reported(message, settle_error):
+                self._emit(
+                    EventKind.MESSAGE_ACK_FAILED,
+                    f"could not settle message ({action}); it will be redelivered",
+                    message=message,
+                    exception=settle_error,
+                )
         except FanferroError as settle_error:
             self._emit(
                 EventKind.CONSUMER_ERROR,
@@ -3183,12 +3195,13 @@ class Consumer:
             else:
                 await message.discard(reason)
         except (LeaseError, ShutdownError) as settle_error:
-            self._emit(
-                EventKind.MESSAGE_ACK_FAILED,
-                f"could not settle message ({operation}); it will be redelivered",
-                message=message,
-                exception=settle_error,
-            )
+            if not _reported(message, settle_error):
+                self._emit(
+                    EventKind.MESSAGE_ACK_FAILED,
+                    f"could not settle message ({operation}); it will be redelivered",
+                    message=message,
+                    exception=settle_error,
+                )
         except FanferroError as settle_error:
             self._emit(
                 EventKind.CONSUMER_ERROR,
