@@ -439,8 +439,6 @@ While both versions run:
   of the later version removes it.
 * 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
   later versions, so a message with such an id may be processed once by each.
-* An inbox table copied from the guide of 0.14 or earlier has the message id alone as its key, and the recipe now has the queue in
-  it too: [insert both for a while](patterns.md#idempotent-consumer-inbox), or a message applied before may be applied again.
 
 Since 0.14, a message is given up only once a handler has had it, unless it is far past `max_attempts`. That changes what a
 handler has to stand:
