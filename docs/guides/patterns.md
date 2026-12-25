@@ -463,6 +463,10 @@ second, the default `ttl` of 7 days would be 60 million ids (about 12 GB) with `
 Give the in-memory store a shorter `ttl`, such as `idempotent(ttl=timedelta(hours=1))`: duplicates
 from publishers and redeliveries after a lost delete usually arrive within minutes.
 
+A message skipped as a duplicate is deleted, not dead-lettered: if the key was wrong, its publisher has to send it again.
+And a store knows nothing of keys made another way, so after a change of `key=` a message that was handled under the old
+one runs again: send only those that were skipped.
+
 The message id is the publisher's (`fanferro.id`, stable across its retries). Messages without one
 (AWS notifications, producers outside fanferro) get the SQS message id, and AWS's own duplicate
 notifications arrive as separate SQS messages with ids of their own: key those on the body, such as

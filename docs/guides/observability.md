@@ -160,6 +160,9 @@ nothing although the queue has messages, because [too many are in
 flight](failure-handling.md#too-many-messages-in-flight). (A consumer that polls a standard queue with
 `wait_time=0` gets `receive.failed` with `OverLimit` instead.)
 
+So is `config.warning`, logged once per process on `fanferro.config`: it names mistakes that raise nothing, such as an
+outbox relay that nobody runs.
+
 Another is `credentials.load_failed`: the source of the AWS credentials is down, and calls go on with the ones in hand
 for the next `expires_in` seconds ([credentials](deployment.md#credentials-and-regions)).
 

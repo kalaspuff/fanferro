@@ -503,8 +503,9 @@ async def alert(event: fanferro.Event) -> None: ...
 ```
 
 Alert on: `message.dead_lettered` and `message.dead_letter_failed`, the length of dead-letter queues (SQS moves messages there
-without an event), `lease.lapsed` (handled twice), `payload.unavailable`, `client.health().not_ready()` for minutes, and
-more `message.duplicate` than you expect.
+without an event), `lease.lapsed` (handled twice), `payload.unavailable`, `client.health().not_ready()` for minutes,
+more `message.duplicate` than you expect, and `config.warning`: logged once per process, as a warning, it often names the
+cause of messages that go missing without an error.
 
 Async hooks are bounded: at most `client.events.max_pending_hooks` (1,000) run at once (later
 events skip them and are reported as `events.dropped`), and `client.close()` cancels hooks still

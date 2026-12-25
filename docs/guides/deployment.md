@@ -642,6 +642,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
   received with it each time. SQS counts that, and another execution environment cannot know that no handler had them: when their
   turn comes, their first failure is their last. (A consumer receives [one message at a time](consuming.md#fifo-queues)
   in that case; a function cannot.) `maxReceiveCount` should be at least twice `max_attempts` there.
+* An invocation that Lambda throttles, or that dies before the handler, is a receive too and so counts as an attempt, unseen:
+  reserve enough concurrency, and allow a few attempts more than the handler needs.
 * Keep `RetryPolicy.max_attempts` at most the redrive policy's `maxReceiveCount`, as for consumers,
   and the queue's visibility timeout at least six times the function timeout (AWS's advice:
   Lambda may retry an invocation of a batch that is still invisible).

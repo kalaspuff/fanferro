@@ -49,8 +49,10 @@ async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
 ```
 
 A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
-charge again until the row is deleted. Store the outcome in the row too, and return when it says done: a late copy of a message that
-succeeded is no case for a person. A `message.receive_count > 1` in place of the table misses copies that the publisher or an
+charge again until the row is deleted. Two copies are no case for a person, so let the row tell them apart. Store the outcome
+in it, and return when it says done. Store when the call began, and `raise fanferro.Retry(delay=60)` while the call may still
+run: that copy came beside the first. Look for rows that began long ago without an outcome too, as a crashed worker's message may
+not have reached the dead-letter queue yet. A `message.receive_count > 1` in place of the table misses copies that the publisher or an
 outbox relay sent twice.
 
 ### A message that crashes its workers
