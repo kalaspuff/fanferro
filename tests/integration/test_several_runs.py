@@ -553,3 +553,18 @@ def test_a_run_left_behind_by_a_closed_event_loop_is_in_nobodys_way() -> None:
                 with contextlib.suppress(RuntimeError):
                     coroutine.close()
         gc.collect()
+
+
+async def test_a_run_that_ends_leaves_a_consumer_alone_that_the_application_started(
+    memory_client: fanferro.Client,
+) -> None:
+    # Its relay waits for consumers that are being stopped, and stops none that goes on.
+    consumer = memory_client.consumer("runs-alone", _ignore, wait_time=1)
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    async with memory_client:
+        await consumer.start()
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        memory_client.stop()
+        await asyncio.wait_for(run, 10)
+        assert (relay.state, consumer.state) == ("stopped", "running")
