@@ -64,7 +64,7 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLES = ROOT / "tests" / "samples" / "wire"
-RELEASES = ("0.10.1", "0.11.0", "0.12.0", "0.13.0")
+RELEASES = ("0.10.1", "0.11.0", "0.12.0", "0.13.0", "0.14.0")
 MAIN = "main"
 
 type Json = dict[str, Any]
