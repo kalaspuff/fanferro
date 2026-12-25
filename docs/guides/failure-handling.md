@@ -24,7 +24,7 @@ The attempt number is SQS's receive count (plus the attempts of requeued copies)
 knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
 untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
 failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
-`on_exhausted` applies if that fails. A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
+`on_exhausted` applies if that fails or asks for a retry (a released message is received again first). A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
 again by the process that saw it fail. Only more than five attempts past `max_attempts` (on a FIFO queue past attempt 20, or twice `max_attempts`
 if that is more) is it taken for one that crashes its workers, and given up without another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
 queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (5, and 20 on FIFO queues). Messages whose handler could not run, since
@@ -49,7 +49,8 @@ async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
 ```
 
 A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
-charge again until the row is deleted. Two copies are no case for a person, so let the row tell them apart. Store the outcome
+charge again until the row is deleted. For messages without a publisher's id (sent by boto3 or an AWS service), key the row on
+the payment's own id: `message.id` is SQS's then, and a redrive or `strategy="requeue"` changes it. Two copies are no case for a person, so let the row tell them apart. Store the outcome
 in it, and return when it says done. Store when the call began, and `raise fanferro.Retry(delay=60)` while the call may still
 run: that copy came beside the first. Look for rows that began long ago without an outcome too, as a crashed worker's message may
 not have reached the dead-letter queue yet.
@@ -60,7 +61,8 @@ outbox relay sent twice.
 
 When you add the record to consumers that ran without one, or upgrade them from 0.13, messages that the old ones tried come back without a
 row. For as long as the queue keeps messages (4 days by default), also reject those that were received before, after the
-check above, so that the row stays and a redrive does not call again:
+check above, so that the row stays and a redrive does not call again. Don't redrive dead letters of that time unchecked: they
+arrive as attempt 1, without a row.
 
 ```python
 if message.attempt > 1:
@@ -74,15 +76,16 @@ it. So it comes back after its visibility timeout and crashes the next process, 
 
 | Queue | Crashes with `max_attempts=5` | with `max_attempts=3` | over about |
 | --- | --- | --- | --- |
-| standard | 10 (`max_attempts + 5`) | 8 | 10 minutes |
+| standard | 10 (`max_attempts + 5`) | 8 | 7 minutes |
 | FIFO | 20 | 20 | 15 minutes |
 
 (At a visibility timeout of 30 seconds and processes that are back within a minute.) SQS ends it earlier where the queue
 has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
-minutes): over two hours in all. It takes 10 crashes on a standard queue then, also with a lower `maxReceiveCount`, since what waits for a
-claim goes back as a copy whose receives SQS counts anew. It takes about 9 on a FIFO queue. A message without a publisher's
-id goes back itself, unless a `key=` of yours leaves SQS's id out: 5 crashes at the defaults, in about an hour, and 2 with a `DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
+minutes): about two hours in all. It takes as many crashes as in the table on a standard queue then, also with a lower `maxReceiveCount`, since
+what waits for a claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. A message without a publisher's id
+goes back itself, unless your `key=` reads neither `message.id` (SQS's then) nor `message.sqs_message_id`: 5 crashes at the defaults, in about an hour, and 2 with a
+`DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
 `max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does while copies are sent: it runs again after each claim
 until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
@@ -122,7 +125,7 @@ consumer = client.consumer(
 * `"visibility"` (default): `ChangeMessageVisibility` to the backoff delay. Cheap; the SQS receive
   count keeps growing; delays up to 12 hours; a FIFO group is blocked while its message waits.
 * `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. Resets the SQS
-  receive count (a queue `RedrivePolicy` never cuts the sequence short) and supports delays up to
+  receive count (a queue `RedrivePolicy` never cuts the sequence short before `max_attempts`) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers
   emit a `config.warning`); keep `"visibility"` there. SQS refuses a copy larger than the queue's `MaximumMessageSize`,
@@ -159,7 +162,7 @@ that was refused knows of it: another process, also the same one restarted, runs
 [far past `max_attempts`](#a-message-that-crashes-its-workers), applies `on_exhausted` at once, so `"discard"` deletes it. SQS moves it by
 itself once it was received `max_receive_count` times, with its source but without a reason.
 The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
-where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
+where that would hold up others: for a handler that settles the message itself (`await message.dead_letter()`), and while many messages are
 kept already (twice as many as may be in flight; on a FIFO queue one for every 20, and at least one).
 A copy whose answer was lost may be in the DLQ, so an outage can leave several there, as each receive always could.
 
@@ -456,12 +459,12 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
 * The receive loops back off on errors (1 s → 10 s) and recover by themselves. A long poll that
   gets no answer is given up 15 s after its wait time, so that health checks tell an outage from a consumer that
   is stuck; the receives after it wait for a second only until one succeeds, so that consumers are back within
-  seconds of the network. `receive.failed` and `lease.extension_failed` are emitted at most once a minute for the same error;
+  half a minute of the network. `receive.failed` and `lease.extension_failed` are emitted at most once a minute for the same error;
   the metrics (`receive_errors`, `lease_extension_failures`) count every failure.
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
-* Settlement (deletes, visibility changes) is batched and retried; failures emit
-  `message.ack_failed` (the message will be redelivered - handlers must be idempotent).
+* Settlement (deletes, visibility changes) is batched, and retried where that is safe. A delete that fails emits
+  `message.ack_failed`, the retry of a failed handler `consumer.error`, and an awaited `message.retry()` or `release()` raises in the handler; the message is redelivered (handlers must be idempotent).
 * Publishing uses stable message ids, so retries are deduplicated on FIFO destinations and by
   idempotent consumers on standard ones.
 

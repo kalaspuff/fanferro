@@ -8,8 +8,8 @@ Three rules hold for all of them:
 * A stop reaches every `run()` **from its call on**, also one whose task has not begun yet (it then starts nothing), and
   one that still starts. It says nothing about a `run()` that is called later.
 * A stop that has begun **goes on** when whoever waits for it is cancelled.
-* After a stop returned, no handler begins, and what was received and not finished is back in its queue
-  (`release_unfinished`).
+* Once `await consumer.stop()`, `await client.close()` or `client.run()` returned, no handler begins, and what was received
+  and not finished goes back to its queue (`release_unfinished`). `client.stop()` and `relay.stop()` only ask.
 
 ## Consumer
 

@@ -13,7 +13,8 @@ await queue.send(ResizeImage(...))        # queue.send is queue.publish in SQS t
 Anything a [codec](message-formats.md) understands: pydantic models, dataclasses, `msgspec.Struct`,
 protobuf messages, dicts/lists/numbers (JSON), `str` (text) and `bytes`. The message type defaults
 to the class's registered name (`@fanferro.message_type(...)`), the protobuf full name, or the class
-name; plain values (dict, str, bytes...) have no type unless you pass `type=`.
+name; plain values (dict, str, bytes...) have no type unless you pass `type=` (a CloudEvents
+message then has the type `message`).
 
 ## Options
 
@@ -51,9 +52,9 @@ At most **100 attributes** per message, including fanferro's (`fanferro.id` with
 envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
 is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
 offloaded payload). SQS refuses more, and SNS would take them and drop the message for its raw
-subscriptions without an error. Names starting with `fanferro.` are reserved. Header integers fit in 64 bits
+subscriptions without an error. Names starting with `fanferro.` are reserved: attributes with one are refused, and a header with one is hidden from the consumer. Header integers fit in 64 bits
 (send larger ones as text). An empty body (`b""` or `""` with the raw envelope) is refused too, as
-SQS and SNS refuse it. Violations raise `ValidationError` before any network call.
+SQS and SNS refuse it. Violations raise `ValidationError` before any network call (in a batch, that entry fails).
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves
 room. AWS raised the limit from 10 in 2026. Names, types and values count toward the message size.
 
@@ -74,35 +75,33 @@ sent, so its value may read as a `Decimal` where raw delivery gives an `int`.
 result = await queue.send_batch([ResizeImage(id=i) for i in range(100)], attributes={"source": "import"})
 ```
 
-Batches are split into calls of up to 10 entries, and of at most 1 MiB in all to a queue
-(whatever its `MaximumMessageSize`, which limits each message) or the topic's maximum message size
-to a topic. Up to eight calls are in flight at
-once, and up to sixteen payload uploads (see large payloads); a slow call or upload does not hold
-back the others, which start as soon as a slot is free. On FIFO destinations the message groups are spread over up to eight lanes (one per ten
-entries, a group always in the same lane), and each lane sends its calls one after another, with
-the retries of a call before its next one, so that each message group keeps its order. Entries the
-service reports as failed with retryable errors are retried, up to `publish_retry_attempts` in all.
-SQS and SNS store the entries of a FIFO batch call independently, so a FIFO entry is not retried
-once a later message of its group in the same call was stored (it would land after it), and once a
-message of a group fails (in a call, or before it was sent: validation, an upload), the group's later
-messages are not sent: they fail with its error. Send a group's failed messages again in order, from the first that failed.
-A call that fails as a whole (throttling, a timeout, a 5xx) has been retried by the AWS SDK already
-(`aws_retry`) and is not retried again: its error becomes the result of each of its entries, as
-`publish()` raises it. A call that SNS refuses as invalid is the exception: SNS refuses all of a call for
-one entry it finds invalid, where SQS fails that entry. Its
-entries are sent again one by one, so that only those SNS refuses fail. If some entries still fail, `BatchPublishError` is raised after the others
-were sent (`error.result.failed` lists them).
-Pass `raise_on_failure=False` to inspect `result.failed`. Cancelling a `send()`, `publish()` or batch
-(a timeout, a cancelled task) does not take back what was under way: messages whose call had started
-may still arrive, so treat a cancelled publish like a failed one that may have been sent. The options of a batch apply to the plain
-bodies; an `OutgoingMessage` in the batch keeps its own.
+**How a batch is sent.** In calls of up to 10 entries, and of at most 1 MiB in all to a queue (whatever its `MaximumMessageSize`,
+which limits each message) or the topic's maximum message size to a topic. Up to eight calls are in flight at once, and up to sixteen
+payload uploads (see large payloads). On FIFO destinations the message groups are spread over up to eight lanes (one per ten entries),
+and each lane sends its calls, and their retries, one after another, so that each group keeps its order.
+
+**What is retried.** Entries the service reports as failed with retryable errors, up to `publish_retry_attempts` in all; a FIFO
+entry not once a later message of its group in the same call was stored, as it would land after it. A call that
+fails as a whole (throttling, a timeout, a 5xx) has been retried by the AWS SDK already (`aws_retry`): its error becomes the result of
+each of its entries. SNS refuses all of a call for one entry it finds invalid: fanferro sends those entries again one by one,
+so that only those SNS refuses fail.
+
+**What fails.** `BatchPublishError` is raised after the others were sent (`error.result.failed` lists the entries); pass
+`raise_on_failure=False` to inspect `result.failed` instead. Once a message of a FIFO group fails, also before it was sent (validation, an
+upload), the group's later messages are not sent and fail with its error: send the group's failed messages again in order, from
+the first that failed.
+
+Cancelling a `send()`, `publish()` or batch (a timeout, a cancelled task) does not take back what was under way: messages whose call had
+started may still arrive, so treat a cancelled publish like a failed one that may have been sent. The options of a batch apply to
+the plain bodies; an `OutgoingMessage` in the batch keeps its own.
 
 ## FIFO
 
 Destinations whose name ends in `.fifo` are FIFO. Every message needs a group id (pass `group_id=`
 or declare `client.topic("x.fifo", group_id=lambda m: m.body.account_id)`). The message id is the
 deduplication id unless content-based deduplication is enabled or you pass `deduplication_id`, so
-publishing the same message again within five minutes is a no-op.
+publishing again with the same `id=` (or the same `OutgoingMessage`) within five minutes is a no-op. Each `publish(body)` without one gets a
+new id, and is stored again unless deduplication is content-based.
 
 ## Size limits
 
