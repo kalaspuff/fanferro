@@ -134,7 +134,8 @@ outbox relay is running and publishes. A client without consumers and relays is 
 connected and provisioned. A consumer that stopped counts until it is started again, or until another
 is created with its queue and name once it has stopped or is stopping: that one takes its place. One
 that is not to run again leaves with `client.remove(consumer)`: a stop alone does not tell the client
-whether a start follows. A relay that stopped counts until another of its store and name runs.
+whether a start follows. A relay that stopped counts until it runs again or another of its store and name does,
+or until `client.remove(relay)`.
 `/readyz` turns to 503
 
 * before the consumers and relays run, and as soon as SIGTERM (or `client.stop()`) begins the shutdown, while

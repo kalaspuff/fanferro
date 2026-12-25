@@ -374,10 +374,8 @@ class _Settler:
         if delay is None:
             delay = policy.backoff.delay(message.attempt)
         if policy.strategy == "requeue":
-            await self._call(
-                message, lambda delivery: delivery.requeue(message.attempt, min(delay, _MAX_REQUEUE_DELAY))
-            )
             message.outcome = "requeued"
+            await self._send_back_copy(message, message.attempt, delay, delay)
         else:
             await self._call(message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY)))
 
@@ -426,7 +424,18 @@ class _Settler:
             return
         if delay is None:
             delay = self._consumer.retry_policy.backoff.delay(message.attempt)
-        await self._call(message, lambda delivery: delivery.requeue(message.attempt, min(delay, _MAX_REQUEUE_DELAY)))
+        await self._send_back_copy(message, message.attempt, delay, delay)
+
+    async def _send_back_copy(self, message: Message[Any], attempt: int, delay: float, otherwise: float) -> None:
+        """Sends a copy in place of the message, which itself comes back after ``otherwise`` if it is too large."""
+        copy_after, back_after = min(delay, _MAX_REQUEUE_DELAY), min(otherwise, _MAX_VISIBILITY_DELAY)
+        delivery = self._delivery(message)
+        try:
+            await self._call(message, lambda delivery: delivery.requeue(attempt, copy_after, otherwise=back_after))
+        finally:  # also when the message could not go back itself either
+            if delivery.copy_refused:
+                message.outcome = "retried"
+                self._consumer._warn_of_refused_copy(message)
 
     async def dead_letter(self, message: Message[Any], reason: str, error: BaseException | None) -> None:
         consumer = self._consumer
@@ -872,6 +881,7 @@ class Consumer:
         self._handed_back: dict[str, int] = {}
         self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
+        self._copy_refused = False  # reported: SQS takes no copies of messages larger than its queue's limit
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
         self._whole_batches = False  # set by a Lambda handler whose failed records return the whole batch
         self._settler = _Settler(self)
@@ -1157,8 +1167,10 @@ class Consumer:
         await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
         earlier = set(self._tasks)  # a batch handler of an invocation that was cut off, still ending
-        for in_order in self._in_order(accepted):
-            self._waiting += 1  # the first one of each is on its way, which batches wait for
+        in_orders = self._in_order(accepted)
+        # The first one of each is on its way, which batches wait for: an eager task factory runs each task right here.
+        self._waiting += len(in_orders)
+        for in_order in in_orders:
             self._spawn(self._run_records(in_order))
         del accepted  # a delivery nothing else holds must be dropped when its task ends
         tasks = self._tasks - earlier
@@ -2760,27 +2772,30 @@ class Consumer:
         attributes = message.raw_attributes
         room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
         copy = room and self._copies and time.monotonic() >= self._no_copies_until
+        itself_after = delay
+        if claim is not None:
+            # Its next receive is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
+            itself_after = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
+            limit = self.retry_policy.max_attempts
+            given_up = self.dead_letter_policy.on_exhausted != "retry"
+            if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
+                # And an attempt for any other process, for which the next receive is the last one: it should
+                # find the claim over, as the receives after it lead to ``maxReceiveCount``.
+                itself_after = max(itself_after, claim)
         message._begin("requeued" if copy else "retried")
         try:
             if copy:
                 # The copy's receive is attempt (attempt - 1) + 1: the same attempt as this one.
                 attempt = message.attempt - 1
-                await self._settler_of(message)._call(
-                    message, lambda delivery: delivery.requeue(attempt, min(delay, _MAX_REQUEUE_DELAY))
-                )
+                try:
+                    await self._settler_of(message)._send_back_copy(message, attempt, delay, itself_after)
+                finally:
+                    if delivery.copy_refused:
+                        self._note_handed_back(delivery)
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
-                if claim is not None:
-                    # But it is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
-                    delay = min(delay * 2 ** min(delivery.receive_count - 1, 10), max(delay, _MAX_REQUEUE_DELAY))
-                    limit = self.retry_policy.max_attempts
-                    given_up = self.dead_letter_policy.on_exhausted != "retry"
-                    if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
-                        # And an attempt for any other process, for which the next receive is the last one: it should
-                        # find the claim over, as the receives after it lead to ``maxReceiveCount``.
-                        delay = max(delay, claim)
                 await self._settler_of(message)._call(
-                    message, lambda delivery: delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
+                    message, lambda delivery: delivery.nack(min(itself_after, _MAX_VISIBILITY_DELAY))
                 )
         except (LeaseError, ShutdownError) as settle_error:
             self._emit(
@@ -2791,7 +2806,8 @@ class Consumer:
             )
         except FanferroError as settle_error:
             # Refused credentials are access errors too, but they pass, and a receive needs them as well.
-            if copy and isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or ""):
+            denied = isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or "")
+            if denied and copy and not delivery.copy_refused:  # else it is the visibility change that was denied
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
                 # The consumer needs no permission to send to its queue otherwise.
                 now = time.monotonic()
@@ -2812,6 +2828,19 @@ class Consumer:
                 message=message,
                 exception=settle_error,
             )
+
+    def _warn_of_refused_copy(self, message: Message[Any]) -> None:
+        if self._copy_refused:
+            return
+        self._copy_refused = True
+        self._emit(
+            EventKind.CONFIG_WARNING,
+            f"SQS refused the copy of a message that consumer {self.name} sends back to its queue, most likely as it "
+            "is larger than the queue's MaximumMessageSize (which SNS deliveries need not keep to): such messages go "
+            "back themselves, which counts towards maxReceiveCount. Raise the queue's maximum message size (reported "
+            "once per consumer)",
+            message=message,
+        )
 
     @property
     def _copies(self) -> bool:

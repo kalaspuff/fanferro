@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -1189,3 +1189,111 @@ async def test_dead_letter_events_name_the_queue_that_holds_the_message(
         await queue.send({"n": 1})
         await wait_for(lambda: bool(events))
     assert [event.fields["dead_letter_queue"] for event in events] == [expected]
+
+
+@pytest.mark.parametrize("on_exhausted", ["dead_letter", "discard"])
+async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
+    memory_client: fanferro.Client, name: Any, on_exhausted: Literal["dead_letter", "discard"]
+) -> None:
+    # SNS delivers what is larger than the queue's MaximumMessageSize, but SQS takes no copy of it. Without one the
+    # message came back after its visibility timeout instead, each time an attempt, and was given up unseen.
+    warnings: list[fanferro.Event] = []
+    errors: list[fanferro.Event] = []
+    memory_client.on("config.warning", warnings.append)
+    memory_client.on("consumer.error", errors.append)
+    queue = memory_client.queue(
+        name("small"),
+        attributes=fanferro.QueueAttributes(visibility_timeout=1, max_message_size=1024),
+        dead_letter=fanferro.DeadLetterQueue(name("small-dlq"), max_receive_count=1000),
+    )
+    topic = memory_client.topic(name("events"))
+    memory_client.subscription(topic, queue)
+    store = InMemoryIdempotencyStore()
+    await store.claim("taken", lock_ttl=9)  # by a worker that crashed
+    handled: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append(message.attempt)
+
+    consumer = memory_client.consumer(
+        queue,
+        handler,
+        wait_time=1,
+        middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=9, retry_delay=1)],
+        retry=fanferro.RetryPolicy(max_attempts=1),
+        dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
+    )
+    async with memory_client:
+        await topic.publish({"text": "x" * 3000})
+        await consume_until(consumer, lambda: bool(handled), timeout=40)
+    assert handled == [1]
+    assert not errors
+    assert len([event for event in warnings if "refused the copy" in event.message]) == 1
+
+
+async def test_a_claimed_message_is_not_tried_by_a_copy_and_a_visibility_change_that_are_refused(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = fanferro.testing.memory_client(broker=broker)
+    warnings: list[fanferro.Event] = []
+    errors: list[fanferro.Event] = []
+    client.on("config.warning", warnings.append)
+    client.on("consumer.error", errors.append)
+    queue = client.queue(
+        name("small"), attributes=fanferro.QueueAttributes(visibility_timeout=1, max_message_size=1024)
+    )
+    topic = client.topic(name("events"))
+    client.subscription(topic, queue)
+    store = InMemoryIdempotencyStore()
+    await store.claim("taken", lock_ttl=2)
+    attempts: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+
+    middleware = [idempotent(store, key=lambda message: "taken", lock_ttl=2, retry_delay=1)]
+    consumer = client.consumer(queue, handler, wait_time=1, heartbeat=False, middleware=middleware)
+    async with client:
+        await topic.publish({"text": "x" * 3000})
+        with broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied", times=1) as fault:
+            await consume_until(consumer, lambda: bool(attempts), timeout=20)
+    assert fault.failures == 1
+    assert len(errors) == 1, "the message came back after its visibility timeout"
+    assert attempts == [1]
+    assert len([event for event in warnings if "refused the copy" in event.message]) == 1
+
+
+@pytest.mark.parametrize("by", ["policy", "action", "call"])
+async def test_a_message_too_large_for_a_copy_is_retried_with_its_delay(
+    memory_client: fanferro.Client, name: Any, by: str
+) -> None:
+    queue = memory_client.queue(
+        name("small"), attributes=fanferro.QueueAttributes(visibility_timeout=30, max_message_size=1024)
+    )
+    topic = memory_client.topic(name("events"))
+    memory_client.subscription(topic, queue)
+    attempts: list[int] = []
+    outcomes: list[str | None] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+        if len(attempts) == 2:
+            return
+        if by == "call":
+            await message.requeue(delay=1)
+            outcomes.append(message.outcome)
+        else:
+            raise fanferro.Requeue(delay=1) if by == "action" else ValueError("again")
+
+    consumer = memory_client.consumer(
+        queue,
+        handler,
+        wait_time=1,
+        retry=fanferro.RetryPolicy(
+            strategy="requeue" if by == "policy" else "visibility", backoff=fanferro.Backoff.constant(1)
+        ),
+    )
+    async with memory_client:
+        await topic.publish({"text": "x" * 3000})
+        await consume_until(consumer, lambda: len(attempts) == 2, timeout=15)  # not after the visibility timeout
+    assert attempts == [1, 2]
+    assert outcomes == (["retried"] if by == "call" else [])

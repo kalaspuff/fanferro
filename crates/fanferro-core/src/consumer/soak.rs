@@ -188,7 +188,7 @@ async fn handle(delivery: Delivery, chaos: Arc<ChaosSqs>, ledger: Arc<parking_lo
         Outcome::Nack => delivery.lease.nack(delay).await,
         Outcome::Release => delivery.lease.release().await,
         Outcome::DeadLetter => delivery.lease.dead_letter("soak", &BTreeMap::new()).await,
-        Outcome::Requeue => delivery.lease.requeue(Some(delay), 2).await,
+        Outcome::Requeue => delivery.lease.requeue(Some(delay), 2, None).await,
         Outcome::Drop => {
             drop(delivery);
             Ok(())

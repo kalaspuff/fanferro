@@ -164,6 +164,7 @@ class _Delivery:
         self.wire = stored.wire
         self.raw_attributes = stored.wire.attributes
         self.lease_status = "buffered"
+        self.copy_refused = False
         self.remaining_visibility = engine.sqs.visibility
         self.sent_at = self.received_at = self.first_received_at = _EPOCH
 
@@ -262,7 +263,7 @@ class _Delivery:
 
         return self._begin(copy, self._delete)
 
-    def requeue(self, attempt: int, delay: float | None = None) -> Awaitable[None]:
+    def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
             wire = self._stored.wire
             copied = wire.replace(attributes={**wire.attributes, "fanferro.attempt": attempt})
