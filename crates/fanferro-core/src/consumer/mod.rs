@@ -1514,12 +1514,13 @@ impl ConsumerEngine {
         }
         drop(buffered);
         let queue = self.inner.settle_queue().filter(|_| release_unsettled);
-        let mut remaining = Vec::new();
+        let (mut remaining, mut extending) = (Vec::new(), Vec::new());
         {
             // At once: a lease that is gone from the table is known to be released here.
             let (mut leases, mut released) = (self.inner.leases.lock(), self.inner.released_by_close.lock());
             self.inner.metrics.in_flight.add(-i64::try_from(leases.len()).unwrap_or(0));
             for (id, entry) in leases.drain() {
+                extending.extend(entry.extending.clone());
                 if queue.is_some() && matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
                     let (outcome, receiver) = watch::channel(None);
                     released.insert(id, receiver);
@@ -1528,10 +1529,9 @@ impl ConsumerEngine {
             }
         }
         if let Some(queue) = queue {
-            // After the extensions in flight, which would hide the messages again.
+            // After the extensions in flight, which would hide the messages again (also those that handlers settle).
             let wait = self.inner.extension_wait();
-            let extensions = remaining.iter().filter_map(|(entry, _)| entry.extending.clone());
-            futures::future::join_all(extensions.map(|extension| async move {
+            futures::future::join_all(extending.into_iter().map(|extension| async move {
                 let ended = tokio::time::timeout(wait, extension.cancelled_owned());
                 let _ = self.inner.give_up.run_until_cancelled(ended).await;
             }))
