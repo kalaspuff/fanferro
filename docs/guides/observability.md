@@ -70,7 +70,8 @@ never reaches fanferro's operations: the first one is reported once on stderr (t
 Install `fanferro[otel]` and configure the OpenTelemetry SDK as usual. Then fanferro:
 
 * creates `send <queue>` / `publish <topic>` producer spans and `process <queue>` consumer spans
-  (messaging semantic conventions; handler spans nest under the consumer span);
+  (messaging semantic conventions; handler spans nest under the consumer span). The span of a batch
+  is an error when any of its messages failed, and says how many;
 * propagates trace context through the carriers you choose:
 
 ```python

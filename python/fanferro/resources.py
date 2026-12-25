@@ -673,7 +673,6 @@ class _Destination(_Resource):
                         transport=transport,
                     )
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
-                    client._telemetry.mark_error(span, error)
                     receipts = [error] * len(entries)
                 for (index, prepared), receipt in zip(entries, receipts, strict=True):
                     if isinstance(receipt, BaseException):
@@ -684,6 +683,8 @@ class _Destination(_Resource):
                                 prepared.destination, self.name, prepared.wire, receipt, prepared.trace_header
                             )
                         results[index] = PublishResult.from_core(receipt, self.name)
+            errors = [result.error for result in results if isinstance(result, BatchFailure)]
+            client._telemetry.mark_failed_entries(span, errors, len(outgoing))
         batch = BatchPublishResult(tuple(r for r in results if r is not None))
         duration = monotonic() - started
         if batch.successful:

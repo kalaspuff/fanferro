@@ -40,7 +40,7 @@ from fanferro._core import traceparent_from_xray, xray_from_traceparent
 from fanferro._fork import ForkSafeLock
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Mapping
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
     from contextlib import AbstractContextManager
 
     # opentelemetry-api is optional (the otel extra): without it, these read as unknown types.
@@ -868,14 +868,21 @@ class TelemetryRuntime:
         ) as span:
             yield span
 
-    def mark_error(self, span: Any, error: BaseException) -> None:
-        """Records ``error`` on ``span``."""
+    def mark_error(self, span: Any, error: BaseException, text: str | None = None) -> None:
+        """Records ``error`` on ``span``, whose status says ``text`` (default: the error's)."""
         if span is None or self._otel is None:
             return
         trace = self._otel["trace"]
         span.record_exception(error)
-        span.set_status(trace.Status(trace.StatusCode.ERROR, str(error) or type(error).__name__))
+        span.set_status(trace.Status(trace.StatusCode.ERROR, text or str(error) or type(error).__name__))
         span.set_attribute("error.type", _error_type(error) or "")
+
+    def mark_failed_entries(self, span: Any, errors: Sequence[BaseException], total: int) -> None:
+        """Records on a batch's ``span`` that ``errors`` of its ``total`` messages were not sent, if any."""
+        if errors:
+            error = errors[0]
+            text = f"{len(errors)} of {total} messages failed: {str(error) or type(error).__name__}"
+            self.mark_error(span, error, text)
 
 
 monotonic: Callable[[], float] = time.perf_counter
