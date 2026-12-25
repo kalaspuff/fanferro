@@ -102,6 +102,7 @@ class EventKind(StrEnum):
     MESSAGE_DEAD_LETTERED = "message.dead_lettered"
     MESSAGE_DEAD_LETTER_FAILED = "message.dead_letter_failed"
     MESSAGE_RELEASED = "message.released"
+    MESSAGE_RELEASE_FAILED = "message.release_failed"
     MESSAGE_DROPPED = "message.dropped"
     LEASE_EXTENDED = "lease.extended"
     LEASE_EXTENSION_FAILED = "lease.extension_failed"
@@ -177,6 +178,7 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.MESSAGE_DEAD_LETTERED: logging.WARNING,
     EventKind.MESSAGE_DEAD_LETTER_FAILED: logging.ERROR,
     EventKind.MESSAGE_RELEASED: logging.DEBUG,
+    EventKind.MESSAGE_RELEASE_FAILED: logging.WARNING,
     EventKind.MESSAGE_DROPPED: logging.WARNING,
     EventKind.LEASE_EXTENDED: logging.DEBUG,
     EventKind.LEASE_EXTENSION_FAILED: logging.WARNING,

@@ -738,17 +738,21 @@ impl EngineInner {
         });
     }
 
-    /// Counts a release that SQS answered, and reports one that succeeded (`message.released`): each of them, also of a
-    /// message whose handler ignored a stop, or that no handler saw.
-    pub(crate) fn report_release(&self, message_id: &str, released: bool) {
-        self.metrics.count_release(released);
-        if released {
-            self.client.events().emit(EventKind::MessageReleased, || {
-                Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", self.settings.queue_name())
-                    .field("sqs_message_id", message_id)
-            });
-        }
+    /// Counts a release and reports what became of it (`message.released` or `message.release_failed`): each of them,
+    /// also of a message whose handler ignored a stop, or that no handler saw.
+    pub(crate) fn report_release(&self, message_id: &str, result: &Result<()>) {
+        self.metrics.count_release(result.is_ok());
+        let kind = if result.is_ok() { EventKind::MessageReleased } else { EventKind::MessageReleaseFailed };
+        self.client.events().emit(kind, || {
+            let event = match result {
+                Ok(()) => Event::new(kind, "message released"),
+                Err(error) => {
+                    let text = "failed to hand a message back; it comes back when its visibility timeout runs out";
+                    Event::new(kind, text).error(error)
+                }
+            };
+            event.field("queue", self.settings.queue_name()).field("sqs_message_id", message_id)
+        });
     }
 
     /// Counts newly leased messages and reports them (`message.received`).
@@ -1534,7 +1538,8 @@ impl ConsumerEngine {
                 }
             }
             for (message, receiver) in replies {
-                self.inner.report_release(&message.message_id, matches!(receiver.await, Ok(Ok(()))));
+                let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
+                self.inner.report_release(&message.message_id, &result);
             }
         }
         if let Some(queue) = self.inner.settle_queue() {

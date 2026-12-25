@@ -474,12 +474,13 @@ class _Slot:
 
 
 def _reported(message: Message[Any], error: BaseException) -> bool:
-    """Whether the engine emitted ``message.ack_failed`` for ``error`` itself, as it does for each delete that fails.
+    """Whether the engine reported ``error`` itself, as it does for each delete or release that fails.
 
-    Not when nothing was deleted: a message settled twice, or a claim on it that could not be kept.
+    (``message.ack_failed`` and ``message.release_failed``.) Not when it made no call: a message settled twice, or a
+    claim on it that could not be kept.
     """
-    deleted = message.outcome in ("acked", "discarded") and isinstance(message.delivery, Delivery)
-    return deleted and not isinstance(error, LeaseError)
+    made = message.outcome in ("acked", "discarded", "released") and isinstance(message.delivery, Delivery)
+    return made and not isinstance(error, LeaseError)
 
 
 class _Settler:
