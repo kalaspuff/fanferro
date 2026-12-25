@@ -1840,7 +1840,7 @@ class OutboxRelay:
                 " so don't run them in a task of your own as well"
             )
             # Often the error of a task that nobody awaits before the shutdown, while no consumer runs.
-            self._emit(EventKind.CONFIG_WARNING, f"nothing was started: {refused}")
+            self._emit(EventKind.CONFIG_WARNING, f"a second run was refused and started nothing itself: {refused}")
             raise RuntimeError(refused)
         running = getattr(self.client, "_running_consumers", None)
         for consumer in running if isinstance(running, set) else ():  # a stand-in for the client may lack it

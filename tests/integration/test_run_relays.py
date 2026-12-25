@@ -671,7 +671,7 @@ async def test_a_second_run_of_a_relay_is_told_when_nobody_awaits_it(memory_clie
         await wait_for(lambda: relay.state == "running")
         run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
         await wait_for(lambda: bool(warnings))
-        assert "nothing was started" in warnings[0]
+        assert "a second run was refused" in warnings[0]
         assert "already running" in warnings[0]
         relay.stop()
         await relaying
