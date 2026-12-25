@@ -78,7 +78,20 @@ async def test_dead_letter_details_name_the_error_only_when_the_policy_includes_
         assert "error_message" not in details
 
 
-async def test_a_handler_that_fails_after_settling_is_counted_and_reported_but_not_settled_again() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("after the ack"),
+        fanferro.Retry("after the ack"),
+        fanferro.Requeue(),
+        fanferro.Reject("after the ack"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_a_handler_that_fails_after_settling_is_counted_and_reported_but_not_settled_again(
+    error: Exception,
+) -> None:
+    # An event that says "retry" would announce a message that is gone.
     client = memory_client()
     failures: list[fanferro.Event] = []
     client.on("message.failed", failures.append)
@@ -87,14 +100,15 @@ async def test_a_handler_that_fails_after_settling_is_counted_and_reported_but_n
     @consumer.route
     async def acks_then_fails(message: fanferro.Message[Any]) -> None:
         await message.ack()
-        raise ValueError("after the ack")
+        raise error
 
     result = await dispatch(consumer, {"id": 1})
     assert result.outcome == "acked"
     assert result.calls == [("ack", {})]
-    assert consumer.stats().failed == 1
+    assert (consumer.stats().failed, consumer.stats().retried) == (1, 0)
     [failure] = failures
     assert failure.message == "handler failed after settling the message"
+    assert failure.exception is error
     assert "action" not in failure.fields
 
 
