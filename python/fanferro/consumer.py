@@ -175,8 +175,9 @@ class _Postpone(HandlerAction):
     Raised by the idempotency middleware for messages whose claim is held elsewhere.
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
-    for a ``RedrivePolicy``); FIFO queues, and messages without room for ``fanferro.attempt``, change
-    the visibility, and only the consumer that postponed the message knows it was no attempt.
+    for a ``RedrivePolicy``); FIFO queues, messages without room for ``fanferro.attempt`` and those
+    whose key holds SQS's id change the visibility, and only the consumer that postponed the message
+    knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
     """
 
@@ -3042,6 +3043,8 @@ class Consumer:
         attributes = message.raw_attributes
         room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
         copy = room and self._copies and time.monotonic() >= self._no_copies_until
+        if claim is not None and message._keyed_by_sqs_id:
+            copy = False  # a copy has another id, and with it a key that finds no claim
         itself_after = delay
         if claim is not None:
             # Its next receive is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
@@ -3210,8 +3213,12 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        if action == "retry" and self.retry_policy.strategy == "requeue" and self._copies:
-            await self._settle_safely(message, "requeue", error, delay=delay)  # no receive for maxReceiveCount
+        # A copy is no receive for ``maxReceiveCount``. With SQS's id in its key it would have another one, which finds
+        # no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
+        keyless = message._unprepared is not None and message._keyed_by_sqs_id
+        copy = self.retry_policy.strategy == "requeue" and self._copies and not keyless
+        if action == "retry" and copy:
+            await self._settle_safely(message, "requeue", error, delay=delay)
         else:
             await self._apply_action(message, action, "retries exhausted", error, delay)
 

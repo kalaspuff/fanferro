@@ -342,9 +342,11 @@ class Message[T]:
         "_clock",
         "_cut_off",
         "_data",
+        "_gave_sqs_id",
         "_handed_back",
         "_held",
         "_json",
+        "_keyed_by_sqs_id",
         "_settled",
         "_settled_as",
         "_settlement_failed",
@@ -400,6 +402,8 @@ class Message[T]:
         self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
         self._held: Any = None  # what middleware does once the message is settled, when its handler has not
         self._cut_off: tuple[float, str] | None = None  # in an invocation: when that ends, and what its error says
+        self._gave_sqs_id = False  # to whoever asked for it (see the idempotency middleware)
+        self._keyed_by_sqs_id = False  # a copy would have another idempotency key (set by the middleware)
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -435,6 +439,8 @@ class Message[T]:
         message._clock = None
         message._held = None
         message._cut_off = None
+        message._gave_sqs_id = False
+        message._keyed_by_sqs_id = False
         message._unprepared = None
         message._body = _UNSET
         message._data = None
@@ -491,9 +497,7 @@ class Message[T]:
         """The message id (envelope id, or the SQS message id for envelope-less messages)."""
         if self.payload.id:
             return self.payload.id
-        if self.delivery is not None:
-            return self.delivery.sqs_message_id
-        return ""
+        return self.sqs_message_id or ""
 
     @property
     def type(self) -> str | None:
@@ -541,6 +545,7 @@ class Message[T]:
     @property
     def sqs_message_id(self) -> str | None:
         """The SQS message id."""
+        self._gave_sqs_id = True
         return self.delivery.sqs_message_id if self.delivery is not None else None
 
     @property
