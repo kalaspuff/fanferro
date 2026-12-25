@@ -2367,7 +2367,11 @@ async fn max_lease_expires_heartbeats() {
 #[tokio::test(start_paused = true)]
 async fn pause_and_resume() {
     let fx = fixture(ClientConfig::default()).await;
-    fx.client.events().set_enabled(&[EventKind::ConsumerPaused, EventKind::ConsumerResumed]);
+    fx.client.events().set_enabled(&[
+        EventKind::ConsumerPaused,
+        EventKind::ConsumerResumed,
+        EventKind::ConsumerStopped,
+    ]);
     let engine = fx.engine(|_| {});
     assert!(!engine.is_paused());
     engine.pause();
@@ -2384,6 +2388,9 @@ async fn pause_and_resume() {
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
+    engine.close(true).await;
+    let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [EventKind::ConsumerStopped], "closed twice, stopped once");
 }
 
 #[tokio::test(start_paused = true)]
