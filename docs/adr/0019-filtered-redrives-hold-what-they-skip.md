@@ -39,6 +39,9 @@ whatever happens to the run.
   exactly the messages it holds as in flight, then takes off those still missing there. It does not take off those it
   moved or deleted, which SQS may have counted out or not, and says `None` rather than 0 when nothing is left of counts
   known to be out of date: too high a number has whoever runs it look again, too low a one hides messages.
+  A run that holds nothing takes visible messages for out of reach when others are in flight (a consumer, or a run
+  that was killed, has the front of their groups), once the counts have held still for 10 seconds: those from the
+  middle of a complete run look the same.
 * FIFO order wins over completeness. SQS hides the rest of a group behind a held message, so a message
   behind one that stays is not moved to a FIFO queue, and the result counts what was out of reach
   (`unreached`). A call to a FIFO queue carries one message of each group, since SQS can fail an entry and

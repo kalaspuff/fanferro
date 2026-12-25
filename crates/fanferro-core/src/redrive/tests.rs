@@ -796,6 +796,71 @@ async fn counts_of_messages_moved_one_by_one_do_not_pass_for_those_the_run_holds
     }
 }
 
+async fn hold_one(client: &Client, queue_url: &str) {
+    let request = ReceiveRequest {
+        queue_url: queue_url.to_owned(),
+        max_messages: 1,
+        wait_time: Duration::ZERO,
+        visibility_timeout: Some(Duration::from_secs(300)),
+        attempt_id: None,
+        repeats: false,
+    };
+    assert_eq!(client.backend().sqs.receive_messages(request).await.unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_behind_one_that_a_consumer_has_are_unreached() {
+    // The run received nothing, and said that the queue was empty.
+    for lag in [0, 5] {
+        let (broker, client) = client();
+        let requests = ["a0", "a1", "a2"].map(|body| grouped(body, "x", "a"));
+        let (dlq, target) = filled(&client, ".fifo", requests).await;
+        broker.lag_message_counts(Duration::from_secs(lag));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        hold_one(&client, &dlq).await;
+        let options = RedriveOptions { to: Some(target), ..options() };
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.unreached), (0, Some(2)), "{lag} s: {report:?}");
+        let report = client.delete_messages(&dlq, &delete("x")).await.unwrap();
+        assert_eq!((report.deleted, report.unreached), (0, Some(2)), "{lag} s: {report:?}");
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let report = client.redrive(&dlq, &options).await.unwrap();
+        assert_eq!((report.moved, report.unreached), (3, Some(0)), "{lag} s: {report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_got_nothing_does_not_take_old_counts_for_an_empty_queue() {
+    // They are from before a consumer received the front of the group: three visible, none in flight.
+    for close in [false, true] {
+        let (broker, client) = client();
+        let requests = ["a0", "a1", "a2"].map(|body| grouped(body, "x", "a"));
+        let (dlq, target) = filled(&client, ".fifo", requests).await;
+        broker.lag_message_counts(Duration::from_secs(50));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        hold_one(&client, &dlq).await;
+        let run = tokio::spawn(client.redrive(&dlq, &RedriveOptions { to: Some(target), ..options() }));
+        if close {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            client.stop_background().await;
+        }
+        let report = run.await.unwrap().unwrap();
+        assert_eq!((report.moved, report.unreached), (0, None), "closed: {close}, {report:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_from_the_middle_of_a_complete_run_are_no_messages_out_of_reach() {
+    let (broker, client) = client();
+    broker.lag_message_counts(Duration::from_secs(30));
+    let requests: Vec<_> = (0..200).map(|n| grouped(&format!("m{n}"), "x", &format!("g{}", n % 20))).collect();
+    let (dlq, target) = filled(&client, ".fifo", requests).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let options = RedriveOptions { to: Some(target), max_per_second: Some(5.0), ..options() };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.unreached), (200, Some(0)), "{report:?}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn closing_the_client_ends_the_wait_for_the_counts() {
     let (broker, client) = client();
