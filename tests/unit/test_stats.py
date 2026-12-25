@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import pickle
@@ -339,3 +340,46 @@ async def test_dispatch_counts_retried_and_discarded_messages_too() -> None:
     await testing.dispatch(consumer, testing.build_message({"action": "retry"}, type="x"))
     await testing.dispatch(consumer, testing.build_message({"action": "discard"}, type="x"))
     assert (consumer.stats().retried, consumer.stats().discarded) == (1, 1)
+
+
+@pytest.mark.parametrize(("settlement", "counted"), [("retry", (1, 0)), ("requeue", (1, 0)), ("discard", (0, 1))])
+async def test_messages_settled_after_their_handler_returned_are_counted(
+    settlement: str, counted: tuple[int, int]
+) -> None:
+    client = testing.memory_client()
+    queue = client.queue("later")
+    held: list[fanferro.Message[Any]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        held.append(message)
+
+    async with client, client.consumer(queue, handle, wait_time=1, auto_ack=False) as consumer:
+        await queue.send({"n": 1})
+        await testing.wait_for(lambda: consumer.stats().processed == 1)
+        assert (consumer.stats().retried, consumer.stats().discarded) == (0, 0)
+        await (held[0].discard() if settlement == "discard" else getattr(held[0], settlement)(delay=60))
+        assert (consumer.stats().retried, consumer.stats().discarded) == counted
+
+
+async def test_a_discard_whose_wait_is_cancelled_is_counted_and_has_its_event() -> None:
+    # The engine deletes the message all the same.
+    client = testing.memory_client()
+    queue = client.queue("cut-off")
+    held: list[fanferro.Message[Any]] = []
+    dropped: list[fanferro.Event] = []
+    client.on(fanferro.EventKind.MESSAGE_DROPPED, dropped.append)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        held.append(message)
+
+    async with client, client.consumer(queue, handle, wait_time=1, auto_ack=False) as consumer:
+        await queue.send({"n": 1})
+        await testing.wait_for(lambda: consumer.stats().processed == 1)
+        discard = asyncio.ensure_future(held[0].discard("not ours"))
+        await asyncio.sleep(0)
+        discard.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await discard
+        await testing.wait_for(lambda: consumer.stats().engine.messages_acked == 1)
+        assert consumer.stats().discarded == 1
+        assert [event.fields["reason"] for event in dropped] == ["not ours"]
