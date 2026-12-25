@@ -1143,7 +1143,7 @@ class Consumer:
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
         self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
-        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that an invocation still waits for
+        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that a message did not wait for
         # How long batches wait for records whose payload may never come: half of that time, not each of them again.
         self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
