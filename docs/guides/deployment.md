@@ -583,6 +583,9 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * The handler keeps one event loop between invocations, and with it the client's connections; Rust
   events and running event hooks are flushed before each invocation returns. In code that runs an
   event loop already (tests, async adapters), `await handler.handle(event, context)`.
+* A cancelled handler has a quarter of a second to end. One that is still at it then (a slow clean-up, a caught
+  `CancelledError`, a blocking call in a thread) no longer holds the response: Lambda freezes it with the environment, and it
+  goes on during the next invocation, while its record may be delivered again. Keep clean-ups short.
 * Each record is handled as soon as its own payload is there. A batch route waits for the event's other records while one
   is still to come, but no longer than `Batch.max_wait`, and not in the second half of the invocation's time; what comes
   later forms another batch.

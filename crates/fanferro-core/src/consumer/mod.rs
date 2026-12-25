@@ -196,13 +196,10 @@ impl Delivery {
         if let Err(finish) = self.lease.try_queue_ack(finish) {
             let delivery = self.clone();
             let inner = &self.lease.inner;
-            inner.settlements.spawn_on(
-                async move {
-                    delivery.lease.start_settling(true).await;
-                    delivery.lease.queue(SettleKind::Delete, finish);
-                },
-                &inner.runtime,
-            );
+            inner.spawn_settlement(async move {
+                delivery.lease.start_settling(true).await;
+                delivery.lease.queue(SettleKind::Delete, finish);
+            });
         }
     }
 
@@ -216,8 +213,7 @@ impl Delivery {
         Done: FnOnce(Result<()>) + Send + 'static,
     {
         let delivery = self.clone();
-        let inner = &self.lease.inner;
-        inner.settlements.spawn_on(async move { done(settle(delivery).await) }, &inner.runtime);
+        self.lease.inner.spawn_settlement(async move { done(settle(delivery).await) });
     }
 }
 
@@ -292,6 +288,9 @@ pub(crate) struct EngineInner {
     decoders: TaskTracker,
     /// Settlements running in the background (see [`Delivery::ack_in_background`]).
     settlements: TaskTracker,
+    /// Those of an engine with `external` messages that began since its last records were accepted (see
+    /// [`ConsumerEngine::wait_settlements`]).
+    since_accepted: Mutex<TaskTracker>,
     rate_limiter: Option<RateLimiter>,
     runtime: tokio::runtime::Handle,
     /// Until when an aborted long poll may still be served by the queue (see
@@ -533,6 +532,16 @@ impl AsRef<[u8]> for ReceivedBody {
 }
 
 impl EngineInner {
+    /// Runs what a settlement still needs in the background. [`ConsumerEngine::close`] waits for it.
+    fn spawn_settlement(&self, settlement: impl Future<Output = ()> + Send + 'static) {
+        if self.settings.external {
+            let settlement = self.since_accepted.lock().track_future(settlement);
+            self.settlements.spawn_on(settlement, &self.runtime);
+        } else {
+            self.settlements.spawn_on(settlement, &self.runtime);
+        }
+    }
+
     /// The settle queue, once the engine started.
     pub(crate) fn settle_queue(&self) -> Option<&SettleQueue> {
         self.settle.get().map(Arc::as_ref)
@@ -1207,6 +1216,7 @@ impl ConsumerEngine {
                 background: Mutex::new(Vec::new()),
                 decoders: TaskTracker::new(),
                 settlements: TaskTracker::new(),
+                since_accepted: Mutex::new(TaskTracker::new()),
                 rate_limiter,
                 runtime,
                 orphaned_receives_until: Mutex::new(None),
@@ -1308,6 +1318,7 @@ impl ConsumerEngine {
                 })
                 .collect()
         };
+        *inner.since_accepted.lock() = TaskTracker::new();
         inner.received(&leased);
         Ok(leased.into_iter().map(AcceptedRecord).collect())
     }
@@ -1319,13 +1330,12 @@ impl ConsumerEngine {
         std::mem::take(&mut *self.inner.deleted.lock())
     }
 
-    /// Waits until the settlements running in the background (acks that were not awaited...)
-    /// completed.
+    /// Waits until the settlements that began since records were last accepted completed, in an engine with
+    /// `external` messages. Earlier ones, which their invocation gave up as SQS was silent, go on beside them.
     pub async fn wait_settlements(&self) {
-        // Settlements can still be spawned on a closed tracker, and closing it for good keeps one
-        // caller from reopening it while another waits for the last of them.
-        self.inner.settlements.close();
-        self.inner.settlements.wait().await;
+        let settlements = self.inner.since_accepted.lock().clone();
+        settlements.close(); // tasks can still be spawned on a closed tracker
+        settlements.wait().await;
     }
 
     /// Waits up to `timeout` for deliveries and returns at most `max` of them. Returns an

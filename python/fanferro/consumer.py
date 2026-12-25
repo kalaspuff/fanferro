@@ -1178,7 +1178,7 @@ class Consumer:
                 for task in pending:
                     task.cancel()
                 # Not for longer than the grace: a handler that is slow to end, or an SQS that is silent as messages go
-                # back, must not take the time in which what was handled is reported. The next one does not wait either.
+                # back, must not take the time in which what was handled is reported.
                 _done, slow = await asyncio.wait(pending, timeout=_DEADLINE_GRACE)
                 self._leave_running(slow)
                 self._tasks.difference_update(pending)

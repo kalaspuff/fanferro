@@ -723,13 +723,10 @@ impl Drop for Lease {
             None => release(),
             Some(extension) => {
                 let wait = self.inner.extension_wait();
-                self.inner.settlements.spawn_on(
-                    async move {
-                        let _ = tokio::time::timeout(wait, extension.cancelled()).await;
-                        release();
-                    },
-                    &self.inner.runtime,
-                );
+                self.inner.spawn_settlement(async move {
+                    let _ = tokio::time::timeout(wait, extension.cancelled()).await;
+                    release();
+                });
             }
         }
     }
