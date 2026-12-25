@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 
 import fanferro
-from fanferro import aws_lambda
+from fanferro import _checks, aws_lambda
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import RecordingSettler, build_message, memory_client
@@ -155,6 +155,23 @@ OPTIONS = [
     for option, parameter in inspect.signature(create).parameters.items()
     if option not in anything and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
 ]
+
+
+def test_only_the_options_that_are_given_are_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Those of client.queue(name), which applications call for each message, took longer than sending it.
+    client, checked = memory_client(), list[str]()
+    monkeypatch.setattr(_checks, "_check", lambda name, value, annotation: checked.append(name))
+    client.queue("orders")
+    client.topic("orders", tags={"team": "shop"})
+    fanferro.Kms("key")
+    assert checked == ["name", "name", "tags", "key_id"]
+
+
+def test_the_defaults_are_of_the_right_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    # They are not checked where they are used.
+    monkeypatch.setattr(_checks, "_defaults", lambda owner: {})
+    for what, create, _ in _callables_and_options():
+        create(*([_noop] if what == "Fallback" else []))
 
 
 @pytest.mark.parametrize(("create", "option"), OPTIONS)
