@@ -29,6 +29,12 @@ def _guide() -> str:
     return resources.files("fanferro").joinpath("AGENT_GUIDE.md").read_text(encoding="utf-8")
 
 
+def _printed(guide: str) -> str:
+    """The text with links to pages that are not installed as URLs; ``patterns.md`` is ``fanferro guide patterns``."""
+    pages = f"https://github.com/kalaspuff/fanferro/blob/v{__version__}/"
+    return guide.replace("](../../", f"]({pages}").replace("](../", f"]({pages}docs/")
+
+
 def _guides() -> dict[str, Path]:
     """The guides on single topics by name: files of the wheel, or of docs/guides in a checkout."""
     package = Path(__file__).resolve().parent
@@ -309,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(sys.stdout, io.TextIOWrapper):
             # Into a pipe or a file Windows writes its ANSI code page, which has no arrows or check marks.
             sys.stdout.reconfigure(encoding="utf-8")
-        sys.stdout.write(guides[args.topic].read_text(encoding="utf-8") if args.topic else _guide())
+        sys.stdout.write(_printed(guides[args.topic].read_text(encoding="utf-8") if args.topic else _guide()))
     elif args.command == "version":
         print(__version__)
     elif args.command == "events":

@@ -752,6 +752,18 @@ def test_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "usage" in capsys.readouterr().out
 
 
+def test_printed_guides_link_to_pages_that_are_not_installed(capsys: pytest.CaptureFixture[str]) -> None:
+    pages = f"https://github.com/kalaspuff/fanferro/blob/v{fanferro.__version__}"
+    main(["guide", "consuming"])
+    printed = capsys.readouterr().out
+    assert f"]({pages}/docs/reference/life-cycle.md)" in printed
+    assert "](failure-handling.md" in printed  # fanferro guide failure-handling
+    main(["guide", "getting-started"])
+    printed += capsys.readouterr().out
+    assert f"]({pages}/examples/README.md)" in printed
+    assert "](../" not in printed
+
+
 @pytest.mark.parametrize("arguments", [["guide"], ["guide", "deployment"]], ids=" ".join)
 def test_guides_are_written_as_utf_8_where_the_locale_has_no_arrows(arguments: list[str]) -> None:
     # As on Windows, whose code page a pipe or a file gets: it raised UnicodeEncodeError.
