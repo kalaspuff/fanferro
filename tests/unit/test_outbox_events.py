@@ -537,3 +537,20 @@ async def test_a_topic_and_a_queue_of_one_name_are_told_apart() -> None:
         ("outbox.destination_refused", "orders", "queue"),
     }
     assert told[2:] == [("outbox.destination_recovered", "orders", "topic")]
+
+
+async def test_two_topics_of_one_name_are_told_apart_by_their_arns() -> None:
+    broker = fanferro.MemoryBroker(account_id="111111111111")
+    client = memory_client(broker=broker)
+    partner = memory_client(broker=broker, account_id="222222222222")
+    outbox = InMemoryOutbox()
+    async with client, partner:
+        for owner in (client, partner):
+            outbox.add(await owner.topic("orders").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("sns:Publish", code="AccessDenied", status=403):
+            await relay.run_once()
+        assert set(relay.health().refusing) == {
+            "orders (arn:aws:sns:us-east-1:111111111111:orders)",
+            "orders (arn:aws:sns:us-east-1:222222222222:orders)",
+        }
