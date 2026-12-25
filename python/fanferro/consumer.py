@@ -2339,6 +2339,9 @@ class Consumer:
         """Forgets the running task (called by the task itself, at its very end)."""
         self._tasks.discard(asyncio.current_task())  # type: ignore[arg-type]
         self._last_activity = time.monotonic()
+        if self._state == "stopped":
+            # A handler outlived the stop: with the client closed too, nothing else fetches what the engine reports.
+            self._client._drain_core_events()
 
     def _forget_finished_tasks(self) -> None:
         """Forgets tasks that ended without :meth:`_task_ended` (cancelled before they ever ran)."""

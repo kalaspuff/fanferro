@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from datetime import timedelta
 from typing import Any, Literal
@@ -1389,3 +1390,42 @@ async def test_an_extension_that_fails_and_is_not_awaited_is_reported() -> None:
         await queue.send({"n": 1})
         await wait_for(lambda: bool(failures) and consumer.stats().engine.messages_acked == 1, timeout=20)
     assert [event.message for event in failures] == ["could not settle message (extend); it will be redelivered"]
+
+
+@pytest.mark.parametrize("settlement", ["automatic", "ack", "discard", "awaited"])
+async def test_an_ack_that_comes_after_the_client_closed_is_reported(
+    client_factory: ClientFactory, name: Any, settlement: str
+) -> None:
+    # The engine reports it, and nothing fetched its events any more.
+    client = client_factory()
+    queue = client.queue(name("orders"))
+    failed: list[fanferro.Event] = []
+    client.on("message.ack_failed", failed.append)
+    began, go_on, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        began.set()
+        try:
+            while not go_on.is_set():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await go_on.wait()
+            if settlement == "ack":
+                message.ack()
+            elif settlement == "discard":
+                message.discard()
+            elif settlement == "awaited":
+                await message.ack()
+        finally:
+            done.set()
+
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.1)
+    consumer = client.consumer(queue, handle, wait_time=1, shutdown=shutdown)
+    async with client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await began.wait()
+    assert failed == []
+    go_on.set()
+    await done.wait()
+    await wait_for(lambda: len(failed) == 1)
+    assert failed[0].fields["queue"] == queue.name
