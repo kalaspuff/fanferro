@@ -52,7 +52,7 @@ Three rules hold for all of them:
 | `run_once()` | one round | `RuntimeError` | `RuntimeError` |
 | `stop()` | a `run()` that has not begun does nothing, a `client.run()` that has not come to it does without it | ends it after its round | nothing more |
 
-A relay that is to stop gives its store 30 seconds for each call, or 5 seconds more than twice the store's own `timeout` if
+A relay that is to stop, or whose `run()` or `run_once()` is cancelled, gives its store 30 seconds for each call, or 5 seconds more than twice the store's own `timeout` if
 that is longer. Then it cancels the call, reports it (`outbox.store_failed`), gives all calls that are left 5 seconds
 together and ends; what it could not mark is published again when the claims run out. A round whose `round_timeout` ran out
 in such a call makes it once more, so a stop can take over a minute while the database hangs. (A method that ignores its cancellation holds it up nevertheless.)
