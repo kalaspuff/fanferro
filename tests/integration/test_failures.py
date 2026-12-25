@@ -1454,7 +1454,7 @@ async def test_each_message_that_cannot_be_handed_back_is_reported_once(name: An
         else:
             await asyncio.sleep(60)
 
-    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=1)
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=1 if by == "batch" else 0, cancel_timeout=1)
     prefetch = 9 if by == "batch" else 1
     consumer = client.consumer(queue, concurrency=1, prefetch=prefetch, wait_time=1, shutdown=shutdown)
     if by == "batch":  # both wait for it to fill when the consumer stops
@@ -1495,14 +1495,16 @@ async def test_a_release_that_sqs_did_not_take_in_time_is_reported_once(name: An
     client.on(["message.release_failed", "message.ack_failed"], events.append)
 
     async def handler(message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(1.8)
         message.release()
 
-    consumer = client.consumer(queue, handler, wait_time=1, visibility_timeout=1, heartbeat=False)
+    consumer = client.consumer(queue, handler, wait_time=1, visibility_timeout=2, heartbeat=False)
     async with client:
         await queue.send({"n": 1})
         with broker.fail("sqs:ChangeMessageVisibility", code="ThrottlingException"):
             await consumer.start()
             await wait_for(lambda: bool(events))
+            await asyncio.sleep(0.2)
             await consumer.stop()
     kinds = [event.kind for event in events]
     assert kinds == ["message.release_failed"] * consumer.stats().engine.release_failures
