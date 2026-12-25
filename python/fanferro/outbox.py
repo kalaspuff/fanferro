@@ -1880,7 +1880,7 @@ class OutboxRelay:
                     count = await self.run_once()
                 except Exception as error:
                     _LOGGER.debug("outbox relay round failed", exc_info=True)  # reported by run_once()
-                    count, failing, self._one_more = 0, True, False
+                    count, failing = 0, True  # a last round that was asked for meanwhile still follows
                     self._give_up(error)
                 else:
                     failing, pause = False, self.poll_interval
