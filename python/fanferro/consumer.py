@@ -1399,6 +1399,8 @@ class Consumer:
         cannot be fetched, and records whose handler did not start for another reason are released.
         """
         engine, loop = self._engine, asyncio.get_running_loop()
+        # What an earlier invocation did not wait for any longer goes on, and must not take the time of this one.
+        going_on = {*self._late, *(held for held in self._held if held.ending)}
         self._deadline = None if timeout is None else loop.time() + timeout
         self._batches_until = None if timeout is None else loop.time() + timeout / 2
         accepted = engine.accept_records(records, timeout)
@@ -1406,8 +1408,6 @@ class Consumer:
         await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
         earlier = set(self._tasks)  # a batch handler of an invocation that was cut off, still ending
-        # What such an invocation did not wait for any longer goes on, and must not take the time of this one.
-        going_on = {*self._late, *(held for held in self._held if held.ending)}
         in_orders = self._in_order(accepted)
         # The first one of each is on its way, which batches wait for: an eager task factory runs each task right here.
         self._waiting += len(in_orders)

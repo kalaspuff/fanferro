@@ -1058,6 +1058,39 @@ async def test_a_store_that_ignores_its_cancellation_does_not_hold_up_the_next_i
         assert response["batchItemFailures"] == []
 
 
+async def test_an_invocation_waits_for_an_earlier_message_that_is_settled_as_it_begins() -> None:
+    client = memory_client()
+    queue = client.queue("orders")
+    go_on, completed = asyncio.Event(), asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.3)
+            await super().complete(key, ttl=ttl)
+            completed.set()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        async def later() -> None:
+            await go_on.wait()
+            await message.ack()
+
+        if message.body["n"] == 1:
+            tasks.append(asyncio.create_task(later()))
+
+    middleware = [fanferro.idempotency.idempotent(Store())]
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, middleware=middleware, auto_ack=False)
+    async with client:
+        for n in (1, 2):
+            await queue.send({"n": n})
+            event = await fanferro.testing.receive_sqs_event(queue)
+            if n == 2:
+                go_on.set()  # the task goes on once the invocation waits for something
+            await handler.handle(event, _Context(remaining=60))
+        assert completed.is_set()
+        await asyncio.gather(*tasks)
+
+
 async def _on_a_fast_enough_machine[T](
     monkeypatch: pytest.MonkeyPatch, invoke: Callable[[float, list[fanferro.Event]], Awaitable[T]]
 ) -> tuple[T, list[fanferro.Event]]:
