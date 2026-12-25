@@ -312,6 +312,11 @@ class _Held:
         """Whether the message was left until its visibility timeout runs out."""
         return self._timer is not None
 
+    @property
+    def ending(self) -> bool:
+        """Whether its message is being settled, or the middleware was told or is being told that it comes back."""
+        return self.settled is not None or self._told is not None
+
     def come_back_after(self, delay: float) -> None:
         """Notes that the message comes back after ``delay`` seconds, unless it is settled or extended before.
 
@@ -1138,7 +1143,7 @@ class Consumer:
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
         self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
-        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that an invocation still waits for
+        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that a message did not wait for
         # How long batches wait for records whose payload may never come: half of that time, not each of them again.
         self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
@@ -1394,6 +1399,8 @@ class Consumer:
         cannot be fetched, and records whose handler did not start for another reason are released.
         """
         engine, loop = self._engine, asyncio.get_running_loop()
+        # What an earlier invocation did not wait for any longer goes on, and must not take the time of this one.
+        going_on = {*self._late, *(held for held in self._held if held.ending)}
         self._deadline = None if timeout is None else loop.time() + timeout
         self._batches_until = None if timeout is None else loop.time() + timeout / 2
         accepted = engine.accept_records(records, timeout)
@@ -1441,11 +1448,12 @@ class Consumer:
         else:
             settled.result()
         deleted = set(engine.take_deleted())
-        if self._held or self._late:  # what is not settled by now comes back, and the process may be frozen
+        late, held = self._late - going_on, self._held - going_on
+        if late or held:  # what is not settled by now comes back, and the process may be frozen
             left = None
             if self._deadline is not None:
                 left = max(self._deadline + _DEADLINE_GRACE - loop.time(), _DEADLINE_GRACE)
-            await asyncio.wait([asyncio.ensure_future(self._end_held()), *self._late], timeout=left)
+            await asyncio.wait([asyncio.ensure_future(self._end_held(held)), *late], timeout=left)
         return deleted
 
     def _in_order(
@@ -2083,9 +2091,10 @@ class Consumer:
         self._late.add(late)
         late.add_done_callback(self._late.discard)
 
-    async def _end_held(self) -> None:
+    async def _end_held(self, held_now: Iterable[_Held] | None = None) -> None:
         """Ends what middleware holds for unsettled messages, which come back, and waits for those being settled."""
-        known = list(self._held)  # not those of a next invocation, which this one may outlast
+        # Not those of a next invocation, which this one may outlast.
+        known = list(self._held if held_now is None else held_now)
         while left := [held for held in known if held in self._held]:  # again: some may be settled meanwhile
             ends: list[asyncio.Future[None]] = [
                 _begun_task(held.end(), f"fanferro-{self.name}-came-back") if held.settled is None else held.settled
