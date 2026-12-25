@@ -70,7 +70,7 @@ one more for what the last handlers added. The grace period has to cover the wor
 * with a `SqliteOutbox` whose database is locked by another writer, [2 x 3 x 30 seconds (`timeout`)](patterns.md#sqlite). Another database
   that hangs can take more than a minute: set a shorter timeout in its driver. What the relay could not mark, it publishes again
   after the next start;
-* what your web server takes, and threads: Python waits up to 5 minutes for a function in `asyncio.to_thread` to return.
+* what your web server takes, and threads: Python does not exit before a function in `asyncio.to_thread` has returned.
 
 Shorten those timeouts, rather than the grace period, to get below a limit:
 
@@ -474,7 +474,7 @@ Other changes of 0.14 that an application may notice:
 * A handler that runs an outbox relay gets a `RuntimeError`, and `run_until_idle()` raises what made its consumer fail.
   `pause()` before a start, or in between two, holds until `resume()`. A stop reaches a `run()` whose task has not begun.
 * A relay that is to stop gives a store that does not answer [30 seconds](../reference/life-cycle.md#outbox-relay), then cancels
-  the call and publishes again what it could not mark; as marking is tried twice, the stop can take over a minute. A store whose own calls take longer needs a longer `timeout`.
+  the call and publishes again what it could not mark. If the round's `round_timeout` ran out in the call, it is made twice, and the stop can take over a minute. A store whose own calls take longer needs a longer `timeout`.
 * In Lambda, one event may reach a batch route in several batches. A payload that S3 is slow to deliver goes back for 10 seconds
   to 45 minutes, which counts as an attempt, instead of holding the invocation. A handler that does not end
   when it is cancelled no longer holds it either.

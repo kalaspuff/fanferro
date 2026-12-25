@@ -13,8 +13,8 @@ await queue.send(ResizeImage(...))        # queue.send is queue.publish in SQS t
 Anything a [codec](message-formats.md) understands: pydantic models, dataclasses, `msgspec.Struct`,
 protobuf messages, dicts/lists/numbers (JSON), `str` (text) and `bytes`. The message type defaults
 to the class's registered name (`@fanferro.message_type(...)`), the protobuf full name, or the class
-name; plain values (dict, str, bytes...) have no type unless you pass `type=` (CloudEvents
-need one: `message`).
+name; plain values (dict, str, bytes...) have no type unless you pass `type=` (a CloudEvents
+message then has the type `message`).
 
 ## Options
 
@@ -52,7 +52,7 @@ At most **100 attributes** per message, including fanferro's (`fanferro.id` with
 envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
 is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
 offloaded payload). SQS refuses more, and SNS would take them and drop the message for its raw
-subscriptions without an error. Names starting with `fanferro.` are reserved: attributes with one are refused, so don't use them for headers either. Header integers fit in 64 bits
+subscriptions without an error. Names starting with `fanferro.` are reserved: attributes with one are refused, and a header with one is hidden from the consumer. Header integers fit in 64 bits
 (send larger ones as text). An empty body (`b""` or `""` with the raw envelope) is refused too, as
 SQS and SNS refuse it. Violations raise `ValidationError` before any network call (in a batch, that entry fails).
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves
@@ -101,7 +101,7 @@ Destinations whose name ends in `.fifo` are FIFO. Every message needs a group id
 or declare `client.topic("x.fifo", group_id=lambda m: m.body.account_id)`). The message id is the
 deduplication id unless content-based deduplication is enabled or you pass `deduplication_id`, so
 publishing again with the same `id=` (or the same `OutgoingMessage`) within five minutes is a no-op. Each `publish(body)` without one gets a
-new id, and is stored again.
+new id, and is stored again unless deduplication is content-based.
 
 ## Size limits
 

@@ -217,7 +217,7 @@ strict bound, and the extra loops only use its free slots
 ([ADR 0012](../adr/0012-receives-follow-the-backlog.md)).
 
 Options in seconds also take a `timedelta` (`handler_timeout=timedelta(minutes=5)`); values out of
-range raise `ConfigurationError` (also a `ValueError`) when the consumer is created, those of `Heartbeat` when it starts.
+range raise `ConfigurationError` (also a `ValueError`) when the consumer is created, a `Heartbeat` interval too long for the visibility timeout when it starts.
 
 Acks and retries are sent in batch calls (`DeleteMessageBatch`, `ChangeMessageVisibilityBatch`)
 of up to ten messages: a batch goes out as soon as it is full, also while earlier calls are still in
@@ -377,7 +377,7 @@ SNS does (nothing of a FIFO topic but confirmations), and
 await consumer.run()                  # start, wait for a stop request or signal, stop gracefully
 async with consumer: ...              # start on enter, stop on exit
 await consumer.start(); ...; await consumer.stop(drain_timeout=10)
-await consumer.run_until_idle()       # tests and batch jobs: stop once the queue is empty (TimeoutError after timeout=30 s: raise it)
+await consumer.run_until_idle()       # tests and batch jobs: stop once the queue is empty (TimeoutError after timeout=30 seconds)
 await consumer.run_until_idle(pending=True)  # ...and nothing waits for a retry or a delay either
 await client.run()                    # all consumers and outbox relays of the client, with signal handling
 ```

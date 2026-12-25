@@ -24,7 +24,7 @@ The attempt number is SQS's receive count (plus the attempts of requeued copies)
 knows were none (see [FIFO queues](consuming.md#fifo-queues)). What it cannot know is that another process handed the message back
 untried: as it stopped, or crashed, with the message prefetched, or since an earlier message of the FIFO group
 failed. So a message that arrives past `max_attempts` is not given up on sight: its handler runs, and
-`on_exhausted` applies if that fails or hands the message back. A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
+`on_exhausted` applies if that fails or asks for a retry (a released message is received again first). A message that then stays in the queue (`"leave"`, no dead-letter queue, or one that refuses it) is not run
 again by the process that saw it fail. Only more than five attempts past `max_attempts` (on a FIFO queue past attempt 20, or twice `max_attempts`
 if that is more) is it taken for one that crashes its workers, and given up without another try. SQS moves it earlier, without a reason and a `message.dead_lettered` event, where the
 queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (5, and 20 on FIFO queues). Messages whose handler could not run, since
@@ -187,7 +187,7 @@ reached until its attempts were used up.
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
-| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt ([FIFO queues, messages without a publisher's id](patterns.md#idempotent-consumer-inbox): longer each time, an attempt for other processes, `message.retry_scheduled`) | `message.requeued` |
+| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
@@ -457,7 +457,7 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched, and retried where that is safe. A delete that fails emits
-  `message.ack_failed`, a retry or release that fails `consumer.error`; the message is redelivered (handlers must be idempotent).
+  `message.ack_failed`, the retry of a failed handler `consumer.error`, and an awaited `message.retry()` or `release()` raises in the handler; the message is redelivered (handlers must be idempotent).
 * Publishing uses stable message ids, so retries are deduplicated on FIFO destinations and by
   idempotent consumers on standard ones.
 
