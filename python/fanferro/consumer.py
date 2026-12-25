@@ -312,6 +312,7 @@ class _Held:
             try:
                 await self.end(message)
             finally:
+                self._consumer._held.discard(self)
                 settled.set_result(None)
 
     async def end(self, message: Message[Any] | None = None) -> None:
@@ -335,7 +336,8 @@ class _Held:
                     cancelled = error
         finally:
             told.set_result(None)
-            self._consumer._held.discard(self)
+            if self.settled is None and self._told is told:  # else a stop still has to wait for what follows
+                self._consumer._held.discard(self)
         if cancelled is not None:
             raise cancelled
 

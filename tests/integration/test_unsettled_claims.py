@@ -216,6 +216,49 @@ async def test_a_settlement_beside_the_release_drops_no_other_claim(
         await consumer.stop()
 
 
+@pytest.mark.parametrize("slow", ["store", "sqs"])
+async def test_a_stop_waits_for_an_ack_that_came_beside_the_release(
+    memory_client: fanferro.Client, name: Any, slow: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Once the release had its answer, the stop no longer knew of the ack, and the key was not marked completed.
+    queue = memory_client.queue(name("beside"), attributes=fanferro.QueueAttributes(visibility_timeout=1))
+    kept: list[fanferro.Message[Any]] = []
+    answers = asyncio.Event()
+
+    class Slow(_Store):
+        async def release(self, key: str) -> None:
+            await super().release(key)
+            await answers.wait()
+
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.3 if slow == "store" else 0)
+            await super().complete(key, ttl=ttl)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    store = Slow()
+    consumer = _consumer(memory_client, queue, handle, middleware=[idempotent(store)])
+    settler_ack = type(consumer._settler).ack
+
+    async def slow_ack(settler: Any, message: fanferro.Message[Any]) -> None:
+        await settler_ack(settler, message)
+        await asyncio.sleep(0.3 if slow == "sqs" else 0)
+
+    monkeypatch.setattr(type(consumer._settler), "ack", slow_ack)
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: store.told == ["release"])
+        ack = kept[0].ack()
+        answers.set()
+        await asyncio.sleep(0.05)
+        await consumer.stop()
+        assert store.told == ["release", "complete"]
+        await ack
+    assert not consumer._held
+
+
 async def _settle(message: fanferro.Message[Any], how: str) -> None:
     await (message.ack() if how == "ack" else message.retry(delay=60))
 
