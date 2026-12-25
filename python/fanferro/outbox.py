@@ -251,6 +251,11 @@ def _prepared_at(record: OutboxRecord) -> datetime:
     return created
 
 
+def _answers(error: BaseException) -> bool:
+    """Whether ``error`` is an answer of SNS or SQS, rather than of S3 or from before the call."""
+    return getattr(error, "service", None) in ("sns", "sqs")
+
+
 class _HeldBack(Exception):  # noqa: N818 - not an error of the record itself
     """A FIFO record not attempted because an earlier record of its group failed this round."""
 
@@ -413,8 +418,8 @@ class _Round:
 
     def oldest_pending(self) -> datetime | None:
         """When the oldest of the records not published (yet) was prepared."""
-        published = set(self.published)
-        return min((_prepared_at(record) for record in self.records if record.id not in published), default=None)
+        done = self.relay._given_up.union(self.published)
+        return min((_prepared_at(record) for record in self.records if record.id not in done), default=None)
 
     def _attempted(self) -> list[OutboxRecord]:
         """The records to publish now: a batch of them, and one for each destination in trouble that is due.
@@ -584,7 +589,8 @@ class _Round:
         # Only records with a large payload need its bucket: the others of the destination go out.
         # (An upload asks STS for the account that owns the bucket; nothing else here does.)
         upload = getattr(error, "service", None) in ("s3", "sts")
-        if refused or _may_pass(error):
+        if refused or _may_pass(error) or _answers(error):
+            # An answer of SNS or SQS, whatever it is, comes after the upload.
             self.relay._note_upload(record, refused=upload)
         if refused:
             self._refused.setdefault(self.relay._destination(record), (self.relay._named(record), error))
@@ -682,6 +688,13 @@ class _Round:
             trouble.took = took.get(destination, 0.0)
             trouble.until = now + trouble.wait
             trouble.accepted = relay._accepted
+        for record, error in self.failed:
+            destination = relay._destination(record)
+            if destination in errors or destination in working or not _answers(error):
+                continue
+            if (trouble := relay._troubles.get(destination)) is not None:
+                # Refused for what it is. Nothing shows yet that others are accepted, but the reason is another now.
+                trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
         for record in self._tried:
             if record.id in slow and (trouble := relay._troubles.get(relay._destination(record))) is not None:
                 trouble.tried[_turn(record)] = True
@@ -1261,6 +1274,8 @@ class OutboxRelay:
         self._last_store_error: RelayFailure | None = None
         self._last_round_at: datetime | None = None
         self._oldest_pending: datetime | None = None
+        self._given_up: set[str] = set()
+        """Records that the latest round gave up."""
         self._warned_store = False
         # Failures for good per record id: rounds of temporary errors, or of waiting behind an earlier
         # record of a FIFO group, are attempts for the store but do not count towards giving up.
@@ -1525,6 +1540,7 @@ class OutboxRelay:
             if not self._troubles:  # else another relay may hold the records that could not be published
                 self._oldest_pending = None
             return 0
+        self._given_up.clear()
         round_ = _Round(self, records)
         self._oldest_pending = round_.oldest_pending()
         cancelled = False
@@ -1823,6 +1839,7 @@ class OutboxRelay:
 
     def _abandoned(self, record: OutboxRecord, error: BaseException, attempts: int) -> None:
         """Reports a record as given up, not again within two minutes when the store has to be told again."""
+        self._given_up.add(record.id)
         now = time.monotonic()
         if now - self._cut_off.get(record.id, -math.inf) < _FORGOTTEN_AFTER:
             return

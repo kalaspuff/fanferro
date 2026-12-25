@@ -653,7 +653,9 @@ class RelayHealth(_HealthSnapshot):
             if there was none).
         refusing: Destinations that refuse every message (a missing permission or topic, expired
             credentials), by name, with their errors. ``"orders (large payloads)"`` is the bucket of the
-            large payloads for ``orders``.
+            large payloads for ``orders``. Here and in :attr:`failing`, one stays until it accepts a record, or is
+            forgotten after two minutes of rounds without one for it. If it answers again, but refuses what is left
+            for what it is, the error is that of the latest record.
         waiting: Records that waited for such destinations in the last round (at most 1,000 are looked at).
         oldest_pending_at: When the oldest record was prepared that the latest round claimed and has not
             published (UTC; ``None``: there was none). Records claimed by another relay, and those that cannot

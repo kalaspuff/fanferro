@@ -23,7 +23,7 @@ Attributes: `messaging.system`, `messaging.destination.name` (and `messaging.ope
 | `messaging.client.sent.messages` | counter | `{message}` | Messages sent or published (with `error.type` when the call failed). |
 | `messaging.client.operation.duration` | histogram | `s` | Duration of publish operations (with `error.type` when they failed). |
 | `messaging.client.consumed.messages` | counter | `{message}` | Messages received. |
-| `messaging.process.duration` | histogram | `s` | Duration of message processing (with `error.type` when the handler raised). |
+| `messaging.process.duration` | histogram | `s` | Duration of message processing (with `error.type` when the handler raised, or a stop cut it off). |
 
 ## Consumer statistics
 
@@ -76,8 +76,9 @@ the same attributes:
 
 `processed`, `failed` and `handler_seconds` have no instrument of their own:
 `messaging.process.duration` records each message's processing (handler and settlement; with
-`error.type` when the handler raised). `decode_failures` is exported as `message_decode_failures`:
-`fanferro.consumer.decode_failures` is the engine's, which counts transport failures only.
+`error.type` when the handler raised, or a stop cut it off). `decode_failures` is exported as
+`message_decode_failures`: `fanferro.consumer.decode_failures` is the engine's, which counts transport
+failures only.
 
 ## Client counters
 
