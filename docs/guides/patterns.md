@@ -195,7 +195,9 @@ Only a topic or queue with a `large_payloads=` of its own must be declared on th
 
 In a process that consumes too, create the relay with the client of the consumers: the same `client.run()` runs
 both. On SIGTERM the consumers drain first; then the relay ends its round, makes one more for what their last
-handlers added (up to `batch_size` rows, the rest waits for the next relay), and marks what it published.
+handlers added (up to `batch_size` rows, the rest waits for the next relay), and marks what it published. So it does
+when you stop the consumers yourself first and then call `client.stop()` or `client.close()`; `relay.stop()` ends it after
+the round in progress, and what was added since waits for the next relay.
 
 A web application that has to start while AWS is out takes `Provisioning.assume()` and `account_id=` (see
 [provisioning](provisioning.md)), and `large_payloads=` without `create_bucket=True`: then neither the start nor
