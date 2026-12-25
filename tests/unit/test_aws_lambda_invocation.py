@@ -188,6 +188,31 @@ async def test_a_batch_handler_that_ends_late_does_not_slow_the_batches_after_it
     await client.close()
 
 
+async def test_an_eager_task_factory_does_not_split_the_batches_of_an_invocation() -> None:
+    # Each record was a batch of its own: none of those behind it seemed to be on its way.
+    client = memory_client()
+    client.queue("orders")
+    router = fanferro.Router()
+    handled: list[int] = []
+
+    @router.route(batch=fanferro.Batch(max_wait=60))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        handled.append(len(messages))
+
+    handler = fanferro.aws_lambda.sqs_handler(client, router)
+    arn = "arn:aws:sqs:us-east-1:000000000000:orders"
+    records = [_record(f"m-{n}", arn) for n in range(5)]
+    loop = asyncio.get_running_loop()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        async with asyncio.timeout(10):
+            assert await handler.handle({"Records": records}, _Context(30)) == {"batchItemFailures": []}
+    finally:
+        loop.set_task_factory(None)
+    assert handled == [5]
+    await client.close()
+
+
 async def test_a_batch_that_waits_for_a_slot_is_not_handled_after_its_invocation() -> None:
     # Its messages were reported as failed, and it ran in the next invocation, once the slot came free.
     client = memory_client()
