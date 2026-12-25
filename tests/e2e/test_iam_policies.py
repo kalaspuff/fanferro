@@ -1,8 +1,8 @@
 """The IAM permissions that the docs name are the ones that fanferro uses.
 
 Every activity of the table in the provisioning guide runs behind ``tests/fault_proxy.py``, which writes down each call
-of AWS's API. What a role calls must be in the rows of its activities, and what a row names must be called by a role that
-has it from no other row. The other places that list permissions are compared with the same calls.
+of AWS's API. What a role calls must be in the rows of its activities, and what a row names must be called by a role
+that has it from no other row. The other places that list permissions are compared with the same calls.
 
 MiniStack grants everything, so this compares names: which action a call needs is AWS's (the `Service Authorization
 Reference <https://docs.aws.amazon.com/service-authorization/latest/reference/>`_). What AWS asks for without a call of
