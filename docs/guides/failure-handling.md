@@ -58,6 +58,15 @@ Leave `max_attempts` above 1, so that a message whose payload or SNS certificate
 stops those that reached the call. A `message.receive_count > 1` in place of the table misses copies that the publisher or an
 outbox relay sent twice.
 
+When you add the record to consumers that ran without one, or upgrade them from 0.13, messages that the old ones tried come back without a
+row. For as long as the queue keeps messages (4 days by default), also reject those that were received before, after the
+check above, so that the row stays and a redrive does not call again:
+
+```python
+if message.attempt > 1:
+    raise fanferro.Reject("perhaps tried before there was a record")
+```
+
 ### A message that crashes its workers
 
 A message whose handler takes the process down with it (out of memory, a segmentation fault) fails without anybody seeing
