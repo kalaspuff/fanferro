@@ -13,6 +13,9 @@ TypedDicts of `fanferro.options`, so type checkers report a misspelt or mistyped
 options shared by several calls: `options: fanferro.ConsumerOptions = {"concurrency": 20}`.
 `scripts/check_consistency.py` checks that each one matches the parameters it stands for.
 
+Options are checked when they are set, without a type checker too: a value of another type raises `TypeError`
+(`retry must be a RetryPolicy or None, got int`), one out of range or none of the choices `ConfigurationError`.
+
 ## `Client(...)`
 
 | Parameter | Default | Description |
