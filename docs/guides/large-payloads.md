@@ -40,7 +40,8 @@ send larger payloads; `max_bytes=None` allows up to 5 GiB, the most S3 stores wi
 * `reference="s3"`: consumers need `s3:GetObject` (and KMS decrypt for SSE-KMS), and `s3:ListBucket` on the bucket:
   without it S3 answers `AccessDenied` for an object that is gone, too, and nothing tells which of the two it is.
 * `reference="url"`: consumers download with plain HTTPS - useful for other teams/accounts that
-  should not get S3 permissions. Presigned URLs expire after `presign_ttl` (24 hours by default,
+  should not get S3 permissions. The URL can do what the publisher that signed it may do, which therefore needs
+  `s3:GetObject` and `s3:ListBucket` (and `kms:Decrypt` for SSE-KMS) besides `s3:PutObject`. Presigned URLs expire after `presign_ttl` (24 hours by default,
   at most 7 days, the limit of AWS signatures). A message that waits longer (a consumer outage, a
   redrive from the dead-letter queue) can no longer be fetched: it fails to decode ("payload URL
   expired at ...") and is dead-lettered by default. A URL signed with temporary credentials (an

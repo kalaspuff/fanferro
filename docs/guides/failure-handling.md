@@ -401,8 +401,8 @@ sent time (retention goes on counting from it). This has consequences:
 
 Peek, redrive and delete are built on receive, send and delete, so they work the same on SQS, emulators and the
 in-memory broker, and need `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:SendMessage`,
-`sqs:DeleteMessage` (redrive also `sqs:GetQueueAttributes` on the dead-letter queue and the
-recorded sources, and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
+`sqs:DeleteMessage` (redrive and delete also `sqs:GetQueueAttributes` on the dead-letter queue, redrive on the
+recorded sources too, and `sqs:GetQueueUrl` for sources given as ARNs), besides what resolving the
 queue takes (`sqs:GetQueueAttributes`, and `sqs:GetQueueUrl` for a queue given by name).
 
 The same from a shell, for any queue URL (with the usual AWS credentials and region):

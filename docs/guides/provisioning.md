@@ -358,17 +358,24 @@ key or `SqsManagedEncryption()`. The in-memory broker drops such deliveries too.
 
 | Activity | Actions |
 | --- | --- |
-| Publish to a topic / send to a queue | `sns:Publish` / `sqs:SendMessage` |
-| Consume | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes`, `sqs:GetQueueUrl` |
+| Look up what the client declares (every role, unless [`Provisioning.assume()`](#policies)) | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes` (on dead-letter queues too), `sns:GetTopicAttributes`; with declared tags `sqs:ListQueueTags`, `sns:ListTagsForResource`; with declared subscriptions `sns:ListSubscriptionsByTopic`, `sns:GetSubscriptionAttributes` |
+| Publish to a topic, also from an outbox | `sns:Publish` |
+| Send to a queue, also from an outbox | `sqs:SendMessage` |
+| Consume | `sqs:ReceiveMessage`, `sqs:DeleteMessage`, `sqs:ChangeMessageVisibility`, `sqs:GetQueueAttributes` (asked now and then whether [too many messages are in flight](failure-handling.md#too-many-messages-in-flight); a consumer does without, `run_until_idle()` does not) |
 | Dead-letter / requeue, and hand back what was not tried (S3 does not answer, or another worker holds the message's idempotency claim; without the permission this counts towards `maxReceiveCount`) | `sqs:SendMessage` on the DLQ / the queue |
-| Lookup and verify | `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ListQueueTags`, `sns:GetTopicAttributes`, `sns:ListTagsForResource`, `sns:ListSubscriptionsByTopic`, `sns:GetSubscriptionAttributes` |
+| Peek into, redrive or delete from a dead-letter queue | `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`; to redrive or delete `sqs:DeleteMessage` and `sqs:GetQueueAttributes`; to redrive `sqs:SendMessage`, `sqs:GetQueueAttributes` and `sqs:GetQueueUrl` on the queues the messages go to |
 | Create / update | `sqs:CreateQueue`, `sqs:SetQueueAttributes`, `sqs:TagQueue`, `sns:CreateTopic`, `sns:SetTopicAttributes`, `sns:TagResource`, `sns:Subscribe`, `sns:SetSubscriptionAttributes` |
-| Large payloads | `s3:PutObject` (publisher), `s3:GetObject` and, on the bucket itself, `s3:ListBucket` (consumer, unless presigned URLs; without the latter S3 answers `AccessDenied` for an object that is gone), `s3:DeleteObject` (if deleting), `kms:*` as required by SSE-KMS |
+| Offload large payloads (of an outbox: its relay) | `s3:PutObject`; for `reference="url"` or `"both"` also `s3:GetObject`, and `s3:ListBucket` on the bucket itself, since a presigned URL can do no more than whoever signed it |
+| Fetch large payloads (by presigned URL: none) | `s3:GetObject`; on the bucket itself `s3:ListBucket`, without which S3 answers `AccessDenied` for an object that is gone; `s3:DeleteObject` with `delete_offloaded_payloads=True` |
 | Payload bucket (`LargePayloads(create_bucket=True)`) | `s3:ListBucket` (`HeadBucket`), `s3:CreateBucket`, `s3:GetBucketLocation` (asked when `HeadBucket` is denied) |
+| Keys of your own, on the key: to publish to an encrypted topic, or send to an encrypted queue (dead-letter queues and requeues included) | `kms:GenerateDataKey`, `kms:Decrypt` |
+| Keys of your own, on the key: to receive from an encrypted queue | `kms:Decrypt` (for a dead-letter queue also on the keys of the queues that SQS moved messages from) |
+| Keys of your own, on the key: to offload to / fetch from a bucket with SSE-KMS | `kms:GenerateDataKey` (and `kms:Decrypt` for presigned URLs) / `kms:Decrypt` |
 | Confirm subscriptions (`auto_confirm_subscriptions=True`) | `sns:ConfirmSubscription` |
 | Teardown helpers | `sqs:DeleteQueue`, `sqs:PurgeQueue`, `sns:DeleteTopic`, `sns:Unsubscribe`; `subscription.delete()` with `manage_queue_policy` and `queue.prune_topic_permissions()` also `sns:GetSubscriptionAttributes`, `sns:ListSubscriptionsByTopic`, `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:SetQueueAttributes` |
 
-With `Provisioning.assume()` only the data-plane actions are needed. `sts:GetCallerIdentity`, which the client calls
+A role gets the rows of everything it does: a service that publishes and consumes needs the first five. With
+`Provisioning.assume()` the first is not needed. `sts:GetCallerIdentity`, which the client calls
 unless `account_id` is set, needs no permission. When several environments share an account,
 `Client(queue_prefix=..., topic_prefix=...)` names their resources apart and lets a policy grant
 one environment's resources only: see

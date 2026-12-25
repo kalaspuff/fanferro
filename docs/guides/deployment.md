@@ -606,7 +606,8 @@ The prefix also scopes IAM permissions to one environment. A role for staging (a
 }
 ```
 
-Where an environment provisions its own resources, add the create and update actions from
+Offloaded payloads and encryption with keys of your own take permissions on the bucket and the keys, which this role does
+not have. Where an environment provisions its own resources, add the create and update actions from
 [Provisioning → IAM permissions](provisioning.md#iam-permissions). Without
 `account_id=` the client also calls STS, which needs a route to it but no permission.
 Choose prefixes that do not start with another environment's prefix: `dev-*` also matches the
@@ -685,7 +686,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
   backoff), `sqs:SendMessage`, `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` on the dead-letter queue (`sqs:SendMessage` also on the queue for `Requeue` and for messages that go back
   [untried](failure-handling.md#when-s3-or-sns-cannot-be-reached)),
-  `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
+  `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks; `s3:DeleteObject` with `delete_offloaded_payloads`),
+  `sns:ConfirmSubscription` with `auto_confirm_subscriptions`, and `kms:Decrypt` for encrypted queues (also
   `kms:GenerateDataKey` for those it sends to).
 * Test functions with `fanferro.testing.invoke_sqs_handler(handler, queue)`, which receives a
   batch, invokes the handler and deletes what it did not report, like the event source mapping
