@@ -468,6 +468,17 @@ async def test_records_given_up() -> None:
     assert error.rule == "given up for good"
     assert "relay 1 claimed a-2 after it was marked given up" in str(error)
 
+    class Denies(InMemoryOutbox):
+        """The relay would not report the record."""
+
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool:
+            await super().mark_abandoned(record, error)
+            return False
+
+    error = await broken(lambda: Denies(lease=LEASE))
+    assert error.rule == "given up for good"
+    assert "mark_abandoned() returned False for a-2, whose claim relay 2 held" in str(error)
+
     class Holds(InMemoryOutbox):
         """The claim of the abandoned row still blocks its group."""
 
@@ -904,7 +915,7 @@ async def test_a_late_failure_revives_no_record_that_was_given_up(store: str, da
 
 async def _late_relay(
     store: str, database: Path
-) -> tuple[InMemoryOutbox | SqliteOutbox, dict[str, Callable[[OutboxRecord], Awaitable[None]]]]:
+) -> tuple[InMemoryOutbox | SqliteOutbox, dict[str, Callable[[OutboxRecord], Awaitable[object]]]]:
     """A store with two records of a FIFO group and a short lease, and what a relay may do too late."""
     outbox = InMemoryOutbox(lease=0.05) if store == "memory" else SqliteOutbox(database, lease=0.05)
     client = fanferro.testing.memory_client()
