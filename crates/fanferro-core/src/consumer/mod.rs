@@ -34,7 +34,7 @@ pub mod records;
 mod reports;
 pub(crate) mod settle;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -299,6 +299,8 @@ pub(crate) struct EngineInner {
     /// Receipt handles of messages settled with a delete, which an engine with
     /// `external` messages records instead of sending (see [`ConsumerEngine::take_deleted`]).
     pub(crate) deleted: Mutex<Vec<String>>,
+    /// The leases whose messages the close handed back, while their handlers went on.
+    pub(crate) handed_back: Mutex<HashSet<u64>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
     /// When an empty receive may look at the queue's counts again (`None`: never; see
@@ -1235,6 +1237,7 @@ impl ConsumerEngine {
                 orphaned_receives_until: Mutex::new(None),
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
+                handed_back: Mutex::default(),
                 health: Mutex::new(HealthState::new()),
                 next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
@@ -1521,7 +1524,7 @@ impl ConsumerEngine {
             }))
             .await;
             let mut replies = Vec::new();
-            for (_, entry) in remaining {
+            for (id, entry) in remaining {
                 if matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
                     let (reply, receiver) = tokio::sync::oneshot::channel();
                     let visible_until = self.inner.visible_until(&entry);
@@ -1533,13 +1536,16 @@ impl ConsumerEngine {
                     command.urgent = true;
                     command.visible_until = visible_until;
                     if queue.push(command).is_ok() {
-                        replies.push((entry.message, receiver));
+                        replies.push((id, entry.message, receiver));
                     }
                 }
             }
-            for (message, receiver) in replies {
+            for (id, message, receiver) in replies {
                 let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
                 self.inner.report_release(&message.message_id, &result);
+                if result.is_ok() {
+                    self.inner.handed_back.lock().insert(id);
+                }
             }
         }
         if let Some(queue) = self.inner.settle_queue() {

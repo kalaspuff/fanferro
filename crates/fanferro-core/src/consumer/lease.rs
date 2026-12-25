@@ -332,8 +332,7 @@ impl Lease {
     }
 
     fn finish(&self, outcome: Outcome, result: &Result<()>) {
-        let tracked = self.inner.leases.lock().remove(&self.id).is_some();
-        if tracked {
+        if self.inner.leases.lock().remove(&self.id).is_some() {
             self.inner.metrics.in_flight.add(-1);
         }
         self.permit.lock().take();
@@ -361,8 +360,8 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            // A close handed the message back while its handler went on: that this came too late is no failure.
-            (Outcome::Released, Err(Error::Shutdown(_))) if !tracked && self.left.lock().is_none() => {}
+            // The close handed the message back while its handler went on: that this came too late is no failure.
+            (Outcome::Released, Err(Error::Shutdown(_))) if self.inner.handed_back.lock().contains(&self.id) => {}
             (Outcome::Released, result) => self.inner.report_release(message_id, result),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),

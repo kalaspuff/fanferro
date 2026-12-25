@@ -1500,7 +1500,7 @@ async def test_a_release_that_sqs_did_not_take_in_time_is_reported_once(name: An
     client.on(["message.release_failed", "message.ack_failed"], events.append)
 
     async def handler(message: fanferro.Message[Any]) -> None:
-        await asyncio.sleep(1.8)
+        await asyncio.sleep(1.9)
         message.release()
 
     consumer = client.consumer(queue, handler, wait_time=1, visibility_timeout=2, heartbeat=False)
@@ -1515,7 +1515,9 @@ async def test_a_release_that_sqs_did_not_take_in_time_is_reported_once(name: An
     assert kinds == ["message.release_failed"] * consumer.stats().engine.release_failures
 
 
-async def test_a_release_after_a_stop_handed_the_message_back_is_no_failure(name: Any) -> None:
+@pytest.mark.parametrize("released", [True, False])
+async def test_a_release_after_a_stop_handed_the_message_back_is_no_failure(name: Any, released: bool) -> None:
+    # Unless the stop left the message alone: then nothing else tells that it stays away.
     client = testing.memory_client()
     queue = client.queue(name("orders"))
     events: list[fanferro.Event] = []
@@ -1532,7 +1534,7 @@ async def test_a_release_after_a_stop_handed_the_message_back_is_no_failure(name
         except fanferro.FanferroError as error:
             late.append(error)
 
-    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.1)
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.1, release_unfinished=released)
     consumer = client.consumer(queue, handler, wait_time=1, shutdown=shutdown)
     async with client:
         await queue.send({"n": 1})
@@ -1542,5 +1544,6 @@ async def test_a_release_after_a_stop_handed_the_message_back_is_no_failure(name
         go_on.set()
         await wait_for(lambda: bool(late))
         await asyncio.sleep(0.1)
-    assert [event.kind for event in events] == ["message.released"]
-    assert (consumer.stats().engine.messages_released, consumer.stats().engine.release_failures) == (1, 0)
+    engine = consumer.stats().engine
+    assert [event.kind for event in events] == ["message.released" if released else "message.release_failed"]
+    assert (engine.messages_released, engine.release_failures) == ((1, 0) if released else (0, 1))
