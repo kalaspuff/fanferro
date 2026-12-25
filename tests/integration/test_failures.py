@@ -1230,7 +1230,7 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
         assert handled == []
         now[0] = 61.0  # the claim of the other worker runs out
         await consume_until(consumer, lambda: bool(handled))
-    assert handled == [(waiting.sqs_message_id, 1)]
+    assert handled == [(waiting.sqs_message_id, 2)]  # the peek was a receive, the postponements are no attempts
 
 
 async def test_a_copy_sent_while_a_codec_is_out_finds_what_was_done_with_the_message(

@@ -177,8 +177,8 @@ class _Postpone(HandlerAction):
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
     for a ``RedrivePolicy``); FIFO queues, messages without room for what a copy adds and those
-    whose key a copy would not have (``sqs_message_id``) change the visibility, and only the consumer that postponed the message
-    knows it was no attempt.
+    whose key a copy would not have (made of SQS's id) change the visibility, and only the consumer
+    that postponed the message knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
     """
 

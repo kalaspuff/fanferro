@@ -201,7 +201,7 @@ async def test_a_message_goes_back_as_a_copy_unless_its_key_is_the_sqs_id(out: b
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
     for identified, topic in ((True, None), (False, None), (True, "orders"), (False, "orders")):
-        message = build_message({"id": 1}, topic_arn=topic and f"arn:aws:sns:us-east-1:000000000000:{topic}")
+        message = build_message({"id": 1}, topic=topic)
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
         [(called, _)] = (await dispatch(consumer, message)).calls
