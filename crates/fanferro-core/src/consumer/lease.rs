@@ -692,6 +692,9 @@ impl Lease {
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
         let message = &self.message;
+        let fifo = self.inner.settings.fifo;
+        // SQS delays no single message of a FIFO queue, and none for longer than 15 minutes.
+        let sent_with = if fifo { None } else { delay.map(|d| d.min(crate::publish::MAX_DELAY)) };
         let mut attributes = message.attributes.clone();
         make_numbers_sendable(&mut attributes);
         let result = if attributes.len() >= MAX_ATTRIBUTES && !attributes.contains_key(reserved::ATTEMPT) {
@@ -701,11 +704,10 @@ impl Lease {
             )))
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
-            let fifo = self.inner.settings.fifo;
             let request = SendRequest {
                 body: message.body.clone(),
                 attributes,
-                delay: if fifo { None } else { delay.map(|d| d.min(crate::publish::MAX_DELAY)) },
+                delay: sent_with,
                 group_id: message.system.message_group_id.clone(),
                 deduplication_id: fifo.then(|| format!("{}-r{attempt}", message.message_id)),
                 trace_header: message.system.aws_trace_header.clone(),
@@ -729,7 +731,7 @@ impl Lease {
                     .field("queue", self.inner.settings.queue_name())
                     .field("sqs_message_id", &message.message_id)
                     .field("attempt", attempt)
-                    .field("delay_seconds", delay.unwrap_or_default().as_secs_f64())
+                    .field("delay_seconds", sent_with.unwrap_or_default().as_secs_f64())
             });
         }
         result

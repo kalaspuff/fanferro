@@ -1773,6 +1773,28 @@ async fn heartbeats_take_over_an_extension_shorter_than_their_interval_halfway_t
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_requeue_reports_the_delay_that_sqs_was_asked_for() {
+    // A FIFO queue takes no delay for one message, and the event promised a minute.
+    for (fifo, asked, sent) in [(true, 60, 0.0), (false, 60, 60.0), (false, 3_600, 900.0)] {
+        let fx =
+            if fifo { fifo_fixture(ClientConfig::default()).await } else { fixture(ClientConfig::default()).await };
+        fx.client.events().set_enabled(&[EventKind::MessageRequeued]);
+        fx.send("again").await;
+        let engine = fx.engine(|_| {});
+        let delivery = collect(&engine, 1).await.remove(0);
+        let started = tokio::time::Instant::now();
+        delivery.lease.requeue(Some(Duration::from_secs(asked)), 1, None).await.unwrap();
+        let [event] = &fx.client.events().drain(10)[..] else { panic!("one event") };
+        let delay = event.fields.iter().find(|(key, _)| *key == "delay_seconds").map(|(_, value)| value.clone());
+        assert_eq!(delay, Some(FieldValue::Float(sent)), "fifo: {fifo}, asked for {asked} s");
+        let copy = collect_within(&engine, 1, Duration::from_secs(1_000)).await.remove(0);
+        assert!(started.elapsed().as_secs_f64() - sent < 25.0, "it came back after {:?}", started.elapsed());
+        copy.lease.ack().await.unwrap();
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn dead_letter_and_requeue() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
