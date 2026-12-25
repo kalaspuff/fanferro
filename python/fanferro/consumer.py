@@ -1165,8 +1165,10 @@ class Consumer:
         await asyncio.wait([record for _group, record in accepted], timeout=_DECODED_TOGETHER)
         self._last_activity = time.monotonic()
         earlier = set(self._tasks)  # a batch handler of an invocation that was cut off, still ending
-        for in_order in self._in_order(accepted):
-            self._waiting += 1  # the first one of each is on its way, which batches wait for
+        in_orders = self._in_order(accepted)
+        # The first one of each is on its way, which batches wait for: an eager task factory runs each task right here.
+        self._waiting += len(in_orders)
+        for in_order in in_orders:
             self._spawn(self._run_records(in_order))
         del accepted  # a delivery nothing else holds must be dropped when its task ends
         tasks = self._tasks - earlier
