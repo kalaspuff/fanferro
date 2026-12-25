@@ -81,6 +81,9 @@ const MAX_PAUSE_SECONDS: f64 = 365.0 * 86_400.0;
 /// How long a run waits at its end for the queue's counts to show the messages it holds.
 const COUNTS_PATIENCE: Duration = Duration::from_secs(10);
 
+/// How long the counts may lag (docs/parity M17): what a run that holds nothing gives them while they still change.
+const COUNTS_LAG: Duration = Duration::from_secs(60);
+
 /// How often it reads them meanwhile.
 const COUNTS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -202,7 +205,7 @@ pub struct RedriveReport {
     /// How many messages the filter did not take: they stay in the queue as they were.
     pub skipped: usize,
     /// About how many messages could not be received because an earlier message of their FIFO group
-    /// stayed, or because the queue had as many messages in flight as SQS allows (`None` when SQS
+    /// stayed or is in flight elsewhere (a consumer has it), or because the queue had as many messages in flight as SQS allows (`None` when SQS
     /// did not say). Whether the filter takes them is not known. An estimate from the queue's
     /// approximate counts, which can lag: messages the run has just moved, deleted or received may be in
     /// it. `None` too when the counts are out of date and would say that there are none.
@@ -533,10 +536,51 @@ impl<'a> Scan<'a> {
                 }
                 self.unreached = out_of_reach(&counts, held);
             }
-        } else if let Some(counts) = counts.filter(QueueCounts::near_limit) {
-            self.unreached = Some(counts.visible);
+        } else if let Some(counts) = counts {
+            // Behind messages that consumers hold, or another run that ended without releasing them.
+            let (counts, unreached) = self.behind_others(counts).await;
+            self.unreached = unreached;
+            if counts.at_limit() {
+                self.unreached = Some(counts.visible);
+                return Err(counts.error());
+            }
         }
         Ok(())
+    }
+
+    /// About how many messages a run that holds none could not receive, and the last counts read: the visible ones, as
+    /// long as others are in flight.
+    ///
+    /// The counts lag, and those from the middle of the run look the same. So they get time to show that nothing is
+    /// left, or to hold still for [`COUNTS_PATIENCE`] (and for longer than the run ever paused, up to
+    /// [`COUNTS_LAG`]); `None` if they still change after that lag. Visible messages with none in flight arrived since the last receive, or were
+    /// counted before it: 0 for a run that removed some, and `None` for one that got nothing at all.
+    async fn behind_others(&self, mut counts: QueueCounts) -> (QueueCounts, Option<usize>) {
+        let pause = self.removals.lock().as_ref().map(|removals| removals.longest_pause);
+        let (removed, pause) = (pause.is_some(), pause.unwrap_or_default());
+        let still = COUNTS_PATIENCE.max(pause + COUNTS_INTERVAL).min(COUNTS_LAG);
+        let caught_up = async {
+            let mut steady_since = Instant::now();
+            while counts.visible > 0 && !counts.near_limit() && steady_since.elapsed() < still {
+                tokio::time::sleep(COUNTS_INTERVAL).await;
+                if let Ok(Some(newer)) = self.client.queue_counts(self.queue_url).await {
+                    if newer != counts {
+                        steady_since = Instant::now();
+                    }
+                    counts = newer;
+                }
+            }
+        };
+        let settled = tokio::select! {
+            () = self.cancelled.cancelled() => false,
+            settled = tokio::time::timeout(COUNTS_LAG + still, caught_up) => settled.is_ok(),
+        };
+        let unreached = if counts.visible == 0 || counts.in_flight == 0 && removed {
+            Some(0)
+        } else {
+            (settled && counts.in_flight > 0).then_some(counts.visible)
+        };
+        (counts, unreached)
     }
 
     /// The queue's counts once they show the `held` messages in flight, or the last ones read after
