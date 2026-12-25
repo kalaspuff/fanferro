@@ -43,6 +43,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, overload
 
+from fanferro._checks import check_options
 from fanferro._utils import is_async_callable, unwrap_alias
 from fanferro.batching import Batch
 from fanferro.errors import RoutingError
@@ -369,6 +370,7 @@ class Router:
             RoutingError: If the handler's signature does not fit (see :meth:`route`).
             TypeError: If ``batch`` is not a :class:`~fanferro.Batch`.
         """
+        check_options(Router.add, locals(), but=("handler", "message_type", "when", "batch"))
         if batch is not None and not isinstance(batch, Batch):
             raise TypeError(f"batch must be a fanferro.Batch, got {type(batch).__name__}")
         if batch is not None:

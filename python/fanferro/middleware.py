@@ -24,10 +24,13 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-if TYPE_CHECKING:
-    from fanferro.messages import Message, OutgoingMessage, PreparedMessage
+from fanferro.messages import (  # not for type checkers only: _checks evaluates the aliases below
+    Message,
+    OutgoingMessage,
+    PreparedMessage,
+)
 
 __all__ = [
     "ConsumeMiddleware",

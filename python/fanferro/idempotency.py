@@ -42,6 +42,7 @@ from collections import OrderedDict
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
+from fanferro._checks import check_function, check_options
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, cancelled_by_itself, seconds
 from fanferro.actions import HandlerAction
@@ -272,6 +273,8 @@ class IdempotencyMiddleware:
         lock_ttl: Duration = 15 * 60,
         retry_delay: Duration = 30.0,
     ) -> None:
+        check_options(IdempotencyMiddleware.__init__, locals())
+        check_function(key, "key")
         self.store = store
         self.key = key
         self.ttl: float = seconds(ttl, "ttl")

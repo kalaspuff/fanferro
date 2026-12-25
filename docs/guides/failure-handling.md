@@ -11,7 +11,7 @@ When a handler raises:
    of seconds: `Retry(delay=-1)` and `message.retry(delay=-1)` raise `ConfigurationError` (also a
    `ValueError`) and leave the message unsettled.
 2. `RetryPolicy.classify(error)` (if set) may return `"retry"`, `"dead_letter"` or `"discard"`.
-   A `classify` that raises is reported as a `consumer.error` event (with its own exception), and
+   A `classify` that raises, or returns anything else but `None`, is reported as a `consumer.error` event, and
    the next steps decide as if it had returned `None`.
 3. `RetryPolicy.dead_letter_on` exceptions are dead-lettered immediately, and so, with
    `dead_letter_unknown=True`, are exceptions not listed in `RetryPolicy.retry_on`.

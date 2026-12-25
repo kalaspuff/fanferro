@@ -36,6 +36,7 @@ from collections import deque
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Self, overload
 
+from fanferro._checks import check_options
 from fanferro._core import (
     Delivery,
     FanferroError,
@@ -1000,16 +1001,7 @@ class Consumer:
         delete_offloaded_payloads: bool = False,
         max_receive_failures: int | None = None,
     ) -> None:
-        integers = {"concurrency": concurrency, "batch_size": batch_size, "pollers": pollers}
-        optional = {
-            "prefetch": prefetch,
-            "min_receive_batch": min_receive_batch,
-            "max_pollers": max_pollers,
-            "max_receive_failures": max_receive_failures,
-        }
-        for option, value in [*integers.items(), *((k, v) for k, v in optional.items() if v is not None)]:
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(f"{option} must be an integer, got {type(value).__name__}")
+        check_options(Consumer.__init__, locals(), but=("client", "queue", "router"))
         if concurrency < 1:
             raise ConfigurationError("concurrency must be at least 1")
         if prefetch is not None and prefetch < 0:
@@ -1042,9 +1034,6 @@ class Consumer:
             raise ConfigurationError(f"settle_linger must be between 0 and 1 second, got {settle_linger}")
         if max_receive_failures is not None and max_receive_failures < 1:
             raise ConfigurationError(f"max_receive_failures must be at least 1 (or None), got {max_receive_failures}")
-        check_choice(ordering, "ordering", ("auto", "fifo", "none"))
-        if isinstance(rate_limit, bool) or not isinstance(rate_limit, RateLimit | int | float | None):
-            raise TypeError(f"rate_limit must be a number, a RateLimit or None, got {type(rate_limit).__name__}")
         self._client = client
         self.queue = queue
         self.router = router
@@ -3105,7 +3094,7 @@ class Consumer:
         """The retry policy's decision; one that raises (e.g. its ``classify``) is reported and skipped."""
         policy = self.retry_policy
         try:
-            return policy.decide(error)
+            return _decision(policy, error)
         except Exception as hook_error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             self._emit(
                 EventKind.CONSUMER_ERROR,
@@ -3115,7 +3104,7 @@ class Consumer:
                 exception=hook_error,
             )
         try:
-            return dataclasses.replace(policy, classify=None).decide(error)
+            return _decision(dataclasses.replace(policy, classify=None), error)
         except Exception:  # noqa: BLE001 - a subclass whose decide() raises anyway: retry
             return "retry"
 
@@ -3412,6 +3401,13 @@ class Consumer:
 
     def __repr__(self) -> str:
         return f"Consumer({self.name!r}, queue={self.queue.name!r}, state={self._state!r})"
+
+
+def _decision(policy: RetryPolicy, error: BaseException) -> Literal["retry", "dead_letter", "discard"]:
+    """What ``policy`` decides, refused if a subclass's ``decide()`` returns anything else."""
+    decision = policy.decide(error)
+    check_choice(decision, "what RetryPolicy.decide() returns", ("retry", "dead_letter", "discard"))
+    return decision
 
 
 def _resolve(futures: list[asyncio.Future[_Failure | None]], outcome: _Failure | None) -> None:
