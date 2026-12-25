@@ -605,7 +605,8 @@ The prefix also scopes IAM permissions to one environment. A role for staging (a
 }
 ```
 
-Where an environment provisions its own resources, add the create and update actions from
+Offloaded payloads and encryption with keys of your own take permissions on the bucket and the keys, which this role does
+not have. Where an environment provisions its own resources, add the create and update actions from
 [Provisioning → IAM permissions](provisioning.md#iam-permissions). Without
 `account_id=` the client also calls STS, which needs a route to it but no permission.
 Choose prefixes that do not start with another environment's prefix: `dev-*` also matches the
