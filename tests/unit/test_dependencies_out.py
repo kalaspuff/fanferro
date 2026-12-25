@@ -556,3 +556,19 @@ async def test_a_store_that_goes_on_hanging_does_not_swallow_the_cancellation(mo
     await client.events.flush()
     assert (calls, message.settled) == (2, False)
     assert "did not answer within 0.1 s" in str(events[0].exception)
+
+
+async def test_the_receives_of_a_hand_back_count_towards_those_that_a_claim_must_outlast() -> None:
+    # SQS counts them too, and would move the message to the dead-letter queue while the claim still lives.
+    client = memory_client()
+
+    async def claimed_elsewhere(message: fanferro.Message[Any], call_next: Any) -> None:
+        message._handed_back = 2
+        assert message.attempt == 2
+        await consumer._postpone(message, 1.0, claim=600.0)
+
+    retry = fanferro.RetryPolicy(max_attempts=5)
+    consumer = client.consumer("orders.fifo", middleware=[claimed_elsewhere], retry=retry)
+    consumer.default(_never)
+    result = await dispatch(consumer, build_message({"id": 1}, attempt=4, group_id="g"))
+    assert result.calls == [("nack", {"delay": 600.0})]

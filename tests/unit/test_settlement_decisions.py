@@ -16,7 +16,7 @@ from fanferro._core import Payload
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
-from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek
+from fanferro.testing import FakeDelivery, build_message, consume_until, dispatch, memory_client, peek, wait_for
 
 # Retries wait the attempt's delay (2 s for attempt 2), leaving a message waits the longest.
 _BACKOFF = fanferro.Backoff(initial=1.0, maximum=60.0, multiplier=2.0, jitter=False)
@@ -527,6 +527,94 @@ async def test_a_message_that_was_dropped_instead_of_handed_back_is_not_marked_a
         result = await dispatch(consumer, build_message({"id": 1}, id="order-1"))
         assert processed or result.outcome == "discarded"
     assert len(runs) == (1 if processed else 2)
+
+
+@pytest.mark.parametrize("how", ["retry", "requeue"])
+async def test_a_handler_goes_on_after_it_asked_for_another_try_at_the_last_attempt(how: str) -> None:
+    # The message is dead-lettered then, once, and the call does not raise.
+    client = memory_client()
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    went_on: list[str] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await getattr(message, how)()
+        went_on.append(message.id)
+
+    consumer = client.consumer(queue, handler, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=1))
+    async with client:
+        await queue.send({"id": 1}, id="order-1")
+        await consumer.run_until_idle()
+        assert [message.id for message in await peek(client.queue("orders-dlq"))] == ["order-1"]
+    assert (went_on, consumer.stats().failed) == (["order-1"], 0)
+
+
+async def test_a_handler_that_waits_for_two_settlement_calls_at_once_counts_as_one_that_waits() -> None:
+    # Counted twice, or taken off twice, it would tell the engine for good that others wait, or that none does: every
+    # batch of settlements would leave too early, or only when its time is over.
+    client = memory_client()
+    queue = client.queue("orders")
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=5, concurrency=2)
+    counts: list[int] = []
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        both = asyncio.gather(message.extend(5), message.extend(6))
+        await asyncio.sleep(0)
+        counts.append(consumer._blocked)
+        await both
+        counts.append(consumer._blocked)
+
+    async with client, consumer:
+        await queue.send({"n": 1})
+        await wait_for(lambda: consumer.stats().engine.messages_acked == 1)
+    assert counts == [1, 0]
+
+
+@pytest.mark.parametrize(
+    ("group", "max_attempts", "attempt", "runs"),
+    [
+        (None, 5, 10, True),
+        (None, 5, 11, False),
+        ("g", 5, 20, True),
+        ("g", 5, 21, False),
+        ("g", 15, 30, True),
+        ("g", 15, 31, False),
+    ],
+)
+async def test_a_message_received_too_often_without_a_handler_is_given_up(
+    group: str | None, max_attempts: int, attempt: int, runs: bool
+) -> None:
+    # Receives that no handler saw add up behind failing messages of a FIFO group, for as many as each of those takes.
+    ran: list[int] = []
+    client = memory_client()
+    retry = fanferro.RetryPolicy(max_attempts=max_attempts)
+    consumer = client.consumer("orders.fifo" if group else "orders", retry=retry)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        ran.append(message.attempt)
+
+    result = await dispatch(consumer, build_message({}, attempt=attempt, group_id=group), dead_letter_queue=True)
+    assert (ran, result.outcome) == (([attempt], "acked") if runs else ([], "dead_lettered"))
+
+
+async def test_a_message_that_failed_here_before_its_last_attempt_still_gets_that_one() -> None:
+    # Other processes had the receives between, and handed it back unseen: only a last attempt uses a message up.
+    ran: list[int] = []
+    client = memory_client()
+    consumer = client.consumer("orders", retry=fanferro.RetryPolicy(max_attempts=5))
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        ran.append(message.attempt)
+        raise RuntimeError("no")
+
+    for attempt in (1, 6, 7):
+        message = build_message({}, attempt=attempt)
+        assert isinstance(message.delivery, FakeDelivery)
+        message.delivery.sqs_message_id = "the same"
+        await dispatch(consumer, message, dead_letter_queue=True)
+    assert ran == [1, 6]
 
 
 @pytest.mark.parametrize(("call", "outcome"), [("complete", "acked"), ("release", "dead_lettered")])
