@@ -740,8 +740,16 @@ class _Round:
             release = getattr(store, "release", None)
             self.relay._calling = "release" if release is not None else "mark_failed"
             try:
+                # Those the store kept a call waiting for come last, in a call of their own: a row that is locked would
+                # keep the claims of all the others too, which are then tried after it once more when their leases end.
+                slow = self.relay._held_up()
+                unsettled_records.sort(key=lambda record: record.id in slow)
                 if release is not None:
-                    await self.relay._answer(release(unsettled_records))
+                    first = [record for record in unsettled_records if record.id not in slow]
+                    for part in (first, unsettled_records[len(first) :]):
+                        if part:
+                            await self.relay._answer(release(part))
+                            self.relay._progressed()
                 else:
                     # The claims of records that wait run out by themselves (a write for each, every round,
                     # would be many), but for one of each destination, to try it with.
@@ -1282,6 +1290,7 @@ class OutboxRelay:
         """The records whose own calls of the store failed in this round."""
         self._slow: set[str] = set()
         self._skipped_slow = False  # in this round
+        self._claimed = False  # whether this round had records
         """Those of rounds that waited too long for them: the store is told of the others first, until a round goes
         without (one row may be locked for long, and the others would never be given up)."""
         self._answers_left: float | None = None
@@ -1445,10 +1454,10 @@ class OutboxRelay:
             self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
-        if self._waited < _FAILING_CALLS or len(self._slow) > _MAX_FAILING_RECORDS:
-            self._slow.clear()
-        else:
-            self._slow.update(self._untold)
+        if self._claimed:  # else all wait for their leases to end, those records too
+            waited = self._waited >= _FAILING_CALLS and len(self._slow) <= _MAX_FAILING_RECORDS
+            self._slow = self._held_up() if waited else set()
+        self._claimed = False
         self._waited = 0.0
         self._untold.clear()
         self._skipped_slow = False
@@ -1501,6 +1510,7 @@ class OutboxRelay:
                 f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
             ) from error
         self._progressed()
+        self._claimed = bool(records)
         if not records:
             self._emptied_after = self._round_after
             self._waiting = self._further = 0
@@ -1763,6 +1773,10 @@ class OutboxRelay:
                     type(self.store).__name__,
                 )
         return await self._tells(record, error, "mark_failed", self.store.mark_failed)
+
+    def _held_up(self) -> set[str]:
+        """Ids of the records whose calls the store kept waiting, in this round or the last."""
+        return self._slow.union(self._untold) if self._waited >= _FAILING_CALLS else self._slow
 
     @contextlib.contextmanager
     def _noting_waits(self, record: OutboxRecord | None = None) -> Generator[None]:
