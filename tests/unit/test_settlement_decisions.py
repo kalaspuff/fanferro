@@ -10,7 +10,8 @@ from typing import Any, Literal
 import pytest
 
 import fanferro
-from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
+from fanferro._core import Payload
+from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
 from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek
@@ -150,6 +151,31 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
     assert await _postponed("orders", full) == [("nack", {"delay": 28.0})]
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
+
+
+@pytest.mark.parametrize("out", [False, True])
+async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool) -> None:
+    # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
+    # is claimed elsewhere nor when the store is out, as it may be claimed all the same.
+    class Store(InMemoryIdempotencyStore):
+        async def claim(self, key: str, *, lock_ttl: float) -> Claim:
+            if out:
+                raise ConnectionError("the store is out")
+            return Claim.IN_PROGRESS
+
+    client = memory_client()
+    consumer = client.consumer(
+        client.queue("orders"),
+        fails,
+        middleware=[idempotent(Store(), retry_delay=7)],
+        retry=fanferro.RetryPolicy(strategy="requeue"),
+    )
+    for identified, operation in ((True, "requeue"), (False, "nack")):
+        message = build_message({"id": 1})
+        if not identified:
+            message.payload = Payload(message.data, content_type=message.content_type)
+        [(called, _)] = (await dispatch(consumer, message)).calls
+        assert called == operation
 
 
 @pytest.mark.parametrize(

@@ -3169,8 +3169,11 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        if action == "retry" and self.retry_policy.strategy == "requeue" and self._copies:
-            await self._settle_safely(message, "requeue", error, delay=delay)  # no receive for maxReceiveCount
+        # A copy is no receive for ``maxReceiveCount``. Without a publisher's id it would have another key, which finds
+        # no claim once the store answers again (see _postpone()).
+        copy = self.retry_policy.strategy == "requeue" and self._copies and bool(message.payload.id)
+        if action == "retry" and copy:
+            await self._settle_safely(message, "requeue", error, delay=delay)
         else:
             await self._apply_action(message, action, "retries exhausted", error, delay)
 

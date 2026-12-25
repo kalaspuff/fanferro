@@ -72,7 +72,8 @@ it. So it comes back after its visibility timeout and crashes the next process, 
 has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes): over two hours in all. It takes 10 crashes on a standard queue then, also with a lower `maxReceiveCount`, since what waits for a
-claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. With `on_exhausted="retry"` or
+claim goes back as a copy whose receives SQS counts anew. It takes about 9 on a FIFO queue; there, and for messages without a
+publisher's id, which go back themselves, a lower `maxReceiveCount` ends it sooner. With `on_exhausted="retry"` or
 `max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does: it runs again after each claim
 until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
@@ -176,7 +177,7 @@ reached until its attempts were used up.
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
-| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
+| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO, or without a publisher's id: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
