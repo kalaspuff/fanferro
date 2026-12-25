@@ -60,3 +60,32 @@ async def test_health_tells_since_when_the_dead_letter_queue_takes_no_messages()
         await wait_for(lambda: consumer.health().dead_letter_failures == 0)
         assert consumer.health().dead_letter_failing_since is None
         assert consumer.health().last_dead_letter_error is not None
+
+
+async def test_health_counts_no_message_that_only_its_own_queue_kept() -> None:
+    # The dead-letter queue took the copy, then the delete failed: that says nothing against the dead-letter queue.
+    broker = MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=2)
+    refused: list[fanferro.FanferroError] = []
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        try:
+            await message.dead_letter("bad")
+        except fanferro.FanferroError as error:
+            refused.append(error)
+
+    async with client, consumer:
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="orders-dlq"):
+            await queue.send({"n": 1})
+            await wait_for(lambda: len(refused) == 1)
+            assert consumer.health().dead_letter_failures == 1
+            assert consumer.health().dead_letter_failing_since is not None
+        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
+            await queue.send({"n": 2})
+            await wait_for(lambda: len(refused) >= 2)
+            health = consumer.health()
+        assert getattr(refused[1], "operation", "").startswith("DeleteMessage"), refused[1]
+        assert (health.dead_letter_failures, health.dead_letter_failing_since) == (0, None)

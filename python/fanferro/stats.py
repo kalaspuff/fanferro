@@ -404,13 +404,13 @@ class ConsumerHealth(_HealthSnapshot):
             (UTC; ``None`` while there is none).
         last_foreign_certificate_error: The latest of them, also after later ones succeeded (``None`` if none
             failed).
-        dead_letter_failures: Messages that could not be moved to the dead-letter queue (denied access, a queue that is
-            gone, no answer) since one last was. They come back to the consumer's queue, so one message may count several
+        dead_letter_failures: Messages that the dead-letter queue did not take (denied access, a queue that is gone, no
+            answer) since it last took one. They come back to the consumer's queue, so one message may count several
             times. They keep the consumer neither from being :meth:`healthy` nor :meth:`ready`, as it handles other
             messages: alert on them.
         dead_letter_failing_since: When the current run of :attr:`dead_letter_failures` started (UTC; ``None`` while
-            there is none). It ends with a message that is moved there, or a new start of the consumer.
-        last_dead_letter_error: The latest of them, also after a message was moved there (``None`` if none
+            there is none). It ends with a message that the dead-letter queue takes, or a new start of the consumer.
+        last_dead_letter_error: The latest of them, also after the dead-letter queue took a message (``None`` if none
             failed).
         last_dispatch_at: When the dispatcher, which hands received messages to handlers on the
             event loop, last ran (UTC; ``None`` before it first ran).

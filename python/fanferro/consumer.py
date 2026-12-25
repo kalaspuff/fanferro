@@ -641,10 +641,12 @@ class _Settler:
             )
         except FanferroError as refusal:
             consumer._note_refused(message, reason, failure)
-            if not isinstance(refusal, LeaseError | ShutdownError):  # else the dead-letter queue was not asked
+            if getattr(refusal, "operation", "").startswith("DeleteMessage"):  # the dead-letter queue has its copy
+                consumer._dead_letters_arrive()
+            elif not isinstance(refusal, LeaseError | ShutdownError):  # else the dead-letter queue was not asked
                 consumer._dead_letters_fail(refusal)
             raise
-        consumer._dead_letter_failures, consumer._dead_letter_failing_since = 0, None
+        consumer._dead_letters_arrive()
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())
@@ -1051,7 +1053,7 @@ class Consumer:
         self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         # Messages that were to be dead-lettered and could not be: the reason and the error (by SQS message id).
         self._refused: dict[str, tuple[str, dict[str, str]]] = {}
-        # Messages that could not be moved to the dead-letter queue since one last was (see health()).
+        # Messages that the dead-letter queue did not take since it last took one (see health()).
         self._dead_letter_failures = 0
         self._dead_letter_failing_since: datetime.datetime | None = None
         self._last_dead_letter_error: ReceiveFailure | None = None
@@ -2604,8 +2606,12 @@ class Consumer:
             if len(self._refused) > _MAX_HANDED_BACK:
                 del self._refused[next(iter(self._refused))]
 
+    def _dead_letters_arrive(self) -> None:
+        """Ends the run of :meth:`_dead_letters_fail`: the dead-letter queue took a message."""
+        self._dead_letter_failures, self._dead_letter_failing_since = 0, None
+
     def _dead_letters_fail(self, error: FanferroError) -> None:
-        """Counts a message that could not be moved to the dead-letter queue, for :meth:`health`."""
+        """Counts a message that the dead-letter queue did not take, for :meth:`health`."""
         now = datetime.datetime.now(datetime.UTC)
         self._dead_letter_failures += 1
         self._dead_letter_failing_since = self._dead_letter_failing_since or now
