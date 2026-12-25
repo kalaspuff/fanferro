@@ -6,7 +6,8 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddSends, SlowReceives, StuckVisibility,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, OddSends,
+    SlowReceives, StuckVisibility,
 };
 use crate::backend::{SqsApi, StringMap};
 use crate::client::ClientConfig;
@@ -1777,4 +1778,47 @@ async fn messages_received_before_the_run_are_not_taken_for_copies() {
             assert_eq!((report.moved, report.not_moved.len()), (12, 0), "{case}: {report:?}");
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_says_that_it_does_not_know_what_a_lost_answer_hides() {
+    // SQS hid ten messages for it, the SDK received again, and the run ended without them: "nothing left".
+    for (suffix, count, lost, moved) in [("", 20, 0, 10), ("", 20, 1, 10), ("", 10, 0, 0), (".fifo", 20, 0, 10)] {
+        for dry_run in [false, true] {
+            let (broker, plain) = client();
+            let requests = (0..count).map(|n| match suffix {
+                "" => typed(&n.to_string(), "x"),
+                _ => grouped(&n.to_string(), "x", &format!("g{n}")),
+            });
+            let (dlq, to) = filled(&plain, suffix, requests).await;
+            let mut backend = broker.backend();
+            backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::Repeats(lost)));
+            let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+            let (seen, unreached) = if dry_run {
+                let report = client.delete_messages(&dlq, &DeleteOptions { dry_run, ..delete("x") }).await.unwrap();
+                (report.matched.values().sum(), report.unreached)
+            } else {
+                let report = client.redrive(&dlq, &RedriveOptions { to: Some(to), ..options() }).await.unwrap();
+                (report.moved, report.unreached)
+            };
+            assert_eq!((seen, unreached), (moved, None), "{count}{suffix}, the {lost}. receive, dry run: {dry_run}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_that_outlasts_a_lost_answer_reaches_what_it_hid() {
+    let (broker, plain) = client();
+    let (dlq, to) = filled(&plain, "", (0..60).map(|n| dead_lettered(&n.to_string(), None, None))).await;
+    let mut backend = broker.backend();
+    backend.sqs = Arc::new(OddReceives::new(backend.sqs.clone(), OddReceive::Repeats(0)));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let options = RedriveOptions {
+        to: Some(to),
+        max_per_second: Some(1.0),
+        visibility_timeout: Duration::from_secs(20),
+        ..options()
+    };
+    let report = client.redrive(&dlq, &options).await.unwrap();
+    assert_eq!((report.moved, report.unreached), (60, Some(0)), "{report:?}");
 }

@@ -151,9 +151,9 @@ class RedriveResult:
     An estimate by SQS's approximate counts, which lag for up to about a minute: messages the run has
     just moved, deleted or received may be in it. Run again to be sure.
     On a standard queue 0, unless the redrive stopped because the queue has as many messages in flight as
-    SQS allows (a :class:`~fanferro.RedriveError`). ``None`` on either when the network lost the answer to a
-    receive: SQS may have taken messages for it, up to ten, which come back after ``visibility_timeout``. Run
-    again then."""
+    SQS allows (a :class:`~fanferro.RedriveError`). On either, ``None`` instead of 0 when the network may have lost
+    the answer to a receive shortly before the end: SQS may have taken messages for it, up to ten, which come back
+    after ``visibility_timeout``. Run again then."""
     unreleased: int = 0
     """How many of the messages that stay may still be hidden, because making them visible again failed
     (``sqs:ChangeMessageVisibility`` denied, say). They come back when their visibility timeout runs out."""

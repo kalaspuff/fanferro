@@ -210,8 +210,9 @@ pub struct RedriveReport {
     /// stayed or is in flight elsewhere (a consumer has it), or because the queue had as many messages in flight as SQS allows (`None` when SQS
     /// did not say). Whether the filter takes them is not known. An estimate from the queue's
     /// approximate counts, which can lag: messages the run has just moved, deleted or received may be in
-    /// it. `None` too when the counts are out of date and would say that there are none, and when the answer to a
-    /// receive was lost shortly before the end: SQS may still hide what it took for that.
+    /// it. `None` too when the counts are out of date and would say that there are none, and when a run that got to the
+    /// end of the queue would say so although the answer to a receive was lost shortly before: SQS may still hide what
+    /// it took for that.
     pub unreached: Option<usize>,
     /// How many of the messages that stay may still be hidden, because making them visible failed: they
     /// come back when their visibility timeout runs out.
@@ -490,7 +491,8 @@ impl<'a> Scan<'a> {
             let result = self.client.backend().sqs.receive_messages(request).await;
             let unanswered = unanswered.load(Ordering::SeqCst);
             if unanswered {
-                self.hidden_until = Some(Instant::now() + self.visibility_timeout);
+                // SQS may go on with a long poll after its connection broke.
+                self.hidden_until = Some(Instant::now() + self.wait_time + self.visibility_timeout);
             }
             let mut batch = match result {
                 Ok(batch) if !batch.is_empty() => batch,
