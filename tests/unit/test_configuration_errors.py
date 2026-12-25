@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
+import logging
 import pickle
+import re
+import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar, cast
+from unittest.mock import Mock
 
 import pytest
 
 import fanferro
 from fanferro import aws_lambda
-from fanferro.idempotency import InMemoryIdempotencyStore
+from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import RecordingSettler, build_message, memory_client
 
@@ -102,6 +108,173 @@ def test_options_of_the_wrong_type_raise_type_error(create: Callable[[], object]
     # max_receive_failures=nan never stopped.
     with pytest.raises(TypeError):
         create()
+
+
+class _Other:
+    """Of no type that an option takes."""
+
+
+def _callables_and_options() -> list[tuple[str, Callable[..., object], tuple[str, ...]]]:
+    """What takes options, and those of them that take anything (or are checked elsewhere)."""
+    client = memory_client()
+    queue, topic = client.queue("options"), client.topic("options")
+    return [
+        ("consumer", functools.partial(fanferro.Consumer, client, queue, fanferro.Router()), ()),
+        ("Client", fanferro.Client, ()),
+        ("topic", functools.partial(client.topic, "other"), ()),
+        ("queue", functools.partial(client.queue, "other"), ()),
+        ("subscription", functools.partial(client.subscription, topic, queue), ()),
+        ("route", functools.partial(fanferro.Router().add, _noop), ("message_type",)),
+        ("sqs_handler", functools.partial(aws_lambda.sqs_handler, client, _noop), ()),
+        ("OutboxRelay", functools.partial(OutboxRelay, client, InMemoryOutbox()), ()),
+        ("idempotent", functools.partial(idempotent, InMemoryIdempotencyStore()), ()),
+        ("Fallback", fanferro.Fallback, ()),
+        ("Credentials", functools.partial(fanferro.Credentials, "id", "secret"), ()),
+        ("Kms", functools.partial(fanferro.Kms, "key"), ()),
+        ("LargePayloads", functools.partial(fanferro.LargePayloads, "bucket"), ()),
+        ("DeadLetterQueue", functools.partial(fanferro.DeadLetterQueue, "dlq"), ()),
+        ("RateLimit", functools.partial(fanferro.RateLimit, 1), ()),
+        # OpenTelemetry's types are not looked into: the package is optional.
+        ("Telemetry", fanferro.Telemetry, ("tracer_provider", "meter_provider")),
+        ("Propagation", fanferro.Propagation, ("propagator",)),
+        *(
+            (policy.__name__, policy, ())
+            for policy in (
+                *(fanferro.Backoff, fanferro.RetryPolicy, fanferro.DeadLetterPolicy, fanferro.ShutdownPolicy),
+                *(fanferro.Heartbeat, fanferro.Batch, fanferro.AwsRetry, fanferro.Timeouts, fanferro.PayloadFetch),
+                *(fanferro.Provisioning, fanferro.SqsManagedEncryption, fanferro.QueueAttributes),
+                *(fanferro.TopicAttributes, fanferro.LoggingConfig),
+            )
+        ),
+    ]
+
+
+OPTIONS = [
+    pytest.param(create, option, id=f"{what} {option}")
+    for what, create, anything in _callables_and_options()
+    for option, parameter in inspect.signature(create).parameters.items()
+    if option not in anything and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+]
+
+
+@pytest.mark.parametrize(("create", "option"), OPTIONS)
+def test_every_option_refuses_a_value_of_another_type(create: Callable[..., object], option: str) -> None:
+    # Consumer(retry=3) failed with the first message that did, and Client(verify_sns_signatures="false") verified.
+    with pytest.raises((TypeError, fanferro.ConfigurationError)) as caught:
+        create(**{option: _Other()})
+    if option != "when":  # "expected a matcher or a callable"
+        assert re.search(rf"\b{option}\b.* must be .*, got (<.*)?_Other", str(caught.value)), str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("create", "text"),
+    [
+        (_consumer(retry=3), "retry must be a RetryPolicy or None, got int"),
+        (_consumer(retry=fanferro.RetryPolicy), "retry must be a RetryPolicy or None, got the class RetryPolicy"),
+        (_consumer(auto_ack="false"), "auto_ack must be True or False, got str"),
+        (_consumer(middleware=idempotent()), "middleware must be a list (each item a function), got IdempotencyMiddle"),
+        (_consumer(middleware=[idempotent]), None),  # a function: whether it is a middleware shows when it is called
+        (_consumer(ordering="FIFO"), "ordering must be 'auto' or 'fifo' or 'none', got 'FIFO'"),
+        (
+            lambda: fanferro.RetryPolicy(retry_on=[ValueError]),  # type: ignore[arg-type]
+            "retry_on must be a tuple (each item an exception class), got list",
+        ),
+        (
+            lambda: fanferro.Provisioning(on_missing="explode"),  # type: ignore[arg-type]
+            "on_missing must be 'raise' or 'log' or 'ignore' or a Fallback, got 'explode'",
+        ),
+        (
+            lambda: fanferro.Client(credentials=("id", "secret")),  # type: ignore[arg-type]
+            "credentials must be a Credentials or None, got tuple",
+        ),
+        (lambda: fanferro.Client(naming=str), None),
+        (lambda: fanferro.LargePayloads("bucket", presign_ttl=-1), "presign_ttl must be a non-negative number"),
+    ],
+)
+def test_the_error_says_what_to_write(create: Callable[[], object], text: str | None) -> None:
+    if text is None:
+        create()
+        return
+    with pytest.raises((TypeError, fanferro.ConfigurationError), match=re.escape(text)):
+        create()
+
+
+class _Policy(fanferro.RetryPolicy):
+    """An application's own."""
+
+    shared: ClassVar[int] = 3
+
+
+def test_subclasses_are_checked_as_what_they_extend() -> None:
+    assert _Policy(max_attempts=2).max_attempts == 2
+    with pytest.raises(fanferro.ConfigurationError, match="strategy must be"):
+        _Policy(strategy="bogus")  # type: ignore[arg-type]
+
+
+def test_mocks_and_objects_of_ones_own_are_taken() -> None:
+    class OnlyWraps:
+        def wrap(self, payload: Any) -> Any: ...
+
+    class OnlyEncodes:
+        name = "one-way"
+
+        def encode(self, value: Any) -> Any: ...
+
+    class ClassStore:
+        @classmethod
+        async def claim(cls, key: str, *, lock_ttl: float) -> str: ...
+
+        @staticmethod
+        async def complete(key: str, *, ttl: float) -> None: ...
+
+        @classmethod
+        async def release(cls, key: str) -> None: ...
+
+    class Traced:
+        def __init__(self, function: Any) -> None:
+            self.func = function
+
+        def __call__(self, message: Any) -> Any:
+            return self.func(message)
+
+    memory_client().queue("a", codec=cast("Any", OnlyEncodes()))
+    fanferro.Router().add(Traced(_classify))
+    idempotent(cast("Any", ClassStore))
+    mock: Any = Mock(return_value=None)  # it has any attribute: looking for the function of a partial never ended
+    assert fanferro.RetryPolicy(classify=mock).decide(ValueError()) == "retry"
+    fanferro.Client(naming=mock, envelope=cast("Any", OnlyWraps()), codecs=(codec for codec in ()))
+    idempotent(Mock(), key=functools.partial(lambda prefix, message: prefix + message.id, "orders:"))
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda: fanferro.Client(envelope=logging.getLogger("x")),  # type: ignore[arg-type]  # both have a name
+        lambda: fanferro.Client(codecs=["json"]),  # type: ignore[list-item]  # "json".encode()
+        lambda: idempotent(threading.Lock()),  # type: ignore[arg-type]  # release()
+        lambda: idempotent(InMemoryIdempotencyStore),  # type: ignore[arg-type]  # without the parentheses
+        lambda: fanferro.PayloadFetch(allowed_buckets=(name for name in ["a"])),  # type: ignore[arg-type]
+    ],
+    ids=["envelope", "codecs", "lock", "class", "generator"],
+)
+def test_what_is_only_a_little_like_it_is_refused(create: Callable[[], object]) -> None:
+    with pytest.raises(TypeError):
+        create()
+
+
+async def _classify(error: BaseException) -> Any: ...
+
+
+def test_hooks_whose_result_is_used_at_once_are_no_async_functions() -> None:
+    # The coroutine was no decision that anyone knew: each message was retried.
+    for create in (
+        lambda: fanferro.RetryPolicy(classify=_classify),  # type: ignore[arg-type]
+        lambda: fanferro.RetryPolicy(classify=functools.partial(_classify)),  # type: ignore[arg-type]
+        lambda: idempotent(key=_classify),  # type: ignore[arg-type]
+        lambda: fanferro.Client(naming=_classify),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(TypeError, match="must be a plain function, not an async one"):
+            create()
 
 
 def test_configuration_error_is_a_value_error_that_pickles() -> None:

@@ -40,6 +40,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from fanferro._checks import check_options
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, PendingRun, cancelled_by_itself, optional_seconds, seconds
 from fanferro.errors import ConfigurationError, ShutdownError
@@ -1246,6 +1247,7 @@ class OutboxRelay:
         max_store_failures: int | None = None,
         name: str = "outbox",
     ) -> None:
+        check_options(OutboxRelay.__init__, locals(), but=("client",))
         if max_attempts is not None and max_attempts < 1:
             raise ConfigurationError("max_attempts must be at least 1 (or None)")
         if max_store_failures is not None and max_store_failures < 1:
