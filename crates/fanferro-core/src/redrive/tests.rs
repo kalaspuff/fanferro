@@ -830,6 +830,24 @@ async fn messages_behind_one_that_a_consumer_has_are_unreached() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_slow_run_sees_that_the_counts_hold_still() {
+    // It paused for longer than counts lag, and a message that arrives at its end changes them once more.
+    let (_broker, client) = client();
+    let requests = [("a0", "a"), ("a1", "a"), ("a2", "a"), ("b0", "b"), ("b1", "b")];
+    let (dlq, target) = filled(&client, ".fifo", requests.map(|(body, group)| grouped(body, "x", group))).await;
+    hold_one(&client, &dlq).await;
+    let options = RedriveOptions { to: Some(target), max_per_second: Some(0.01), ..options() };
+    let started = Instant::now();
+    let run = tokio::spawn(client.redrive(&dlq, &options));
+    tokio::time::sleep(Duration::from_secs(175)).await;
+    assert!(!run.is_finished(), "it waits for the counts");
+    client.backend().sqs.send_message(&dlq, grouped("a3", "x", "a")).await.unwrap();
+    let report = run.await.unwrap().unwrap();
+    assert_eq!((report.moved, report.unreached), (2, Some(3)), "{report:?}");
+    assert!(started.elapsed() < Duration::from_secs(290), "{:?}", started.elapsed());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_run_that_got_nothing_does_not_take_old_counts_for_an_empty_queue() {
     // They are from before a consumer received the front of the group: three visible, none in flight.
     for close in [false, true] {

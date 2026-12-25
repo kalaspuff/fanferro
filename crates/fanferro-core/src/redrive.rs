@@ -552,13 +552,13 @@ impl<'a> Scan<'a> {
     /// long as others are in flight.
     ///
     /// The counts lag, and those from the middle of the run look the same. So they get time to show that nothing is
-    /// left, or to hold still for [`COUNTS_PATIENCE`] (and for longer than the run ever paused); `None` if they do
-    /// neither within [`COUNTS_LAG`]. Visible messages with none in flight arrived since the last receive, or were
+    /// left, or to hold still for [`COUNTS_PATIENCE`] (and for longer than the run ever paused, up to
+    /// [`COUNTS_LAG`]); `None` if they still change after that lag. Visible messages with none in flight arrived since the last receive, or were
     /// counted before it: 0 for a run that removed some, and `None` for one that got nothing at all.
     async fn behind_others(&self, mut counts: QueueCounts) -> (QueueCounts, Option<usize>) {
         let pause = self.removals.lock().as_ref().map(|removals| removals.longest_pause);
         let (removed, pause) = (pause.is_some(), pause.unwrap_or_default());
-        let still = COUNTS_PATIENCE.max(pause + COUNTS_INTERVAL);
+        let still = COUNTS_PATIENCE.max(pause + COUNTS_INTERVAL).min(COUNTS_LAG);
         let caught_up = async {
             let mut steady_since = Instant::now();
             while counts.visible > 0 && !counts.near_limit() && steady_since.elapsed() < still {
@@ -573,7 +573,7 @@ impl<'a> Scan<'a> {
         };
         let settled = tokio::select! {
             () = self.cancelled.cancelled() => false,
-            settled = tokio::time::timeout(COUNTS_LAG.max(still), caught_up) => settled.is_ok(),
+            settled = tokio::time::timeout(COUNTS_LAG + still, caught_up) => settled.is_ok(),
         };
         let unreached = if counts.visible == 0 || counts.in_flight == 0 && removed {
             Some(0)

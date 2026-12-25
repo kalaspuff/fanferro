@@ -390,7 +390,8 @@ sent time (retention goes on counting from it). This has consequences:
   nothing is left, and counts from before an earlier run ended can be too low: run again after a minute
   to be sure. Messages behind one that a consumer has, or a run that was killed, are in
   `unreached` too. For them, a run that holds none itself waits at its end until SQS counts none as visible, or the
-  counts have held still for 10 seconds (or as long as the run ever paused), for about a minute at most. `unreached`
+  counts have held still for 10 seconds (or as long as the run ever paused, up to a minute). It waits for about a
+  minute at most, or two after such pauses. `unreached`
   is `None` if they still change then, or show visible messages but none in flight to a run that got no message.
 
 Peek, redrive and delete are built on receive, send and delete, so they work the same on SQS, emulators and the
