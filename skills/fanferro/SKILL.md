@@ -32,7 +32,7 @@ it moves them but leaves requeued ones the attempts they have used.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,
    and ≥ twice it on FIFO queues (the FIFO default is 20). The consumer's role needs `sqs:SendMessage` on it.
-5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`: the inbox pattern in the
+5. Handlers are `async def`, idempotent (at-least-once delivery; key on the queue and `message.id`: the inbox pattern in the
    handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer; AWS
    notifications have no publisher id, so key those on the body with `idempotent(key=...)`), and
    non-blocking. Dependencies go in through closures: `consumer.route(T)(make_handler(db))`, with
