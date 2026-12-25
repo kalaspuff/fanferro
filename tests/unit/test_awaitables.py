@@ -90,6 +90,6 @@ def test_closed_event_loops_release_their_file_descriptors() -> None:
     before = len(os.listdir("/proc/self/fd"))
     for _ in range(20):
         asyncio.run(once())
-    # Each loop that awaited something has a socket pair, which the next loop releases; the threads of the runtime open and
-    # close a few descriptors of their own meanwhile. A leak would leave 40.
+    # Each loop that awaited something has a socket pair, which the next loop releases. On a busy machine a few more are
+    # open for a moment (4 beside the parallel suite); a leak would leave 40.
     assert len(os.listdir("/proc/self/fd")) < before + 20
