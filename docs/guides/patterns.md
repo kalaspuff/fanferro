@@ -427,6 +427,32 @@ async def apply(message: fanferro.Message[PaymentCaptured]) -> None:
 The queue belongs in the key: the copies of one topic message in several queues have the same id, and consumers that share the table
 would take each other's for duplicates.
 
+Until 0.14 this recipe inserted `message.id` alone. If you copied it then, add the queue with care: the new code does not
+find the old rows, so a message that was applied before the switch would be applied again if SQS delivers it once more. Where only one
+queue uses the table, insert both keys for as long as messages may come back: the queue's retention period (4 days by default),
+or longer if you redrive a dead-letter queue later than that.
+
+```python
+async def apply_once(message: fanferro.Message[PaymentCaptured]) -> None:
+    async with db.transaction():
+        inserted = await db.execute(
+            "INSERT INTO processed_messages (id) VALUES ($1), ($2) ON CONFLICT DO NOTHING",
+            message.id, f"{message.queue}:{message.id}")
+        if inserted != "INSERT 0 2":
+            return                                  # already applied, by the old code or the new
+        await db.execute("UPDATE balances SET ...")
+```
+
+The old code may run beside this, as in a rolling deployment: it finds the row it looks for. Afterwards insert the new
+key alone. Or stop all consumers, rewrite the rows and then start the new code:
+
+```sql
+UPDATE processed_messages SET id = 'orders:' || id;  -- the queue's name, as in message.queue
+```
+
+If several queues share the table, an old row does not say whose message it was. Then stop the publishers, let the old consumers empty the
+queues, and start the new code once nothing is left in flight.
+
 For handlers whose effects are not in your database, `fanferro.idempotency.IdempotencyMiddleware`
 claims the message id in a store (as the key `"<queue>:<message id>"` by default, `key=` to change
 it; ids longer than 200 characters, which senders may choose, are hashed into `sha256:<hex>`;
