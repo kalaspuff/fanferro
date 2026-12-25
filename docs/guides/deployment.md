@@ -69,7 +69,11 @@ round in progress and one more for what the last handlers added, which take mill
 at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay then still waits
 for its store to mark what was published. A database that hangs can hold up the shutdown for more
 than a minute (then the relay gives up, and publishes these records again after the next start): set a shorter timeout in
-your database driver. What did not go out stays in the outbox:
+your database driver. What did not go out stays in the outbox.
+
+As a sum, for the worst case at the defaults: 30 (`drain_timeout`) + 10 (`cancel_timeout`) + 14 seconds for a consumer; with an outbox
+relay 2 x 30 (`round_timeout`) more, 114 in all; with a `SqliteOutbox` whose database is locked by another writer, [2 x 3 x 30
+(`timeout`)](patterns.md#sqlite) on top; and what your web server takes. Shorten those timeouts, rather than the grace period, to get below a limit:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))
@@ -169,7 +173,7 @@ can answer from `client.health()` in a route of its own.
 ### Kubernetes
 
 ```yaml
-terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; 120 with an outbox relay
+terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; with an outbox relay 120 or more, see above
 containers:
   - name: worker
     ports: [{name: health, containerPort: 8080}]
@@ -409,6 +413,8 @@ What a consumer cannot read goes to its dead-letter queue with `message.decode_f
 row that a relay cannot read stays in the table, with an error in the log; a relay of 0.11 sends
 none of the others either until it is upgraded.
 
+The rows add up: from 0.11, read those of 0.12 and 0.13 too, like the notes for each version below.
+
 | From | What needs the order |
 | --- | --- |
 | 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
@@ -435,7 +441,8 @@ Since 0.14, a message is given up only once a handler has had it, which changes 
 * **A message runs again past `max_attempts`** when it comes back and the consumer did not see its last attempt end: after a
   crash, a kill, or a stop whose drain ended before the handler did, or when another process had it. `max_attempts=1` never
   meant "at most once", and now each deployment may show it: a handler that must not run twice needs [a record of its
-  own](failure-handling.md#at-most-once). A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
+  own](failure-handling.md#at-most-once). Consumers of the version before left no such record: until none runs, reject
+  `message.attempt > 1` without one too. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
   than `max_attempts`: with a `DeadLetterQueue` of the defaults 5 times on a standard queue, as before, and 20 times on a FIFO
   queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often. With an idempotency store it
   is 10 times on a standard queue whatever `max_receive_count` says (`max_attempts` lowers it there), and about 9 on a FIFO queue.

@@ -142,7 +142,8 @@ somebody changed.
 
 `assume()` makes no API calls: URLs/ARNs are derived from names, region and account id (pass
 `account_id=` to the client to avoid an STS call). Subscriptions are assumed to exist as declared
-(their ARN stays unknown, so `subscription.delete()` needs another policy). Use it for
+(their ARN stays unknown, so `subscription.delete()` needs another policy); a consumer needs none declared, unless it is to
+[confirm one](#the-topics-team-subscribes). Use it for
 least-privilege deployments. A consumer of such a queue does not learn the queue's visibility timeout and receives with 30
 seconds: pass `client.consumer(queue, visibility_timeout=...)` for another. Nor does it know a redrive policy that is not
 declared: name the dead-letter queue (`dead_letter=DeadLetterQueue(...)`).
