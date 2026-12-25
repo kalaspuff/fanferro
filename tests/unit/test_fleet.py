@@ -116,7 +116,7 @@ class Ledger:
         self.plan = plan
         self.began: collections.Counter[int] = collections.Counter()
         self.failed: collections.Counter[int] = collections.Counter()
-        self.last_failed: collections.Counter[tuple[int, str]] = collections.Counter()
+        self.last_failed: collections.Counter[tuple[int, str, str | None]] = collections.Counter()
         """How often a message failed in a process at its last attempt or after it."""
         self.effects: collections.Counter[int] = collections.Counter()
         self.cut_off: collections.Counter[int] = collections.Counter()
@@ -159,7 +159,8 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
         for message in messages:
             n = message.json()["n"]
             ledger.failed[n] += 1
-            ledger.last_failed[n, process.name] += message.attempt >= (plan.max_attempts or float("inf"))
+            last = message.attempt >= (plan.max_attempts or float("inf"))
+            ledger.last_failed[n, process.name, message.sqs_message_id] += last
 
     def make_consumer(process: Process, client: fanferro.Client, queue: fanferro.Queue) -> fanferro.Consumer:
         async def handle(messages: list[fanferro.Message[Any]]) -> None:
@@ -305,7 +306,8 @@ def _problems(report: Report) -> list[str]:
     def problem(number: int, text: str) -> None:
         problems.append("\n    ".join([f"message {number} ({report.groups[number]}) {text}:", *sqs.history[number]]))
 
-    for (n, process), times in ledger.last_failed.items():
+    # A copy is another message, also one beside its original: the process crashed before it deleted that.
+    for (n, process, _id), times in ledger.last_failed.items():
         if times > 1 and plan.on_exhausted != "retry" and plan.strategy == "visibility":  # a copy is another message
             problem(n, f"was run {times} times by {process} after its last attempt")
     for n in range(plan.messages):
