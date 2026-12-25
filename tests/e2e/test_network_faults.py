@@ -516,6 +516,62 @@ async def test_an_invocation_reports_in_time_when_sqs_takes_no_retry(proxy: Faul
         assert proxy.of("sqs:ChangeMessageVisibilityBatch")
 
 
+async def test_what_was_cut_off_while_sqs_is_slow_changes_nothing_for_the_next_invocation(
+    proxy: FaultProxy, name: Any
+) -> None:
+    # The settlements of its groups ended after it, and counted for the next one: from then on every record that
+    # the function handled was listed as failed.
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if message.body["n"] < 3:
+            await asyncio.sleep(60)
+
+    async with emulator_client(proxy.url) as client:
+        queue = client.queue(name("fn") + ".fifo")
+        for n in range(4):
+            await queue.send({"n": n}, group_id=f"g{n}")
+        records = (await _event(queue, 4))["Records"]
+        last = next(record for record in records if json.loads(record["body"])["n"] == 3)
+        handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
+        slow = Fault("slow", delay=1)
+        proxy.fail("sqs:ChangeMessageVisibilityBatch", slow)
+        cut_off = {"Records": [record for record in records if record is not last]}
+        response = await handler.handle(cut_off, _Invocation(1.3))
+        assert len(response["batchItemFailures"]) == 3
+        await asyncio.sleep(1.5)  # Lambda may thaw the environment at any time
+        assert await handler.handle({"Records": [last]}, _Invocation(10)) == {"batchItemFailures": []}
+
+
+@pytest.mark.parametrize("ends", ["late", "never"])
+async def test_a_batch_handler_slow_to_end_does_not_hold_the_invocation(
+    proxy: FaultProxy, name: Any, ends: str
+) -> None:
+    # The invocation waited for its messages to go back, and SQS did not answer: it ran into its own time limit, and
+    # what it had handled came again.
+    router = fanferro.Router()
+
+    @router.route(batch=fanferro.Batch(max_wait=0), when=lambda message: message.json()["n"] == 0)
+    async def slow(messages: list[fanferro.Message[Any]]) -> None:
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(1 if ends == "late" else 60)
+
+    @router.default
+    async def quick(message: fanferro.Message[Any]) -> None:
+        pass
+
+    async with emulator_client(proxy.url) as client:
+        queue = client.queue(name("fn"))
+        for n in range(2):
+            await queue.send({"n": n})
+        event = await _event(queue, 2)
+        proxy.fail("sqs:ChangeMessageVisibilityBatch", Fault("hang"))
+        invocation = _Invocation(2.5)
+        response = await fanferro.aws_lambda.sqs_handler(client, router, queue=queue).handle(event, invocation)
+        assert invocation.get_remaining_time_in_millis() > 0
+        assert len(response["batchItemFailures"]) == 1
+
+
 async def test_the_batches_of_a_group_do_not_each_wait_for_a_silent_s3(proxy: FaultProxy, name: Any) -> None:
     # One message of a group is in a batch, and each batch waited again: the last ones were cut off.
     handled: list[int] = []
