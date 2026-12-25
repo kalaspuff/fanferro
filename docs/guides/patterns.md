@@ -82,11 +82,10 @@ class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
         await self.pool.execute(
             "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL WHERE id = $1", record.id)
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool:
-        done = await self.pool.execute(
-            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL, abandoned_at = now()"
-            " WHERE id = $1 AND published_at IS NULL AND abandoned_at IS NULL", record.id)
-        return done != "UPDATE 0"   # False: another relay was first, and this one does not report it as given up
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+        await self.pool.execute(
+            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL, abandoned_at = now() WHERE id = $1",
+            record.id)
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         await self.pool.execute(
@@ -403,7 +402,7 @@ most runs, not in every one, and less often on a busy machine (`relays=6` finds 
 The check cannot see three things: records of one transaction that share a timestamp (order by a
 sequence); transactions that add to one FIFO group at the same time ([above](#postgresql)); and a
 lease shorter than a round, whose records another relay publishes too (a round ends after at most 30
-seconds, the relay's `round_timeout`, and then marks what it published). When the first of the two relays then fails or releases a
+seconds, the relay's `round_timeout`, and then marks what it published). When the first of the two relays then fails, gives up or releases a
 record, the PostgreSQL store above ends the claim of the second as well, and a third may send a FIFO group
 at the same time, so give that lease room. `SqliteOutbox` leaves a claim that another relay took over alone.
 

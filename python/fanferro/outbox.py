@@ -176,8 +176,9 @@ class OutboxStore(Protocol):
         claim). Without this method the relay retries such records forever, and they hold back
         the records behind them.
 
-        Return ``False`` when you gave nothing up, because the claim had run out and the record is another
-        relay's now, or is published: the relay then does not report it as given up.
+        Return ``False`` when you gave nothing up because the claim had run out, and the record is another
+        relay's now, is published or was given up by that relay: this one then does not report it. A store that
+        cannot tell returns nothing.
         """
         ...
 
