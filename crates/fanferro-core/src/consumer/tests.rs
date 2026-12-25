@@ -1615,6 +1615,51 @@ async fn an_extension_whose_answer_was_lost_is_sent_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_release_during_that_of_the_close_shares_its_outcome() {
+    // They were two calls and two reports. The second may even have worked where the first had failed.
+    for (failing, cut_off) in [(0, false), (1, false), (0, true), (1, true)] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        let first_fails = FailingVisibility::new(backend.sqs.clone()).failing_calls(failing);
+        let first_fails = Arc::new(first_fails.with_error(AwsErrorKind::Service, "ServiceUnavailable"));
+        let slow = SlowSettlements::new(first_fails.clone(), Duration::from_secs(1));
+        backend.sqs = Arc::new(slow.only(Operation::ChangeVisibility));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        fx.send("m").await;
+        let engine = Arc::new(fx.engine(|c| c.heartbeat.enabled = false));
+        let delivery = collect(&engine, 1).await.pop().unwrap();
+        delivery.lease.mark_active();
+        engine.stop_receiving(false).await;
+        fx.client.events().drain(1_000);
+        fx.client.events().set_enabled(&[EventKind::MessageReleased, EventKind::MessageReleaseFailed]);
+
+        let close = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.close(true).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await; // the close's call is under way
+        let release = tokio::spawn(async move { delivery.lease.release().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if cut_off {
+            close.abort(); // it tells of nothing any more, so the release goes on by itself
+        }
+        let result = release.await.unwrap();
+        let works = failing == 0 || cut_off;
+        assert_eq!(result.is_ok(), works, "{failing} {cut_off}: {result:?}");
+        assert_eq!(first_fails.calls.load(Ordering::SeqCst), if cut_off { 2 } else { 1 });
+        engine.close(true).await;
+        let events = fx.client.events().drain(1_000);
+        let told = (count(&events, EventKind::MessageReleased), count(&events, EventKind::MessageReleaseFailed));
+        assert_eq!(told, (usize::from(works), usize::from(!works)), "{failing} {cut_off}: {events:?}");
+        let metrics = engine.stats().metrics;
+        assert_eq!((metrics["messages_released"], metrics["release_failures"]), (told.0 as i64, told.1 as i64));
+        assert_eq!((metrics["in_flight"], metrics["settling"]), (0, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_retries_releases_and_requeues_are_counted() {
     // Visibility changes are denied, and so is the first delete (of the requeued original).
     let broker = MemoryBroker::new("us-east-1", "000000000000");

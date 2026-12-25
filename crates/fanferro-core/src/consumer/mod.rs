@@ -34,7 +34,7 @@ pub mod records;
 mod reports;
 pub(crate) mod settle;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -299,8 +299,9 @@ pub(crate) struct EngineInner {
     /// Receipt handles of messages settled with a delete, which an engine with
     /// `external` messages records instead of sending (see [`ConsumerEngine::take_deleted`]).
     pub(crate) deleted: Mutex<Vec<String>>,
-    /// The leases whose messages the close handed back, or could not, while their handlers went on: it told of each.
-    pub(crate) reported_by_close: Mutex<HashSet<u64>>,
+    /// How it goes with the leases whose messages the close hands back while their handlers go on, from when it takes
+    /// them (`None` until SQS answered). The close tells of each; a release by the handler waits for this outcome.
+    pub(crate) released_by_close: Mutex<HashMap<u64, watch::Receiver<Option<Result<()>>>>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
     /// When an empty receive may look at the queue's counts again (`None`: never; see
@@ -1242,7 +1243,7 @@ impl ConsumerEngine {
                 orphaned_receives_until: Mutex::new(None),
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
-                reported_by_close: Mutex::default(),
+                released_by_close: Mutex::default(),
                 health: Mutex::new(HealthState::new()),
                 next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
@@ -1517,38 +1518,48 @@ impl ConsumerEngine {
             futures::future::join_all(buffered.iter().map(|delivery| delivery.lease.release())).await;
         }
         drop(buffered);
-        let remaining: Vec<(u64, LeaseEntry)> = self.inner.leases.lock().drain().collect();
-        self.inner.metrics.in_flight.add(-i64::try_from(remaining.len()).unwrap_or(0));
-        if release_unsettled && let Some(queue) = self.inner.settle_queue() {
-            // After the extensions in flight, which would hide the messages again.
+        let queue = self.inner.settle_queue().filter(|_| release_unsettled);
+        let (mut remaining, mut extending) = (Vec::new(), Vec::new());
+        {
+            // At once: a lease that is gone from the table is known to be released here.
+            let (mut leases, mut released) = (self.inner.leases.lock(), self.inner.released_by_close.lock());
+            self.inner.metrics.in_flight.add(-i64::try_from(leases.len()).unwrap_or(0));
+            for (id, entry) in leases.drain() {
+                extending.extend(entry.extending.clone());
+                if queue.is_some() && matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
+                    let (outcome, receiver) = watch::channel(None);
+                    released.insert(id, receiver);
+                    remaining.push((entry, outcome));
+                }
+            }
+        }
+        if let Some(queue) = queue {
+            // After the extensions in flight, which would hide the messages again (also those that handlers settle).
             let wait = self.inner.extension_wait();
-            let extensions = remaining.iter().filter_map(|(_, entry)| entry.extending.clone());
-            futures::future::join_all(extensions.map(|extension| async move {
+            futures::future::join_all(extending.into_iter().map(|extension| async move {
                 let ended = tokio::time::timeout(wait, extension.cancelled_owned());
                 let _ = self.inner.give_up.run_until_cancelled(ended).await;
             }))
             .await;
             let mut replies = Vec::new();
-            for (id, entry) in remaining {
-                if matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
-                    let (reply, receiver) = tokio::sync::oneshot::channel();
-                    let visible_until = self.inner.visible_until(&entry);
-                    let mut command = SettleCommand::new(
-                        entry.message.receipt_handle.clone(),
-                        SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO)),
-                        Some(Reply::Channel(reply)),
-                    );
-                    command.urgent = true;
-                    command.visible_until = visible_until;
-                    if queue.push(command).is_ok() {
-                        replies.push((id, entry.message, receiver));
-                    }
-                }
+            for (entry, outcome) in remaining {
+                let (reply, receiver) = tokio::sync::oneshot::channel();
+                let visible_until = self.inner.visible_until(&entry);
+                let mut command = SettleCommand::new(
+                    entry.message.receipt_handle.clone(),
+                    SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO)),
+                    Some(Reply::Channel(reply)),
+                );
+                command.urgent = true;
+                command.visible_until = visible_until;
+                // Refused by a queue that has closed, it drops the reply, which is reported as a failure below.
+                let _ = queue.push(command);
+                replies.push((entry.message, receiver, outcome));
             }
-            for (id, message, receiver) in replies {
+            for (message, receiver, outcome) in replies {
                 let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
                 self.inner.report_release(&message.message_id, &result);
-                self.inner.reported_by_close.lock().insert(id);
+                outcome.send_replace(Some(result));
             }
         }
         if let Some(queue) = self.inner.settle_queue() {
