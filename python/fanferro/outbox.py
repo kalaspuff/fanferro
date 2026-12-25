@@ -35,6 +35,7 @@ import os
 import time
 import uuid
 import weakref
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -48,7 +49,7 @@ from fanferro.stats import RelayFailure, RelayHealth
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Sequence
 
     from fanferro.client import Client
 
@@ -234,6 +235,11 @@ def _destination(record: OutboxRecord) -> str:
     return _address(record.message)
 
 
+def _kind(record: OutboxRecord) -> str:
+    """Whether a record goes to a ``"queue"`` or a ``"topic"``."""
+    return str(record.message.destination.get("kind", "queue"))
+
+
 def _prepared_at(record: OutboxRecord) -> datetime:
     """When the message was prepared, by its id (a UUIDv7 unless the application gives one), or else stored."""
     now = datetime.now(UTC)
@@ -302,6 +308,8 @@ class _Trouble:
     """What :meth:`OutboxRelay.health` calls it; empty for a slow record, which is no destination."""
     since: float
     """When it first accepted nothing (monotonic)."""
+    kind: str = "queue"
+    """Or ``"topic"``: one of each may share a name."""
     until: float = 0.0
     """When to try it again, with one record (monotonic), unless others work (:meth:`due`)."""
     wait: float = 0.0
@@ -392,8 +400,8 @@ class _Round:
         self._unsettled = {r.id: r for r in records}
         """Claimed records whose claims the store has not released yet."""
         self.failed: list[tuple[OutboxRecord, BaseException]] = []
-        self._refused: dict[str, tuple[str, BaseException]] = {}
-        """Destinations that refused a record for a reason that holds for every message: name and error."""
+        self._refused: dict[str, tuple[str, str, BaseException]] = {}
+        """Destinations that refused a record for a reason that holds for every message: name, kind and error."""
         self._waiting: set[str] = set()
         """Ids of the records that wait for a destination in trouble, or behind one that does in their FIFO group."""
         self._store_turn = asyncio.Lock()
@@ -591,7 +599,8 @@ class _Round:
             # An answer of SNS or SQS, whatever it is, comes after the upload.
             self.relay._note_upload(record, refused=upload)
         if refused:
-            self._refused.setdefault(self.relay._destination(record), (self.relay._named(record), error))
+            told = (self.relay._named(record), _kind(record), error)
+            self._refused.setdefault(self.relay._destination(record), told)
         try:
             async with self._store_turn:
                 if not await self.relay._failed(record, error):
@@ -654,7 +663,7 @@ class _Round:
         while len(relay._alone) > _MAX_FAILING_RECORDS:
             del relay._alone[next(iter(relay._alone))]
         errors = {
-            relay._destination(record): (relay._named(record), error)
+            relay._destination(record): (relay._named(record), _kind(record), error)
             for record, error in reversed(self.failed)
             if _may_pass(error)
         }
@@ -664,12 +673,12 @@ class _Round:
             took[destination] = max(took.get(destination, 0.0), self._took.get(record.id, 0.0))
             if self.timed_out and record.id in self._sending:  # however little time was left for it
                 name = "" if _turn(record) in relay._alone else relay._named(record)
-                errors[destination] = (name, TimeoutError("no answer within round_timeout"))
+                errors[destination] = (name, _kind(record), TimeoutError("no answer within round_timeout"))
         errors.update(self._refused)
-        for destination, (name, error) in errors.items():
+        for destination, (name, kind, error) in errors.items():
             if destination in working:
                 continue
-            trouble = relay._troubles.setdefault(destination, _Trouble(name, now))
+            trouble = relay._troubles.setdefault(destination, _Trouble(name, now, kind))
             trouble.failure = RelayFailure._from_error(error, datetime.now(UTC))
             if isinstance(error, TimeoutError):  # says neither by itself
                 trouble.failure = replace(trouble.failure, category="timeout", retryable=True)
@@ -680,6 +689,7 @@ class _Round:
                     f"outbox relay cannot publish to {name}: its records wait until that is fixed",
                     exception=error,
                     destination=name,
+                    kind=trouble.kind,
                 )
             trouble.seen = now
             trouble.wait = relay._longer(trouble.wait)
@@ -1340,7 +1350,25 @@ class OutboxRelay:
         """
         now = time.monotonic()
         waiting_since = self._waiting_since
-        named = [trouble for trouble in list(self._troubles.values()) if trouble.name and trouble.failure is not None]
+        troubles = [(key, trouble) for key, trouble in list(self._troubles.items()) if trouble.name and trouble.failure]
+        named = [trouble for _key, trouble in troubles]
+        # A topic and a queue may share a name, and so may two of a kind in other accounts or regions.
+        shared = Counter(trouble.name for trouble in named)
+        alike = Counter((trouble.name, trouble.kind) for trouble in named)
+
+        def told(chosen: Iterable[_Trouble]) -> dict[str, RelayFailure]:
+            names: dict[str, RelayFailure] = {}
+            keys = {id(trouble): key for key, trouble in troubles}
+            for trouble in chosen:
+                name = trouble.name
+                if alike[name, trouble.kind] > 1:
+                    name = f"{name} ({keys[id(trouble)].removesuffix(_PAYLOADS)})"
+                elif shared[name] > 1:
+                    name = f"{name} ({trouble.kind})"
+                if trouble.failure is not None:
+                    names[name] = trouble.failure
+            return names
+
         failing = sorted((trouble for trouble in named if not trouble.refusing), key=lambda t: t.since - t.seen)
         store_timeout = getattr(self.store, "timeout", None)
         return RelayHealth(
@@ -1353,10 +1381,10 @@ class OutboxRelay:
             round_timeout=self.round_timeout,
             store_timeout=float(store_timeout) if isinstance(store_timeout, int | float) else None,
             publish_gap=round(max(0.0, failing[0].seen - failing[0].since), 6) if failing else 0.0,
-            failing={trouble.name: trouble.failure for trouble in failing if trouble.failure},
+            failing=told(failing),
             consecutive_store_failures=self._store_failures,
             last_store_error=self._last_store_error,
-            refusing={trouble.name: trouble.failure for trouble in named if trouble.refusing and trouble.failure},
+            refusing=told(trouble for trouble in named if trouble.refusing),
             waiting=self._waiting,
             oldest_pending_at=self._oldest_pending,
         )
@@ -1417,18 +1445,21 @@ class OutboxRelay:
         reported[name] = now
         return True
 
-    def _emit(self, kind: EventKind, text: str, *, exception: BaseException | None = None, **fields: Any) -> None:
+    def _emit(self, kind: EventKind, text: str, /, *, exception: BaseException | None = None, **fields: Any) -> None:
         events = getattr(self.client, "events", None)  # a stand-in for the client may lack it
         if events is not None:
             events.emit(kind, text, exception=exception, relay=self.name, **fields)
 
-    def _recovered(self, destination: str, reason: str) -> None:
+    def _recovered(self, trouble: _Trouble, reason: str) -> None:
+        destination = trouble.name
         text = {
             "published": f"outbox relay publishes to {destination} again",
             "uploaded": f"S3 takes the payloads of an outbox relay for {destination} again",
             "nothing waits": f"no outbox record waits for {destination} any more",
         }[reason]
-        self._emit(EventKind.OUTBOX_DESTINATION_RECOVERED, text, destination=destination, reason=reason)
+        self._emit(
+            EventKind.OUTBOX_DESTINATION_RECOVERED, text, destination=destination, kind=trouble.kind, reason=reason
+        )
 
     def _forget_troubles(self, claimed: Sequence[OutboxRecord] = ()) -> None:
         """Forgets the destinations in trouble that rounds have had no record for in a while."""
@@ -1445,7 +1476,7 @@ class OutboxRelay:
             elif forgotten:
                 del self._troubles[destination]
                 if trouble.refusing:
-                    self._recovered(trouble.name, "nothing waits")
+                    self._recovered(trouble, "nothing waits")
 
     async def run_once(self) -> int:
         """Publishes one round of records; returns how many were published.
@@ -1745,7 +1776,7 @@ class OutboxRelay:
         # It answers, but did not answer for these: they would hold up their batch.
         self._alone.update(dict.fromkeys(turn for turn, unanswered in trouble.tried.items() if unanswered))
         if trouble.refusing:
-            self._recovered(trouble.name, "uploaded" if destination.endswith(_PAYLOADS) else "published")
+            self._recovered(trouble, "uploaded" if destination.endswith(_PAYLOADS) else "published")
 
     def _note_upload(self, record: OutboxRecord, *, refused: bool, uploaded: bool = False) -> None:
         """Remembers whether S3 did not take the payload of ``record``."""
@@ -1854,6 +1885,7 @@ class OutboxRelay:
             exception=error,
             record_id=record.id,
             destination=message.destination_name,
+            kind=_kind(record),
             message_id=message.message_id,
             message_type=message.message_type,
             attempt=attempts,

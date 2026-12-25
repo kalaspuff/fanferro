@@ -65,9 +65,14 @@ async def test_a_refusing_destination_is_reported_once_and_its_recovery_too() ->
     refused, recovered = seen
     assert refused.kind is fanferro.EventKind.OUTBOX_DESTINATION_REFUSED
     assert isinstance(refused.exception, fanferro.AccessDeniedError)
-    assert dict(refused.fields) == {"relay": "orders", "destination": "events-refused"}
+    assert dict(refused.fields) == {"relay": "orders", "destination": "events-refused", "kind": "queue"}
     assert recovered.kind is fanferro.EventKind.OUTBOX_DESTINATION_RECOVERED
-    assert dict(recovered.fields) == {"relay": "orders", "destination": "events-refused", "reason": "published"}
+    assert dict(recovered.fields) == {
+        "relay": "orders",
+        "destination": "events-refused",
+        "kind": "queue",
+        "reason": "published",
+    }
 
 
 async def test_a_refusal_that_nothing_waits_for_any_more_is_over(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,6 +121,7 @@ async def test_a_record_given_up_is_reported_when_the_store_has_it() -> None:
         "relay": "outbox",
         "record_id": record,
         "destination": "events-given-up",
+        "kind": "queue",
         "message_id": prepared.message_id,
         "message_type": "orders.placed.v1",
     }
@@ -503,3 +509,48 @@ async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
                 await relay.run_once()
             assert len(outbox.abandoned) == 1
             assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]
+
+
+async def test_a_topic_and_a_queue_of_one_name_are_told_apart() -> None:
+    # Both refused, and health() and its gauge knew of one; that the topic works again read as if both did.
+    client = memory_client()
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    assert client.broker is not None
+    async with client:
+        outbox.add(await client.topic("orders").prepare({"n": 1}))
+        outbox.add(await client.queue("orders").prepare({"n": 2}))
+        relay = OutboxRelay(client, outbox, poll_interval=0.01)
+        with client.broker.fail("sqs:SendMessage", code="AccessDenied", status=403):
+            with client.broker.fail("sns:Publish", code="AccessDenied", status=403):
+                await relay.run_once()
+                health = relay.health()
+                assert {name: failure.code for name, failure in health.refusing.items()} == {
+                    "orders (topic)": "AccessDenied",
+                    "orders (queue)": "AccessDenied",
+                }
+            await wait_for(lambda: _round(relay, len(seen) >= 3))
+            assert list(relay.health().refusing) == ["orders"]
+    told = [(event.kind.value, event.fields["destination"], event.fields["kind"]) for event in seen]
+    assert set(told[:2]) == {  # in any order: both are published at once
+        ("outbox.destination_refused", "orders", "topic"),
+        ("outbox.destination_refused", "orders", "queue"),
+    }
+    assert told[2:] == [("outbox.destination_recovered", "orders", "topic")]
+
+
+async def test_two_topics_of_one_name_are_told_apart_by_their_arns() -> None:
+    broker = fanferro.MemoryBroker(account_id="111111111111")
+    client = memory_client(broker=broker)
+    partner = memory_client(broker=broker, account_id="222222222222")
+    outbox = InMemoryOutbox()
+    async with client, partner:
+        for owner in (client, partner):
+            outbox.add(await owner.topic("orders").prepare({"n": 1}))
+        relay = OutboxRelay(client, outbox)
+        with broker.fail("sns:Publish", code="AccessDenied", status=403):
+            await relay.run_once()
+        assert set(relay.health().refusing) == {
+            "orders (arn:aws:sns:us-east-1:111111111111:orders)",
+            "orders (arn:aws:sns:us-east-1:222222222222:orders)",
+        }
