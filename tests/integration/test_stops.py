@@ -1187,6 +1187,43 @@ async def test_a_cancelled_relay_ends_although_its_store_does_not_answer(
             assert outbox.published
 
 
+async def test_a_cancelled_round_has_time_although_the_run_before_it_used_up_its_own(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The seconds left from the stop of the run counted for it: what it had published was published again.
+    monkeypatch.setattr("fanferro.outbox._STOP_PATIENCE", 0.1)
+    monkeypatch.setattr("fanferro.outbox._LAST_ANSWERS", 0.0)
+    marking = asyncio.Event()
+    silent = True
+
+    class Store(InMemoryOutbox):
+        async def mark_published(self, ids: Sequence[str]) -> None:
+            marking.set()
+            if silent:
+                await asyncio.Event().wait()
+            await asyncio.sleep(0.05)
+            await super().mark_published(ids)
+
+    async with memory_client:
+        outbox = Store(lease=0.1)
+        outbox.add(await memory_client.queue("elsewhere").prepare({"n": 1}))
+        relay = OutboxRelay(memory_client, outbox, poll_interval=0.01)
+        run = asyncio.create_task(relay.run())
+        await marking.wait()
+        relay.stop()
+        await asyncio.wait_for(run, 5)
+        silent = False
+        marking.clear()
+        await asyncio.sleep(0.2)  # the claim runs out
+        monkeypatch.setattr("fanferro.outbox._STOP_PATIENCE", 5)
+        task = asyncio.create_task(relay.run_once())
+        await marking.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert outbox.published
+
+
 async def test_a_stop_from_another_thread_reaches_a_call_of_the_store_that_just_begins(
     memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
 ) -> None:

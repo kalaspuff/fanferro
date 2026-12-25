@@ -134,7 +134,7 @@ class OutboxStore(Protocol):
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
-    A relay calls its store one call at a time. Once it is to stop, it cancels a call that takes longer
+    A relay calls its store one call at a time. Once it is to stop or was cancelled, it cancels a call that takes longer
     than 30 seconds, or than 5 seconds more than twice the store's ``timeout`` if that is longer: a store
     that waits for its database longer than that has an attribute ``timeout`` with the seconds it waits.
     All calls after a cancelled one get 5 seconds together. So set a timeout in the database driver,
@@ -1267,9 +1267,9 @@ class OutboxRelay:
         self._clocks: set[asyncio.Timeout] = set()
         """Those of the calls of the store in progress: they run from the stop on."""
         self._answers_left: float | None = None
-        #: The current round was cancelled: calls of the store have a last time, as when :meth:`run` is to stop.
+        """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
         self._cancelled = False
-        """Seconds left for the store's answers, once it did not answer in time after a stop."""
+        """The current round was cancelled: calls of the store have a last time, as when :meth:`run` is to stop."""
         self._register()
 
     def _register(self) -> None:
@@ -1421,7 +1421,7 @@ class OutboxRelay:
         if self._state == "created" and not self._driven:
             self._driven = True
             self._register()
-        if self._cancelled and self._state != "stopping":
+        if self._state != "stopping":  # else a run is, and this is its last round
             self._cancelled = self._hurried = False
             self._answers_left = None
         self._waiting_since = time.monotonic()
