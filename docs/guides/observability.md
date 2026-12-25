@@ -155,6 +155,10 @@ flight](failure-handling.md#too-many-messages-in-flight). (A consumer that polls
 Another is `credentials.load_failed`: the source of the AWS credentials is down, and calls go on with the ones in hand
 for the next `expires_in` seconds ([credentials](deployment.md#credentials-and-regions)).
 
+With `delete_offloaded_payloads=True`, alert on `payload.missing` as well: a message was acked without a handler because its
+payload object no longer exists, so it was a second copy or [is lost](large-payloads.md#cleanup). The event names the object,
+whose key holds the message's id; the `duplicates` counter includes such messages, but does not tell them apart.
+
 `messages_released` counts the releases SQS confirmed (messages handed back unprocessed), not the
 ones attempted.
 

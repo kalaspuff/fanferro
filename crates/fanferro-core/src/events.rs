@@ -96,6 +96,7 @@ event_kinds! {
     PayloadUnavailable => ("payload.unavailable", Warning, "The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute."),
     PayloadFetched => ("payload.fetched", Debug, "An offloaded payload was downloaded."),
     PayloadDeleted => ("payload.deleted", Debug, "An offloaded payload object was deleted after processing."),
+    PayloadMissing => ("payload.missing", Warning, "A message was acked without a handler, as its offloaded payload no longer exists (`delete_offloaded_payloads=True`): the ack of another copy deleted it, or it is lost."),
     ConsumerStarting => ("consumer.starting", Info, "A consumer is starting."),
     ConsumerStarted => ("consumer.started", Info, "A consumer started receiving messages."),
     ConsumerPaused => ("consumer.paused", Info, "A consumer paused receiving."),

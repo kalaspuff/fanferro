@@ -5,6 +5,7 @@ import datetime
 import decimal
 import gc
 import json
+import logging
 import sys
 import time
 from typing import Any, Literal
@@ -666,8 +667,10 @@ async def test_a_copy_whose_offloaded_payload_was_deleted_is_skipped_as_a_duplic
     processed: list[str] = []
     duplicates: list[fanferro.Event] = []
     decode_failures: list[fanferro.Event] = []
+    missing: list[fanferro.Event] = []
     client.on("message.duplicate", duplicates.append)
     client.on("message.decode_failed", decode_failures.append)
+    client.on("payload.missing", missing.append)
 
     async def handle(message: fanferro.Message[bytes]) -> None:
         processed.append(message.id)
@@ -692,6 +695,13 @@ async def test_a_copy_whose_offloaded_payload_was_deleted_is_skipped_as_a_duplic
     assert consumer.stats().duplicates == 2
     assert consumer.stats().decode_failures == 0
     assert duplicates[0].fields["reason"] == "payload_deleted"
+    # It may as well be lost (a lifecycle rule expired the object). Only "duplicate message skipped" said so, at INFO,
+    # and nothing said which message it was: its id is in the key.
+    assert [(event.level, event.fields["sqs_message_id"]) for event in missing] == [
+        (logging.WARNING, duplicate.fields["sqs_message_id"]) for duplicate in duplicates
+    ]
+    assert missing[0].fields["message_id"] == duplicates[0].fields["message_id"]
+    assert first.offloaded.key in missing[0].fields["error"]
 
 
 async def test_consumers_read_payloads_only_from_their_own_bucket_by_default(

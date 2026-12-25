@@ -76,6 +76,7 @@ class EventKind(StrEnum):
     PAYLOAD_UNAVAILABLE = "payload.unavailable"
     PAYLOAD_FETCHED = "payload.fetched"
     PAYLOAD_DELETED = "payload.deleted"
+    PAYLOAD_MISSING = "payload.missing"
     CONSUMER_STARTING = "consumer.starting"
     CONSUMER_STARTED = "consumer.started"
     CONSUMER_PAUSED = "consumer.paused"
@@ -150,6 +151,7 @@ _DEFAULT_LEVELS: dict[EventKind, int] = {
     EventKind.PAYLOAD_UNAVAILABLE: logging.WARNING,
     EventKind.PAYLOAD_FETCHED: logging.DEBUG,
     EventKind.PAYLOAD_DELETED: logging.DEBUG,
+    EventKind.PAYLOAD_MISSING: logging.WARNING,
     EventKind.CONSUMER_STARTING: logging.INFO,
     EventKind.CONSUMER_STARTED: logging.INFO,
     EventKind.CONSUMER_PAUSED: logging.INFO,

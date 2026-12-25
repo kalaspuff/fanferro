@@ -116,8 +116,10 @@ While the DLQ does not answer, answers with an error of the server or throttles,
 forward again for two minutes. After that, and at once when SQS refuses it (no permission, no such queue) or the
 consumer stops, `message.dead_letter_failed` tells it and the message comes back to its queue. Alert on that event: a missing `sqs:SendMessage` on the DLQ
 shows nowhere else, not in `health()` either, while the DLQ looks empty and the messages come back until they expire. If a message
-has attempts left, or another process receives it, its handler runs again. Otherwise the consumer forwards it again each time it
-comes back, with the reason and error of its last attempt, and does not drop it with `on_exhausted="discard"`. SQS moves it by
+has attempts left, or `on_exhausted="retry"`, its handler runs again. Otherwise the consumer forwards it again each time it
+comes back, with the reason and error of its last attempt, and does not drop it with `on_exhausted="discard"`. Only the consumer
+that was refused knows of it: another process, also the same one restarted, runs the handler again, or, for a message
+[far past `max_attempts`](#a-message-that-crashes-its-workers), applies `on_exhausted` at once, so `"discard"` deletes it. SQS moves it by
 itself once it was received `max_receive_count` times, with its source but without a reason.
 The first failure is the last where a message cannot be kept, which is so in AWS Lambda and with `heartbeat=False`, and
 where that would hold up others: for a handler that calls `message.dead_letter()` itself, and while many messages are
@@ -150,7 +152,7 @@ reached until its attempts were used up.
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
-| Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed | `message.duplicate` |
+| Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
 ### When S3 or SNS cannot be reached
 
