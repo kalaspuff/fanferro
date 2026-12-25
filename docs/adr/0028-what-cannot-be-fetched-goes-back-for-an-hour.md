@@ -44,10 +44,10 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   that was handled just before the outage, and whose delete failed in it, ran again once the source was back (#670). So a copy
   names the first SQS id in the attribute `fanferro.sqs-id`, and `message.id` is that one.
 * This goes in two steps, since consumers of 0.14 and before run beside later ones while an application is deployed, or after a rollback.
-  The first, in the release after 0.14, changes nothing for them. Consumers read the attribute everywhere, but write it only
+  The first, in the release after 0.14, changes no message that they get in a way that they stumble over. Consumers read the attribute everywhere, but write it only
   * on copies that were sent before, too. A message whose claim is held elsewhere, or whose store is out, still goes back itself if SQS's id is in its
     key: a consumer of 0.14 would give a copy another key, which finds no claim, and handle it at once;
-  * where the message has no publisher's id, as far as that is known (a payload that could not be fetched may hide it);
+  * where the message has no publisher's id, as far as the core knows (not if an envelope written in Python holds it, or a payload that could not be fetched);
   * not on a notification that SNS wrapped, which 0.14 does not unwrap with an attribute that it does not know: a handler that takes any type
     would get the SNS document;
   * where a place among the 100 attributes stays free for `fanferro.dead-letter`.
@@ -89,7 +89,9 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   time that a fetch takes (some 50 seconds) where there are no heartbeats: else SQS counts more of them.
 * Attempts used up here are gone for the handler: one that fails after an outage may have none left.
 * `fanferro.sqs-id` is a new attribute on the wire. Consumers of 0.14 and before pass it on and read no id from it, so to them each copy
-  is another message, as before (`scripts/check_upgrades.py` sends copies back and forth between releases). Their redrive takes a dead letter that comes
+  is another message (`scripts/check_upgrades.py` sends copies back and forth between releases). While they run beside later ones, the two have different
+  idempotency keys for such a copy: if a worker of one crashes with it, or fails to delete it, one of the other runs it again at once. Only reading the
+  attribute one release earlier than writing it would avoid that, or a claim of both keys. Their redrive takes a dead letter that comes
   back with the attribute, but did not have it before, for another message and moves it once more: upgrade whoever redrives with the consumers.
 * It takes up to 57 bytes, so a message without a publisher's id that is that close to its queue's `MaximumMessageSize` goes back itself, where a copy still fitted before.
 * A key made of `message.sqs_message_id` is another for each copy: with a source or codec out, such a message still escapes its claim.

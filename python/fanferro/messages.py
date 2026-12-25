@@ -496,8 +496,8 @@ class Message[T]:
     def id(self) -> str:
         """The message id (envelope id, or the SQS message id for envelope-less messages).
 
-        A copy that a consumer sent back to the queue has another SQS message id. It names the first one, which this is
-        then, unless SNS wrapped the message (or it has 98 attributes or more).
+        A copy that a consumer sent back to the queue has another SQS message id. Without an envelope id this is still
+        the first one, unless SNS wrapped the message (or it has 98 attributes or more).
         """
         if self.payload.id:
             return self.payload.id

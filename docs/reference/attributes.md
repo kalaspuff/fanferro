@@ -28,7 +28,8 @@ A raw message (the default envelope) uses 1-3 attributes (`fanferro.id`, plus
 uses 2 (`content-type`, `fanferro.type`). A binary body adds `fanferro.encoding`, and trace context with
 message-attribute propagation 1-2,
 a message whose payload is offloaded one for the pointer (`fanferro.claim-check` or
-`ExtendedPayloadSize`), a copy sent back to the queue two and dead-lettering one. For a system that reads the
+`ExtendedPayloadSize`), a copy sent back to the queue one (two without a
+publisher's id) and dead-lettering one. For a system that reads the
 messages and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,
 `CloudEvents(content_type_attribute=False, type_attribute=None)`,
 `Propagation(inject=(Carrier.AWS_TRACE_HEADER,))`).
