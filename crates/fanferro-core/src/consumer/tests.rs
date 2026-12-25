@@ -2367,13 +2367,19 @@ async fn max_lease_expires_heartbeats() {
 #[tokio::test(start_paused = true)]
 async fn pause_and_resume() {
     let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::ConsumerPaused, EventKind::ConsumerResumed]);
     let engine = fx.engine(|_| {});
+    assert!(!engine.is_paused());
     engine.pause();
+    engine.pause(); // it is already
     assert!(engine.is_paused());
     tokio::time::sleep(Duration::from_secs(2)).await;
     fx.send("later").await;
     assert!(engine.next_batch(1, Duration::from_secs(3)).await.is_empty());
     engine.resume();
+    engine.resume();
+    let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [EventKind::ConsumerPaused, EventKind::ConsumerResumed], "one each");
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
@@ -2739,6 +2745,7 @@ async fn a_graceful_stop_waits_for_downloads_and_hands_the_message_over() {
     let buffered = engine.drain_buffered();
     assert_eq!(buffered.len(), 1);
     assert_eq!(body(&buffered[0]), "large".repeat(100));
+    assert_eq!(engine.stats().metrics["buffered"], 0);
     buffered[0].lease.ack().await.unwrap();
     engine.close(true).await;
 }
