@@ -193,6 +193,9 @@ _STOP_PATIENCE = 30.0
 _LAST_ANSWERS = 5.0
 """Seconds that all further calls may take together after that."""
 
+_FAILING_CALLS = 0.5
+"""Seconds that a round's calls of the store may take to fail, before it tells it of no other failed record alone."""
+
 _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups of a destination a round publishes at once (each group's records one after another)."""
 
@@ -603,7 +606,8 @@ class _Round:
             return
         self.relay._calling = "mark_published"
         try:
-            await self.relay._answer(self.relay.store.mark_published(ids))
+            with self.relay._noting_waits():
+                await self.relay._answer(self.relay.store.mark_published(ids))
         except Exception as error:  # noqa: BLE001 - reported, and marked again
             text = (
                 f"outbox store failed to mark {len(ids)} published records: trying again once before the next round,"
@@ -736,8 +740,17 @@ class _Round:
             release = getattr(store, "release", None)
             self.relay._calling = "release" if release is not None else "mark_failed"
             try:
+                # Those the store kept a call waiting for come last, in a call of their own: a row that is locked would
+                # keep the claims of all the others too, which are then tried after it once more when their leases end.
+                slow = self.relay._held_up()
+                unsettled_records.sort(key=lambda record: record.id in slow)
                 if release is not None:
-                    await self.relay._answer(release(unsettled_records))
+                    first = [record for record in unsettled_records if record.id not in slow]
+                    for part in (first, unsettled_records[len(first) :]):
+                        if part:
+                            await self.relay._answer(release(part))
+                            del unsettled_records[: len(part)]
+                            self.relay._progressed()
                 else:
                     # The claims of records that wait run out by themselves (a write for each, every round,
                     # would be many), but for one of each destination, to try it with.
@@ -1274,6 +1287,15 @@ class OutboxRelay:
         """The tasks of the round in progress, but for the one that settles it."""
         self._clocks: set[asyncio.Timeout] = set()
         """Those of the calls of the store in progress: they run from the stop on."""
+        self._waited = 0.0
+        """Seconds that calls of the store took in this round to fail, or to be cut off (a locked database)."""
+        self._untold: list[str] = []
+        """The records whose own calls of the store failed in this round."""
+        self._slow: set[str] = set()
+        """Those of rounds that waited too long for them: the store is told of the others first, until a round that
+        claimed them goes without (one row may be locked for long, and the others would never be given up)."""
+        self._skipped_slow = False  # in this round
+        self._claimed: set[str] = set()  # by this round
         self._answers_left: float | None = None
         """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
         self._cancelled = False
@@ -1416,7 +1438,8 @@ class OutboxRelay:
         Published records are marked as soon as they are known, and the claims of records not
         attempted are released (``OutboxStore.release``), also when the round is cancelled or
         stopped by an error. An error of the store while recording one record's failure is reported
-        and does not end the round. Records that the store failed to mark stay claimed, and the next
+        and does not end the round; once such errors took long, the other failures are released instead.
+        Records that the store failed to mark stay claimed, and the next
         round marks them first. A round that takes longer than ``round_timeout`` ends as if it were
         cancelled, and returns.
 
@@ -1434,6 +1457,16 @@ class OutboxRelay:
             self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
+        if len(self._slow) > _MAX_FAILING_RECORDS:
+            self._slow = set()
+        elif self._waited >= _FAILING_CALLS:
+            self._slow = self._held_up()
+        else:
+            self._slow = self._slow - self._claimed
+        self._claimed = set()
+        self._waited = 0.0
+        self._untold.clear()
+        self._skipped_slow = False
         try:
             count = await self._run_round()
         except asyncio.CancelledError as error:
@@ -1458,7 +1491,9 @@ class OutboxRelay:
             return count
         self._last_round_at = datetime.now(UTC)
         # What was published and could not be marked stays claimed, so that the next rounds are empty: they do not
-        # tell that marking works again.
+        # tell that marking works again. Nor does a round that left out the records whose calls the store kept waiting.
+        if self._skipped_slow:
+            return count
         if self._marks_fail is None or time.monotonic() - self._marks_fail > _FORGOTTEN_AFTER:
             self._store_failures = 0
         return count
@@ -1480,6 +1515,7 @@ class OutboxRelay:
                 f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
             ) from error
         self._progressed()
+        self._claimed = {record.id for record in records}
         if not records:
             self._emptied_after = self._round_after
             self._waiting = self._further = 0
@@ -1718,6 +1754,10 @@ class OutboxRelay:
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:
                 del failures[next(iter(failures))]
+        slow = record.id in self._slow
+        self._skipped_slow |= slow
+        if slow or self._waited >= _FAILING_CALLS:
+            return False  # released with the others, in one call: each of its own would wait for the store as long
         if self.max_attempts is not None and count >= self.max_attempts:
             abandon = getattr(self.store, "mark_abandoned", None)
             if abandon is not None:
@@ -1745,6 +1785,22 @@ class OutboxRelay:
                 )
         return await self._tells(record, error, "mark_failed", self.store.mark_failed)
 
+    def _held_up(self) -> set[str]:
+        """Ids of the records whose calls the store kept waiting, in this round or the last."""
+        return self._slow.union(self._untold) if self._waited >= _FAILING_CALLS else self._slow
+
+    @contextlib.contextmanager
+    def _noting_waits(self, record: OutboxRecord | None = None) -> Generator[None]:
+        """Adds up how long the store's calls take to fail, or to be cut off, and notes the record one was about."""
+        began = time.monotonic()
+        try:
+            yield
+        except BaseException:
+            self._waited += time.monotonic() - began
+            if record is not None:
+                self._untold.append(record.id)
+            raise
+
     async def _tells(
         self,
         record: OutboxRecord,
@@ -1755,7 +1811,8 @@ class OutboxRelay:
         """Tells the store of a failed attempt: whether that worked (else the store's error is reported)."""
         self._calling = name
         try:
-            await self._answer(method(record, error))
+            with self._noting_waits(record):
+                await self._answer(method(record, error))
         except Exception as store_error:  # noqa: BLE001 - reported, and the round goes on
             text = f"outbox store failed to record the failed attempt of record {record.id}"
             self._store_failed(store_error, text, record_id=record.id)
