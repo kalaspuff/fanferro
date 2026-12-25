@@ -122,6 +122,7 @@ event_kinds! {
     MessageDeadLettered => ("message.dead_lettered", Warning, "A message was forwarded to the dead-letter queue."),
     MessageDeadLetterFailed => ("message.dead_letter_failed", Error, "Forwarding a message to the dead-letter queue failed, or deleting it after that."),
     MessageReleased => ("message.released", Debug, "A message was made visible again without processing."),
+    MessageReleaseFailed => ("message.release_failed", Warning, "Handing a message back without processing it failed, or SQS did not answer; it comes back when its visibility timeout runs out."),
     MessageDropped => ("message.dropped", Warning, "A message was deleted without being processed."),
     LeaseExtended => ("lease.extended", Debug, "Message visibility was extended by the heartbeat."),
     LeaseExtensionFailed => ("lease.extension_failed", Warning, "Extending message visibility failed. Emitted at most once a minute for the same error."),

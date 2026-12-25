@@ -39,7 +39,7 @@ const RATES: ChaosRates = ChaosRates {
 };
 
 /// The events that are emitted as often as their counters say.
-const REPORTED: [(EventKind, &str); 9] = [
+const REPORTED: [(EventKind, &str); 10] = [
     (EventKind::MessageReceived, "messages_received"),
     (EventKind::MessageAcked, "messages_acked"),
     (EventKind::MessageAckFailed, "ack_failures"),
@@ -49,6 +49,7 @@ const REPORTED: [(EventKind, &str); 9] = [
     (EventKind::MessageDeadLettered, "messages_dead_lettered"),
     (EventKind::MessageDeadLetterFailed, "dead_letter_failures"),
     (EventKind::LeaseLapsed, "leases_lapsed"),
+    (EventKind::MessageReleaseFailed, "release_failures"),
 ];
 
 /// What the handlers did and saw, per message (by the number in its body).
