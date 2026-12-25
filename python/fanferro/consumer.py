@@ -1467,7 +1467,8 @@ class Consumer:
 
         It reaches every :meth:`run` from its call on, also one that still starts the consumer (it stops it
         once it started) or whose task has not begun yet (it starts nothing), and :meth:`run_until_idle`. A
-        consumer that :meth:`start` or ``async with`` started goes on until :meth:`stop`.
+        consumer that :meth:`start`, ``async with`` or ``client.run()`` started goes on until :meth:`stop` (or
+        ``client.stop()``), and one that ``client.run()`` has not come to is still started.
 
         A second request skips the drain: a stop in progress stops waiting for handlers (they are
         cancelled) and aborts the long poll in flight.
@@ -2759,8 +2760,8 @@ class Consumer:
             limit = self.retry_policy.max_attempts
             given_up = self.dead_letter_policy.on_exhausted != "retry"
             if limit is not None and given_up and message.attempt + message._handed_back == limit - 1:
-                # And an attempt for any other process, for which the next receive is the last one: it should
-                # find the claim over, as the receives after it lead to ``maxReceiveCount``.
+                # It should also find the claim over before the receives reach ``max_attempts``: a queue's own
+                # ``maxReceiveCount`` may be no higher (which a consumer warns of), and SQS moves the message then.
                 itself_after = max(itself_after, claim)
         message._begin("requeued" if copy else "retried")
         try:

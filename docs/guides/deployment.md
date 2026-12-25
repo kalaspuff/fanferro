@@ -410,6 +410,7 @@ none of the others either until it is upgraded.
 
 | From | What needs the order |
 | --- | --- |
+| 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
 | 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
 | 0.10 | Dataclass fields of type `timedelta` are ISO 8601 durations since 0.11.0, which 0.10 refuses ([message formats](message-formats.md#codecs)). Relays of 0.10 take ten attributes in a message, nine beside an offloaded payload: they give up a row with more, which stays in the table. Consumers of 0.10 dead-letter a message of ten attributes or more without the reason, and `redrive()` does not know where it came from: pass it the queue. |
 
@@ -427,6 +428,40 @@ While both versions run:
   of the later version removes it.
 * 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
   later versions, so a message with such an id may be processed once by each.
+
+Since 0.14, a message is given up only once a handler has had it, which changes what a handler has to stand:
+
+* **A message runs again past `max_attempts`** when it comes back and the consumer did not see its last attempt end: after a
+  crash or a kill, or when another process had it. `max_attempts=1` never meant "at most once", and now a crash in the
+  handler shows it. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
+  than `max_attempts`: with a `DeadLetterQueue` of the defaults 5 times on a standard queue, as before, and 20 times on a FIFO
+  queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often. With an idempotency store it
+  is 10 times on a standard queue whatever `max_receive_count` says (`max_attempts` lowers it there), and about 9 on a FIFO queue.
+* **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
+  and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
+  queue's length, not on the event alone.
+* `await message.requeue()` on the last attempt applies `on_exhausted` at once, as `raise Requeue` does. It sent one more
+  copy, which was given up when it arrived.
+* A message that `retry()`, `requeue()` or `dead_letter()` was to hand back, and that a policy dropped instead, is not marked as
+  processed by `idempotent()`: sent again, it runs.
+* While consumers of 0.13 still run on the queue, use `on_exhausted="dead_letter"` rather than `"discard"`: what they give up
+  unseen can then be redriven.
+
+Other changes of 0.14 that an application may notice:
+
+* On FIFO queues, a consumer that receives a message for the third time together with others of its group takes [one message at a
+  time](consuming.md#fifo-queues) for 15 minutes or longer. That limits quick handlers to some 200 messages a second at the
+  defaults; raise `max_pollers` or `concurrency` if that is too few.
+* A handler that runs an outbox relay gets a `RuntimeError`, and `run_until_idle()` raises what made its consumer fail.
+  `pause()` before a start, or in between two, holds until `resume()`. A stop reaches a `run()` whose task has not begun.
+* A relay that is to stop gives a store that does not answer [30 seconds](../reference/life-cycle.md#outbox-relay), then cancels
+  the call and publishes again what it could not mark. A store whose own calls take longer needs a longer `timeout`.
+* In Lambda, one event may reach a batch route in several batches. A payload that S3 is slow to deliver goes back for 10 seconds
+  to 45 minutes, which counts as an attempt, instead of holding the invocation. A handler that does not end
+  when it is cancelled no longer holds it either.
+* `handler_timeout` no longer covers the time in which an idempotency store marks a message as processed.
+* `redrive()` lists messages whose visibility ran out before they were moved in `not_moved`: run it again for them.
+* A message that is too large for its trace context goes out without that instead of raising `MessageTooLargeError`.
 
 Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
 messages over the size limit has to give `large_payloads=` to that client too, not to the relay's
