@@ -80,7 +80,7 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
 * `fanferro.sqs-id` is a new attribute on the wire. Earlier versions ignore it, except on a notification that SNS wrapped, which they do
   not unwrap with an attribute they do not know: a handler that takes any type gets the SNS document. So old and new consumers of
   such a queue must not run side by side.
-* A message has 100 attributes at most. One without a publisher's id and without room for both that and the attempt goes back itself.
+* A message has 100 attributes at most. One that waits for what it needs, and has neither a publisher's id nor room for both that and the attempt, goes back itself.
 * A key made of `message.sqs_message_id` is another for each copy: with a source or codec out, such a message still escapes its claim.
 * Consumers need `s3:ListBucket`. Without it S3 denies access to an object that does not exist, so its message waits
   for an hour.

@@ -279,6 +279,30 @@ async def test_the_redrive_policy_does_not_cut_the_attempts_short_where_copies_a
         assert delays == [10, 80, 640, 2700]
 
 
+@pytest.mark.parametrize("free", [1, 2])
+async def test_a_message_keeps_its_id_while_its_payload_cannot_be_fetched(
+    broker: fanferro.MemoryBroker, name: Any, delays: list[float], free: int
+) -> None:
+    # A copy names the first SQS id of a message without a publisher's; without room for that it goes back itself.
+    bucket = name("payloads")
+    async with memory_client(broker=broker, large_payloads=_payloads(bucket)) as client:
+        queue = client.queue(
+            name("large"), dead_letter=fanferro.DeadLetterQueue(name("large-dlq"), max_receive_count=4)
+        )
+        handled: list[tuple[str, bool]] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            handled.append((message.id, message.sqs_message_id == message.id))
+
+        broker.fail("s3:GetObject", code=DENIED, resource=bucket, times=2)
+        foreign = Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+        attributes = {f"a{n}": "x" for n in range(99 - free)}  # and that of the pointer
+        async with client.consumer(queue, handle, wait_time=1, retry=fanferro.RetryPolicy(strategy="requeue")):
+            sent = await queue.send({"text": "x" * 2000}, envelope=foreign, attributes=attributes)
+            await wait_for(lambda: bool(handled), timeout=20)
+        assert handled == [(sent.transport_message_id, free == 1)]
+
+
 @pytest.mark.parametrize("strategy", ["visibility", "requeue"])
 async def test_a_function_that_returns_whole_batches_sends_no_copies(
     broker: fanferro.MemoryBroker, name: Any, delays: list[float], strategy: Any

@@ -125,7 +125,7 @@ consumer = client.consumer(
 * `"visibility"` (default): `ChangeMessageVisibility` to the backoff delay. Cheap; the SQS receive
   count keeps growing; delays up to 12 hours; a FIFO group is blocked while its message waits.
 * `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. The copy has another
-  `message.sqs_message_id` and the same `message.id`. Resets the SQS
+  `message.sqs_message_id` and the same `message.id` (unless the message has no publisher's id and 99 attributes or more, which leave no room for it). Resets the SQS
   receive count (a queue `RedrivePolicy` never cuts the sequence short before `max_attempts`) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers

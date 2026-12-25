@@ -623,7 +623,7 @@ impl Lease {
         let mut plain = attributes.clone();
         plain.remove(reserved::DEAD_LETTER);
         if plain.len() >= MAX_ATTRIBUTES {
-            // The reason, and where to redrive the message to, matter more than the id of the first of its copies.
+            // The reason, and where to redrive the message to, matter more than the SQS id that the message had first.
             attributes.remove(reserved::SQS_ID);
         }
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {

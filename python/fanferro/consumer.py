@@ -175,7 +175,7 @@ class _Postpone(HandlerAction):
     Raised by the idempotency middleware for messages whose claim is held elsewhere.
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
-    for a ``RedrivePolicy``); FIFO queues, messages without room for ``fanferro.attempt`` and those
+    for a ``RedrivePolicy``); FIFO queues, messages without room for what a copy adds and those
     whose key reads ``sqs_message_id`` change the visibility, and only the consumer that postponed the message
     knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
@@ -3328,7 +3328,8 @@ class Consumer:
             # Reported by the engine, once a minute. A copy waits for 15 minutes at most, so it takes one only where
             # the queue's redrive policy would move the message before its attempts are used up.
             delay = _UNFETCHED_BACKOFF.delay(message.attempt)
-            if self._receives_end_first and self.retry_policy.strategy == "requeue" and self._copies:
+            copies = self.retry_policy.strategy == "requeue" and self._copies and _has_room_for_a_copy(message)
+            if self._receives_end_first and copies:
                 await self._settle_safely(message, "requeue", error, delay=delay)
             else:
                 await self._apply_action(message, "retry", "not fetched", error, delay)
