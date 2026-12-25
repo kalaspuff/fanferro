@@ -383,3 +383,21 @@ async def test_a_discard_whose_wait_is_cancelled_is_counted_and_has_its_event() 
         await testing.wait_for(lambda: consumer.stats().engine.messages_acked == 1)
         assert consumer.stats().discarded == 1
         assert [event.fields["reason"] for event in dropped] == ["not ours"]
+
+
+async def test_a_message_retried_because_its_task_failed_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = testing.memory_client()
+    queue = client.queue("failed-task")
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        pass
+
+    async def fails(message: object, slot: object, started: object) -> None:
+        raise RuntimeError("a fault of the consumer itself")
+
+    retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60))
+    async with client, client.consumer(queue, handle, wait_time=1, retry=retry) as consumer:
+        monkeypatch.setattr(consumer, "_process_message", fails)
+        await queue.send({"n": 1})
+        await testing.wait_for(lambda: consumer.stats().engine.messages_retried == 1)
+        await testing.wait_for(lambda: consumer.stats().retried == 1)
