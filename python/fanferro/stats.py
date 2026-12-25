@@ -153,7 +153,7 @@ class EngineStats(_Snapshot):
             returned after the consumer began to stop, or beyond its permits, which are released
             at once).
         messages_acked: Messages deleted after processing.
-        ack_failures: Deletes that failed.
+        ack_failures: Deletes after processing that failed.
         messages_retried: Messages whose visibility was changed for a retry.
         retry_failures: Retries whose visibility change failed (the message becomes visible again
             when its visibility timeout runs out instead).
@@ -161,7 +161,8 @@ class EngineStats(_Snapshot):
         requeue_failures: Requeues that failed (the copy could not be sent, or the original not
             deleted).
         messages_dead_lettered: Messages forwarded to the dead-letter queue.
-        dead_letter_failures: Dead-letter forwards that failed.
+        dead_letter_failures: Dead-letter forwards that failed (the copy could not be sent, or the
+            original not deleted).
         messages_released: Messages released (made visible again) without processing: releases
             that succeeded, including those of messages released as soon as they were received,
             which ``messages_received`` does not count.
