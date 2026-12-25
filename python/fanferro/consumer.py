@@ -3174,11 +3174,12 @@ class Consumer:
                 told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
                 if not told:
                     # Without the delete after it, each receive of the message and of its copies would add another copy.
-                    missing = (
-                        "send to its queue (sqs:SendMessage)"
-                        if settle_error.operation.startswith("SendMessage")
-                        else "delete from its queue (sqs:DeleteMessage)"
-                    )
+                    if not settle_error.operation.startswith("SendMessage"):
+                        missing = "delete from its queue (sqs:DeleteMessage)"
+                    elif (settle_error.code or "").upper().startswith("KMS"):
+                        missing = "encrypt messages with its queue's KMS key (kms:GenerateDataKey and kms:Decrypt)"
+                    else:
+                        missing = "send to its queue (sqs:SendMessage)"
                     self._emit(
                         EventKind.CONFIG_WARNING,
                         f"consumer {self.name} may not {missing}, as it does to hand back "

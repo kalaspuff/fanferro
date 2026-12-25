@@ -57,7 +57,7 @@ pub use lease::{Lease, LeaseStatus};
 use crate::backend::ReceivedMessage;
 use crate::client::Client;
 use crate::envelope::EnvelopeSet;
-use crate::error::{AwsErrorKind, Error, Result};
+use crate::error::{AwsError, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::metrics::ConsumerMetrics;
 use crate::retry::RateLimiter;
@@ -1082,7 +1082,7 @@ impl EngineInner {
                         .field("in_flight", counts.in_flight)
                 });
             }
-            Ok(Err(error)) if error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied) => {
+            Ok(Err(error)) if error.aws().is_some_and(AwsError::lacks_permission) => {
                 *self.next_look_at_counts.lock() = None;
             }
             _ => {}
