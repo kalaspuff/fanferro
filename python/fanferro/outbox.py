@@ -1064,7 +1064,7 @@ class SqliteOutbox:
         await self._failed(record, error, abandoned=0)
 
     async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool | None:
-        """Keeps the record, with ``abandoned`` 1, but never claims it again; ``False`` if another relay took it over."""
+        """Keeps the record, with ``abandoned`` 1, but never claims it again; ``False`` if another relay has it."""
         return await self._failed(record, error, abandoned=1)
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
@@ -1075,11 +1075,12 @@ class SqliteOutbox:
 
     async def _failed(self, record: OutboxRecord, error: BaseException, *, abandoned: int) -> bool:
         """Whether the record was still that of the claim."""
-        return 0 < await self._write(
+        changed = await self._write(
             f"UPDATE {self.table} SET claimed_until = 0, attempts = attempts + 1, abandoned = max(abandoned, ?),"
             f" error = ? WHERE {_ITS_CLAIM}",
             [(abandoned, f"{type(error).__name__}: {error}", record.id, record._claimed_until)],
         )
+        return changed > 0
 
     async def _write(self, statement: str, rows: list[tuple[str | float | None, ...]]) -> int:
         """Runs ``statement`` for each of ``rows``: how many rows of the table it changed."""

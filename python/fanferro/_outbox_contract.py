@@ -340,7 +340,7 @@ class _Relay:
         await self._finish([self.ids[record.id]], call, "given up", "given up for good")
 
     async def _finish(
-        self, entries: list[_Entry], call: Awaitable[None], done: Literal["published", "given up"], rule: OutboxRule
+        self, entries: list[_Entry], call: Awaitable[object], done: Literal["published", "given up"], rule: OutboxRule
     ) -> None:
         for entry in entries:
             entry.marking = entry.done is None

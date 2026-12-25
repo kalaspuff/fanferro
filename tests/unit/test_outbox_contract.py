@@ -904,7 +904,7 @@ async def test_a_late_failure_revives_no_record_that_was_given_up(store: str, da
 
 async def _late_relay(
     store: str, database: Path
-) -> tuple[InMemoryOutbox | SqliteOutbox, dict[str, Callable[[OutboxRecord], Awaitable[None]]]]:
+) -> tuple[InMemoryOutbox | SqliteOutbox, dict[str, Callable[[OutboxRecord], Awaitable[object]]]]:
     """A store with two records of a FIFO group and a short lease, and what a relay may do too late."""
     outbox = InMemoryOutbox(lease=0.05) if store == "memory" else SqliteOutbox(database, lease=0.05)
     client = fanferro.testing.memory_client()
