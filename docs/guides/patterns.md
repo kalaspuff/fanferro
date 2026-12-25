@@ -443,10 +443,10 @@ async def apply_once(message: fanferro.Message[PaymentCaptured]) -> None:
         await db.execute("UPDATE balances SET ...")
 ```
 
-The old code may run beside this, as in a rolling deployment: it finds the row it looks for. Once the last process with the old code has been gone for as long as a message may come back, insert the new key alone: that is
-the queue's retention period (4 days by default), and longer if you redrive dead letters later. Until then,
-another queue may use the table only with code that inserts the new key alone: with this code or the old one, its copy of a topic message
-would be taken for a duplicate, and be lost.
+The old code may run beside this, as in a rolling deployment: it finds the row it looks for. Once the last process with the old code
+has been gone for as long as a message may come back, insert the new key alone: that is the queue's retention period (4 days by
+default), and longer if you redrive dead letters later. Until then, another queue may use the table only with code that inserts the new
+key alone: with this code or the old one, its copy of a topic message would be taken for a duplicate, and be lost.
 
 Or do it at once, instead of that: stop all consumers, rewrite the rows, and start the code that inserts the new key alone.
 
