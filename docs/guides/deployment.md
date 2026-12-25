@@ -619,7 +619,7 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 | dead-lettered (`Reject`, exhausted retries, decode errors) | not listed | fanferro forwarded a copy to the dead-letter queue first (with `fanferro.dead-letter`); without one, `on_missing_queue` applies |
 | requeued | not listed | fanferro sent a copy with the next attempt number first |
 | retried (an exception, `Retry`) | listed | its visibility timeout is set to the retry policy's backoff (`ChangeMessageVisibility`; if that fails, it comes back after the queue's visibility timeout) |
-| released, not settled (`auto_ack=False`), settlement failed | listed | it comes back |
+| released, not settled (`auto_ack=False`), settlement failed | listed | it comes back, after the queue's visibility timeout where the settlement failed |
 | handler still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled and has failed (`HandlerTimeoutError`): retried with the policy's backoff, or dead-lettered after its last attempt |
 | payload or certificate not fetched, or idempotency store silent, by then | listed | it goes back [as in any consumer](failure-handling.md#when-s3-or-sns-cannot-be-reached): for 10 seconds, 80 seconds, 11 minutes and 45 minutes, then `on_exhausted` |
 | handler not started by then for another reason | listed | released: it comes back at once |

@@ -299,7 +299,8 @@ then confirm no subscriptions either). A verified topic can still be one of the 
 account: compare the whole ARN where that matters.
 
 Typed routes match by message type name (and aliases). Messages without a type (from boto3 or
-other producers) only match `when=` routes and the default route.
+other producers) only match the default route and `when=` routes without a type, as a type and `when=` must both match:
+`@router.route(when=m.message_type().missing())`, where the handler's annotation says what to decode.
 
 ## Failure handling recipes
 

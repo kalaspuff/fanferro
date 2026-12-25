@@ -73,11 +73,19 @@ async def other(message: fanferro.Message[bytes]) -> None: ...
 
 Rules: routes are evaluated by `priority` (higher first), then registration order; the first match
 wins; `default` routes run last. A typed route without `when` matches messages whose type is the
-class's type name (or an alias from `@message_type("name", "alias")`). A route without a type or
+class's type name (or an alias from `@message_type("name", "alias")`); with `when`, both must match. A route without a type or
 `when` for a handler that takes the whole message (`Message`, `Message[Any]`, no annotation) or an
 untyped body (`Any`, `object`, `dict`...) matches every message. Messages without a type (foreign
-producers) only match such routes, `when=` routes and the default route. `client.consumer(queue, handler)`
+producers) only match such routes, `when=` routes without a type and the default route. `client.consumer(queue, handler)`
 with a single handler uses it as the default route, so it receives everything.
+
+For a body that a producer outside fanferro sends without a type, leave the type out of the route. The handler's annotation
+says what to decode, and `route(OrderPlaced, when=m.message_type().missing())` could never match:
+
+```python
+@router.route(when=m.message_type().missing())
+async def placed_elsewhere(order: OrderPlaced) -> None: ...
+```
 
 Matchers (all in `fanferro.matchers`): `attribute(name)`, `header(name)` (falls back to attributes),
 `body("dotted.path.0.field")` (JSON bodies), `message_type()`, `content_type()`, `source()`,

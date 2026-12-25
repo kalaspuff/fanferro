@@ -128,7 +128,7 @@ def _unroutable(message: Message[Any]) -> str:
     return (
         "no route matched the message, which has no type: typed routes match the fanferro.type attribute (or the "
         "type an envelope reads, such as aws.s3.event for an S3 notification without fanferro.id and fanferro.type "
-        "attributes), and messages without one only match when= routes and the default route"
+        "attributes), and messages without one only match the default route and when= routes that name no type"
     )
 
 
