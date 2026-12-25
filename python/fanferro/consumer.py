@@ -639,9 +639,14 @@ class _Settler:
             await self._call(
                 message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient)
             )
-        except FanferroError:
+        except FanferroError as refusal:
             consumer._note_refused(message, reason, failure)
+            if getattr(refusal, "operation", "").startswith("DeleteMessage"):  # the dead-letter queue has its copy
+                consumer._dead_letters_arrive()
+            elif not isinstance(refusal, LeaseError | ShutdownError):  # else the dead-letter queue was not asked
+                consumer._dead_letters_fail(refusal)
             raise
+        consumer._dead_letters_arrive()
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())
@@ -1048,6 +1053,10 @@ class Consumer:
         self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         # Messages that were to be dead-lettered and could not be: the reason and the error (by SQS message id).
         self._refused: dict[str, tuple[str, dict[str, str]]] = {}
+        # Messages that the dead-letter queue did not take since it last took one (see health()).
+        self._dead_letter_failures = 0
+        self._dead_letter_failing_since: datetime.datetime | None = None
+        self._last_dead_letter_error: ReceiveFailure | None = None
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
         self._copy_refused = False  # reported: SQS takes no copies of messages larger than its queue's limit
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
@@ -1235,6 +1244,9 @@ class Consumer:
             foreign_certificate_failures=int(raw.get("foreign_certificate_failures", 0)),
             foreign_certificate_failing_since=raw.get("foreign_certificate_failing_since"),
             last_foreign_certificate_error=failure("last_foreign_certificate_error"),
+            dead_letter_failures=self._dead_letter_failures,
+            dead_letter_failing_since=self._dead_letter_failing_since,
+            last_dead_letter_error=self._last_dead_letter_error,
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -1300,6 +1312,8 @@ class Consumer:
             raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
         self._state = "starting"
         self._failure = None
+        self._dead_letter_failures, self._dead_letter_failing_since = 0, None
+        self._last_dead_letter_error = None
         self._dispatched = None
         self._stops_when_started = []
         # From now on, not from when it runs: request_stop() reaches a run that still starts.
@@ -2592,6 +2606,17 @@ class Consumer:
             if len(self._refused) > _MAX_HANDED_BACK:
                 del self._refused[next(iter(self._refused))]
 
+    def _dead_letters_arrive(self) -> None:
+        """Ends the run of :meth:`_dead_letters_fail`: the dead-letter queue took a message."""
+        self._dead_letter_failures, self._dead_letter_failing_since = 0, None
+
+    def _dead_letters_fail(self, error: FanferroError) -> None:
+        """Counts a message that the dead-letter queue did not take, for :meth:`health`."""
+        now = datetime.datetime.now(datetime.UTC)
+        self._dead_letter_failures += 1
+        self._dead_letter_failing_since = self._dead_letter_failing_since or now
+        self._last_dead_letter_error = ReceiveFailure._from_error(error, now)
+
     async def _give_up(self, message: Message[Any]) -> None:
         """Settles a message that came back after its last attempt.
 
@@ -3039,7 +3064,8 @@ class Consumer:
         except FanferroError as settle_error:
             # Refused credentials are access errors too, but they pass, and a receive needs them as well.
             denied = isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or "")
-            if denied and copy and not delivery.copy_refused:  # else it is the visibility change that was denied
+            # Else it is the visibility change that was denied, or the delete after the copy.
+            if denied and copy and settle_error.operation.startswith("SendMessage"):
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
                 # The consumer needs no permission to send to its queue otherwise.
                 now = time.monotonic()
