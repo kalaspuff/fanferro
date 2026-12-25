@@ -916,8 +916,9 @@ async def test_records_released_at_an_invocations_deadline_are_no_errors(otel: A
     assert all("error.type" not in point.attributes for point in points)
 
 
-async def test_a_skipped_duplicate_is_no_error(otel: Any) -> None:
-    # Nothing failed, but each duplicate raised the error rate.
+@pytest.mark.parametrize("claimed", [False, True], ids=["duplicate", "claimed elsewhere"])
+async def test_a_message_skipped_or_put_off_is_no_error(otel: Any, claimed: bool) -> None:
+    # Nothing failed, but each one raised the error rate.
     tracer_provider, exporter, meter_provider, reader = otel
     telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
     client = testing.memory_client(telemetry=telemetry)
@@ -930,11 +931,16 @@ async def test_a_skipped_duplicate_is_no_error(otel: Any) -> None:
         pass
 
     async with client:
+        if claimed:
+            await store.claim("orders:order-1", lock_ttl=60)
+        else:
+            await queue.send({"n": 1}, id="order-1")
         await queue.send({"n": 1}, id="order-1")
-        await queue.send({"n": 1}, id="order-1")
-        await consume_until(consumer, lambda: consumer.stats().duplicates == 1)
+        await consume_until(
+            consumer, lambda: consumer.stats().duplicates + consumer.stats().engine.messages_requeued == 1
+        )
     spans = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.CONSUMER]
-    assert len(spans) == 2
+    assert len(spans) == 1 + (not claimed)
     assert all(span.status.status_code is not StatusCode.ERROR and not span.events for span in spans)
     points = [
         point
@@ -944,4 +950,4 @@ async def test_a_skipped_duplicate_is_no_error(otel: Any) -> None:
         if metric.name == "messaging.process.duration"
         for point in metric.data.data_points
     ]
-    assert [(point.count, "error.type" in point.attributes) for point in points] == [(2, False)]
+    assert [(point.count, "error.type" in point.attributes) for point in points] == [(len(spans), False)]
