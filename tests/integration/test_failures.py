@@ -867,15 +867,18 @@ async def test_envelope_failures_are_decode_failures(client_factory: ClientFacto
     assert all(isinstance(event.exception, fanferro.EnvelopeError) for event in events)
 
 
-async def test_a_retry_policy_classify_that_raises_falls_back_to_the_default(
-    client_factory: ClientFactory, name: Any
+@pytest.mark.parametrize("failure", ["raises", "misspelt"])
+async def test_a_retry_policy_classify_that_fails_falls_back_to_the_default(
+    client_factory: ClientFactory, name: Any, failure: str
 ) -> None:
     # A classify hook that raised made the message's task fail: the message stayed leased (its
-    # heartbeats went on) instead of being retried and dead-lettered.
+    # heartbeats went on) instead of being retried and dead-lettered. One that answered "dead-letter" retried.
     client = client_factory()
-    queue = queue_with_dlq(client, name("classify-raises"))
+    queue = queue_with_dlq(client, name("classify-fails"))
 
     def classify(error: BaseException) -> Any:
+        if failure == "misspelt":
+            return "dead-letter"
         return error.response.status_code  # type: ignore[attr-defined] - the handler's error has no .response
 
     consumer = client.consumer(
@@ -898,8 +901,10 @@ async def test_a_retry_policy_classify_that_raises_falls_back_to_the_default(
     assert attempts == [1, 2]
     assert errors, "the failing classify hook is reported"
     assert errors[0].error is not None
-    assert errors[0].error.category == "AttributeError"
+    assert type(errors[0].exception) is (AttributeError if failure == "raises" else fanferro.ConfigurationError)
     assert "classify" in errors[0].message
+    if failure == "misspelt":
+        assert "must be one of 'retry', 'dead_letter', 'discard'; got 'dead-letter'" in errors[0].error.message
 
 
 @pytest.mark.parametrize("fifo", [False, True], ids=["standard", "fifo"])

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal, Unpack
 
+from fanferro._checks import check_fields
 from fanferro._utils import Duration, seconds
 from fanferro.errors import ConfigurationError
 
@@ -226,6 +227,9 @@ class Fallback:
 
     handler: Callable[[ProvisioningFailure], FallbackResult | Awaitable[FallbackResult]]
 
+    def __post_init__(self) -> None:
+        check_fields(self, Fallback)
+
 
 type FailureMode = Literal["raise", "log", "ignore"] | Fallback
 """How a provisioning failure is handled."""
@@ -253,6 +257,9 @@ class Provisioning:
     on_missing: FailureMode = "raise"
     on_drift: FailureMode = "log"
     on_error: FailureMode = "raise"
+
+    def __post_init__(self) -> None:
+        check_fields(self, Provisioning)
 
     @classmethod
     def existing(cls, **overrides: Unpack[ProvisioningOverrides]) -> Provisioning:
@@ -291,12 +298,18 @@ class Kms:
     key_id: str
     data_key_reuse: Duration | None = None
 
+    def __post_init__(self) -> None:
+        check_fields(self, Kms)
+
 
 @dataclass(frozen=True, slots=True)
 class SqsManagedEncryption:
     """SQS-managed server-side encryption (SSE-SQS); ``enabled=False`` turns encryption off."""
 
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        check_fields(self, SqsManagedEncryption)
 
 
 def _bool(value: bool) -> str:
@@ -344,6 +357,9 @@ class QueueAttributes:
     policy: Mapping[str, Any] | None = None
     redrive_allow_policy: Mapping[str, Any] | None = None
     extra: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        check_fields(self, QueueAttributes)
 
     def to_aws(self) -> dict[str, str]:
         """AWS attribute names and values."""
@@ -409,6 +425,9 @@ class TopicAttributes:
     delivery_policy: Mapping[str, Any] | None = None
     archive_policy: Mapping[str, Any] | None = None
     extra: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        check_fields(self, TopicAttributes)
 
     def to_aws(self) -> dict[str, str]:
         """AWS attribute names and values."""
@@ -476,6 +495,7 @@ class DeadLetterQueue:
     prefixed: bool = True
 
     def __post_init__(self) -> None:
+        check_fields(self, DeadLetterQueue)
         if self.max_receive_count is not None and not 1 <= self.max_receive_count <= 1000:
             raise ConfigurationError("max_receive_count must be between 1 and 1000 (or None for the default)")
 

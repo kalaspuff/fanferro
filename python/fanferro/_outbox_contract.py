@@ -333,23 +333,30 @@ class _Relay:
         )
         await self._finish(entries, call, "published", "marking twice is harmless" if again else "published for good")
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool | None:
         if self.dead:
-            return
+            return None
+        entry = self.ids[record.id]
+        held = entry.held_by is self and entry.done is None
         call = self._call("mark_abandoned()", self.store.mark_abandoned(record, error))
-        await self._finish([self.ids[record.id]], call, "given up", "given up for good")
+        given_up = await self._finish([entry], call, "given up", "given up for good")
+        if given_up is False and held and self.check._still_held(entry, _now()):
+            what = f"mark_abandoned() returned False for {entry.name}, whose claim {self.name} held"
+            self.check.fail("given up for good", what)
+        return given_up
 
-    async def _finish(
-        self, entries: list[_Entry], call: Awaitable[None], done: Literal["published", "given up"], rule: OutboxRule
-    ) -> None:
+    async def _finish[T](
+        self, entries: list[_Entry], call: Awaitable[T], done: Literal["published", "given up"], rule: OutboxRule
+    ) -> T:
         for entry in entries:
             entry.marking = entry.done is None
             self.check.let_go(entry, self)
-        await call
+        answer = await call
         for entry in entries:
             entry.marking = False
             if entry.done is None:
                 entry.done, entry.done_at, entry.done_rule = done, _now(), rule
+        return answer
 
     async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
         if self.dead:

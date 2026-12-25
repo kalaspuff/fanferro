@@ -143,6 +143,8 @@ def _operation(request: _Message) -> tuple[str, dict[str, Any]]:
     name = {"GET": "Get", "PUT": "Put", "HEAD": "Head", "DELETE": "Delete", "POST": "Post"}.get(method, method)
     if name == "Put" and not is_object:
         name = "Create"
+    if name == "Get" and path.query.startswith("location"):
+        return "s3:GetBucketLocation", {"path": urllib.parse.unquote(path.path)}
     return f"s3:{name}{'Object' if is_object else 'Bucket'}", {"path": urllib.parse.unquote(path.path)}
 
 

@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
+from fanferro._checks import check_fields
 from fanferro._core import traceparent_from_xray, xray_from_traceparent
 from fanferro._fork import ForkSafeLock
 
@@ -85,6 +86,9 @@ class Propagation:
     attribute_keys: tuple[str, ...] = ("traceparent", "tracestate")
     propagator: TextMapPropagator | None = None
 
+    def __post_init__(self) -> None:
+        check_fields(self, Propagation)
+
 
 @dataclass(frozen=True, slots=True)
 class Telemetry:
@@ -107,6 +111,9 @@ class Telemetry:
     consumer_span_parent: Literal["child", "link"] = "child"
     tracer_provider: TracerProvider | None = None
     meter_provider: MeterProvider | None = None
+
+    def __post_init__(self) -> None:
+        check_fields(self, Telemetry)
 
     @classmethod
     def disabled(cls) -> Telemetry:

@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from fanferro._checks import check_fields
 from fanferro._utils import is_async_callable, printable
 from fanferro.errors import ConfigurationError
 
@@ -312,6 +313,9 @@ class LoggingConfig:
     include_fields: bool = True
     include_tracebacks: bool = True
     formatter: Callable[[Event], str] | None = None
+
+    def __post_init__(self) -> None:
+        check_fields(self, LoggingConfig)
 
     def level_for(self, kind: EventKind) -> int | None:
         """The level ``kind`` is logged at, or ``None`` when it is not logged."""
