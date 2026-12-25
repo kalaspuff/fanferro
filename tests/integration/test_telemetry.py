@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import datetime
 import gc
@@ -981,3 +982,42 @@ async def test_the_span_of_a_batch_tells_that_messages_failed(otel: Any, fails: 
     assert span.status.description.startswith(f"{count} of 3 messages failed: ")
     assert span.attributes["error.type"]
     assert len(span.events) == 1  # one exception, not one for each message
+
+
+def metric_points(reader: InMemoryMetricReader, name: str) -> list[Any]:
+    data = reader.get_metrics_data()
+    return [
+        point
+        for resource_metrics in (data.resource_metrics if data is not None else ())
+        for scope in resource_metrics.scope_metrics
+        for metric in scope.metrics
+        if metric.name == name
+        for point in metric.data.data_points
+    ]
+
+
+@pytest.mark.parametrize("release", [True, False], ids=["released", "left"])
+async def test_a_handler_that_a_stop_cut_off_did_not_succeed(otel: Any, release: bool) -> None:
+    # Its span and its duration looked like those of a message that was handled.
+    tracer_provider, exporter, meter_provider, reader = otel
+    telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    client = testing.memory_client(telemetry=telemetry)
+    queue = client.queue("orders")
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0.1, release_unfinished=release)
+    consumer = client.consumer(queue, wait_time=1, shutdown=shutdown)
+    begun = asyncio.Event()
+
+    @consumer.default
+    async def handle(body: dict[str, int]) -> None:
+        begun.set()
+        await asyncio.Event().wait()
+
+    async with client:
+        await queue.send({"n": 1})
+        async with consumer:
+            await asyncio.wait_for(begun.wait(), 20)
+    (span,) = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.CONSUMER]
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "cancelled before the message was handled"
+    (point,) = metric_points(reader, "messaging.process.duration")
+    assert (point.count, point.attributes["error.type"]) == (1, "asyncio.exceptions.CancelledError")
