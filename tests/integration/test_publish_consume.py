@@ -1365,6 +1365,8 @@ async def test_a_fifo_group_stops_at_a_message_that_cannot_be_encoded(
         ("message", "next middleware"),
         ("context", "codec"),
         ("context", "next middleware"),
+        ("context", "after encoding"),
+        ("context", "nothing returned"),
         ("restored", "codec"),
         ("restored", "next middleware"),
     ],
@@ -1375,7 +1377,10 @@ async def test_a_fifo_group_that_middleware_gave_stops_at_a_message_that_fails(w
         original = context.message
         message = dataclasses.replace(original, group_id=original.source or "g")
         if way == "context":
-            return await call_next(dataclasses.replace(context, message=message))
+            prepared = await call_next(dataclasses.replace(context, message=message))
+            if fault == "after encoding" and message.body == {"n": 1}:
+                raise RuntimeError("refused")
+            return None if fault == "nothing returned" and message.body == {"n": 1} else prepared
         context.message = message
         if fault == "same middleware" and message.body == {"n": 1}:
             raise RuntimeError("refused")
@@ -1386,7 +1391,7 @@ async def test_a_fifo_group_that_middleware_gave_stops_at_a_message_that_fails(w
                 context.message = original
 
     async def refuse(context: fanferro.PublishContext, call_next: Any) -> Any:
-        if fault != "codec" and context.message.body == {"n": 1}:
+        if fault == "next middleware" and context.message.body == {"n": 1}:
             raise RuntimeError("refused")
         return await call_next(context)
 

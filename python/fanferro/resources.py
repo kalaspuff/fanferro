@@ -548,6 +548,8 @@ class _Destination(_Resource):
         middleware = self._client.publish_middleware
 
         async def final(ctx: PublishContext) -> PreparedMessage:
+            if failed is not None and isinstance(ctx.message, OutgoingMessage):
+                failed.append(ctx.message)  # a middleware may still fail with what comes back, or return nothing
             return await self._encode(ctx, info)
 
         if failed is not None:
