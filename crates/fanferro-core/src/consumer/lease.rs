@@ -567,8 +567,8 @@ impl Lease {
     fn is_closed(&self) -> bool {
         // (A close that was cancelled before SQS answered dropped the sender: see `released_by_close`.)
         let released = self.inner.released_by_close.lock().get(&self.id).is_some_and(|outcome| {
-            let told = outcome.borrow().is_some();
-            told || outcome.has_changed().is_ok()
+            let closing = outcome.has_changed().is_ok(); // first: the sender goes once it has told
+            closing || outcome.borrow().is_some()
         });
         // With `external`, a delete is only noted, for whoever received the message.
         released || !self.inner.settings.external && self.inner.settle_queue().is_some_and(SettleQueue::is_closed)
@@ -685,7 +685,8 @@ impl Lease {
     }
 
     /// Sends the copy of a message that is deleted afterwards. None is begun once the closing engine gave up: with
-    /// too little time left for both, the message would stay beside its copy. Nor of a message that the close handed back, or can no longer delete.
+    /// too little time left for both, the message would stay beside its copy. Nor of a message that the close handed back, or that cannot be deleted
+    /// any more (in Lambda, whose service deletes, that is not known here).
     /// The caller holds [`EngineInner::copying`] until the delete is made.
     async fn send_copy(&self, queue_url: &str, request: SendRequest) -> Result<()> {
         if self.inner.give_up.is_cancelled() {
