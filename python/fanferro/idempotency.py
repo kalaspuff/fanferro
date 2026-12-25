@@ -26,7 +26,7 @@ the error is reported (``consumer.error``) and the message is acknowledged; its 
 ``lock_ttl``. One that fails to release a key is reported too, and the message goes on as its handler
 decided. A store that takes longer than 10 seconds has failed. What it takes once the handler is done
 does not count towards ``handler_timeout``; in AWS Lambda it ends with the invocation, within
-0.7 seconds after the time of its handlers is up (``timeout_margin``).
+0.9 seconds after the time of its handlers is up (``timeout_margin``).
 
 For exactly-once *effects*, record the key in the same database transaction as the handler's
 writes (see ``fanferro guide patterns``); :class:`InMemoryIdempotencyStore` is for tests and

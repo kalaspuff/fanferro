@@ -131,8 +131,9 @@ class OutboxStore(Protocol):
     claimed but not attempted, and for records whose ``mark_failed`` raised,
     to end their claims; they stay pending and are not counted as attempts. It is also called for
     records that wait for a destination that accepts nothing (see :class:`OutboxRelay`) and, once calls of
-    the store that failed took half a second in a round, for the other records that failed in it, without a
-    ``mark_failed`` (the relay counts such attempts towards ``max_attempts`` itself). A round may call it twice.
+    the store that failed took half a second in a round, for the other records that fail in it, and in the
+    next round for those whose calls were slow, without a ``mark_failed`` (the relay counts such attempts
+    towards ``max_attempts`` itself). A round may call it twice.
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 

@@ -8,8 +8,9 @@ Everything notable is an `Event` of a stable `EventKind` (`"message.acked"`, `"l
 `message_id`, `sqs_message_id`, `message_type`, `attempt`, `duration`, ...), `error` details and,
 for Python-side failures, the `exception`. `queue` and `dead_letter_queue` are names in every event
 of a consumer and its messages, so that one search finds them all; durations are in seconds. A `message.ack_failed` of a delete that
-SQS refused or did not answer has `queue` and `sqs_message_id` only; the `message.processed` with the same
-`sqs_message_id` has the rest.
+SQS refused or did not answer has `queue` and `sqs_message_id` only. After the automatic ack of a
+standard queue, the `message.processed` (`DEBUG`) with the same `sqs_message_id` has the rest; none follows on a FIFO queue, with
+`delete_offloaded_payloads=True` or after a `Discard`.
 
 Kinds that nobody logs or hooks are never produced (the Rust core checks a flag per kind).
 
