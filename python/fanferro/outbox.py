@@ -134,7 +134,7 @@ class OutboxStore(Protocol):
     Without it, the relay calls :meth:`mark_failed` for them instead, and leaves the claims of those
     that wait to run out, so that a FIFO group of such a destination may wait for its lease.
 
-    A relay calls its store one call at a time. Once it is to stop, it cancels a call that takes longer
+    A relay calls its store one call at a time. Once it is to stop or was cancelled, it cancels a call that takes longer
     than 30 seconds, or than 5 seconds more than twice the store's ``timeout`` if that is longer: a store
     that waits for its database longer than that has an attribute ``timeout`` with the seconds it waits.
     All calls after a cancelled one get 5 seconds together. So set a timeout in the database driver,
@@ -1273,7 +1273,9 @@ class OutboxRelay:
         self._clocks: set[asyncio.Timeout] = set()
         """Those of the calls of the store in progress: they run from the stop on."""
         self._answers_left: float | None = None
-        """Seconds left for the store's answers, once it did not answer in time after a stop."""
+        """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
+        self._cancelled = False
+        """The current round was cancelled: calls of the store have a last time, as when :meth:`run` is to stop."""
         self._register()
 
     def _register(self) -> None:
@@ -1425,6 +1427,9 @@ class OutboxRelay:
         if self._state == "created" and not self._driven:
             self._driven = True
             self._register()
+        if self._state != "stopping":  # else a run is, and this is its last round
+            self._cancelled = self._hurried = False
+            self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
         try:
@@ -1520,10 +1525,14 @@ class OutboxRelay:
         ``asyncio.run`` cancels every task as it ends, that of ``work`` included, which is then done again:
         it is the last chance to mark what was published and to release the rest.
         """
+        if cancelled:
+            self._cancelled = True
         task = self._settle(work)
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
+            self._cancelled = True
+            self._limit_clocks()
             if not cancelled or task.cancelling():
                 await asyncio.wait([task])
                 if task.cancelled():
@@ -1541,7 +1550,7 @@ class OutboxRelay:
         return task
 
     async def _answer[T](self, call: Awaitable[T]) -> T:
-        """Waits for a call of the store, for a while only once :meth:`run` is to stop.
+        """Waits for a call of the store, for a while only once :meth:`run` is to stop or the round was cancelled.
 
         It would never end if the call waited for that stop, or the database did not answer.
         """
@@ -1568,9 +1577,9 @@ class OutboxRelay:
                 self._answers_left = _LAST_ANSWERS
                 self._hurried = True
             raise _NoAnswer(
-                f"the outbox store did not answer {name}() after the relay was asked to stop. If the method waits for"
-                " client.close() or for the relay, it waits for itself: await client.close() in it directly, without a"
-                " task in between (asyncio.gather()), or close the client elsewhere"
+                f"the outbox store did not answer {name}() after the relay was asked to stop or cancelled. If the"
+                " method waits for client.close() or for the relay, it waits for itself: await client.close() in it"
+                " directly, without a task in between (asyncio.gather()), or close the client elsewhere"
             ) from error
 
     def _patience(self) -> float:
@@ -1586,27 +1595,27 @@ class OutboxRelay:
         if self._ended is None:
             return
 
-        def limit() -> None:
-            for clock in list(self._clocks):
-                if clock.when() is None:
-                    clock.reschedule(self._last_answer_at())
-
         loop = self._ended.get_loop()
         try:
             here = asyncio.get_running_loop() is loop
         except RuntimeError:
             here = False
         if here:
-            limit()
+            self._limit_clocks()
         else:  # a timer belongs to the loop of its task
             with contextlib.suppress(RuntimeError):  # that one is closed
-                loop.call_soon_threadsafe(limit)
+                loop.call_soon_threadsafe(self._limit_clocks)
+
+    def _limit_clocks(self) -> None:
+        for clock in list(self._clocks):
+            if clock.when() is None:
+                clock.reschedule(self._last_answer_at())
 
     def _last_answer_at(self) -> float | None:
-        if self._state != "stopping" or self._ended is None:
+        if self._state != "stopping" and not self._cancelled:
             return None
         left = self._answers_left if self._answers_left is not None else self._patience()
-        return self._ended.get_loop().time() + left
+        return asyncio.get_running_loop().time() + left
 
     async def _mark_again(self, *, cancelled: bool = False) -> None:
         """Marks what the store failed to mark in the last round, once: their claims may run out later."""
@@ -1849,7 +1858,7 @@ class OutboxRelay:
         self._register()
         self._stopped = asyncio.Event()  # of this event loop
         self._one_more = False
-        self._hurried = False
+        self._hurried = self._cancelled = False
         self._answers_left = None
         self._ended = asyncio.get_running_loop().create_future()
 

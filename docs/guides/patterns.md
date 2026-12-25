@@ -261,8 +261,8 @@ that AWS accepted without an answer is sent again, as after any timeout.
   log names it).
 * The limit does not cover marking, nor a store that does not give up a call when it is cancelled
   (`SqliteOutbox` waits for its `timeout`). A database that hangs then holds up the relay until its driver
-  gives up, so set a timeout there too (asyncpg: `command_timeout=30`). Only a relay that is to stop gives up
-  marking by itself, [after 30 seconds](../reference/life-cycle.md#outbox-relay) or more.
+  gives up, so set a timeout there too (asyncpg: `command_timeout=30`). Only a relay that is to stop, or was
+  cancelled, gives up marking by itself, [after 30 seconds](../reference/life-cycle.md#outbox-relay) or more.
 
 **A row waits until it is published**, however long that takes. Throttling, timeouts, network errors, rounds
 spent behind an earlier row of its group, and errors that would refuse any message (a missing permission,
