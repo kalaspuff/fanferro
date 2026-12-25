@@ -26,7 +26,8 @@ class HandlerAction(Exception):  # noqa: N818 - these are control-flow signals, 
 class Retry(HandlerAction):
     """Retry the message (after ``delay`` seconds, or the retry policy's backoff).
 
-    Counts as an attempt: once ``max_attempts`` is reached the message is dead-lettered.
+    Counts as an attempt: once ``max_attempts`` is reached ``DeadLetterPolicy.on_exhausted`` applies (by default the
+    message is dead-lettered).
     """
 
     def __init__(self, reason: str = "retry requested", *, delay: Duration | None = None) -> None:
@@ -35,7 +36,11 @@ class Retry(HandlerAction):
 
 
 class Requeue(HandlerAction):
-    """Send a copy of the message back to the queue (attempt counter + 1) and delete this one."""
+    """Send a copy of the message back to the queue (attempt counter + 1) and delete this one.
+
+    Counts as an attempt, like :class:`Retry`: once ``max_attempts`` is reached ``DeadLetterPolicy.on_exhausted``
+    applies.
+    """
 
     def __init__(self, reason: str = "requeue requested", *, delay: Duration | None = None) -> None:
         super().__init__(reason)

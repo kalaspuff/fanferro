@@ -47,8 +47,8 @@ it moves them but leaves requeued ones the attempts they have used.
    `MessageTooLargeError` for a message over the size limit (before the transaction: nothing is stored).
    Use `fanferro.outbox.SqliteOutbox`, or the PostgreSQL store of `fanferro guide patterns`, rather than a store of
    your own, and test any other with `fanferro.testing.check_outbox_store(...)` on its real database.
-   Set a timeout in the database driver (asyncpg: `command_timeout=30`): a relay that is to stop cancels a call of its store
-   after 30 s, or 5 s more than twice the store's `timeout` attribute if that is longer.
+   Set a timeout in the database driver (asyncpg: `command_timeout=30`): a relay that is to stop, or was cancelled, cancels a call
+   of its store after 30 s, or 5 s more than twice the store's `timeout` attribute if that is longer.
 8. ≤ 100 message attributes, for routing and filtering rather than data (fanferro uses 1-2 for JSON bodies, up to 4 for binary ones such as protobuf,
    +1-2 for tracing); `fanferro.*` names are reserved.
    Messages are raw JSON bodies by default; opt into CloudEvents with

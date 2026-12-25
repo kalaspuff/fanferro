@@ -23,7 +23,8 @@ publish. Applications wrote supervisors around it: restarts, timeouts, back-off 
   returns the coroutine (marked with `inspect.markcoroutinefunction`), so that a `stop()` in between is not lost.
   An `async with client.running():` would have been a second way to run that leaves the first one with the gap.
 * A round ends within `round_timeout`, below the lease. What was published is marked, the rest released
-  without counting an attempt. Marking has no limit: giving up a mark would publish the records again.
+  without counting an attempt. Marking has no limit while the relay runs: giving up a mark would publish the
+  records again. Once it is to stop, each call of the store has 30 seconds, or 5 more than twice the store's `timeout`.
 * Nothing but a stop ends a relay. While nothing works it tries again, at most 10 seconds apart. With
   `max_store_failures` it ends with the error of its store, as `max_receive_failures` ends a consumer.
 * A destination that does not work must not hold up the others: it is tried with few records, and the relay
@@ -43,5 +44,5 @@ publish. Applications wrote supervisors around it: restarts, timeouts, back-off 
   runs hides it in health and metrics. A relay that ended is not run again beside a later one in its place.
 * A record that by itself needs longer than `round_timeout` is not published until that is raised.
 * A database that hangs while the relay marks records holds it up until the driver gives up; its liveness
-  fails after a minute. Set a timeout in the driver.
+  fails after a minute. Only a stop ends the call. Set a timeout in the driver.
 * A relay forgets what it knows of destinations and failed records when its process ends.
