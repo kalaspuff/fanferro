@@ -8,6 +8,101 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-25
+
+**A handler that must never run twice needs care while 0.14 and 0.15 run side by side.** They have different idempotency keys for a copy that a consumer of 0.15 sent back to the queue, if its publisher gave the message no id (boto3 or an AWS service sent it): when the worker that has such a copy crashes or cannot delete it, the other version may run it again. This concerns `idempotent()` with its default key or a `key=` that reads `message.id`, and tables of your own keyed on `message.id`. A `key=` made from the body is not affected, nor are messages with a publisher's id, which fanferro gives by default. What to do (#680):
+
+- Stop the old consumers before the new ones start.
+- Before a rollback, stop the publishers, let the consumers of 0.15 empty the queue (nothing visible, in flight or delayed), and stop them before those of 0.14 start, which do not recognise the copies left in it. Nor do they recognise those in the dead-letter queue: redrive them with 0.15 before that, or check each one first. Where publishers cannot be stopped, the upgrade notes have a `key=` for 0.14.
+
+Most of the release corrects what fanferro tells: events, counters, traces and health now agree with what became of each message, so alerts and dashboards may show other numbers although your application does the same. Options of a wrong type and headers that start with `fanferro.` are refused where they used to fail later, or not at all: run your tests against 0.15.0 before you deploy, as type checkers do not see what comes from settings or the environment. Upgrade in the usual order: whoever calls `redrive()` and consumers first, then outbox relays, then publishers. [Upgrading fanferro](https://github.com/kalaspuff/fanferro/blob/v0.15.0/docs/guides/deployment.md#upgrading-fanferro) has the same points.
+
+### Breaking changes
+
+- **config:** Options are checked when they are set, all of them: of clients, topics, queues, subscriptions, routes, consumers, Lambda handlers, outbox relays, `idempotent()`, the policy classes and the other classes of options. A wrong type raises `TypeError`, a value that is none of an option's choices `ConfigurationError` as before, and the error says what to write. `retry=3` used to break only when the consumer started, and `auto_ack="false"` counted as true. Some values that happened to work are refused too (#675, #685, #686):
+  - text from the environment where a number or a boolean belongs, `5.0`, a `Decimal` or a numpy integer for an integer, and `1`, `0` or `None` for a boolean: convert them first.
+  - `retry_on` or `dead_letter_on` as a single class, a union or a list, and lists for the options of `Propagation`: write tuples, such as `(ValueError,)`. A generator where a sequence belongs: make it a list or tuple.
+  - `None` for an option that does not take it, such as `Client(source=None)` or `RetryPolicy(dead_letter_on=None)`: leave the option out.
+  - numbers as the values of an `attributes` mapping, such as `{"DelaySeconds": 5}`: write them as text.
+  - an `async def` for `RetryPolicy.classify`, `naming` or the `key` of `idempotent()`: it was never awaited.
+  - a `Mock()` for a policy in tests: use a real policy, or give the mock a `spec=` beside the attributes that it has: `Mock(spec=RetryPolicy, max_attempts=5, ...)`.
+- **consumer:** A `RetryPolicy.classify` that returns something else than a decision or `None`, such as `"dead-letter"`, is reported as `consumer.error`, and the default rules decide. It counted as a retry without a word. `RetryPolicy.decide()` called directly raises `ConfigurationError` for it (#675).
+- **envelopes:** With the envelopes that send headers as message attributes, `Raw` (the default) among them, a header whose name starts with `fanferro.` raises `ValidationError` before anything is sent. `headers={"fanferro.attempt": 4}` had the message dead-lettered after its first failure. Rename the header, and pass `type=` instead of a header `fanferro.type` (#674).
+
+### What your alerts and dashboards may show
+
+These changes are only in what is told of your application, not in what it does:
+
+- **More errors during deployments:** a handler that a stop cut off is an error in its span and in `messaging.process.duration` (`error.type` `asyncio.exceptions.CancelledError`). It counted as a success. Handlers that end within `drain_timeout` make no difference (#663).
+- **More errors when publishing:** the span of a batch is an error when any of its messages failed (#653).
+- **Fewer errors:** a message that `idempotent()` skips as a duplicate, or puts off as another worker has it, is no error any more. Count duplicates by the event `message.duplicate`, or outside of Lambda by `fanferro.consumer.duplicates` (#643).
+- **Higher counts:** `retried` and `discarded` include messages that are settled after their handler returned (#659), and `messaging.client.consumed.messages` those that were prefetched when a consumer began to stop (#666).
+- **More `message.released` events,** which are logged at debug by default: every message that goes back unhandled has one (#654).
+- **One `message.ack_failed` for each failed delete.** There were two on FIFO queues, with `delete_offloaded_payloads=True` and for a settlement that was not awaited. The one that is left has `queue` and `sqs_message_id`, but not `consumer` or `message_id` (#656).
+- **A new warning, `message.release_failed`,** for a message that could not be handed back and stays away until its visibility timeout runs out. It is the only event for that: an alert on `message.ack_failed` or `consumer.error` no longer sees it (#681).
+- **Other names and values:** a second consumer of one queue is `orders#2` in `client.metrics().consumers`, where it hid the first (#649). `message.requeued` and `message.retry_scheduled` give the delay in the whole seconds that SQS was asked for, 0 for a requeue on a FIFO queue (#660). `message.failed` has no `action`, `exhausted`, `error` or `error_type` when the handler had settled the message before it raised `Retry`, `Requeue` or `Reject` (#661). While a topic and a queue of one name are both in trouble, a relay's health calls them `orders (topic)` and `orders (queue)`, and the events of its destinations and of records given up have a field `kind` (#665).
+
+### What may have hurt you on 0.14.0
+
+Messages that were handled twice:
+
+- **Messages without a publisher's id beside their first run:** on a standard queue with `idempotent()` and a key that reads SQS's id, as the default one does, when another worker held the claim, after a lapsed lease or a crash, the message went back as a copy with a new id, found no claim, and ran beside the first handler. Now the message itself goes back, later with each receive, also when the store cannot be reached and `strategy="requeue"` would send a copy. That counts towards `maxReceiveCount`, so with a `DeadLetterQueue` of the defaults such a message may be dead-lettered sooner (#640).
+- **Copies of such messages after an outage:** a message that had been handled, but could not be deleted, ran again when it was sent back as a copy, for example while S3 did not answer. A copy now keeps the first id, in the new attribute `fanferro.sqs-id`, and with it the `message.id`. **Two kinds are not covered yet:** notifications that SNS delivers without raw message delivery, and messages with 98 attributes or more (#680, #670).
+- **A store that raises `CancelledError` itself,** as database drivers do when a pool closes: a handled message ran again, and an outbox relay published records twice if the store went on doing so until their claims ran out (#632).
+
+Order and shutdowns:
+
+- **FIFO batches out of order:** when a message of a group could not be encoded, or a middleware refused it, `send_batch()` and `publish_batch()` sent the later ones of its group all the same. These now fail with its error, so more entries of a batch can fail (#644, #667).
+- **Shutdowns longer than the guides said:** an outbox relay whose database was locked waited for it once for each record of a failed batch, about 25 minutes at the defaults. Now, once failing calls of the store have taken half a second in a round, the other failed records are released together, through `release()` rather than `mark_failed()` if the store has it, so that their rows get no attempt and no error (#641). And a consumer with `auto_ack=False` and `idempotent()` waited 20 seconds instead of 14 when neither SQS nor the store answered (#635).
+- **Left in the outbox until the next start:** what the last handlers stored, when the relay's read failed just as the application stopped (#633).
+- **Claims left behind in Lambda:** when a handler that was cut off ended its clean-up in the last milliseconds, its message was put off for `lock_ttl`, 15 minutes by default. Such an invocation may now take up to 0.25 seconds longer: leave `timeout_margin` at its default of 1 second, or above (#636). With `auto_ack=False`, a store call that ignored its cancellation held up the next invocation (#669).
+
+What sent you looking in the wrong place:
+
+- **A dead-letter queue that looked done:** `redrive()` and `delete_messages()` on a FIFO queue reported `ok` when messages waited behind others that somebody else held. They now wait up to a minute or two for SQS's counts, and report such messages in `unreached`, or `None` for not known: then `ok` is false, and `fanferro dlq redrive` exits with 1. Messages in flight with none behind them are still not reported (#655).
+- **Permissions that were not missing:** expired credentials were reported as a missing permission (#676), and a denied delete after a dead-letter copy as a missing `sqs:SendMessage` (#642).
+- **Old reasons in `health()`:** a consumer that failed to start gave the receive errors of the run before (#657), and a relay a permission that it had been given since (#662).
+
+### IAM policies copied from the docs
+
+fanferro asks for no other permissions than before, but the guides lacked some. If you wrote a role by them, compare it with [the table](https://github.com/kalaspuff/fanferro/blob/v0.15.0/docs/guides/provisioning.md#iam-permissions), which a test now compares with the calls that fanferro makes (#646, #679):
+
+- queues and topics encrypted with a KMS key of your own: `kms:GenerateDataKey` and `kms:Decrypt` to send, `kms:Decrypt` to receive;
+- publishers that offload payloads with `reference="url"` or `"both"`: `s3:GetObject` and `s3:ListBucket`;
+- Lambda functions: `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` on a declared dead-letter queue, `s3:DeleteObject` with `delete_offloaded_payloads=True` and `sns:ConfirmSubscription` with `auto_confirm_subscriptions=True`;
+- tools that call `delete_messages()`: `sqs:GetQueueAttributes`, also where the queue is not looked up.
+
+### Features
+
+- **health:** `consumer.health()` and `client.health()` tell since when a dead-letter queue takes no messages, and why: `dead_letter_failures`, `dead_letter_failing_since` and `last_dead_letter_error`. `ready()` and `not_ready()` leave it out (#638)
+- **outbox:** `OutboxStore.mark_abandoned()` may return `False` when another relay has the record, which is then not reported as given up. A store that returns nothing works as before (#677)
+
+### Bug fixes
+
+- **client:** `client.run()` raises what the stop of a consumer raised (#634)
+- **outbox:** `OutboxRelay(batch_size=0)` or less raises `ConfigurationError` (#650)
+- **codecs:** A body nested too deeply for msgspec is a `DecodeError` (#645)
+- **consumer:** `messages_released` counts a release during that of a stop once (#684)
+- **events:** A delete that fails for a handler that outlived its consumer's stop is reported when the handler ends, also after the client has closed (#672)
+
+### Performance
+
+- Consuming and publishing cost what they did in 0.14.0. The check of the options takes a few microseconds for each that is made: `client.queue("orders")` for a queue that is declared already takes about 5 µs, where it took 1 (#687)
+
+### Documentation
+
+- The guides, the reference and the docstrings were run or read against the code, and corrected (#646, #647, #648, #651, #652, #668)
+- An inbox table with the keys of the old recipe, `message.id` alone, can stay as it is if one queue uses it. [The patterns guide](https://github.com/kalaspuff/fanferro/blob/v0.15.0/docs/guides/patterns.md#idempotent-consumer-inbox) says how to add the queue to the key (#682)
+- The [performance page](https://github.com/kalaspuff/fanferro/blob/v0.15.0/docs/performance.md) has the numbers of 0.14.0 (#673)
+
+### Tests
+
+- The soaks compare events, stats and counters with each other (#664), and more of the consumer and the engine is pinned by tests (#639, #678, #683, #688)
+
+### Build
+
+- Main has one CI run at work and one that waits, the newest (#658)
+
 ## [0.14.0] - 2026-12-25
 
 **A message is now given up only once a handler has had it, unless it is far past `max_attempts`. So a handler can run again after a crash, a kill or a stop that outlasts its drain, even with `max_attempts=1`.** A handler that must not run twice, one that charges a card for example, needs a record of its own from before the call: [the "At most once" recipe](https://github.com/kalaspuff/fanferro/blob/v0.14.0/docs/guides/failure-handling.md#at-most-once). Consumers of 0.13.0 leave no such record. So for as long as the queue keeps messages after the last of them stopped (4 days by default), also reject a message with `message.attempt > 1` whose record is new, once that is written: what they held comes back. And don't redrive dead letters from their time unchecked: those arrive as attempt 1, without a record (#587).

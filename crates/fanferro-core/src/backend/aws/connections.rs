@@ -287,6 +287,7 @@ mod tests {
             visibility_timeout: None,
             attempt_id: None,
             repeats: true,
+            unanswered: None,
         };
         timeout(millis(1500), setup.backend.sqs.receive_messages(poll)).await.unwrap_err();
         assert!(setup.finds_one().await, "a long poll waits, however well the network does");

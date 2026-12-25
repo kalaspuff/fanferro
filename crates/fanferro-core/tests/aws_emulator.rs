@@ -168,6 +168,7 @@ async fn queue_roundtrip_with_heartbeats_and_dead_lettering() {
             visibility_timeout: None,
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         })
         .await
         .unwrap();
@@ -333,6 +334,7 @@ async fn fifo_queue_and_topic() {
             visibility_timeout: Some(Duration::from_secs(30)),
             attempt_id: Some("attempt-1".into()),
             repeats: false,
+            unanswered: None,
         })
         .await
         .unwrap();
@@ -429,6 +431,7 @@ async fn long_polls_outlast_configured_timeouts() {
             visibility_timeout: None,
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         })
         .await
         .expect("the long poll outlasts the 1 s read, attempt and operation timeouts");

@@ -11,7 +11,7 @@ import asyncio
 import dataclasses
 import json
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from typing import Any, get_args
 
 import pytest
@@ -642,3 +642,28 @@ async def test_the_batches_of_a_group_do_not_each_wait_for_a_silent_s3(proxy: Fa
         response = await fanferro.aws_lambda.sqs_handler(client, router, queue=queue).handle(event, _Invocation(5))
         assert handled == list(range(8))
         assert len(response["batchItemFailures"]) == 1
+
+
+@pytest.mark.parametrize("how", ["redrive", "delete", "dry run"])
+@pytest.mark.parametrize("kind", ["reset", "html-502"])
+async def test_a_run_that_lost_the_answer_to_a_receive_does_not_say_that_it_saw_all(
+    how: str, kind: Kind, proxy: FaultProxy, direct: fanferro.Client, name: Any
+) -> None:
+    """SQS hid ten messages for it. The SDK received again, and the run said that all was done, without them."""
+    to = direct.queue(name("to"))
+    dead = direct.queue(name("dead"))
+    await direct.provision(to, dead)
+    await dead.send_batch([{"n": n} for n in range(20)], type="a")
+    async with connect(proxy) as client:
+        queue = client.queue(dead.name)
+        runs: dict[str, Callable[[], Awaitable[Any]]] = {
+            "redrive": lambda: queue.redrive(to.name, wait_time=0),
+            "delete": lambda: queue.delete_messages(types=["a"], wait_time=0),
+            "dry run": lambda: queue.delete_messages(types=["a"], wait_time=0, dry_run=True),
+        }
+        proxy.fail("sqs:ReceiveMessage", Fault(kind), times=1)
+        result = await runs[how]()
+        proxy.heal()
+        assert (result.moved if how == "redrive" else result.matched["a"]) == 10
+        assert result.unreached is None
+        assert not result.ok

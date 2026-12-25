@@ -230,6 +230,7 @@ pub async fn receive_records(
         visibility_timeout,
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     let messages = client.backend().sqs.receive_messages(request).await?;
     Ok(messages.iter().map(|message| SqsEventRecord::from_received(message, queue_arn)).collect())

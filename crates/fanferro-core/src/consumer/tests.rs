@@ -2413,6 +2413,7 @@ async fn lost_leases_are_detected() {
             visibility_timeout: Some(Duration::from_secs(60)),
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         })
         .await
         .unwrap();
@@ -3190,6 +3191,7 @@ async fn lambda_records(fx: &Fixture) -> Vec<ReceivedMessage> {
         visibility_timeout: Some(Duration::from_secs(30)),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     let received = fx.client.backend().sqs.receive_messages(request).await.unwrap();
     received
@@ -4285,6 +4287,7 @@ async fn at_the_limit(limit: usize, held: u8, messages: usize) -> (Fixture, Vec<
         visibility_timeout: Some(Duration::from_secs(3600)),
         attempt_id: None,
         repeats: false,
+        unanswered: None,
     };
     let received = fx.client.backend().sqs.receive_messages(request).await.unwrap();
     assert_eq!(received.len(), usize::from(held));

@@ -425,6 +425,8 @@ pub(crate) enum OddReceive {
     /// Of the receives that get messages, the one after so many others fails: its answer is lost. A FIFO queue gives it to the next receive
     /// with the same attempt id.
     LosesAnswer(usize),
+    /// As above, but the call receives again and says so ([`ReceiveRequest::unanswered`]), as the SDK does.
+    Repeats(usize),
 }
 
 /// SQS whose receives are odd.
@@ -454,13 +456,19 @@ impl SqsApi for OddReceives {
         let request = match self.odd {
             OddReceive::Oversized => ReceiveRequest { max_messages: 10, ..request },
             OddReceive::Hurried => ReceiveRequest { wait_time: Duration::ZERO, ..request },
-            OddReceive::LosesAnswer(_) => request,
+            OddReceive::LosesAnswer(_) | OddReceive::Repeats(_) => request,
         };
         let attempt = request.attempt_id.clone();
         if let Some((_, messages)) = self.lost.lock().as_ref().filter(|(id, _)| id.is_some() && *id == attempt) {
             return Ok(messages.clone());
         }
-        let messages = self.inner.receive_messages(request).await?;
+        let messages = self.inner.receive_messages(request.clone()).await?;
+        if let OddReceive::Repeats(after) = self.odd
+            && self.answered.fetch_add(1, Ordering::SeqCst) == after
+        {
+            request.unanswered.as_ref().expect("asked for").store(true, Ordering::SeqCst);
+            return self.inner.receive_messages(request).await;
+        }
         if self.odd != OddReceive::Oversized {
             tokio::time::sleep(Duration::from_millis(10)).await; // a round trip, in which other loops receive
         }

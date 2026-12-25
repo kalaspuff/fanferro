@@ -290,6 +290,7 @@ pub(super) mod tests {
                 visibility_timeout: None,
                 attempt_id: None,
                 repeats: false,
+                unanswered: None,
             }
         }
         let sqs = &backend.sqs;

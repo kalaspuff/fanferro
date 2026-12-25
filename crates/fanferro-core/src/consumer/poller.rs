@@ -83,6 +83,7 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
             visibility_timeout: Some(inner.settings.visibility_timeout),
             attempt_id: attempt.as_ref().map(|(id, _)| id.clone()),
             repeats: true,
+            unanswered: None,
         };
         let Some(receiving) = inner.begin_receive() else {
             if let Some(limiter) = &inner.rate_limiter {

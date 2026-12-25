@@ -1224,6 +1224,7 @@ fn serve_orphans(state: &mut State, queue_url: &str, now: Instant) {
             visibility_timeout: orphan.visibility_timeout,
             attempt_id: None,
             repeats: false,
+            unanswered: None,
         };
         let took =
             moments.into_iter().find(|at| try_receive(state, &request, *at).is_ok_and(|received| !received.is_empty()));
