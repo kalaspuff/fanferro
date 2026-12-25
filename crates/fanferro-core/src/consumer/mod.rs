@@ -718,13 +718,21 @@ impl EngineInner {
     pub(crate) fn report_lapse(&self, message: &ReceivedMessage, overdue: Duration) {
         self.metrics.leases_lapsed.inc();
         self.client.events().emit(EventKind::LeaseLapsed, || {
-            Event::new(
-                EventKind::LeaseLapsed,
-                "the visibility of a message ran out before it was settled; another consumer may have \
-                 received it, so it may be processed twice",
-            )
+            let visibility = self.settings.visibility_timeout.as_secs_f64();
+            let mut text = "the visibility of a message ran out before it was settled; a consumer may have received it \
+                            again meanwhile (this one too), so it may be processed twice"
+                .to_owned();
+            if !self.settings.heartbeat_enabled {
+                text.push_str(&format!(
+                    ". Heartbeats are off (heartbeat=False), so it had {visibility:.0} s from its receive, the wait for a \
+                     free handler included: turn them on, or raise the visibility timeout above what the slowest \
+                     handler takes"
+                ));
+            }
+            Event::new(EventKind::LeaseLapsed, text)
             .field("queue", self.settings.queue_name())
             .field("sqs_message_id", &message.message_id)
+            .field("visibility_seconds", visibility)
             .field("overdue_seconds", overdue.as_secs_f64())
             .field("receive_count", message.system.approximate_receive_count)
         });

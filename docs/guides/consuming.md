@@ -252,8 +252,9 @@ heartbeat interval for throttling and errors a retry cannot fix, with a `lease.e
 event at most once a minute for the same error (its `messages` field counts the leases). When the queue denies the
 consumer `sqs:ChangeMessageVisibility`, a `config.warning` says so once. A heartbeat interval above
 half the visibility it extends is warned about too: one failed extension could then let a message
-become visible again while it is processed. Pass `heartbeat=False` to
-disable heartbeats. SQS counts visibility timeouts and delays in whole seconds: fanferro rounds
+become visible again while it is processed. `heartbeat=False` disables heartbeats: the visibility timeout must then
+be longer than the slowest handler takes together with the wait for a free one, or messages are handled twice, and after
+`maxReceiveCount` receives SQS moves them to the dead-letter queue although their handlers succeed. SQS counts visibility timeouts and delays in whole seconds: fanferro rounds
 fractions up (0.5 s becomes 1 s, never 0), and so does the in-memory broker.
 
 ## FIFO queues

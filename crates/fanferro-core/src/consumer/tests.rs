@@ -816,6 +816,7 @@ async fn a_lease_whose_visibility_ran_out_while_extensions_failed_is_reported_on
     let events = fx.client.events().drain(10);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, EventKind::LeaseLapsed);
+    assert!(!events[0].message.contains("heartbeat=False"), "{events:?}");
     assert_eq!(
         events[0].fields.get("sqs_message_id"),
         Some(&FieldValue::from(delivery.lease.message().message_id.as_str()))
@@ -855,6 +856,9 @@ async fn a_settlement_after_the_visibility_ran_out_reports_a_lapse() {
         panic!("{events:?}");
     };
     assert!((0.5..=1.5).contains(overdue), "{overdue}");
+    assert!(events[0].message.contains("heartbeat=False"), "{events:?}");
+    assert!(events[0].message.contains("it had 2 s"), "{events:?}");
+    assert_eq!(events[0].fields.get("visibility_seconds"), Some(&FieldValue::Float(2.0)));
     engine.close(true).await;
 }
 

@@ -561,7 +561,14 @@ impl Lease {
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
-                Event::new(EventKind::MessageDeadLetterFailed, "failed to forward message to the dead-letter queue")
+                let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
+                let text = if denied {
+                    "failed to forward message to the dead-letter queue: access denied; grant the consumer \
+                     sqs:SendMessage on it, or its messages come back to their own queue until they expire"
+                } else {
+                    "failed to forward message to the dead-letter queue"
+                };
+                Event::new(EventKind::MessageDeadLetterFailed, text)
                     .field("queue", queue)
                     .field("dead_letter_queue", dead_letter_queue)
                     .field("sqs_message_id", message_id)

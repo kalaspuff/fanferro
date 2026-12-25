@@ -859,7 +859,9 @@ class Consumer:
         rate_limit: Messages per second, or a :class:`RateLimit`.
         visibility_timeout: Visibility timeout applied on receive (default: the queue's).
         heartbeat: Extends the visibility of messages whose handlers run long (``True``: every
-            third of the visibility timeout, for up to 12 hours; a :class:`Heartbeat`; ``False``).
+            third of the visibility timeout, for up to 12 hours; a :class:`Heartbeat`; ``False``: then a message is
+            received again, and handled twice at once, when it takes longer than the visibility timeout from
+            its receive to its settlement, the wait for a free handler included).
         retry: How failed handlers are retried (default ``RetryPolicy()``: 5 attempts with
             exponential backoff, then the dead-letter queue).
         dead_letter: What happens to messages that are exhausted, cannot be decoded or match no
