@@ -36,7 +36,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::backend::{Backend, BackendKind, ObjectEncryption, PutOptions};
-use crate::error::{AwsErrorKind, Error, Result};
+use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::types::arn;
 use crate::util::duration_from_secs;
 
@@ -683,7 +683,7 @@ fn hope(error: &Error) -> u8 {
 }
 
 fn is_denied(error: &Error) -> bool {
-    error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied)
+    error.aws().is_some_and(AwsError::lacks_permission)
 }
 
 /// Whether S3 answered that the payload object does not exist (deleted, or expired by a lifecycle
@@ -1162,6 +1162,8 @@ mod tests {
             ("AccessDenied", FetchPreference::S3, "AccessDenied"),
             // Who prefers URLs may have no access to the bucket.
             ("AccessDenied", FetchPreference::Url, "payload URL expired"),
+            // They have some once their credentials are renewed.
+            ("ExpiredToken", FetchPreference::Url, "ExpiredToken"),
         ] {
             broker.clear_faults();
             broker.fail(Fault::new("s3:GetObject", code)).unwrap();

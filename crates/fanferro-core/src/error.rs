@@ -140,10 +140,32 @@ impl AwsError {
             || is_time_refusal(code, &self.message.as_deref().unwrap_or_default().to_ascii_lowercase())
     }
 
-    /// Whether AWS knew who asked and denied what they asked for, which another permission may allow: credentials that
-    /// expired, or could not be loaded, are access errors too.
+    /// Whether the KMS key of a queue or topic refused who asked, who may be allowed to use the queue itself.
+    pub(crate) fn lacks_key(&self) -> bool {
+        self.kind == AwsErrorKind::AccessDenied
+            && self.code.as_deref().is_some_and(|code| code.to_ascii_lowercase().starts_with("kms"))
+    }
+
+    /// Whether AWS knew who asked and denied the operation, which a permission for it would allow: credentials that
+    /// expired, or could not be loaded, are access errors too, and so is a key's refusal ([`Self::lacks_key`]).
     pub(crate) fn lacks_permission(&self) -> bool {
-        self.kind == AwsErrorKind::AccessDenied && (self.code.is_some() || self.status.is_some()) && !self.is_unread()
+        // Not in CREDENTIAL_REFUSALS, as renewed credentials may not help, but here too AWS did not know who asked.
+        let unknown = matches!(
+            self.code.as_deref(),
+            Some(
+                "SignatureDoesNotMatch"
+                    | "InvalidSignatureException"
+                    | "IncompleteSignature"
+                    | "InvalidSecurity"
+                    | "MissingAuthenticationToken"
+                    | "AuthFailure"
+            )
+        );
+        self.kind == AwsErrorKind::AccessDenied
+            && (self.code.is_some() || self.status.is_some())
+            && !self.is_unread()
+            && !self.lacks_key()
+            && !unknown
     }
 
     /// Creates an error with the given classification and message.

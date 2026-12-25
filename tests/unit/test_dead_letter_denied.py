@@ -13,9 +13,15 @@ from fanferro.testing import MemoryBroker, memory_client, wait_for
 
 @pytest.mark.parametrize(
     ("code", "told"),
-    [("AccessDenied", True), ("ExpiredToken", False), ("AWS.SimpleQueueService.NonExistentQueue", False)],
+    [
+        ("AccessDenied", "sqs:SendMessage on it"),
+        ("KMS.AccessDeniedException", "kms:GenerateDataKey and kms:Decrypt on that key"),
+        ("ExpiredToken", None),
+        ("SignatureDoesNotMatch", None),
+        ("AWS.SimpleQueueService.NonExistentQueue", None),
+    ],
 )
-async def test_a_denied_forward_names_the_permission(code: str, told: bool) -> None:
+async def test_a_denied_forward_names_the_permission(code: str, told: str | None) -> None:
     broker = MemoryBroker()
     client = memory_client(broker=broker)
     queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
@@ -31,7 +37,8 @@ async def test_a_denied_forward_names_the_permission(code: str, told: bool) -> N
         with broker.fail("sqs:SendMessage", code=code, resource="orders-dlq"):
             await queue.send({})
             await fanferro.testing.consume_until(consumer, lambda: bool(failed))
-    assert ("grant the consumer sqs:SendMessage" in failed[0].message) is told
+    said = " ".join(failed[0].message.split())
+    assert f"grant the consumer {told}" in said if told else "grant" not in said
 
 
 @pytest.mark.parametrize(("code", "told"), [("AccessDenied", True), ("ExpiredToken", False)])
@@ -161,8 +168,18 @@ async def test_a_failed_delete_after_the_copy_is_told_from_a_failed_forward(deni
     assert ("grant the consumer sqs:DeleteMessage" in failed[0].message) is denied
 
 
-async def test_a_denied_delete_after_a_handed_back_copy_names_its_permission_and_ends_the_copies() -> None:
-    # The warning named sqs:SendMessage. Without the pause each receive of the message and its copies adds a copy.
+@pytest.mark.parametrize(
+    ("operation", "code", "permission", "copies"),
+    [
+        ("sqs:DeleteMessage", "AccessDenied", "sqs:DeleteMessage", 1),
+        ("sqs:SendMessage", "AccessDenied", "sqs:SendMessage", 0),
+        ("sqs:SendMessage", "KMS.AccessDeniedException", "kms:GenerateDataKey and kms:Decrypt", 0),
+    ],
+)
+async def test_a_denied_hand_back_names_its_permission_and_ends_the_copies(
+    operation: str, code: str, permission: str, copies: int
+) -> None:
+    # Without the pause after a denied delete, each receive of the message and its copies adds a copy.
     broker = MemoryBroker()
     client = memory_client(broker=broker)
     queue = client.queue("orders")
@@ -179,10 +196,12 @@ async def test_a_denied_delete_after_a_handed_back_copy_names_its_permission_and
 
     async with client:
         await store.claim("orders:order-1", lock_ttl=60)  # by another worker
-        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
-            await queue.send({}, id="order-1")
+        await queue.send({}, id="order-1")
+        with broker.fail(operation, code=code):
             await fanferro.testing.consume_until(consumer, lambda: len(back) >= 3)
-        assert (await queue.approximate_count()).total == 2, "one copy was sent"
+        assert (await queue.approximate_count()).total == 1 + copies
     [text] = [text for text in warnings if "may not" in text]
-    assert "sqs:DeleteMessage" in text
-    assert "sqs:SendMessage" not in text
+    assert [name for name in ("sqs:DeleteMessage", "sqs:SendMessage", "kms:") if name in text] == [
+        permission.split("GenerateDataKey", maxsplit=1)[0]
+    ]
+    assert f"({permission})" in text

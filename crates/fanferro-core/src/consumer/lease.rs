@@ -567,6 +567,11 @@ impl Lease {
                         "failed to forward message to the dead-letter queue: access denied; grant the consumer \
                          sqs:SendMessage on it, or its messages come back to their own queue until they expire"
                     }
+                    (false, false) if error.aws().is_some_and(AwsError::lacks_key) => {
+                        "failed to forward message to the dead-letter queue: its KMS key denied access; grant the \
+                         consumer kms:GenerateDataKey and kms:Decrypt on that key, or its messages come back to their \
+                         own queue until they expire"
+                    }
                     (false, false) => "failed to forward message to the dead-letter queue",
                 };
                 Event::new(EventKind::MessageDeadLetterFailed, text)
