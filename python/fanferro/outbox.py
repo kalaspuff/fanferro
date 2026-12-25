@@ -1281,6 +1281,7 @@ class OutboxRelay:
         self._untold: list[str] = []
         """The records whose own calls of the store failed in this round."""
         self._slow: set[str] = set()
+        self._skipped_slow = False  # in this round
         """Those of rounds that waited too long for them: the store is told of the others first, until a round goes
         without (one row may be locked for long, and the others would never be given up)."""
         self._answers_left: float | None = None
@@ -1450,6 +1451,7 @@ class OutboxRelay:
             self._slow.update(self._untold)
         self._waited = 0.0
         self._untold.clear()
+        self._skipped_slow = False
         try:
             count = await self._run_round()
         except asyncio.CancelledError as error:
@@ -1475,7 +1477,9 @@ class OutboxRelay:
             return count
         self._last_round_at = datetime.now(UTC)
         # What was published and could not be marked stays claimed, so that the next rounds are empty: they do not
-        # tell that marking works again.
+        # tell that marking works again. Nor does a round that left out the records whose calls the store kept waiting.
+        if self._skipped_slow:
+            return count
         if self._marks_fail is None or time.monotonic() - self._marks_fail > _FORGOTTEN_AFTER:
             self._store_failures = 0
         return count
@@ -1729,7 +1733,9 @@ class OutboxRelay:
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:
                 del failures[next(iter(failures))]
-        if self._waited >= _FAILING_CALLS or record.id in self._slow:
+        slow = record.id in self._slow
+        self._skipped_slow |= slow
+        if slow or self._waited >= _FAILING_CALLS:
             return False  # released with the others, in one call: each of its own would wait for the store as long
         if self.max_attempts is not None and count >= self.max_attempts:
             abandon = getattr(self.store, "mark_abandoned", None)

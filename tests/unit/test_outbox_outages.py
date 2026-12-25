@@ -698,6 +698,30 @@ def test_rows_that_stay_locked_keep_no_others_from_being_given_up(
     assert longest < timeout + 10
 
 
+def test_a_row_that_stays_locked_ends_the_relay_after_max_store_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    class RowLocked(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            await asyncio.sleep(0.6)
+            raise TimeoutError("canceling statement due to lock timeout")
+
+    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> None:
+        raise fanferro.ValidationError("refused")
+
+    async def main(client: fanferro.Client) -> list[int]:
+        outbox = RowLocked(lease=600)
+        outbox.add(prepared)
+        relay = OutboxRelay(client, outbox)
+        failures: list[int] = []
+        for _ in range(5):
+            await relay.run_once()
+            failures.append(relay.health().consecutive_store_failures)
+        return failures
+
+    prepared = _prepared("orders")["orders"]
+    # Every second round leaves the record out, which does not tell that the store works again.
+    assert _on_a_clock(monkeypatch, refuse, main, _Clock()) == [1, 1, 2, 2, 3]
+
+
 async def test_a_store_that_refuses_one_record_at_once_is_told_of_the_others(memory_client: fanferro.Client) -> None:
     class Picky(InMemoryOutbox):
         async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:

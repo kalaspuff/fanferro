@@ -467,6 +467,7 @@ async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
             for _ in range(4):
                 await relay.run_once()
             hanging = False
-            await relay.run_once()
+            for _ in range(2):  # the round after one that waited long leaves the record out
+                await relay.run_once()
             assert len(outbox.abandoned) == 1
             assert [event.kind.value for event in seen] == ["outbox.record_abandoned"]
