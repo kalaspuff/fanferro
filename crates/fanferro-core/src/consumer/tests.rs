@@ -2388,9 +2388,10 @@ async fn pause_and_resume() {
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
-    engine.close(true).await;
     let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
-    assert_eq!(kinds, [EventKind::ConsumerStopped], "closed twice, stopped once");
+    assert_eq!(kinds, [EventKind::ConsumerStopped]);
+    engine.close(true).await;
+    assert!(fx.client.events().drain(10).is_empty(), "it has stopped already");
 }
 
 #[tokio::test(start_paused = true)]
