@@ -475,7 +475,8 @@ Since 0.16, all copies that a consumer sends back to its queue keep the `message
   they go back themselves. With `strategy="requeue"`, which needs it for every retry, there is no such way out: without it they come back after each visibility timeout while the store is out,
   and are given up within minutes at the defaults. Each copy has a new `sqs_message_id` and starts at one receive. While another worker holds the claim they are tried
   every `retry_delay`, which 0.15 doubled each time: raise it if you set it to a second or so. And one that kills its worker does so
-  [more often](failure-handling.md#a-message-that-crashes-its-workers) before it is given up.
+  [more often](failure-handling.md#a-message-that-crashes-its-workers) before it is given up. With `on_exhausted="retry"` or `max_attempts=None` not even SQS gives it up any more while copies are sent: it runs again
+  after each claim, until you remove it.
 * **A message whose copy would have more than 100 attributes goes back itself**, with its delay. That is one with 100 attributes, or 99
   and no publisher's id (or one that only an envelope of your own, written in Python, finds in the body). `strategy="requeue"` failed for 100, and gave the copy of 99 another `message.id`. A `config.warning` says so
   once, as the receives count towards `maxReceiveCount`.
@@ -494,7 +495,7 @@ Also since 0.16, a message whose visibility ran out while a handler had it is no
   in any version.
 * **A stop that comes that late has `message.release_failed` instead of `message.released`** on standard queues.
   `release_failures` in `consumer.stats().engine` rises with it, and `retry_failures` and `requeue_failures` with the late calls of handlers.
-* On a standard queue, a message that was extended once more after its visibility ran out can still be retried or released (not requeued), but stays hidden for a whole visibility timeout at least.
+* On a standard queue, a message that was extended once more after its visibility ran out, or whose last extension SQS did not answer (as when it cannot be reached), can still be retried or released (not requeued), but stays hidden for a whole visibility timeout at least.
 * `idempotent()` no longer drops its claim when a handler fails after `lock_ttl`, as another worker may have claimed the message by then.
 
 And since 0.16, some numbers and runs differ:
