@@ -1196,6 +1196,8 @@ class OutboxRelay:
             raise ConfigurationError("max_attempts must be at least 1 (or None)")
         if max_store_failures is not None and max_store_failures < 1:
             raise ConfigurationError(f"max_store_failures must be at least 1 (or None), got {max_store_failures}")
+        if batch_size < 1:
+            raise ConfigurationError(f"batch_size must be at least 1, got {batch_size}")
         self.client = client
         self.store = store
         self.batch_size = batch_size
