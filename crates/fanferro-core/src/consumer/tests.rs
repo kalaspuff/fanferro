@@ -2374,16 +2374,31 @@ async fn max_lease_expires_heartbeats() {
 #[tokio::test(start_paused = true)]
 async fn pause_and_resume() {
     let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[
+        EventKind::ConsumerPaused,
+        EventKind::ConsumerResumed,
+        EventKind::ConsumerStopped,
+    ]);
     let engine = fx.engine(|_| {});
+    assert!(!engine.is_paused());
     engine.pause();
+    assert_eq!(fx.client.events().drain(10).len(), 1);
+    engine.pause(); // it is already
     assert!(engine.is_paused());
     tokio::time::sleep(Duration::from_secs(2)).await;
     fx.send("later").await;
     assert!(engine.next_batch(1, Duration::from_secs(3)).await.is_empty());
     engine.resume();
+    engine.resume();
+    let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [EventKind::ConsumerResumed], "once");
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
+    let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
+    assert_eq!(kinds, [EventKind::ConsumerStopped]);
+    engine.close(true).await;
+    assert!(fx.client.events().drain(10).is_empty(), "it has stopped already");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2746,6 +2761,7 @@ async fn a_graceful_stop_waits_for_downloads_and_hands_the_message_over() {
     let buffered = engine.drain_buffered();
     assert_eq!(buffered.len(), 1);
     assert_eq!(body(&buffered[0]), "large".repeat(100));
+    assert_eq!(engine.stats().metrics["buffered"], 0);
     buffered[0].lease.ack().await.unwrap();
     engine.close(true).await;
 }
@@ -3129,6 +3145,8 @@ async fn external_records_record_deletes_and_send_visibility_changes() {
     assert_eq!(deliveries.iter().map(body).collect::<Vec<_>>(), ["m0", "m1", "m2", "m3"]);
     let [first, second, third, fourth] = <[Delivery; 4]>::try_from(deliveries).unwrap().map(Arc::new);
     first.lease.ack().await.unwrap();
+    let late = first.lease.extend(Duration::from_secs(60)).await.unwrap_err();
+    assert!(late.to_string().contains("already settled"), "{late}");
     fourth.ack_in_background().unwrap();
     engine.wait_settlements().await;
     second.lease.nack(Duration::from_secs(5)).await.unwrap();
@@ -3342,6 +3360,104 @@ async fn receive_gap_leaves_out_waiting_for_slots_and_pauses() {
     engine.close(true).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_receive_that_begins_after_a_long_wait_does_not_make_a_gap_of_it() {
+    // The consumer was busy for minutes: a probe that asks just as it receives again must not restart it.
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|config| {
+        config.external = true; // no receive loop of its own
+        config.heartbeat.enabled = false;
+    });
+    let gap = || engine.inner.health.lock().gap(Instant::now());
+    let first = engine.inner.not_receiving();
+    let second = engine.inner.not_receiving();
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    drop(first);
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    drop(second);
+    assert_eq!(gap(), Duration::ZERO);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(gap(), Duration::from_secs(5), "since it receives again");
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slots_that_extra_receive_loops_added_are_taken_back_before_more_is_received() {
+    // Else more and more messages are in flight at once.
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|config| {
+        config.external = true;
+        config.heartbeat.enabled = false;
+    });
+    let inner = &engine.inner;
+    let own = inner.permits.available_permits();
+    let slots = |added| inner.poller_slot(&mut inner.pollers.lock(), added);
+    let extra = slots(10);
+    assert_eq!(inner.permits.available_permits(), own + 10);
+    let all = u32::try_from(own + 10).unwrap();
+    let in_flight = inner.permits.clone().try_acquire_many_owned(all).unwrap();
+    drop(extra); // its messages are still being handled
+    drop(in_flight);
+    let next = slots(4);
+    assert_eq!(inner.permits.available_permits(), own + 10, "four of the ten are used again");
+    inner.trim_permits();
+    assert_eq!(inner.permits.available_permits(), own + 4);
+    drop(next);
+    assert_eq!(inner.permits.available_permits(), own);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn messages_released_beside_an_orphaned_poll_stay_away_for_whole_seconds() {
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|config| {
+        config.external = true;
+        config.heartbeat.enabled = false;
+    });
+    let floor = |seconds| engine.inner.visibility_floor(Duration::from_secs(seconds)).as_secs();
+    assert_eq!(floor(0), 0);
+    *engine.inner.orphaned_receives_until.lock() = Some(Instant::now() + Duration::from_millis(2_500));
+    // SQS takes whole seconds: after two, the poll would still get the message.
+    assert_eq!((floor(0), floor(30)), (3, 30));
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(floor(0), 0);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_damaged_on_its_way_from_sqs_fails_to_decode() {
+    let fx = fixture(ClientConfig::default()).await;
+    let mut attributes = MessageAttributes::new();
+    attributes.insert("tenant".into(), AttributeValue::string("acme"));
+    let engine = fx.engine(|config| {
+        config.external = true;
+        config.heartbeat.enabled = false;
+        config.verify_md5 = true;
+    });
+    let (body_md5, attributes_md5) = (md5_of_body("m"), md5_of_attributes(&attributes));
+    let wrong = "0".repeat(32);
+    for (with_attributes, of_body, of_attributes, good) in [
+        (true, Some(&body_md5), Some(&attributes_md5), true),
+        (true, None, None, true), // a record may come without them
+        (false, Some(&body_md5), None, true),
+        (true, Some(&wrong), Some(&attributes_md5), false),
+        (true, Some(&body_md5), Some(&wrong), false),
+        (false, Some(&wrong), None, false),
+    ] {
+        fx.send("m").await;
+        let mut record = lambda_records(&fx).await.remove(0);
+        record.attributes = if with_attributes { attributes.clone() } else { MessageAttributes::new() };
+        record.md5_of_body = of_body.cloned();
+        record.md5_of_message_attributes = of_attributes.cloned();
+        let delivery = engine.accept_records(vec![record]).unwrap().remove(0).decode(None).await.unwrap();
+        let case = format!("{with_attributes} {of_body:?} {of_attributes:?}: {:?}", delivery.decoded);
+        assert_eq!(delivery.decoded.is_ok(), good, "{case}");
+        assert!(good || matches!(delivery.decoded, Err(Error::Checksum(_))), "{case}");
+        delivery.lease.ack().await.unwrap();
+    }
+    engine.close(true).await;
+}
+
 /// An SNS document signed as the memory broker signs those it delivers.
 fn signed(document: &str) -> String {
     MemoryBroker::sign_sns_document(document).unwrap()
@@ -3366,6 +3482,9 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
         })
         .collect();
     outcomes.sort();
+    let health = engine.receive_health();
+    let failed = [&health.sns_certificates, &health.foreign_certificates].map(|fetches| fetches.last_error.is_some());
+    assert_eq!(failed, [false, false], "a forged message is no outage of the SNS endpoint");
     assert!(outcomes[0].contains("SNS message is not signed"), "{outcomes:?}");
     assert!(outcomes[1].contains("does not verify"), "{outcomes:?}");
     assert_eq!(outcomes[2], "ok drop");
@@ -3436,6 +3555,26 @@ async fn the_topic_of_a_signed_notification_is_one_arn() {
     assert!(error.contains("its TopicArn is not the ARN of an SNS topic"), "{error}");
     deliveries[0].lease.mark_active();
     deliveries[0].lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subscription_is_not_confirmed_unasked() {
+    // Not even that of a topic the application subscribes the queue to.
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::ConfigWarning]);
+    allow_topics(fx.client.backend(), &fx.url).await;
+    let sns = fx.broker.backend_for("222222222222").sns;
+    let topic = sns.create_topic("orders", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let queue_arn = "arn:aws:sqs:us-east-1:000000000000:work";
+    sns.subscribe(&topic, "sqs", queue_arn, &StringMap::new()).await.unwrap();
+    let engine = fx.engine(|config| config.subscribed_topics = vec![topic.clone()]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(fx.stored().is_empty(), "the request is deleted");
+    assert_eq!(sns.get_topic_attributes(&topic).await.unwrap()["SubscriptionsPending"], "1");
+    let events = fx.client.events().drain(10);
+    let warning = events.iter().find(|event| event.kind == EventKind::ConfigWarning).unwrap();
+    assert!(warning.message.contains("enable auto_confirm_subscriptions"), "{}", warning.message);
     engine.close(true).await;
 }
 
