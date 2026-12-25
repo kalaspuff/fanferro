@@ -18,8 +18,8 @@ A handler is an `async def` whose first parameter's annotation decides what it r
 | --- | --- | --- |
 | `order: OrderPlaced` | the body only | `OrderPlaced` |
 | `message: fanferro.Message[OrderPlaced]` | the message | `OrderPlaced` (`message.body`) |
-| `message: fanferro.Message` / none | the message | JSON → Python data, text → `str`, else `bytes` |
-| `message: fanferro.Message[bytes]` | the message | raw bytes (never fails to decode) |
+| `message: fanferro.Message` / none | the message | by content type: JSON → Python data, text → `str`, else `bytes`; without one, `{…}` and `[…]` as JSON, the rest `bytes` |
+| `message: fanferro.Message[bytes]` | the message | raw bytes (only its envelope or payload can fail to decode) |
 
 Async methods, callable objects with an `async def __call__` and `functools.partial` of any of them
 work too (`functools.partial(handle, db=db)`): the first parameter the partial leaves open receives
@@ -121,7 +121,7 @@ async def handle(message: fanferro.Message[Job]) -> None:
 Also `requeue(delay=...)`, `dead_letter(reason)`, `release()`, `discard(reason)`. With
 `auto_ack=False`, unsettled messages are left to time out: heartbeats stop and the handler slot is
 free when the handler ends, and the message can still be settled (by a task the handler started)
-until its visibility timeout runs out, while the consumer runs: once it stopped, settlements raise
+until its visibility timeout runs out, while the consumer runs (in Lambda until the invocation returns: an ack after that has no effect): once it stopped, settlements raise
 `ShutdownError` and the message comes back when its visibility timeout ends. With the
 [idempotency middleware](patterns.md#idempotent-consumer-inbox), the message's id stays claimed until then, and the
 settlement also waits until the store knows of it.
@@ -200,7 +200,7 @@ async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.Batch
 | `receive_batch_wait` | 0.1 | seconds to wait for `min_receive_batch` free slots before receiving fewer |
 | `wait_time` | 20 | long polling wait (0-20 s; fractions round up to whole seconds, as SQS counts them; `0` short-polls and pauses a second while the queue is empty) |
 | `pollers` | 1 | receive loops that always run, each with one long poll in flight |
-| `max_pollers` | `None` | most receive loops at once while a backlog drains (`None`: one per full batch of `concurrency + prefetch`; `pollers` turns extra loops off) |
+| `max_pollers` | `None` | most receive loops at once while a backlog drains (`None`: one per batch of `concurrency + prefetch`, rounded up, at most 64; `pollers` turns extra loops off) |
 | `rate_limit` | `None` | `RateLimit(per_second, burst)` or a number: max messages received per second |
 | `handler_timeout` | `None` | cancel handlers after N seconds (`HandlerTimeoutError`, retried) |
 | `settle_linger` | 0.005 | seconds a batch of acks or retries waits for more before it is sent |
@@ -217,7 +217,7 @@ strict bound, and the extra loops only use its free slots
 ([ADR 0012](../adr/0012-receives-follow-the-backlog.md)).
 
 Options in seconds also take a `timedelta` (`handler_timeout=timedelta(minutes=5)`); values out of
-range raise `ConfigurationError` (also a `ValueError`) when the consumer is created.
+range raise `ConfigurationError` (also a `ValueError`) when the consumer is created, those of `Heartbeat` when it starts.
 
 Acks and retries are sent in batch calls (`DeleteMessageBatch`, `ChangeMessageVisibilityBatch`)
 of up to ten messages: a batch goes out as soon as it is full, also while earlier calls are still in
@@ -233,7 +233,8 @@ one slot is free (waiting would hold back message groups). The default `prefetch
 batch per poller (at most `concurrency` messages), so the next receive overlaps with the handlers.
 
 The engine never leases more than `concurrency + prefetch` unsettled messages (with the default
-`prefetch`, plus one batch for each extra receive loop while it runs). A message gives
+`prefetch`, plus one batch for each extra receive loop while it runs). Messages that a handler left unsettled
+(`auto_ack=False`) no longer count: bound those yourself. A message gives
 its slot back as soon as its settlement starts (the handler returned or raised), so receiving and
 the next handlers do not wait for delete round trips; settlements in progress are bounded
 separately. A long poll in flight at `pause()` goes on, and may still deliver a batch. `consumer.pause()` / `resume()` stop and restart receiving (also before the consumer starts) without affecting
@@ -293,7 +294,7 @@ the 300 receive calls a second that SQS allows a FIFO queue without high through
 
 The receives before that still count, in each process. Where several processes read the queue, a message behind a failing one may
 so have fewer attempts than `max_attempts`, but it gets
-[at least one](failure-handling.md#decision-order), unless it was received 20 times (or the queue's `maxReceiveCount`) before its turn came.
+[at least one](failure-handling.md#decision-order), unless it was received 20 times (twice `max_attempts` if that is more, or the queue's `maxReceiveCount`) before its turn came.
 That happens behind a message that [crashes its workers](failure-handling.md#a-message-that-crashes-its-workers): each new
 process receives the group together, and after 20 crashes all of it that came along is dead-lettered. Keep `max_receive_count` at least twice `max_attempts` on FIFO queues (unset, it is 20,
 a consumer warns below twice),
@@ -376,7 +377,7 @@ SNS does (nothing of a FIFO topic but confirmations), and
 await consumer.run()                  # start, wait for a stop request or signal, stop gracefully
 async with consumer: ...              # start on enter, stop on exit
 await consumer.start(); ...; await consumer.stop(drain_timeout=10)
-await consumer.run_until_idle()       # tests and batch jobs: stop once the queue is empty
+await consumer.run_until_idle()       # tests and batch jobs: stop once the queue is empty (TimeoutError after timeout=30 s: raise it)
 await consumer.run_until_idle(pending=True)  # ...and nothing waits for a retry or a delay either
 await client.run()                    # all consumers and outbox relays of the client, with signal handling
 ```
@@ -387,7 +388,7 @@ Shutdown follows `ShutdownPolicy`:
    shutdown stay invisible until SQS ended the abandoned poll, so it cannot capture them (SQS may
    still hand that poll up to `batch_size` new messages; they are redelivered after their
    visibility timeout). With `abort_receives=False` the poll may finish instead (≤ `wait_time`) and
-   its messages are released right away - slower to stop, nothing delayed (ADR 0007, ADR 0008).
+   its messages are released right away - slower to stop, nothing delayed if `drain_timeout` is at least `wait_time` (ADR 0007, ADR 0008).
    Messages whose payloads are still being downloaded from S3 are released when the poll is
    aborted; otherwise the stop waits for their downloads until `drain_timeout` has passed, then
    aborts receiving and releases them, so that a large payload cannot outlast a container's grace
@@ -402,7 +403,7 @@ Shutdown follows `ShutdownPolicy`:
 4. unfinished messages are released (`release_unfinished`) or left to time out;
 5. pending acks are flushed: automatic acks run in the background and complete, and so does a
    settlement that started (`await message.ack()`...) even if its handler was cancelled. They take
-   milliseconds; while SQS does not answer, the stop waits about 10 s for them (14 s at most), and messages whose settlement
+   milliseconds; while SQS does not answer, the stop waits about 10 s more for them (14 s at most; after `drain_timeout` where a handler awaits its settlement), and messages whose settlement
    got no answer (`message.ack_failed` for an ack) may be received again.
 
 A handler that should not start something new then, or that waits for something and can hand its message back at once
@@ -417,7 +418,7 @@ A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in
 progress waits for it (and `stop(drain_timeout=0)` cuts it short); called while the consumer is
 starting, it stops the consumer once it started. A stop also reaches a `run()` whose task has not begun yet, which then
-starts nothing. `client.close()` stops all consumers at once.
+starts nothing. `client.close()` stops all consumers together, each with its drain.
 A handler may stop its own consumer (`await consumer.stop()` or `await client.close()`): the stop
 begins and the call returns at once, since the stop waits for that handler too. A handler cannot run an outbox relay
 (`RuntimeError`), which would wait for the consumers to stop.
@@ -439,7 +440,7 @@ alone ends with the last of them.
 
 `client.run()` may be called several times side by side, each with targets of its own, such as
 `client.run(consumer)` in one task and `client.run(relay)` in another. `client.stop()` and `client.close()` end
-all of them, and a signal those that handle it (all without `install_signal_handlers=False`), relays after the
+all of them, and a signal all but those with `install_signal_handlers=False`, relays after the
 consumers that stop in other runs too. A run called before `stop()` whose task has not begun yet starts nothing. A run that ends by itself, with an error or cancelled, leaves the
 others running: give everything to one `client.run()` when it should end together.
 
