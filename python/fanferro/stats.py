@@ -322,8 +322,9 @@ class _HealthSnapshot(_Snapshot):
 class ReceiveFailure(_HealthSnapshot):
     """A call of a consumer that failed.
 
-    A receive (:attr:`ConsumerHealth.last_error`), or the fetch of an SNS signing certificate
-    (:attr:`ConsumerHealth.last_sns_certificate_error`, :attr:`ConsumerHealth.last_foreign_certificate_error`).
+    A receive (:attr:`ConsumerHealth.last_error`), the fetch of an SNS signing certificate
+    (:attr:`ConsumerHealth.last_sns_certificate_error`, :attr:`ConsumerHealth.last_foreign_certificate_error`), or the
+    forward of a message to the dead-letter queue (:attr:`ConsumerHealth.last_dead_letter_error`).
 
     Attributes:
         error_type: Qualified name of the exception, e.g. ``fanferro.errors.ResourceNotFoundError``.
@@ -403,6 +404,14 @@ class ConsumerHealth(_HealthSnapshot):
             (UTC; ``None`` while there is none).
         last_foreign_certificate_error: The latest of them, also after later ones succeeded (``None`` if none
             failed).
+        dead_letter_failures: Messages that the dead-letter queue did not take (denied access, a queue that is gone, no
+            answer) since it last took one. They come back to the consumer's queue, so one message may count several
+            times. They keep the consumer neither from being :meth:`healthy` nor :meth:`ready`, as it handles other
+            messages: alert on them.
+        dead_letter_failing_since: When the current run of :attr:`dead_letter_failures` started (UTC; ``None`` while
+            there is none). It ends with a message that the dead-letter queue takes, or a new start of the consumer.
+        last_dead_letter_error: The latest of them, also after the dead-letter queue took a message (``None`` if none
+            failed).
         last_dispatch_at: When the dispatcher, which hands received messages to handlers on the
             event loop, last ran (UTC; ``None`` before it first ran).
         dispatch_gap: Seconds since the dispatcher last ran (``None`` before it first ran). It runs
@@ -430,6 +439,9 @@ class ConsumerHealth(_HealthSnapshot):
     foreign_certificate_failures: int = 0
     foreign_certificate_failing_since: datetime.datetime | None = None
     last_foreign_certificate_error: ReceiveFailure | None = None
+    dead_letter_failures: int = 0
+    dead_letter_failing_since: datetime.datetime | None = None
+    last_dead_letter_error: ReceiveFailure | None = None
     last_dispatch_at: datetime.datetime | None
     dispatch_gap: float | None
     active: int

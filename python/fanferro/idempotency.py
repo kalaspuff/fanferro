@@ -42,7 +42,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fanferro._fork import ForkSafeLock
-from fanferro._utils import Duration, seconds
+from fanferro._utils import Duration, cancelled_by_itself, seconds
 from fanferro.actions import HandlerAction
 from fanferro.consumer import (
     Duplicate,
@@ -225,6 +225,10 @@ async def _answer[T](call: Awaitable[T], limit: float) -> T:
         if not clock.expired():
             raise  # the store's own
         raise TimeoutError(f"the idempotency store did not answer within {limit:.3g} s") from error
+    except asyncio.CancelledError as error:
+        if not cancelled_by_itself():
+            raise
+        raise RuntimeError("the idempotency store raised CancelledError, although nobody cancelled its call") from error
 
 
 def _default_key(message: Message[Any]) -> str:
