@@ -467,9 +467,9 @@ whose id another worker holds is postponed by `retry_delay` (30 s) until that cl
 or released, or expires after `lock_ttl` (15 minutes; a worker that crashed holds it that long).
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on
 standard queues the message is sent back as a copy that keeps its attempt number (which also resets
-SQS's receive count); on FIFO queues, for messages whose key is made from SQS's id, like the default one of a message without a publisher's id (a copy
-has another, or a consumer of 0.14 beside this one would read another), and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or has no
-attribute to spare, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
+SQS's receive count); on FIFO queues, with a `key=` that reads `message.sqs_message_id` (a copy
+has another), in a Lambda function with `report_batch_item_failures=False`, and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or would have more than
+100 attributes, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS
 counts every receive toward `max_receive_count`. So there the delay doubles with each receive, up to 15
 minutes, and lasts `lock_ttl` once the next receive is another process's last attempt, so that a crashed worker's message is
@@ -499,7 +499,7 @@ one runs again: send only those that were skipped.
 
 The message id is the publisher's (`fanferro.id`, stable across its retries). Messages without one
 (AWS notifications, producers outside fanferro) get the SQS message id. A copy that a consumer sends back to the queue names the first one (`fanferro.sqs-id`), which stays
-`message.id`, [with two exceptions](failure-handling.md#retry-strategies); `message.sqs_message_id` is the copy's own. AWS's own duplicate
+`message.id`; `message.sqs_message_id` is the copy's own. AWS's own duplicate
 notifications arrive as separate SQS messages with ids of their own: key those on the body, such as
 an S3 event record's bucket, key and `sequencer` (or version id), with `key=`.
 

@@ -459,15 +459,21 @@ def test_a_message_that_crashes_every_process_is_given_up(fifo: bool, max_attemp
     assert report.took < 3600
 
 
-def test_messages_that_wait_for_a_silent_source_are_known_again(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An hour without S3 (issue #670): half of the messages were handled before it, but their deletes failed.
+@pytest.mark.parametrize("hours", [1, 24], ids=["an hour", "a day"])
+@pytest.mark.parametrize(
+    ("attributes", "wrapped"), [(0, False), (98, False), (100, True)], ids=["few attributes", "98", "wrapped by SNS"]
+)
+def test_messages_that_wait_for_a_silent_source_are_known_again(
+    monkeypatch: pytest.MonkeyPatch, attributes: int, wrapped: bool, hours: int
+) -> None:
+    """S3 is out (issue #670): half of the messages were handled before that, but their deletes failed.
 
     None has a publisher's id. They go back as copies, since receives would use up ``maxReceiveCount``.
     """
     clock = Clock()
     monkeypatch.setattr("fanferro.consumer.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
     build = fanferro.Consumer._build_message
-    until = clock.now + 3600
+    until = clock.now + hours * 3600
     asked = 0.0
     handled: collections.Counter[int] = collections.Counter()
 
@@ -493,7 +499,9 @@ def test_messages_that_wait_for_a_silent_source_are_known_again(monkeypatch: pyt
 
         fleet = Fleet(sqs, make_consumer, random.Random(1))
         for n in range(100):
-            sqs.send(fanferro.WireMessage(f'{{"n": {n}}}'.encode(), {}), None)
+            its: dict[str, Any] = {f"a{number}": "x" for number in range(attributes)}
+            wire = fanferro.WireMessage(f'{{"n": {n}}}'.encode(), {} if wrapped else its)
+            sqs.send(wire, None, document=its if wrapped else None)
             if n < 50:
                 handled[n] = sqs.messages[-1].receives = 1
                 key = f"orders:{sqs.messages[-1].id}"
@@ -509,10 +517,12 @@ def test_messages_that_wait_for_a_silent_source_are_known_again(monkeypatch: pyt
     sqs = clock.run(run())
     assert not sqs.messages
     assert max(handled.values()) == 1
-    # Those that were asked for at each of their attempts are given up, as everywhere (ADR 0028).
-    given_up = {number for number, _ in sqs.dead}
-    assert len(given_up) < 5
-    assert {n for n in range(100) if not handled[n]} <= given_up
+    # Those that were asked for at each of their attempts are given up, as everywhere (ADR 0028): few in an hour. None
+    # is moved for its receives, by SQS, which would say nothing of why.
+    dead = {number for number, _ in sqs.dead}
+    assert {by for _, by in sqs.dead} <= {"maximum attempts exceeded"}
+    assert hours > 1 or len(dead) < 5
+    assert {n for n in range(100) if not handled[n]} <= dead
 
 
 _ROUNDS = int(os.environ.get("FANFERRO_SOAK_ROUNDS", "60"))

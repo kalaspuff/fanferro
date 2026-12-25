@@ -46,7 +46,7 @@ ATTRIBUTE_DESCRIPTIONS = {
     ),
     "fanferro.sqs-id": (
         "First SQS message id of a copy that was sent back to the queue: it stays the `message.id` of a message without"
-        " a publisher's id. Not written on notifications that SNS wrapped (read there, too).",
+        " a publisher's id.",
         "consumer",
     ),
     "fanferro.dead-letter": (
