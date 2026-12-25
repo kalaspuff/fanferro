@@ -174,9 +174,17 @@ pub(crate) fn insert_envelope_attributes(
 }
 
 /// Message attributes carrying payload headers, for envelopes without room for them in the body.
+///
+/// fanferro's own names are refused: consumers would act on a header `fanferro.attempt` or `fanferro.dead-letter`.
 pub(crate) fn header_attributes(headers: &Headers) -> Result<MessageAttributes> {
     let mut attributes = MessageAttributes::new();
     for (name, value) in headers {
+        if name.starts_with(reserved::PREFIX) {
+            return Err(Error::validation(format!(
+                "header {name:?} uses the reserved {:?} prefix: this envelope sends headers as message attributes",
+                reserved::PREFIX
+            )));
+        }
         validate_attribute_name(name)?;
         let attribute = match value {
             HeaderValue::Integer(number) => AttributeValue::number(number.to_string()),
