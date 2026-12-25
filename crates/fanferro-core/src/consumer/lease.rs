@@ -778,6 +778,10 @@ impl Lease {
     /// same delay ([`Lease::copy_refused`]).
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
+        let overdue = self.inner.leases.lock().get(&self.id).is_some_and(|entry| entry.visible_until <= Instant::now());
+        if overdue {
+            self.inner.after_extension(self.id).await; // it tells whether the message was visible
+        }
         if self.hand_back().may_be_taken() {
             // A copy would be handled beside the message itself.
             let result = Err(too_late());

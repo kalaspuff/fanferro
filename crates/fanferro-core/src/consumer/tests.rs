@@ -784,6 +784,44 @@ async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibilit
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_requeue_waits_for_an_extension_that_is_overdue() {
+    for (fifo, extended, copied) in [(true, true, true), (true, false, false), (false, false, false)] {
+        let fx =
+            if fifo { fifo_fixture(ClientConfig::default()).await } else { fixture(ClientConfig::default()).await };
+        fx.send("slow").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 5.0;
+            c.heartbeat.enabled = false;
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        engine.pause();
+        let (id, answered) = (delivery.lease.id, CancellationToken::new());
+        engine.inner.leases.lock().get_mut(&id).unwrap().extending = Some(answered.clone());
+        if extended {
+            let handle = delivery.lease.message().receipt_handle.clone();
+            let change = crate::backend::VisibilityChange { receipt_handle: handle, timeout: Duration::from_secs(60) };
+            fx.client.backend().sqs.change_visibility_batch(&fx.url, vec![change]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let requeue = async { delivery.lease.requeue(None, 1, None).await };
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut leases = engine.inner.leases.lock();
+            let entry = leases.get_mut(&id).unwrap();
+            entry.extending = None;
+            if extended {
+                let started = entry.received_at;
+                entry.extended(started, Duration::from_secs(60), started);
+            }
+            answered.cancel();
+        };
+        let (result, ()) = tokio::join!(requeue, answer);
+        assert_eq!(result.is_ok(), copied, "fifo: {fifo}, extended: {extended}: {result:?}");
+        assert_eq!(fx.stored().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_extension_that_failed_without_an_answer_leaves_its_lease_unsure() {
     for (kind, unsure) in [(AwsErrorKind::Transient, true), (AwsErrorKind::Throttling, false)] {
         let broker = MemoryBroker::new("us-east-1", "000000000000");

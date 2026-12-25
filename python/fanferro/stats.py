@@ -159,8 +159,8 @@ class EngineStats(_Snapshot):
         retry_failures: Retries whose visibility change failed (the message becomes visible again
             when its visibility timeout runs out instead).
         messages_requeued: Messages re-enqueued as new messages.
-        requeue_failures: Requeues that failed (the copy could not be sent, or came too late for one,
-            or the original not deleted).
+        requeue_failures: Requeues that failed (the copy could not be sent, or was not, as the
+            visibility had run out, or the original was not deleted).
         messages_dead_lettered: Messages forwarded to the dead-letter queue.
         dead_letter_failures: Dead-letter forwards that failed (the copy could not be sent, or the
             original not deleted).
