@@ -228,6 +228,14 @@ AWS or the database does ends it, unless you ask for that with `OutboxRelay(max_
 application above the health tells (not live), and the error comes with `await running`. `client.close()` waits for the
 relay's last round, whoever runs it.
 
+A relay that you stopped can run again, so it stays with the client, which is not
+[ready](deployment.md#health-checks) meanwhile. When the consumers or other relays go on without it, remove it:
+
+```python
+relay.stop()
+client.remove(relay)                     # out of client.relays, health and client.run(), once its round has ended
+```
+
 ### What the relay does
 
 **It publishes at least once.** A crash between publishing and marking publishes a row again, with the same
@@ -335,8 +343,8 @@ fanferro gives tell when they were made (a message with an id of your own counts
 store puts into `OutboxRecord`, or else from its latest claim). It knows the rows that the relay claims, which are
 the oldest ones, but not those another relay holds or that cannot be read. To count every row, query the table.
 
-A relay that ended stays in the health, not ready, until another of its `name` (`"outbox"` unless you give one)
-runs: name them when a client has several. One that you drive with `run_once()` yourself, as in tests, is not
+A relay that ended stays in the health, not ready, until it or another of its `name` (`"outbox"` unless you give one)
+runs, or until `client.remove(relay)`: name them when a client has several. One that you drive with `run_once()` yourself, as in tests, is not
 part of it.
 
 ### Checking a store

@@ -48,7 +48,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `DeleteMessagesError` | `queue.delete_messages()` stopped, for the same reasons; what it deleted until then is in `.result` | if its cause is |
 | `HandlerTimeoutError` | A handler exceeded `handler_timeout`, or was still running `timeout_margin` before its Lambda invocation times out (also a `TimeoutError`) | yes |
 | `HandlerCancelledError` | A handler raised `asyncio.CancelledError` that the consumer did not cause (something it awaited was cancelled); handled as a failure, the `CancelledError` is its `__cause__` | yes |
-| `ConsumerStateError` | Invalid consumer state transition (start twice, no routes, `client.remove()` before it stopped) | no |
+| `ConsumerStateError` | Invalid consumer state transition (start twice, no routes, `client.remove()` of a consumer that has not stopped) | no |
 | `BatchItemFailedError` | A batch handler listed the message in its `BatchResult` without an error of its own | yes |
 | `BatchItemFailuresError` | Records of an SQS event failed in a `fanferro.aws_lambda` handler created with `report_batch_item_failures=False` (`.item_identifiers`); Lambda returns the batch to the queue | yes |
 

@@ -563,3 +563,115 @@ async def test_a_relay_of_another_database_takes_no_place(
             assert memory_client.health().not_ready() == ("outbox relay outbox is stopped",)
             async with _running(OutboxRelay(memory_client, stores[0], poll_interval=0.01)):
                 await wait_for(lambda: memory_client.health().ready())
+
+
+async def _ignore(message: fanferro.Message[Any]) -> None:
+    pass
+
+
+async def test_a_relay_that_was_removed_counts_no_more(memory_client: fanferro.Client) -> None:
+    # Stopped for good, it kept the client from being ready until another of its store and name ran.
+    async with memory_client, fanferro.health.serve(memory_client, host="127.0.0.1", port=0) as server:
+        consumer = memory_client.consumer("stays", _ignore, wait_time=1)
+        stays, goes = (OutboxRelay(memory_client, InMemoryOutbox(), poll_interval=0.05, name=n) for n in ("a", "b"))
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: memory_client.health().ready())
+        with pytest.raises(RuntimeError, match=r"outbox relay 'b' is running; stop it .*relay\.stop\(\)"):
+            memory_client.remove(goes)
+        goes.stop()
+        await wait_for(lambda: goes.state == "stopped")
+        assert not memory_client.health().ready()  # it may be about to run again
+        memory_client.remove(goes)
+        memory_client.remove(goes)
+        assert memory_client.relays == [stays]
+        assert memory_client.health().ready()
+        assert (await _probe(server.port, "/readyz"))[0] == 200
+        memory_client.stop()
+        await run
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))  # not the one that was removed
+        await wait_for(lambda: memory_client.health().ready())
+        assert (consumer.state, stays.state, goes.state) == ("running", "running", "stopped")
+        again = asyncio.create_task(goes.run())  # it counts again
+        await wait_for(lambda: goes.state == "running")
+        assert memory_client.relays == [stays, goes]
+        goes.stop()
+        await again
+        assert not memory_client.health().ready()
+        memory_client.stop()
+        await run
+
+
+async def test_a_relay_that_is_stopping_leaves_once_its_round_has_ended(memory_client: fanferro.Client) -> None:
+    store = _Store()
+    store.hanging.add("claim_batch")
+    async with memory_client:
+        relay = OutboxRelay(memory_client, store)
+        running = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay.state == "running")
+        relay.stop()
+        memory_client.remove(relay)
+        assert memory_client.relays == [relay]  # close() still waits for it
+        assert not memory_client.health().ready()
+        store.hanging.clear()
+        await running
+        assert memory_client.relays == []
+        assert memory_client.health().ready()
+        async with _running(relay):  # it counts again, also once it has ended
+            await wait_for(lambda: relay.state == "running")
+            relay.stop()
+            await wait_for(lambda: relay.state == "stopped")
+        assert memory_client.relays == [relay]
+
+
+@pytest.mark.parametrize("removed_first", [False, True])
+async def test_a_close_reaches_a_removed_relay_whose_run_has_not_begun(
+    memory_client: fanferro.Client, removed_first: bool
+) -> None:
+    async with memory_client:
+        relay = OutboxRelay(memory_client, InMemoryOutbox())
+        if removed_first:
+            memory_client.remove(relay)
+        running = asyncio.create_task(relay.run())
+        if not removed_first:
+            memory_client.remove(relay)
+        await memory_client.close()
+        await asyncio.wait([running], timeout=0.5)
+        assert (running.done(), relay.state) == (True, "created")
+
+
+async def test_a_relay_that_failed_never_ran_or_is_driven_can_be_removed(memory_client: fanferro.Client) -> None:
+    broken = _Store()
+    broken.failing.add("claim_batch")
+    async with memory_client:
+        never = OutboxRelay(memory_client, InMemoryOutbox(), name="never")
+        driven = OutboxRelay(memory_client, InMemoryOutbox(), name="driven")
+        failed = OutboxRelay(memory_client, broken, max_store_failures=1, name="failed")
+        await driven.run_once()
+        with pytest.raises(ConnectionError, match="the database is down"):
+            await failed.run()
+        assert not memory_client.health().healthy()
+        memory_client.remove(failed)
+        assert memory_client.health().healthy()
+        assert not memory_client.health().ready()
+        memory_client.remove(never)
+        memory_client.remove(driven)
+        assert memory_client.health().ready()
+        assert memory_client.relays == []
+        with pytest.raises(fanferro.ConfigurationError, match="no consumers or outbox relays"):
+            await memory_client.run()
+        other = OutboxRelay(fanferro.testing.memory_client(), InMemoryOutbox())
+        with pytest.raises(fanferro.ConfigurationError, match="'outbox' belongs to another client"):
+            memory_client.remove(other)
+
+
+async def test_a_run_does_not_start_a_relay_that_was_removed_before_its_turn(memory_client: fanferro.Client) -> None:
+    async with memory_client:
+        consumer = memory_client.consumer("stays", _ignore, wait_time=1)
+        relay = OutboxRelay(memory_client, InMemoryOutbox())
+        run = asyncio.create_task(memory_client.run(consumer, relay, install_signal_handlers=False))
+        memory_client.remove(relay)
+        await wait_for(lambda: consumer.state == "running")
+        await asyncio.sleep(0.05)
+        assert (relay.state, memory_client.relays) == ("created", [])
+        memory_client.stop()
+        await run

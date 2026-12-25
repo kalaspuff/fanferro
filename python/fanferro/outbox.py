@@ -1212,6 +1212,8 @@ class OutboxRelay:
         self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()
         self._gave_up = False
         """Whether :meth:`run` ended with an error."""
+        self._removed = False
+        """Whether the client forgets the relay as it ends (see :meth:`Client.remove`)."""
         self._stopped = asyncio.Event()
         self._one_more = False
         """Whether to run a last round once :meth:`stop` was called."""
@@ -1775,6 +1777,9 @@ class OutboxRelay:
         # Not an async function: that would run no code before its task begins, and miss a stop until then.
         run = PendingRun()
         self._pending_runs.add(run)
+        pending = getattr(self.client, "_pending_runs", None)  # a stand-in for the client may lack it
+        if isinstance(pending, weakref.WeakSet):
+            pending.add(run)
         return self._run_until_stopped(run)
 
     async def _run_until_stopped(self, run: PendingRun) -> None:
@@ -1830,6 +1835,7 @@ class OutboxRelay:
         self._gave_up = False
         self._store_failures = 0
         self._driven = False
+        self._removed = False
         self._register()
         self._stopped = asyncio.Event()  # of this event loop
         self._one_more = False
@@ -1886,7 +1892,10 @@ class OutboxRelay:
         ended.set_result(None)
         self._state = "stopped"
         self._task = None
-        self._register()  # one that took its place may run already
+        if self._removed:
+            self.client._forget_relay(self)
+        else:
+            self._register()  # one that took its place may run already
 
     def _give_up(self, error: BaseException | None) -> None:
         """Raises the store's error once it failed in ``max_store_failures`` rounds in a row."""

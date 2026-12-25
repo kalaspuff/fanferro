@@ -416,7 +416,7 @@ async def test_only_a_consumer_of_the_client_can_be_removed(memory_client: fanfe
     consumer = testing.memory_client().consumer("orders", _ignore)
     with pytest.raises(fanferro.ConfigurationError, match="'orders' belongs to another client"):
         memory_client.remove(consumer)
-    with pytest.raises(TypeError, match="takes a consumer, got str"):
+    with pytest.raises(TypeError, match="takes a consumer or an outbox relay, got str"):
         memory_client.remove("orders")  # type: ignore[arg-type]
 
 
