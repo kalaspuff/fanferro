@@ -47,7 +47,7 @@ from fanferro.messages import (
     PublishResult,
     to_attribute_value,
 )
-from fanferro.middleware import PublishContext, chain_publish
+from fanferro.middleware import PrepareNext, PublishContext, chain_publish
 from fanferro.provisioning import (
     DEFAULT_DEAD_LETTER_ATTRIBUTES,
     DeadLetterQueue,
@@ -536,21 +536,30 @@ class _Destination(_Resource):
             return False  # refused for something else, with or without the trace
 
     async def _prepare_message(
-        self, message: OutgoingMessage, info: Any, contexts: list[PublishContext] | None = None
+        self, message: OutgoingMessage, info: Any, given: list[Any] | None = None
     ) -> PreparedMessage:
-        """Runs the publish middleware and encodes; ``contexts`` gets what they were given, the encoder's last."""
+        """Runs the publish middleware and encodes.
+
+        ``given`` gets the context that each middleware is called with, and at last the message to encode.
+        """
         if not self._client.publish_middleware:
             return self._encode_now(message, info)
         context = PublishContext(message=message, destination=self.name, kind=self.kind, fifo=self.fifo)  # type: ignore[arg-type]
-        if contexts is not None:
-            contexts.append(context)
+        middleware = self._client.publish_middleware
 
         async def final(ctx: PublishContext) -> PreparedMessage:
-            if contexts is not None:
-                contexts.append(ctx)
+            if given is not None:
+                given.append(ctx.message)
             return await self._encode(ctx, info)
 
-        return await chain_publish(self._client.publish_middleware, final)(context)
+        if given is not None:
+
+            async def note(ctx: PublishContext, call_next: PrepareNext) -> PreparedMessage:
+                given.append(ctx)
+                return await call_next(ctx)
+
+            middleware = [step for item in middleware for step in (note, item)]
+        return await chain_publish(middleware, final)(context)
 
     async def _prepare(self, body: Any, options: Mapping[str, Any]) -> PreparedMessage:
         message = self._message(body, options)
@@ -680,18 +689,16 @@ class _Destination(_Resource):
             # not sent, so that sending it again does not put it after them.
             failed_groups: dict[str, Exception] = {}
             for index, message in enumerate(outgoing):
-                contexts: list[PublishContext] = []
+                given: list[Any] | None = [] if self.fifo else None
                 try:
                     if prepare_now:
                         prepared = self._encode_now(message, info)
                     else:
-                        prepared = await self._prepare_message(message, info, contexts)
+                        prepared = await self._prepare_message(message, info, given)
                     group = prepared.group_id
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
-                    # Middleware may have put another message in its place, with a group of its own.
-                    failed = contexts[-1].message if contexts else message
-                    if self.fifo and isinstance(group := self._group_of(failed), str):
+                    if self.fifo and isinstance(group := self._group_of(_last_given(message, given)), str):
                         failed_groups.setdefault(group, error)
                 else:
                     if isinstance(group, str) and group in failed_groups:
@@ -746,6 +753,14 @@ class _Destination(_Resource):
         if raise_on_failure:
             batch.raise_for_failures()
         return batch
+
+
+def _last_given(message: OutgoingMessage, given: list[Any] | None) -> OutgoingMessage:
+    """What publish middleware had made of ``message`` when it failed (see ``_prepare_message``)."""
+    last = given[-1] if given else message
+    if isinstance(last, PublishContext):
+        last = last.message  # as it is now: the middleware that failed may have put another one there
+    return last if isinstance(last, OutgoingMessage) else message
 
 
 class Topic(_Destination):
