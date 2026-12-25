@@ -187,6 +187,22 @@ def test_every_option_refuses_a_value_of_another_type(create: Callable[..., obje
             lambda: fanferro.Client(credentials=("id", "secret")),  # type: ignore[arg-type]
             "credentials must be a Credentials or None, got tuple",
         ),
+        (
+            lambda: memory_client().queue("orders", tags={"team": "shop", "cost-centre": 4711}),  # type: ignore[dict-item]
+            "tags must be a mapping of a string to a string or None, got dict with int as the value of 'cost-centre'",
+        ),
+        (
+            lambda: memory_client().queue("orders", tags={4711: "shop"}),  # type: ignore[dict-item]
+            "tags must be a mapping of a string to a string or None, got dict with int as a key",
+        ),
+        (
+            lambda: fanferro.RetryPolicy(retry_on=(ValueError, int)),  # type: ignore[arg-type]
+            "retry_on must be a tuple (each item an exception class), got tuple with the class int as item 1",
+        ),
+        (
+            lambda: fanferro.PayloadFetch(allowed_buckets={None}),  # type: ignore[arg-type]
+            "allowed_buckets must be a list (each item a string), got set with NoneType as an item",
+        ),
         (lambda: fanferro.Client(naming=str), None),
         (lambda: fanferro.LargePayloads("bucket", presign_ttl=-1), "presign_ttl must be a non-negative number"),
     ],
