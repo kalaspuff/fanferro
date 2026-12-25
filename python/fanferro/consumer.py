@@ -1952,12 +1952,14 @@ class Consumer:
 
     async def _end_held(self) -> None:
         """Ends what middleware holds for unsettled messages, which come back, and waits for those being settled."""
-        ends: list[asyncio.Future[None]] = [
-            _begun_task(held.end(), f"fanferro-{self.name}-came-back") if held.settled is None else held.settled
-            for held in list(self._held)
-        ]
-        for end in ends:
-            await _outlast(end)  # to the end, also when every task is cancelled
+        known = list(self._held)  # not those of a next invocation, which this one may outlast
+        while left := [held for held in known if held in self._held]:  # again: some may be settled meanwhile
+            ends: list[asyncio.Future[None]] = [
+                _begun_task(held.end(), f"fanferro-{self.name}-came-back") if held.settled is None else held.settled
+                for held in left
+            ]
+            for end in ends:
+                await _outlast(end)  # to the end, also when every task is cancelled
 
     async def _finish_work(self, stop_receiving: asyncio.Future[None], releases: list[asyncio.Future[Any]]) -> None:
         """Waits for the handlers within the drain deadline, and hands back or cancels what is left."""

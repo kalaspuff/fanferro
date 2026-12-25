@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 import fanferro
+from fanferro.consumer import _hold
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.testing import build_message, consume_until, dispatch, wait_for
 from tests.helpers import OrderCreated
@@ -257,6 +258,75 @@ async def test_a_stop_waits_for_an_ack_that_came_beside_the_release(
         assert store.told == ["release", "complete"]
         await ack
     assert not consumer._held
+
+
+@pytest.mark.parametrize("released", ["being told", "told"])
+async def test_a_stop_waits_for_an_ack_that_came_while_it_released_keys(
+    memory_client: fanferro.Client, name: Any, released: str
+) -> None:
+    queue = memory_client.queue(name("while-stopping"))
+    kept: list[fanferro.Message[Any]] = []
+
+    class Slow(_Store):
+        async def release(self, key: str) -> None:
+            await super().release(key)
+            if len(self.told) == 2 or released == "being told":
+                await asyncio.sleep(0.2)
+
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(0.4)
+            await super().complete(key, ttl=ttl)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    store = Slow()
+    consumer = _consumer(memory_client, queue, handle, middleware=[idempotent(store)])
+    async with memory_client:
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(2)])
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().processed == 2)
+        stopping = asyncio.create_task(consumer.stop())
+        await wait_for(lambda: store.told == ["release", "release"], interval=0.001)
+        acks = [message.ack() for message in kept]  # the engine may refuse them by now, but the work is done
+        await stopping
+        assert sorted(store.told) == ["complete", "complete", "release", "release"]
+        await asyncio.gather(*acks, return_exceptions=True)
+    assert not consumer._held
+
+
+async def test_a_record_left_by_the_next_invocation_is_not_released_by_the_one_before(
+    memory_client: fanferro.Client,
+) -> None:
+    # What an invocation could not wait for goes on in the next one.
+    consumer = _consumer(memory_client, memory_client.queue("orders"), _leave, middleware=[])
+    answers, told = asyncio.Event(), []
+
+    async def slow(held: Any, processed: bool) -> None:
+        await answers.wait()
+        told.append("first")
+
+    async def quick(held: Any, processed: bool) -> None:
+        told.append("second")
+
+    def leave(end: Any) -> None:
+        message = build_message(OrderCreated(order_id=1))
+        message._settler = consumer._settler
+        assert _hold(message, end)
+
+    leave(slow)
+    ending = asyncio.create_task(consumer._end_held())
+    await asyncio.sleep(0)
+    leave(quick)
+    answers.set()
+    await ending
+    assert told == ["first"]
+    await consumer._end_held()
+    assert told == ["first", "second"]
+
+
+async def _leave(message: fanferro.Message[Any]) -> None:
+    pass
 
 
 async def _settle(message: fanferro.Message[Any], how: str) -> None:
