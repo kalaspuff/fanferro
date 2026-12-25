@@ -27,8 +27,8 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
 6. **Always give queues a dead-letter queue** (`dead_letter=fanferro.DeadLetterQueue(...)`) and keep
    its `max_receive_count` at least `RetryPolicy.max_attempts` (5 and 5 by default), and at least
    twice it on FIFO queues (their default is 20; see Ordering). fanferro sends rejected messages there itself: the consumer's
-   role needs `sqs:SendMessage` on the dead-letter queue. Without it they come back until they expire, while that queue
-   looks empty and the consumer healthy, so alert on `message.dead_letter_failed` too.
+   role needs `sqs:SendMessage` on the dead-letter queue. Without it they come back until SQS moves them after
+   `max_receive_count` receives, without a reason, while the consumer looks healthy: alert on `message.dead_letter_failed` too.
 7. **Return to ack, raise to retry.** Raise `fanferro.Reject` for permanent errors (dead-letter now),
    `fanferro.Discard` for messages that should not have arrived (logged as a warning; return for
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
@@ -505,7 +505,7 @@ async def alert(event: fanferro.Event) -> None: ...
 
 Alert on: `message.dead_lettered` and `message.dead_letter_failed`, the length of dead-letter queues (SQS moves messages there
 without an event), `lease.lapsed` (handled twice), `payload.unavailable`, `client.health().not_ready()` for minutes,
-more `message.duplicate` than you expect, and `config.warning`: logged once per process, as a warning, it often names the
+more `message.duplicate` than you expect, and `config.warning`: a warning, mostly logged only once per process, it often names the
 cause of messages that go missing without an error.
 
 Async hooks are bounded: at most `client.events.max_pending_hooks` (1,000) run at once (later

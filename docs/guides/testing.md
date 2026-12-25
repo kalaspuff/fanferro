@@ -417,7 +417,8 @@ with broker.fail("sqs:*", code="ServiceUnavailable"):
     client.stop()        # no drain: handlers are cancelled
     await running        # the task of client.run()
     await client.close()
-# a second client of the same broker receives the messages, after the queue's visibility timeout (2 s in tests)
+# a second client of the same broker receives the messages, after the queue's visibility timeout: 30 s, unless the queue
+# declares less for tests, such as QueueAttributes(visibility_timeout=2)
 ```
 
 Unlike in a real kill, the `except` and `finally` blocks of your handlers run. Check that the application does not depend on
