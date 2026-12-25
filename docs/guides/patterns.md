@@ -456,6 +456,11 @@ The message id is the publisher's (`fanferro.id`, stable across its retries). Me
 notifications arrive as separate SQS messages with ids of their own: key those on the body, such as
 an S3 event record's bucket, key and `sequencer` (or version id), with `key=`.
 
+A key of your own must differ from message to message. Take it from the body, or from an attribute that every
+publisher sets: `message.attribute("order_id")` is `None` where it is missing, and a key made of `None` is the same
+for all, so that every message after the first is deleted as a duplicate. Nothing fails then; a `config.warning` tells
+once a process has skipped messages of five different ids for one key.
+
 ## Fan-out with filtering
 
 One topic, one queue per consumer service; each subscription filters what it needs:

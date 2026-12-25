@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error
+from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error, _warn
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
@@ -58,6 +58,12 @@ __all__ = ["Claim", "IdempotencyMiddleware", "IdempotencyStore", "InMemoryIdempo
 
 _STORE_TIMEOUT = 10.0
 """How long a call of the store may take. Some clients, such as redis-py, wait for ever by default."""
+
+_SHARED_BY = 5
+"""How many messages skipped for one key of the application's own are worth a warning."""
+
+_KEYS_WATCHED = 1000
+"""For how many keys the ids of the skipped messages are kept."""
 
 
 class Claim(StrEnum):
@@ -228,7 +234,8 @@ class IdempotencyMiddleware:
         store: Where keys are kept.
         key: Derives the key from a message (default: ``"<queue>:<message id>"``, with ids longer
             than 200 characters replaced by ``"sha256:<hex digest>"`` of them, since senders choose
-            ids and stores limit the length of keys).
+            ids and stores limit the length of keys). A key has to differ from message to message: when a
+            process skips messages of five different ids for one key, a ``config.warning`` says so once.
         ttl: How long completed keys are remembered (seconds; cover your maximum redelivery window).
         lock_ttl: How long an in-progress claim is held (should exceed the handler's run time, and with
             ``auto_ack=False`` that of a task that settles the message later).
@@ -255,6 +262,8 @@ class IdempotencyMiddleware:
         self.ttl: float = seconds(ttl, "ttl")
         self.lock_ttl: float = seconds(lock_ttl, "lock_ttl")
         self.retry_delay: float = seconds(retry_delay, "retry_delay")
+        # The ids of the messages skipped for each key of an application's own, until one is told.
+        self._skipped: OrderedDict[str, set[str]] | None = None if key is _default_key else OrderedDict()
 
     async def __call__(self, message: Message[Any], call_next: HandlerNext) -> None:
         """Runs the handler unless the message was already processed."""
@@ -269,6 +278,7 @@ class IdempotencyMiddleware:
             message._unprepared = error  # the consumer does not take it for the handler's
             raise
         if claim == Claim.COMPLETED:
+            self._note_skipped(message, key)
             raise Duplicate(f"message {message.id} was already processed")
         if claim == Claim.IN_PROGRESS:
             raise _Postpone(
@@ -287,6 +297,25 @@ class IdempotencyMiddleware:
             await self._release(message, key, repeat=not message.settled)
             return
         await self._complete(message, key)
+
+    def _note_skipped(self, message: Message[Any], key: str) -> None:
+        """Warns once when a key is that of many messages: made of what they lack, it drops all but the first."""
+        skipped = self._skipped
+        if skipped is None:
+            return
+        ids = skipped.setdefault(key, set())
+        ids.add(message.id)
+        if len(ids) >= _SHARED_BY:
+            self._skipped = None
+            _warn(
+                message,
+                f"{len(ids)} messages with different ids had the idempotency key of one processed before, and were"
+                " deleted without running the handler. If they are not copies of it, idempotent(key=...) makes keys"
+                " that do not tell messages apart, for example of an attribute that they lack"
+                " (message.attribute(...) is None then)",
+            )
+        elif len(skipped) > _KEYS_WATCHED:
+            skipped.popitem(last=False)
 
     async def _settled_later(self, key: str, claimed: float, held: _Held, processed: bool) -> None:
         """Ends the claim of a message that its handler left, now that it is settled or comes back."""
