@@ -1637,6 +1637,8 @@ async fn failed_retries_releases_and_requeues_are_counted() {
     deliveries.sort_by_key(body);
     let mut deliveries = deliveries.into_iter();
     let mut next = || deliveries.next().unwrap();
+    fx.client.events().drain(1_000);
+    fx.client.events().set_enabled(&[EventKind::MessageReleased, EventKind::MessageReleaseFailed]);
     next().lease.nack(Duration::from_secs(5)).await.unwrap_err();
     next().lease.release().await.unwrap_err();
     next().lease.requeue(None, 2, None).await.unwrap_err();
@@ -1656,6 +1658,11 @@ async fn failed_retries_releases_and_requeues_are_counted() {
     ] {
         assert_eq!(metrics[counter], count, "{counter}: {metrics:?}");
     }
+    // Whoever released it, the event tells which message and why: only the counter did.
+    let events = fx.client.events().drain(1_000);
+    assert_eq!(count(&events, EventKind::MessageReleaseFailed), 3, "{events:?}");
+    let told = |event: &Event| event.error.is_some() && event.fields.iter().any(|(name, _)| *name == "sqs_message_id");
+    assert!(events.len() == 3 && events.iter().all(told), "{events:?}");
 }
 
 /// How many `message.released` events were emitted, each with the id of its message.

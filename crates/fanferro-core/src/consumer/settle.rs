@@ -185,7 +185,7 @@ impl Pending {
     }
 }
 
-fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
+pub(crate) fn entry_error(operation: &'static str, entry: &BatchEntryError) -> Error {
     let mut kind = crate::backend::aws::classify(Some(&entry.code), entry.message.as_deref(), None);
     if !entry.sender_fault && !kind.is_retryable() {
         kind = crate::error::AwsErrorKind::Transient;

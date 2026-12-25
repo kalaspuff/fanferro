@@ -360,7 +360,9 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            (Outcome::Released, result) => self.inner.report_release(message_id, result.is_ok()),
+            // The close released the message while its handler went on, and has told how that went: this came too late.
+            (Outcome::Released, Err(Error::Shutdown(_))) if self.inner.reported_by_close.lock().contains(&self.id) => {}
+            (Outcome::Released, result) => self.inner.report_release(message_id, result),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),
             (Outcome::DeadLettered, Ok(())) => metrics.messages_dead_lettered.inc(),
@@ -769,7 +771,7 @@ impl Drop for Lease {
                 // Counted once SQS answered (a closed queue leaves the message to time out).
                 let (engine, handle) = (inner.clone(), message.receipt_handle.clone());
                 let counted = Reply::Callback(Box::new(move |result| {
-                    engine.report_release(&message.message_id, result.is_ok());
+                    engine.report_release(&message.message_id, &result);
                 }));
                 let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
                 let mut command = SettleCommand::new(handle, timeout, Some(counted));

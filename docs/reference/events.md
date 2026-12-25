@@ -51,6 +51,7 @@ available as `fanferro events`.
 | `message.dead_lettered` | warning | A message was forwarded to the dead-letter queue. |
 | `message.dead_letter_failed` | error | Forwarding a message to the dead-letter queue failed, or deleting it after that. |
 | `message.released` | debug | A message was made visible again without processing. |
+| `message.release_failed` | warning | Handing a message back without processing it failed, or SQS did not answer; it comes back when its visibility timeout runs out. |
 | `message.dropped` | warning | A message was deleted without being processed. |
 | `lease.extended` | debug | Message visibility was extended by the heartbeat. |
 | `lease.extension_failed` | warning | Extending message visibility failed. Emitted at most once a minute for the same error. |

@@ -16,6 +16,7 @@ ENGINE = {
     "message.acked": "messages_acked",
     "message.retry_scheduled": "messages_retried",
     "message.released": "messages_released",
+    "message.release_failed": "release_failures",
     "message.requeued": "messages_requeued",
     "message.dead_lettered": "messages_dead_lettered",
     "message.dead_letter_failed": "dead_letter_failures",
@@ -92,7 +93,7 @@ class Reports:
             if events[kind] != counters[name]
         }
         assert not wrong, f"events and counters differ: {wrong}"
-        # The event also tells of a retry or a release that came too late, which the engine counts as failures of these.
+        # The event also tells of a retry that came too late, which the engine counts as failures of these.
         assert events["message.ack_failed"] >= counters["ack_failures"], (events, counters)
         # A settlement whose wait a stop cuts off is counted as made, and may fail after that.
         retried = counters["messages_retried"] + counters["messages_requeued"]

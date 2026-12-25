@@ -9,6 +9,7 @@ from typing import Any, Literal
 import pytest
 
 import fanferro
+from fanferro import testing
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.testing import consume_until, drain, wait_for
 from tests.conftest import ClientFactory
@@ -1434,3 +1435,119 @@ async def test_an_ack_that_comes_after_the_client_closed_is_reported(
     await done.wait()
     await wait_for(lambda: len(failed) == 1)
     assert failed[0].fields["queue"] == queue.name
+
+
+@pytest.mark.parametrize("by", ["stop", "batch", "unawaited", "awaited"])
+async def test_each_message_that_cannot_be_handed_back_is_reported_once(name: Any, by: str) -> None:
+    # Only a counter told of it, and nothing which message stays away until its visibility timeout has run out.
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    queue = client.queue(name("orders"))
+    events: list[fanferro.Event] = []
+    client.on(["message.release_failed", "message.released", "message.ack_failed", "consumer.error"], events.append)
+    began, raised = asyncio.Event(), list[BaseException]()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        began.set()
+        if by == "unawaited":
+            message.release()
+        elif by == "awaited":
+            try:
+                await message.release()
+            except fanferro.FanferroError as error:
+                raised.append(error)
+        else:
+            await asyncio.sleep(60)
+
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=1 if by == "batch" else 0, cancel_timeout=1)
+    prefetch = 9 if by == "batch" else 1
+    consumer = client.consumer(queue, concurrency=1, prefetch=prefetch, wait_time=1, shutdown=shutdown)
+    if by == "batch":  # both wait for it to fill when the consumer stops
+
+        @consumer.route(batch=fanferro.Batch(max_size=10, max_wait=30))
+        async def handle_batch(messages: list[fanferro.Message[Any]]) -> None: ...
+
+    else:
+        consumer.default(handler)
+    async with client:
+        with broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied") as fault:
+            batch = await queue.send_batch([{"n": 1}, {"n": 2}][: 2 if by in ("stop", "batch") else 1])
+            sent = batch.successful
+            await consumer.start()
+            await wait_for(lambda: consumer.stats().engine.messages_received == len(sent))
+            if by == "batch":
+                await asyncio.sleep(0.2)  # until both wait
+            else:
+                await began.wait()
+            if by in ("unawaited", "awaited"):
+                await wait_for(lambda: bool(events))
+            await consumer.stop()
+        assert fault.failures
+    assert [event.kind for event in events] == ["message.release_failed"] * len(sent)
+    ids = {event.fields["sqs_message_id"] for event in events}
+    assert ids == {result.transport_message_id for result in sent}
+    assert all(event.error is not None and event.error.code == "AccessDenied" for event in events), events
+    assert consumer.stats().engine.release_failures == len(sent)
+    assert len(raised) == (by == "awaited")
+
+
+async def test_a_release_that_sqs_did_not_take_in_time_is_reported_once(name: Any) -> None:
+    # SQS throttled it until the visibility had run out: it also came as a message.ack_failed.
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    queue = client.queue(name("orders"))
+    events: list[fanferro.Event] = []
+    client.on(["message.release_failed", "message.ack_failed"], events.append)
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(1.9)
+        message.release()
+
+    consumer = client.consumer(queue, handler, wait_time=1, visibility_timeout=2, heartbeat=False)
+    async with client:
+        await queue.send({"n": 1})
+        with broker.fail("sqs:ChangeMessageVisibility", code="ThrottlingException"):
+            await consumer.start()
+            await wait_for(lambda: bool(events))
+            await asyncio.sleep(0.2)
+            await consumer.stop()
+    kinds = [event.kind for event in events]
+    assert kinds == ["message.release_failed"] * consumer.stats().engine.release_failures
+
+
+@pytest.mark.parametrize("stop", ["releases", "is refused", "leaves it"])
+async def test_a_release_after_a_stop_is_told_once(name: Any, stop: str) -> None:
+    # What the stop did is told already, whether it worked or not. Only of a message that it left alone nothing else
+    # tells that it stays away.
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    queue = client.queue(name("orders"))
+    events: list[fanferro.Event] = []
+    client.on(["message.release_failed", "message.released", "message.ack_failed"], events.append)
+    began, go_on, late = asyncio.Event(), asyncio.Event(), list[BaseException]()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        began.set()
+        while not go_on.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await go_on.wait()
+        try:
+            await message.release()
+        except fanferro.FanferroError as error:
+            late.append(error)
+
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.1, release_unfinished=stop != "leaves it")
+    consumer = client.consumer(queue, handler, wait_time=1, shutdown=shutdown)
+    async with client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await began.wait()
+        if stop == "is refused":
+            broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied")
+        await consumer.stop()
+        go_on.set()
+        await wait_for(lambda: bool(late))
+        await asyncio.sleep(0.1)
+    engine = consumer.stats().engine
+    assert [event.kind for event in events] == ["message.released" if stop == "releases" else "message.release_failed"]
+    assert (engine.messages_released, engine.release_failures) == ((1, 0) if stop == "releases" else (0, 1))
