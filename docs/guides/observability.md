@@ -176,7 +176,7 @@ The same numbers are available on demand without OpenTelemetry:
 ```python
 metrics = client.metrics()          # fanferro.ClientMetrics
 metrics.client.messages_published   # ClientCounters: publishing and payload counters
-metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (not of Lambda handlers)
+metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (a second one of the name: "orders#2"; not of Lambda handlers)
 
 stats = consumer.stats()            # fanferro.ConsumerStats
 stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too), or could not be made (store or registry out)

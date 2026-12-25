@@ -436,7 +436,7 @@ whose id another worker holds is postponed by `retry_delay` (30 s) until that cl
 or released, or expires after `lock_ttl` (15 minutes; a worker that crashed holds it that long).
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on
 standard queues the message is sent back as a copy that keeps its attempt number (which also resets
-SQS's receive count); on FIFO queues, for messages without a publisher's id whose key is made from SQS's instead, like the default one (a copy would
+SQS's receive count); on FIFO queues, for messages whose key is made from SQS's id, like the default one of a message without a publisher's id (a copy would
 have another), and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or has no
 attribute to spare, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS

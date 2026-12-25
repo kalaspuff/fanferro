@@ -1395,6 +1395,7 @@ class Client:
 
         One that stops by itself stops the others too, and ``run()`` raises its error: a consumer whose
         receives keep failing (``max_receive_failures``) or a relay whose store does (``max_store_failures``).
+        An error of a consumer's stop is raised too, once all have stopped.
 
         A web application, whose server has the signals, runs it in a task between start and shutdown::
 
