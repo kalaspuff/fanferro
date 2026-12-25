@@ -2962,7 +2962,8 @@ class Consumer:
             task.add_done_callback(_retrieve_error)
 
     async def _failed(self, message: Message[Any], error: BaseException) -> None:
-        if message.settled and not isinstance(error, HandlerAction):
+        if message.settled and not isinstance(error, _Postpone | _Release | Duplicate | Discard):
+            # Also a Retry, Requeue or Reject: the message is gone, or on its way back, already.
             self._note_tried(message)
             self._stats.failed += 1
             self._emit(
