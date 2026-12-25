@@ -195,14 +195,10 @@ impl Delivery {
         }));
         if let Err(finish) = self.lease.try_queue_ack(finish) {
             let delivery = self.clone();
-            let inner = &self.lease.inner;
-            inner.settlements.spawn_on(
-                async move {
-                    delivery.lease.start_settling(true).await;
-                    delivery.lease.queue(SettleKind::Delete, finish);
-                },
-                &inner.runtime,
-            );
+            self.lease.spawn_settlement(async move {
+                delivery.lease.start_settling(true).await;
+                delivery.lease.queue(SettleKind::Delete, finish);
+            });
         }
     }
 
@@ -216,8 +212,7 @@ impl Delivery {
         Done: FnOnce(Result<()>) + Send + 'static,
     {
         let delivery = self.clone();
-        let inner = &self.lease.inner;
-        inner.settlements.spawn_on(async move { done(settle(delivery).await) }, &inner.runtime);
+        self.lease.spawn_settlement(async move { done(settle(delivery).await) });
     }
 }
 
@@ -292,6 +287,8 @@ pub(crate) struct EngineInner {
     decoders: TaskTracker,
     /// Settlements running in the background (see [`Delivery::ack_in_background`]).
     settlements: TaskTracker,
+    /// Those of the records that were accepted last (see [`ConsumerEngine::wait_settlements`]).
+    accepted: Mutex<TaskTracker>,
     rate_limiter: Option<RateLimiter>,
     runtime: tokio::runtime::Handle,
     /// Until when an aborted long poll may still be served by the queue (see
@@ -661,7 +658,7 @@ impl EngineInner {
                 let id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
                 let message = Arc::new(message);
                 leases.insert(id, self.lease_entry(&message, now));
-                leased.push(Lease::new(id, self.clone(), message, Some(permit)));
+                leased.push(Lease::new(id, self.clone(), message, Some(permit), None));
             }
         }
         self.received(&leased);
@@ -1207,6 +1204,7 @@ impl ConsumerEngine {
                 background: Mutex::new(Vec::new()),
                 decoders: TaskTracker::new(),
                 settlements: TaskTracker::new(),
+                accepted: Mutex::new(TaskTracker::new()),
                 rate_limiter,
                 runtime,
                 orphaned_receives_until: Mutex::new(None),
@@ -1296,6 +1294,7 @@ impl ConsumerEngine {
             return Err(Error::config(format!("cannot accept records in consumer engine state {}", state.as_str())));
         }
         let now = Instant::now();
+        let accepted = TaskTracker::new();
         let leased: Vec<Lease> = {
             let mut leases = inner.leases.lock();
             messages
@@ -1304,10 +1303,11 @@ impl ConsumerEngine {
                     let id = inner.next_lease_id.fetch_add(1, Ordering::Relaxed);
                     let message = Arc::new(message);
                     leases.insert(id, inner.lease_entry(&message, now));
-                    Lease::new(id, inner.clone(), message, None)
+                    Lease::new(id, inner.clone(), message, None, Some(accepted.clone()))
                 })
                 .collect()
         };
+        *inner.accepted.lock() = accepted;
         inner.received(&leased);
         Ok(leased.into_iter().map(AcceptedRecord).collect())
     }
@@ -1319,13 +1319,13 @@ impl ConsumerEngine {
         std::mem::take(&mut *self.inner.deleted.lock())
     }
 
-    /// Waits until the settlements running in the background (acks that were not awaited...)
-    /// completed.
+    /// Waits until the settlements of the records that were accepted last completed (acks that were not awaited...),
+    /// in an engine with `external` messages. Those of earlier records, which their invocation gave up as SQS was
+    /// silent, or whose handler outlived it, go on beside them.
     pub async fn wait_settlements(&self) {
-        // Settlements can still be spawned on a closed tracker, and closing it for good keeps one
-        // caller from reopening it while another waits for the last of them.
-        self.inner.settlements.close();
-        self.inner.settlements.wait().await;
+        let settlements = self.inner.accepted.lock().clone();
+        settlements.close(); // tasks can still be spawned on a closed tracker
+        settlements.wait().await;
     }
 
     /// Waits up to `timeout` for deliveries and returns at most `max` of them. Returns an
