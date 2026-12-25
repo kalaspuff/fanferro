@@ -24,6 +24,7 @@ use crate::backend::memory::{MemoryBroker, MemoryOptions};
 use crate::backend::testing::{ChaosRates, ChaosSqs};
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
+use crate::events::EventKind;
 
 /// The faults of a soak run.
 const RATES: ChaosRates = ChaosRates {
@@ -36,6 +37,19 @@ const RATES: ChaosRates = ChaosRates {
     send_error: 0.05,
     lookup_time: Duration::ZERO,
 };
+
+/// The events that are emitted as often as their counters say.
+const REPORTED: [(EventKind, &str); 9] = [
+    (EventKind::MessageReceived, "messages_received"),
+    (EventKind::MessageAcked, "messages_acked"),
+    (EventKind::MessageAckFailed, "ack_failures"),
+    (EventKind::MessageRetryScheduled, "messages_retried"),
+    (EventKind::MessageReleased, "messages_released"),
+    (EventKind::MessageRequeued, "messages_requeued"),
+    (EventKind::MessageDeadLettered, "messages_dead_lettered"),
+    (EventKind::MessageDeadLetterFailed, "dead_letter_failures"),
+    (EventKind::LeaseLapsed, "leases_lapsed"),
+];
 
 /// What the handlers did and saw, per message (by the number in its body).
 #[derive(Debug, Default)]
@@ -128,6 +142,7 @@ struct Run {
 struct Report {
     ledger: Ledger,
     metrics: BTreeMap<&'static str, i64>,
+    events: BTreeMap<EventKind, i64>,
     close_took: Duration,
     simulated: Duration,
     /// Whether the run ended before its deadline.
@@ -248,6 +263,8 @@ async fn soak(run: Run) -> Report {
     let chaos = Arc::new(ChaosSqs::new(backend.sqs.clone(), RATES, run.seed));
     backend.sqs = chaos.clone();
     let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    client.events().set_enabled(&REPORTED.map(|(kind, _)| kind));
+    let mut events: BTreeMap<EventKind, i64> = BTreeMap::new();
     let direct = broker.backend().sqs;
     let (url, dlq) = if run.fifo_groups.is_some() {
         let fifo = StringMap::from([("FifoQueue".to_string(), "true".to_string())]);
@@ -304,6 +321,9 @@ async fn soak(run: Run) -> Report {
     let mut close_took = Duration::ZERO;
     let mut restarts = 0;
     while Instant::now() < deadline {
+        for event in client.events().drain(usize::MAX) {
+            *events.entry(event.kind).or_default() += 1;
+        }
         for delivery in engine.next_batch(10, Duration::from_millis(200)).await {
             let index = index_of(&delivery);
             {
@@ -426,6 +446,9 @@ async fn soak(run: Run) -> Report {
         .map(|message| message.body.strip_prefix('m').unwrap().parse().unwrap())
         .collect();
     add_counters(&mut counters, &engine);
+    for event in client.events().drain(usize::MAX) {
+        *events.entry(event.kind).or_default() += 1;
+    }
     let metrics = counters;
     let mut ledger = Arc::try_unwrap(ledger).unwrap().into_inner();
     for &index in &ledger.duplicates.clone() {
@@ -435,7 +458,7 @@ async fn soak(run: Run) -> Report {
             chaos.log.lock().iter().filter(|line| ids.iter().any(|id| line.contains(id.as_str()))).cloned().collect();
         ledger.history[index].extend(lines.into_iter().map(|line| format!("SQS: {line}")));
     }
-    Report { ledger, metrics, close_took, simulated, finished, left_in_queue, dead_letter_queue }
+    Report { ledger, metrics, events, close_took, simulated, finished, left_in_queue, dead_letter_queue }
 }
 
 fn check(run: Run, report: &Report) {
@@ -477,6 +500,31 @@ fn check(run: Run, report: &Report) {
         ledger.max_outstanding,
         run.max_in_flight
     );
+    // What an operator reads agrees: the events, the counters, and what the handlers were given.
+    for (kind, counter) in REPORTED {
+        let emitted = report.events.get(&kind).copied().unwrap_or_default();
+        assert_eq!(emitted, metrics[counter], "seed {}: {} events and {counter}", run.seed, kind.as_str());
+    }
+    // Every message that was received has an outcome (one that SQS refused and one it answered are both counted).
+    let outcomes: i64 = [
+        "messages_acked",
+        "ack_failures",
+        "messages_retried",
+        "retry_failures",
+        "messages_released",
+        "release_failures",
+        "messages_requeued",
+        "requeue_failures",
+        "messages_dead_lettered",
+        "dead_letter_failures",
+    ]
+    .iter()
+    .map(|counter| metrics[counter])
+    .sum();
+    // At a restart, handlers are aborted in the middle of a settlement, which nobody waits for then.
+    if run.restarts == 0 {
+        assert!(outcomes >= metrics["messages_received"], "{outcomes} outcomes, seed {}: {metrics:#?}", run.seed);
+    }
     // Closing completes, and leaves nothing tracked.
     assert!(*close_took < Duration::from_secs(60), "close took {close_took:?}\n{context}");
     assert_eq!(metrics["in_flight"], 0, "{context}");
