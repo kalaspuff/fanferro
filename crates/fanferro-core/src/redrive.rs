@@ -783,10 +783,10 @@ fn hash(value: impl std::hash::Hash) -> u64 {
 }
 
 /// What every copy of a message sent to `url` has: its body and attributes, but for those that count its
-/// attempts and say why it was dead-lettered, and between FIFO queues its message group.
+/// attempts, keep the SQS id it had first and say why it was dead-lettered, and between FIFO queues its message group.
 fn content(url: &str, message: &ReceivedMessage, fifo: bool) -> u64 {
     let mut attributes = message.attributes.clone();
-    attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::DEAD_LETTER].contains(&name.as_str()));
+    attributes.retain(|name, _| ![reserved::ATTEMPT, reserved::SQS_ID, reserved::DEAD_LETTER].contains(&name.as_str()));
     make_numbers_sendable(&mut attributes);
     let group = message.system.message_group_id.as_ref().filter(|_| fifo && url.ends_with(".fifo"));
     hash((url, &message.body, attributes, group))

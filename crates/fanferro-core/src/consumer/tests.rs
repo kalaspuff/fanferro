@@ -1822,11 +1822,13 @@ async fn dead_letter_and_requeue() {
     fx.send("flaky").await;
     let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
     let deliveries = collect(&engine, 2).await;
+    let mut flaky = None;
     for delivery in deliveries {
         if body(&delivery) == "poison" {
             let details = BTreeMap::from([("error_type".to_string(), "ValueError".to_string())]);
             delivery.lease.dead_letter("handler failed", &details).await.unwrap();
         } else {
+            flaky = Some(delivery.message().message_id.clone());
             delivery.lease.requeue(Some(Duration::from_secs(2)), 1, None).await.unwrap();
         }
     }
@@ -1845,7 +1847,13 @@ async fn dead_letter_and_requeue() {
         requeued.decoded.as_ref().unwrap().wire.attributes.get("fanferro.attempt"),
         Some(&AttributeValue::number("1"))
     );
-    requeued.lease.ack().await.unwrap();
+    let first_id = AttributeValue::string(flaky.unwrap());
+    assert_ne!(first_id, AttributeValue::string(requeued.message().message_id.clone()));
+    assert_eq!(requeued.message().attributes.get("fanferro.sqs-id"), Some(&first_id));
+    requeued.lease.requeue(None, 2, None).await.unwrap();
+    let again = collect(&engine, 1).await.remove(0);
+    assert_eq!(again.message().attributes.get("fanferro.sqs-id"), Some(&first_id), "the id of the first of them");
+    again.lease.ack().await.unwrap();
     engine.close(true).await;
 }
 

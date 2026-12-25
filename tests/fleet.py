@@ -162,6 +162,7 @@ class _Delivery:
         self.group_id = stored.group
         self.sequence_number = str(stored.sequence)
         self.wire = stored.wire
+        self.raw_body = stored.wire.body
         self.raw_attributes = stored.wire.attributes
         self.lease_status = "buffered"
         self.copy_refused = False
@@ -266,7 +267,8 @@ class _Delivery:
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
             wire = self._stored.wire
-            copied = wire.replace(attributes={**wire.attributes, "fanferro.attempt": attempt})
+            attributes = {"fanferro.sqs-id": self._stored.id, **wire.attributes, "fanferro.attempt": attempt}
+            copied = wire.replace(attributes=attributes)
             self._engine.sqs.send(copied, self._stored.group, delay or 0)
 
         return self._begin(copy, self._delete)

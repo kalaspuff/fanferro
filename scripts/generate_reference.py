@@ -44,6 +44,11 @@ ATTRIBUTE_DESCRIPTIONS = {
         " untried).",
         "consumer",
     ),
+    "fanferro.sqs-id": (
+        "SQS message id of the message that was sent back as a copy, which has another: it stays the `message.id` of"
+        " a message without a publisher's id.",
+        "consumer",
+    ),
     "fanferro.dead-letter": (
         "JSON describing why fanferro dead-lettered the message (reason, source, receive count, error, time);"
         " left out where the message has no room for it.",

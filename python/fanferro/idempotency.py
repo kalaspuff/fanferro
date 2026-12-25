@@ -256,7 +256,7 @@ class IdempotencyMiddleware:
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
             (postponements do not count as attempts of the retry policy). On FIFO queues, and for messages whose
-            ``key`` reads SQS's id (``message.id`` is that without a publisher's id), SQS counts them toward
+            ``key`` reads ``message.sqs_message_id`` (which a copy has anew), SQS counts them toward
             ``maxReceiveCount``: there it doubles with each receive, up to 15 minutes, and is ``lock_ttl`` before
             the receive that is the last attempt for a process that has not seen the message.
 

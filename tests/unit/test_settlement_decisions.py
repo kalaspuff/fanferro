@@ -170,11 +170,11 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
 
 
 @pytest.mark.parametrize("out", [False, True])
-@pytest.mark.parametrize("key", ["default", "id", "hash", "body"])
-async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key: str) -> None:
-    # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
-    # is claimed elsewhere nor when the store is out, as it may be claimed all the same. A key made of the body is the
-    # copy's too, and going back itself would only use up maxReceiveCount.
+@pytest.mark.parametrize("key", ["default", "id", "hash", "body", "sqs"])
+async def test_a_message_goes_back_as_a_copy_unless_its_key_is_the_sqs_id_that_a_copy_has_anew(out: bool, key: str) -> None:
+    # A copy keeps message.id, also that of a message without a publisher's id, and with it the default key: going back
+    # itself would only use up maxReceiveCount. A key made of sqs_message_id would be one that nobody has claimed, both
+    # when the key is claimed elsewhere and when the store is out, as it may be claimed all the same.
     class Store(InMemoryIdempotencyStore):
         async def claim(self, key: str, *, lock_ttl: float) -> Claim:
             if out:
@@ -184,6 +184,7 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
     keys: dict[str, Any] = {
         "id": lambda message: f"mine:{message.id}",
         "hash": lambda message: hashlib.sha256(message.id.encode()).hexdigest(),
+        "sqs": lambda message: f"mine:{message.sqs_message_id}",
         "body": lambda message: message.json()["id"],  # an int, which this store takes as well
     }
     client = memory_client()
@@ -193,12 +194,12 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
         middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
-    for identified, operation in ((True, "requeue"), (False, "nack")):
+    for identified in (True, False):
         message = build_message({"id": 1})
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
         [(called, _)] = (await dispatch(consumer, message)).calls
-        assert called == ("requeue" if key == "body" else operation)
+        assert called == ("nack" if key == "sqs" else "requeue")
 
 
 async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:

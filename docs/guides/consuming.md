@@ -320,7 +320,7 @@ can write a document shaped like a notification of any topic. So consumers check
 they unwrap one:
 
 * SNS wraps a notification without SQS message attributes, so a body shaped like one that arrives
-  with attributes of its own (other than `fanferro.attempt` and `fanferro.dead-letter`, which
+  with attributes of its own (other than `fanferro.attempt`, `fanferro.sqs-id` and `fanferro.dead-letter`, which
   fanferro adds to the copies it sends on) is not unwrapped: it was sent as it is, and unwrapping
   it would replace the attributes SNS filter policies matched.
 * Its signature (`Client(verify_sns_signatures=True)`, the default): SNS signs every notification of a

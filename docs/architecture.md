@@ -74,7 +74,7 @@ Python  dispatcher: next_batch() ─▶ per-message task (FIFO: sequenced per gr
 Rust    settle loop batches DeleteMessage / ChangeMessageVisibility (ten at once, also while
         earlier calls are in flight; fewer after the linger, or at once when every handler awaits a
         settlement of the batch); DLQ forward / requeue send a copy (original body + attributes +
-        fanferro.dead-letter / fanferro.attempt)
+        fanferro.dead-letter / fanferro.attempt / fanferro.sqs-id)
 ```
 
 Consuming in AWS Lambda (`fanferro.aws_lambda.sqs_handler`): the event source mapping receives

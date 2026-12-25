@@ -708,6 +708,14 @@ impl Lease {
             )))
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
+            // The copy gets an SQS id of its own. A message without a publisher's id keeps its first one here, or an
+            // idempotency store would not know it again. (Whether it has one is only known once it is decoded.)
+            let first = attributes.get(reserved::SQS_ID).and_then(AttributeValue::as_text);
+            if first.is_none_or(str::is_empty)
+                && (attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::SQS_ID))
+            {
+                attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
+            }
             let request = SendRequest {
                 body: message.body.clone(),
                 attributes,

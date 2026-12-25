@@ -31,7 +31,7 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   which stops a rollout into a subnet without a way out to SNS.
 * The same goes for what else a message needs before its handler runs: an idempotency store that fails to claim it (which
   used up the attempts in 12 seconds), and a codec that cannot reach its schema registry (dead-lettered at once), which says so with a
-  network error or `retryable = True`. These go back as a copy with `strategy="requeue"` (but for a message with SQS's id in its key while the store is out), as the queue's `maxReceiveCount`
+  network error or `retryable = True`. These go back as a copy with `strategy="requeue"` (but for a message whose key reads `sqs_message_id` while the store is out), as the queue's `maxReceiveCount`
   may then be lower than `max_attempts`; so do payloads and certificates where it is. Messages that wait are in flight, of which SQS allows 120,000 per queue: past that
   the rest stay in the queue until some return.
 * A source (a bucket, the host of a URL, the SNS endpoint) that gave no answer three times in a row, after five
@@ -39,6 +39,10 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   worker holds do: on standard queues as a copy, so that this is neither an attempt nor a receive. With that, all
   the messages without a payload were handled in 50 to 100 seconds, where 0.2 to 2 a second were before, and a backlog does not
   use up its attempts faster than S3 can be asked.
+
+* A copy has an SQS id of its own, which is the `message.id`, and so the idempotency key, of a message without a publisher's id. So
+  each copy keeps the id of the first message in the attribute `fanferro.sqs-id`, and `message.id` is that one. Otherwise a
+  message that was handled just before the outage, and whose delete failed in it, ran again once the source was back (#670).
 
 ## Alternatives
 
@@ -48,6 +52,20 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   the retention period end, and one rule after another to tell an outage from a message that a sender made up to
   block the consumer. The queue holds messages already, and a made-up message then costs what any that fails does.
 * **The retry policy's own delays.** They are made for handlers: five attempts last 12 seconds.
+
+* **Send a message without a publisher's id back itself**, as was done while its claim was held elsewhere (#640): always, or only
+  once it was received before, since nobody can have claimed it at its first receive. Its receives count, though. The table is of 200 such messages in a model of
+  SQS on a virtual clock (`tests/fleet.py`), with two consumers at the defaults, a queue with `maxReceiveCount` 5 and a source that is asked once in 15 seconds and
+  does not answer. "Handled before" are those whose claim is completed and whose delete failed as the outage began.
+
+  | Way back | New, 1 hour | New, 1 day | Handled before, 1 hour | Handled before, 1 day |
+  | --- | --- | --- | --- | --- |
+  | A copy (before) | all handled | 77 dead letters | **199 run twice** | 200 dead letters |
+  | The message itself | 4 dead letters | 200 dead letters | 2 dead letters | 200 dead letters |
+  | A copy at the first receive, then itself | 5 dead letters | 200 dead letters | 2 dead letters | 200 dead letters |
+  | A copy that keeps the id (chosen) | all handled | 77 dead letters | 1 dead letter | 200 dead letters |
+
+  Only a copy that keeps the id costs neither a second run nor receives. The 77 are messages whose own attempts were used up by asking for them.
 
 ## Consequences
 
@@ -59,5 +77,8 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
 * On FIFO queues SQS counts the receives of messages whose source was not asked, and it needs a visibility timeout above the
   time that a fetch takes (some 50 seconds) where there are no heartbeats: else SQS counts more of them.
 * Attempts used up here are gone for the handler: one that fails after an outage may have none left.
+* `fanferro.sqs-id` is a new attribute on the wire. Earlier versions ignore it, except on a notification that SNS wrapped, which they do
+  not unwrap with an attribute they do not know: upgrade the consumers of such a queue together.
+* A key made of `message.sqs_message_id` is another for each copy: with a source or codec out, such a message still escapes its claim.
 * Consumers need `s3:ListBucket`. Without it S3 denies access to an object that does not exist, so its message waits
   for an hour.

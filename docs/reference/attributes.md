@@ -15,6 +15,7 @@ which decoding takes off).
 | `fanferro.encoding` | transport | `base64` when the transport base64-encoded a binary body. |
 | `fanferro.claim-check` | transport | Marks a claim-check pointer body (`v1`); the payload is stored externally. |
 | `fanferro.attempt` | consumer | Attempt counter of copies sent back to the queue (`strategy='requeue'`, `Requeue`, messages handed back untried). |
+| `fanferro.sqs-id` | consumer | SQS message id of the message that was sent back as a copy, which has another: it stays the `message.id` of a message without a publisher's id. |
 | `fanferro.dead-letter` | consumer | JSON describing why fanferro dead-lettered the message (reason, source, receive count, error, time); left out where the message has no room for it. |
 | `ExtendedPayloadSize` | transport | AWS Extended Client Library pointer marker (read always, written with `format='aws_extended'`). |
 | `SQSLargePayloadSize` | transport | Legacy AWS Extended Client Library pointer marker, with a `MessageS3Pointer` body (read only). |

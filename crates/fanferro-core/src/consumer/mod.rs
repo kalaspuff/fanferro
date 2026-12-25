@@ -878,7 +878,7 @@ impl EngineInner {
             // Attributes added at the SQS level by fanferro (retries, dead-lettering) survive
             // re-enqueueing of SNS-wrapped messages. Those in the notification are its publisher's:
             // an attempt there would count for every copy, and the message be retried forever.
-            for name in [reserved::ATTEMPT, reserved::DEAD_LETTER] {
+            for name in [reserved::ATTEMPT, reserved::SQS_ID, reserved::DEAD_LETTER] {
                 match message.attributes.get(name) {
                     Some(value) => attributes.insert(name.to_string(), value.clone()),
                     None => attributes.remove(name),
