@@ -420,11 +420,14 @@ with broker.fail("sqs:*", code="ServiceUnavailable"):
 # a second client of the same broker receives the messages, after the queue's visibility timeout (2 s in tests)
 ```
 
+Unlike in a real kill, the `except` and `finally` blocks of your handlers run. Check that the application does not depend on
+them: a handler that notes in one that its call was cut off passes this test, and notes nothing when it is killed.
+
 ## Lambda functions
 
 A function from `fanferro.aws_lambda.sqs_handler` (see [deployment](deployment.md#lambda)) is
 tested against the queue it consumes: `invoke_sqs_handler` does what the event source mapping does
-once (receives up to ten messages, invokes the handler with them as an SQS event, deletes the
+once (receives up to ten messages, or `max_messages=1` for a `BatchSize` of 1, invokes the handler with them as an SQS event, deletes the
 records the response does not list), and `receive_sqs_event` only builds the event, with real
 receipt handles, to inspect or invoke yourself.
 

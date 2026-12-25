@@ -266,7 +266,8 @@ moves messages until the queue has no visible messages left or `limit` were move
   `DeadLetterQueue` declaration sets it: otherwise a crafted message could have the redrive send it,
   with your credentials, to any queue you may send to. Messages forwarded with
   `DeadLetterPolicy(queue=...)` from a queue whose redrive policy names another queue (or none)
-  therefore stay, and need `to=`. `to=` (a queue or a queue name) sends every message there
+  therefore stay, and need `to=`. So do those that SNS could not deliver and put into the subscription's dead-letter
+  queue: nothing in them names a source. `to=` (a queue or a queue name) sends every message there
   instead.
 * It is sent with its body and attributes, without `fanferro.dead-letter` and, unless
   `reset_attempts=False`, without `fanferro.attempt`. With `RetryPolicy(strategy="requeue")` that
