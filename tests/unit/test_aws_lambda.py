@@ -1017,8 +1017,11 @@ async def test_a_store_that_answers_is_asked_also_after_a_clean_up_that_outlasts
 
 
 @pytest.mark.parametrize("auto_ack", [True, False])
-async def test_a_store_that_ignores_its_cancellation_does_not_hold_up_the_next_invocation(auto_ack: bool) -> None:
+async def test_a_store_that_ignores_its_cancellation_does_not_hold_up_the_next_invocation(
+    monkeypatch: pytest.MonkeyPatch, auto_ack: bool
+) -> None:
     # The next invocation waited for the call that the one before had given up, up to all of its time.
+    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 1.0)
     client = memory_client()
     queue = client.queue("orders")
     let_go = asyncio.Event()
@@ -1036,9 +1039,8 @@ async def test_a_store_that_ignores_its_cancellation_does_not_hold_up_the_next_i
         elif auto_ack:
             try:
                 await asyncio.sleep(3600)
-            finally:  # until the task is cancelled, too: the store is asked with no time left
-                with contextlib.suppress(asyncio.CancelledError):
-                    await asyncio.sleep(3600)
+            finally:  # which leaves the store little time: the message does not wait for its answer
+                await asyncio.sleep(0.6)
 
     middleware = [fanferro.idempotency.idempotent(Store())]
     handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, middleware=middleware, auto_ack=auto_ack)
