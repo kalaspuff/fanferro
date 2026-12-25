@@ -552,22 +552,32 @@ async def test_handlers_get_the_invocation_time_left_less_the_margin() -> None:
     await client.close()
 
 
+@pytest.mark.parametrize("clean_up", [0, 0.6], ids=["ends at once", "ends late"])
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
-async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_backoff(batched: bool) -> None:
-    # It was released: visible again at once, so that a slow database got the message back immediately.
+async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_backoff(
+    batched: bool, clean_up: float
+) -> None:
+    # It was released: visible again at once, so that a slow database got the message back immediately. So it was
+    # with a handler that takes longer to end than the invocation has, and its last attempt was not the last one.
     broker = fanferro.MemoryBroker()
     client = memory_client(broker=broker)
     queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
     router = fanferro.Router()
     started: list[str] = []
 
+    async def wait() -> None:
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(clean_up)
+
     async def handle(message: fanferro.Message[dict[str, str]]) -> None:
         started.append(message.body["n"])
-        await asyncio.sleep(30)
+        await wait()
 
     async def handle_batch(messages: list[fanferro.Message[dict[str, str]]]) -> None:
         started.extend(message.body["n"] for message in messages)
-        await asyncio.sleep(30)
+        await wait()
 
     if batched:
         router.route(batch=fanferro.Batch(max_size=1))(handle_batch)
@@ -588,6 +598,7 @@ async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_bac
         response = await handler.handle(event, _Context(remaining=1.5))
         assert len(response["batchItemFailures"]) == 2
         assert len(started) == 1, "the other record never got its turn"
+        # The other one never had a slot: it goes back at once.
         assert sorted(e.kind for e in events) == ["message.failed", "message.released", "message.retry_scheduled"]
         failed, scheduled = (
             next(e for e in events if e.kind == kind) for kind in ("message.failed", "message.retry_scheduled")
@@ -611,6 +622,31 @@ async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_bac
             "retries exhausted",
             "fanferro.errors.HandlerTimeoutError",
         )
+
+
+async def test_what_is_behind_a_handler_that_ends_late_goes_back_with_its_group() -> None:
+    # It stayed hidden for its visibility timeout, which is to be a multiple of the function's timeout.
+    client = memory_client()
+    queue = client.queue("orders.fifo")
+    started: list[str] = []
+
+    async def handle(message: fanferro.Message[dict[str, str]]) -> None:
+        started.append(message.body["n"])
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.6)
+
+    handler = fanferro.aws_lambda.sqs_handler(
+        client, handle, queue=queue, retry=fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(0))
+    )
+    async with client:
+        for n in ("1", "2", "3"):
+            await queue.send({"n": n}, group_id="a")
+        event = await fanferro.testing.receive_sqs_event(queue)
+        response = await handler.handle(event, _Context(remaining=1.3))
+        assert (len(response["batchItemFailures"]), started) == (3, ["1"])
+        assert (await queue.approximate_count()).visible == 3
 
 
 async def test_a_shorter_handler_timeout_still_ends_a_handler_first() -> None:
