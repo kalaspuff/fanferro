@@ -951,3 +951,33 @@ async def test_a_message_skipped_or_put_off_is_no_error(otel: Any, claimed: bool
         for point in metric.data.data_points
     ]
     assert [(point.count, "error.type" in point.attributes) for point in points] == [(len(spans), False)]
+
+
+@pytest.mark.parametrize(("fails", "prepared"), [("all", False), ("one", False), ("encoding", False), ("all", True)])
+async def test_the_span_of_a_batch_tells_that_messages_failed(otel: Any, fails: str, prepared: bool) -> None:
+    # SQS answers a batch for each message, so nothing was raised, and the span looked like a success.
+    tracer_provider, exporter, meter_provider, _reader = otel
+    broker = testing.MemoryBroker()
+    telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    client = testing.memory_client(broker=broker, telemetry=telemetry)
+    queue = client.queue("orders", attributes=fanferro.QueueAttributes(max_message_size=1024))
+    bodies: list[Any] = [{"n": 1}, {"n": 2}, {"n": 3}]
+    if fails == "one":
+        bodies[1] = "x" * 2_000
+    elif fails == "encoding":
+        bodies[1] = object()
+    async with client:
+        await client.provision()
+        messages: list[Any] = [await queue.prepare(body) for body in bodies] if prepared else bodies
+        exporter.clear()
+        if fails == "all":
+            broker.fail("sqs:SendMessage", code="AccessDenied")
+        send = client.publish_prepared_batch if prepared else queue.send_batch
+        result = await send(messages, raise_on_failure=False)
+    count = 3 if fails == "all" else 1
+    assert len(result.failed) == count
+    (span,) = [span for span in exporter.get_finished_spans() if span.kind is SpanKind.PRODUCER]
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description.startswith(f"{count} of 3 messages failed: ")
+    assert span.attributes["error.type"]
+    assert len(span.events) == 1  # one exception, not one for each message
