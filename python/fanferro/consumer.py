@@ -246,7 +246,10 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
         closes_at = message._consumer._closes_at
         if closes_at is not None:
             limit = min(limit, max(closes_at - time.monotonic(), 1.0))
-        yield _within_invocation(message._consumer, limit)
+        within = _within_invocation(message._consumer, limit)
+        # The invocation waits for these at the end, for its grace at least: also when they are asked just before it is
+        # over (see Consumer._process_records).
+        yield min(limit, max(within, _DEADLINE_GRACE / 2))
         return
     loop = asyncio.get_running_loop()
     begun = loop.time()
@@ -268,6 +271,17 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
         ends += loop.time() - begun
         with contextlib.suppress(RuntimeError):
             clock.reschedule(ends if deadline is None else min(ends, deadline))
+
+
+def _cut_short(message: Message[Any], limit: float) -> Consumer | None:
+    """The consumer of ``message``, if the end of its invocation leaves a middleware less time than most stores take.
+
+    So does a clean-up of a handler that ends just before the message's task is cancelled (then there is more again).
+    """
+    settler = message._settler
+    if not isinstance(settler, _Settler) or settler._consumer._deadline is None or limit >= _DEADLINE_GRACE * 0.4:
+        return None
+    return settler._consumer
 
 
 class _Held:
@@ -1112,6 +1126,7 @@ class Consumer:
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
         self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
+        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that an invocation still waits for
         # How long batches wait for records whose payload may never come: half of that time, not each of them again.
         self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
@@ -1414,11 +1429,11 @@ class Consumer:
         else:
             settled.result()
         deleted = set(engine.take_deleted())
-        if self._held:  # what is not settled by now comes back, and the process may be frozen
+        if self._held or self._late:  # what is not settled by now comes back, and the process may be frozen
             left = None
             if self._deadline is not None:
                 left = max(self._deadline + _DEADLINE_GRACE - loop.time(), _DEADLINE_GRACE)
-            await asyncio.wait([asyncio.ensure_future(self._end_held())], timeout=left)
+            await asyncio.wait([asyncio.ensure_future(self._end_held()), *self._late], timeout=left)
         return deleted
 
     def _in_order(
@@ -2027,6 +2042,34 @@ class Consumer:
             closing.result()
             if cancelled is not None:
                 raise cancelled
+
+    async def _ask_late(
+        self, message: Message[Any], ask: Callable[[float], Coroutine[Any, Any, None]], limit: float, failure: str
+    ) -> None:
+        """Has a middleware ``ask`` with ``limit`` seconds to go, then lets the message go on without the answer.
+
+        What becomes of the message must not wait longer, but the invocation can: :meth:`_process_records` waits for the
+        answer last, and an error is reported as ``failure`` then.
+        """
+        asked = _begun_task(ask(_DEADLINE_GRACE), f"fanferro-{self.name}-late")
+        try:
+            await asyncio.wait([asked], timeout=limit)
+        except asyncio.CancelledError:
+            asked.cancel()
+            raise
+        if asked.done():
+            asked.result()
+            return
+
+        async def end() -> None:
+            try:
+                await asked
+            except Exception as error:  # noqa: BLE001 - reported: it changes nothing about the message
+                _report_error(message, failure, error)
+
+        late = _begun_task(end(), f"fanferro-{self.name}-late-end")
+        self._late.add(late)
+        late.add_done_callback(self._late.discard)
 
     async def _end_held(self) -> None:
         """Ends what middleware holds for unsettled messages, which come back, and waits for those being settled."""
