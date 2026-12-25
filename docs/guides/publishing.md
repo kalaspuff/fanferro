@@ -52,7 +52,7 @@ At most **100 attributes** per message, including fanferro's (`fanferro.id` with
 envelope, `fanferro.type` when the message has a type, `content-type` unless a raw message's body
 is JSON, `fanferro.encoding` for a body that is not valid SQS text, and one for the pointer of an
 offloaded payload). SQS refuses more, and SNS would take them and drop the message for its raw
-subscriptions without an error. Names starting with `fanferro.` are reserved: attributes with one are refused, and a header with one is hidden from the consumer. Header integers fit in 64 bits
+subscriptions without an error. Names starting with `fanferro.` are reserved: attributes and headers with one are refused. Header integers fit in 64 bits
 (send larger ones as text). An empty body (`b""` or `""` with the raw envelope) is refused too, as
 SQS and SNS refuse it. Violations raise `ValidationError` before any network call (in a batch, that entry fails).
 Trace context attributes (`traceparent`, `tracestate`) are only added as far as the limit leaves

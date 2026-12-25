@@ -16,7 +16,7 @@ from google.protobuf import timestamp_pb2
 
 import fanferro
 from fanferro import matchers as m
-from fanferro.envelopes import CloudEvents
+from fanferro.envelopes import CloudEvents, MetadataProtobufEnvelope, Raw, TomodachiJSONEnvelope
 from fanferro.outbox import InMemoryOutbox, OutboxRelay
 from fanferro.testing import consume_until, drain, wait_for
 from tests.conftest import ClientFactory
@@ -1123,6 +1123,29 @@ async def test_reserved_attributes_are_rejected(client_factory: ClientFactory, n
             await queue.send({"x": 1}, attributes={"fanferro.type": "spoof"})
         with pytest.raises(fanferro.ValidationError, match="at most 100 attributes"):
             await queue.send({"x": 1}, attributes={f"a{i}": "v" for i in range(100)})
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        Raw(),
+        TomodachiJSONEnvelope(service_name="billing"),
+        MetadataProtobufEnvelope("acme"),
+    ],
+    ids=lambda envelope: type(envelope).__name__,
+)
+async def test_headers_cannot_take_the_names_of_fanferros_attributes(
+    client_factory: ClientFactory, name: Any, envelope: fanferro.Envelope
+) -> None:
+    # Headers become attributes there: fanferro.attempt=4 made the first receive the fifth attempt, the last by default.
+    client = client_factory(envelope=envelope)
+    queue = client.queue(name("reserved"))
+    async with client:
+        for header in ("fanferro.attempt", "fanferro.dead-letter", "fanferro.anything"):
+            with pytest.raises(fanferro.ValidationError, match=header):
+                await queue.send({"a": 1}, headers={header: "4"})
+        await queue.send({"a": 1}, headers={"tenant": "acme"})
+        assert (await queue.approximate_count()).visible == 1
 
 
 async def test_messages_carry_up_to_a_hundred_attributes(client_factory: ClientFactory, name: Any) -> None:
