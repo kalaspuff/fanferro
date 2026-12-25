@@ -29,8 +29,8 @@ const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const ONE_BY_ONE: std::time::Duration = std::time::Duration::from_secs(900);
 
 /// How long at most. In between it is as long as the message has been coming back: of many processes, each gets it
-/// only now and then, so the longer it goes on, the longer until this one sees it again. Retries further apart cost those
-/// behind it a receive each: a few, for which the consumer is not slowed for hours.
+/// only now and then, and may see it again long after. Retries further apart cost those behind it a receive each: a few,
+/// for which the consumer is not slowed for longer at a time.
 pub(super) const ONE_BY_ONE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// One receive loop. Runs until the engine's receive token is cancelled; an `extra` loop (see

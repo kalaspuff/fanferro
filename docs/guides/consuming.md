@@ -284,10 +284,11 @@ received again, which SQS counts, but it was not a processing attempt: the consu
 hand-backs, so `message.attempt` and `RetryPolicy.max_attempts` leave them out. SQS's
 `maxReceiveCount` counts them, and so does another consumer process that receives the group next.
 So a consumer that receives a message for the third time or more together with others of its group asks for one message
-at a time from then on, until for 15 minutes no message (of any group) came for the third time or more, or for as long as the last such message
-had been coming back, up to an hour: SQS then hands out
-nothing behind the failing message, whose retries no longer add receives to the others (retries an hour or more apart
-still add one each: a consumer is not held to one message at a time for longer). Meanwhile this consumer makes a receive call for each
+at a time from then on. SQS then hands out nothing behind the failing message, whose retries no longer add receives to the others.
+Each such message keeps it so for as long as it has been coming back, but at least 15 minutes and at most an hour. After
+that a consumer that has not seen the message again, because its retries are further apart or other consumers got them,
+receives the others along with it once more. So set a higher `max_receive_count` for some 20 processes or more on one queue with
+`on_exhausted="leave"`. Meanwhile this consumer makes a receive call for each
 message, of any group. That limits a consumer whose handlers are quick to one message per receive loop and round trip: at
 10 ms a receive to about 200 messages a second instead of 2,000 at the defaults (two loops), and to 1,100 instead of 10,000
 with `concurrency=100` (eleven). A higher `max_pollers` raises it, up to
