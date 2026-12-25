@@ -1835,10 +1835,13 @@ class OutboxRelay:
 
     def _check_idle(self) -> None:
         if self._state in ("running", "stopping"):
-            raise RuntimeError(
+            refused = (
                 f"outbox relay {self.name!r} is already {self._state}: client.run() runs the relays of its client,"
                 " so don't run them in a task of your own as well"
             )
+            # Often the error of a task that nobody awaits before the shutdown, while no consumer runs.
+            self.client.events.emit(EventKind.CONFIG_WARNING, f"nothing was started: {refused}", relay=self.name)
+            raise RuntimeError(refused)
         running = getattr(self.client, "_running_consumers", None)
         for consumer in running if isinstance(running, set) else ():  # a stand-in for the client may lack it
             if consumer._within_handler():

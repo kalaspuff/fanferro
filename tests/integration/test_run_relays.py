@@ -633,3 +633,46 @@ async def test_the_first_stop_after_a_relay_gave_up_lets_the_handlers_finish(mem
         with pytest.raises(OSError, match="database"):
             await asyncio.wait_for(run, 10)
         assert consumer.stats().processed == 1
+
+
+async def test_a_relay_that_no_run_starts_is_told_once(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fanferro.client._RELAYS_START_WITHIN", 0.2)
+    warnings: list[str] = []
+    memory_client.on("config.warning", lambda event: warnings.append(event.message))
+    consumer = memory_client.consumer(memory_client.queue("run-alone", dead_letter=fanferro.DeadLetterQueue("d")))
+    consumer.default(_ignore)
+    OutboxRelay(memory_client, InMemoryOutbox(), name="forgotten")
+    by_hand = OutboxRelay(memory_client, InMemoryOutbox(), name="by hand")
+    beside = OutboxRelay(memory_client, InMemoryOutbox(), name="beside")
+    async with memory_client:
+        await by_hand.run_once()
+        runs = [
+            asyncio.create_task(memory_client.run(target, install_signal_handlers=False))
+            for target in (consumer, beside)
+        ]
+        await wait_for(lambda: bool(warnings))
+        await asyncio.sleep(0.4)
+        memory_client.stop()
+        await asyncio.wait_for(asyncio.gather(*runs), 10)
+    [warning] = warnings
+    assert "'forgotten' does not run" in warning
+
+
+async def test_a_second_run_of_a_relay_is_told_when_nobody_awaits_it(memory_client: fanferro.Client) -> None:
+    # As applications for fanferro 0.12 ran it: in a task of its own, beside client.run().
+    warnings: list[str] = []
+    memory_client.on("config.warning", lambda event: warnings.append(event.message))
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    async with memory_client:
+        relaying = asyncio.create_task(relay.run())
+        await wait_for(lambda: relay.state == "running")
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: bool(warnings))
+        assert "nothing was started" in warnings[0]
+        assert "already running" in warnings[0]
+        relay.stop()
+        await relaying
+        with pytest.raises(RuntimeError, match="already running"):
+            await run
