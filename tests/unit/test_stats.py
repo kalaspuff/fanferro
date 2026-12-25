@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import gc
 import json
 import pickle
 from decimal import Decimal
@@ -381,9 +382,56 @@ async def test_a_discard_whose_wait_is_cancelled_is_counted_and_has_its_event() 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await discard
+        await testing.wait_for(lambda: consumer.stats().discarded == 1)
         await testing.wait_for(lambda: consumer.stats().engine.messages_acked == 1)
-        assert consumer.stats().discarded == 1
         assert [event.fields["reason"] for event in dropped] == ["not ours"]
+
+
+@pytest.mark.parametrize("settlement", ["retry", "requeue", "discard"])
+async def test_a_settlement_whose_wait_is_cancelled_is_not_counted_when_sqs_refuses_it(settlement: str) -> None:
+    client = testing.memory_client()
+    queue = client.queue("cut-off-refused")
+    held: list[fanferro.Message[Any]] = []
+    logged: list[dict[str, Any]] = []
+    dropped: list[fanferro.Event] = []
+    client.on(fanferro.EventKind.MESSAGE_DROPPED, dropped.append)
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: logged.append(context))
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        held.append(message)
+
+    assert client.broker is not None
+    async with client, client.consumer(queue, handle, wait_time=1, auto_ack=False) as consumer:
+        await queue.send({"n": 1})
+        await testing.wait_for(lambda: consumer.stats().processed == 1)
+        with client.broker.fail("sqs:*", code="AccessDenied", status=403):
+            waits = held[0].discard() if settlement == "discard" else getattr(held[0], settlement)(delay=60)
+            [task] = [task for task in asyncio.all_tasks() if task.get_name() == f"fanferro-{settlement}"]
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waits
+            await consumer.stop()
+        await asyncio.sleep(0)
+        gc.collect()
+        assert (consumer.stats().retried, consumer.stats().discarded) == (0, 0)
+    assert (logged, dropped) == ([], [])
+
+
+async def test_a_message_retried_by_its_handler_at_the_last_attempt_counts_as_failed() -> None:
+    client = testing.memory_client()
+    queue = client.queue("last-attempt")
+    failed: list[fanferro.Event] = []
+    client.on(fanferro.EventKind.MESSAGE_FAILED, failed.append)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        await message.retry(delay=0)
+
+    retry = fanferro.RetryPolicy(max_attempts=2)
+    dead_letter = fanferro.DeadLetterPolicy(on_exhausted="discard")
+    async with client, client.consumer(queue, handle, wait_time=1, retry=retry, dead_letter=dead_letter) as consumer:
+        await queue.send({"n": 1})
+        await testing.wait_for(lambda: consumer.stats().discarded == 1)
+    assert (consumer.stats().retried, consumer.stats().failed, len(failed)) == (1, 1, 1)
 
 
 async def test_a_message_retried_because_its_task_failed_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -399,9 +399,8 @@ def _wrong_reports(report: Report) -> list[str]:
             check("active", 0, told.health.active + told.health.in_flight + stats.engine.settling, 0)
         if stats.active or stats.engine.leases or stats.engine.settling:
             continue
-        failures = engine["retry_failures"] + engine["requeue_failures"]
         retried = engine["messages_retried"] + engine["messages_requeued"]
-        check("retried", retried, stats.retried, retried + failures)
+        check("retried", retried, stats.retried, retried)
         deleted = stats.processed + stats.duplicates + stats.discarded
         acked = engine["messages_acked"] + engine["ack_failures"]
         uncounted = returned - stats.processed  # as above, or the stop did not wait for the delete either

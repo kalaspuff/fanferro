@@ -113,7 +113,7 @@ event_kinds! {
     MessageDecodeFailed => ("message.decode_failed", Error, "A message could not be decoded (transport, envelope or codec)."),
     MessageUnroutable => ("message.unroutable", Warning, "No route matched a message."),
     MessageProcessed => ("message.processed", Debug, "A handler returned without an error; the outcome field says how the message was settled."),
-    MessageFailed => ("message.failed", Warning, "A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out."),
+    MessageFailed => ("message.failed", Warning, "A handler raised an error for a message, could not run because the idempotency store or what a codec asks is out, or it asked for another try (`message.retry()`, `message.requeue()`) at its last attempt, when `on_exhausted` applies instead."),
     MessageDuplicate => ("message.duplicate", Info, "A message was skipped as an already processed duplicate."),
     MessageAcked => ("message.acked", Debug, "A message was deleted from the queue (in AWS Lambda: is to be deleted once the function returned)."),
     MessageAckFailed => ("message.ack_failed", Warning, "Deleting a message failed, or its settlement came too late; it may be redelivered."),

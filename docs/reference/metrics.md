@@ -70,7 +70,7 @@ the same attributes:
 | `active` | `fanferro.consumer.active` | gauge | `{message}` | Handler calls running right now (that of a batch counts once). |
 | `duplicates` | `fanferro.consumer.duplicates` | counter | `{message}` | Messages skipped as duplicates by the idempotency store. |
 | `unroutable` | `fanferro.consumer.unroutable` | counter | `{message}` | Messages no route matched. |
-| `retried` | `fanferro.consumer.retried` | counter | `{message}` | Messages settled to be processed again: retried after a backoff (by the handler, an exception or a failure action) or requeued as a new copy. Settlements that failed are not counted (the message comes back when its visibility timeout runs out), but one that a stop cut off may count as made. |
+| `retried` | `fanferro.consumer.retried` | counter | `{message}` | Messages settled to be processed again: retried after a backoff (by the handler, an exception or a failure action) or requeued as a new copy. Settlements that failed are not counted (the message comes back when its visibility timeout runs out). |
 | `discarded` | `fanferro.consumer.discarded` | counter | `{message}` | Messages deleted without being processed successfully: `Discard`, `message.discard()` and the `"discard"` failure actions. |
 | `decode_failures` | `fanferro.consumer.message_decode_failures` | counter | `{message}` | Messages whose envelope, transport or codec could not decode them (not those whose codec could not reach what it asks, which count as `failed`). |
 
