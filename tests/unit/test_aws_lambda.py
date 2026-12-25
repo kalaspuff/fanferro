@@ -606,6 +606,8 @@ async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_bac
         assert isinstance(failed.exception, fanferro.errors.HandlerTimeoutError)
         assert "still running when the invocation's time ran out" in str(failed.exception)
         assert scheduled.fields["delay_seconds"] == 60
+        (consumer,) = handler.consumers.values()
+        assert (consumer.stats().failed, consumer.stats().retried) == (1, 1)
         counts = await queue.approximate_count()
         assert (counts.visible, counts.in_flight) == (1, 1)
         # Its last attempt ends in the dead-letter queue, with the reason, as for any other failure.
@@ -622,6 +624,32 @@ async def test_a_handler_cut_off_by_the_invocations_deadline_is_retried_with_bac
             "retries exhausted",
             "fanferro.errors.HandlerTimeoutError",
         )
+
+
+async def test_a_batch_that_was_handled_does_not_fail_as_its_middleware_is_cut_off() -> None:
+    client = memory_client()
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    router = fanferro.Router()
+    handled: list[int] = []
+
+    @router.route(batch=fanferro.Batch(max_size=1))
+    async def handle(messages: list[fanferro.Message[Any]]) -> None:
+        handled.append(len(messages))
+
+    async def slow(message: fanferro.Message[Any], call_next: Any) -> None:
+        await call_next(message)
+        await asyncio.sleep(30)
+
+    events: list[fanferro.Event] = []
+    client.on(["message.failed", "message.dead_lettered"], events.append)
+    handler = fanferro.aws_lambda.sqs_handler(
+        client, router, queue=queue, middleware=[slow], retry=fanferro.RetryPolicy(max_attempts=1)
+    )
+    async with client:
+        await queue.send({"n": "1"})
+        response = await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=1.3))
+        assert (len(response["batchItemFailures"]), handled, events) == (1, [1], [])
+        assert (await queue.approximate_count()).visible == 1
 
 
 async def test_what_is_behind_a_handler_that_ends_late_goes_back_with_its_group() -> None:

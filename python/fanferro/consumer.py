@@ -2287,6 +2287,7 @@ class Consumer:
                         error = HandlerTimeoutError(cut_off[1])
                         telemetry.mark_error(span, error)
                         await self._failed(message, error)
+                        self._counted(None if message._settlement_failed else message.outcome)
                     elif self.shutdown_policy.release_unfinished:
                         with contextlib.suppress(Exception):
                             message.outcome = "released"
@@ -2611,7 +2612,9 @@ class Consumer:
             finally:
                 self._stats.handler_seconds += monotonic() - started
                 slot.release()
-            for (_message, future), outcome in zip(entries, outcomes, strict=True):
+            for (message, future), outcome in zip(entries, outcomes, strict=True):
+                if outcome is None:
+                    message._cut_off = None  # handled: a middleware that is cut off after it does not fail it
                 if not future.done():
                     future.set_result(outcome)
         except BaseException:
