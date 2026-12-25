@@ -40,7 +40,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fanferro._fork import ForkSafeLock
-from fanferro._utils import Duration, PendingRun, optional_seconds, seconds
+from fanferro._utils import Duration, PendingRun, cancelled_by_itself, optional_seconds, seconds
 from fanferro.errors import ConfigurationError, ShutdownError
 from fanferro.events import EventKind, failure_is_due
 from fanferro.messages import BatchFailure, PreparedMessage, PublishResult
@@ -1435,11 +1435,10 @@ class OutboxRelay:
         try:
             count = await self._run_round()
         except asyncio.CancelledError as error:
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
+            if not cancelled_by_itself():
                 raise
-            # Nobody cancelled the relay: it goes on, as after other errors.
-            failure = RuntimeError("the outbox store raised CancelledError, although the relay was not cancelled")
+            # Only what settles the round was cancelled, twice: the relay goes on, as after other errors.
+            failure = RuntimeError("the end of an outbox round was cancelled, although the relay was not")
             self._store_failed(failure, "outbox relay round failed")
             self._store_failures += 1
             raise failure from error
@@ -1580,6 +1579,12 @@ class OutboxRelay:
                 f"the outbox store did not answer {name}() after the relay was asked to stop or cancelled. If the"
                 " method waits for client.close() or for the relay, it waits for itself: await client.close() in it"
                 " directly, without a task in between (asyncio.gather()), or close the client elsewhere"
+            ) from error
+        except asyncio.CancelledError as error:
+            if not cancelled_by_itself():
+                raise
+            raise RuntimeError(
+                f"the outbox store raised CancelledError in {name}(), although nobody cancelled it"
             ) from error
 
     def _patience(self) -> float:
