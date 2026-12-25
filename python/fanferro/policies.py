@@ -22,6 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from fanferro._checks import check_fields, check_function, check_options
 from fanferro._utils import Duration, check_choice, optional_seconds, seconds
 from fanferro.errors import ConfigurationError
 
@@ -131,6 +132,7 @@ class RetryPolicy:
     dead_letter_unknown: bool = False
 
     def __post_init__(self) -> None:
+        check_fields(self)
         if self.max_attempts is not None:
             if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
                 raise TypeError(f"max_attempts must be an integer or None, got {type(self.max_attempts).__name__}")
@@ -192,6 +194,7 @@ class DeadLetterPolicy:
     include_error: bool = True
 
     def __post_init__(self) -> None:
+        check_fields(self)
         # Any other value fell through to "leave": on_exhausted="dead-letter" left messages to SQS.
         for name in ("on_exhausted", "on_decode_error", "on_unroutable"):
             check_choice(getattr(self, name), name, _FAILURE_ACTIONS)
@@ -269,6 +272,7 @@ class Heartbeat:
     max_duration: Duration | None = None
 
     def __post_init__(self) -> None:
+        check_fields(self)
         for name in ("interval", "extend_by", "max_duration"):
             optional_seconds(getattr(self, name), f"heartbeat.{name}")
 
@@ -297,6 +301,7 @@ class RateLimit:
     burst: int | None = None
 
     def __post_init__(self) -> None:
+        check_fields(self)
         if isinstance(self.per_second, bool) or not isinstance(self.per_second, int | float):
             raise TypeError(f"per_second must be a number, got {type(self.per_second).__name__}")
         if not 0 < self.per_second < math.inf:  # also NaN

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from fanferro._checks import check_fields
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.errors import ConfigurationError
 
@@ -21,6 +22,9 @@ class Credentials:
     access_key_id: str
     secret_access_key: str
     session_token: str | None = None
+
+    def __post_init__(self) -> None:
+        check_fields(self)
 
     def __repr__(self) -> str:
         return f"Credentials(access_key_id={self.access_key_id!r}, secret_access_key='***')"
@@ -59,6 +63,7 @@ class AwsRetry:
     max_backoff: Duration = 20.0
 
     def __post_init__(self) -> None:
+        check_fields(self)
         if self.max_attempts < 1:
             raise ConfigurationError(f"max_attempts must be at least 1, got {self.max_attempts}")
         if self.mode not in ("standard", "adaptive"):
@@ -101,6 +106,7 @@ class Timeouts:
     attempt: Duration | None = None
 
     def __post_init__(self) -> None:
+        check_fields(self)
         for name in ("connect", "read", "operation", "attempt"):
             optional_seconds(getattr(self, name), name)
 

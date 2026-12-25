@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
+from fanferro._checks import check_fields
 from fanferro._utils import Duration, seconds
 from fanferro.errors import ConfigurationError
 from fanferro.provisioning import Kms
@@ -96,6 +97,7 @@ class LargePayloads:
     bucket_owner: str | None = None
 
     def __post_init__(self) -> None:
+        check_fields(self)
         if not self.bucket:
             raise ConfigurationError("bucket must not be empty")
         if self.bucket_owner is not None:
@@ -194,6 +196,7 @@ class PayloadFetch:
     verify_checksum: bool = True
 
     def __post_init__(self) -> None:
+        check_fields(self)
         for name in ("allowed_url_hosts", "allowed_buckets"):
             if isinstance(getattr(self, name), str):
                 raise TypeError(f"{name} must be a list of names, not a string")
