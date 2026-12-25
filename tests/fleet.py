@@ -151,7 +151,7 @@ class _Delivery:
 
     receipt_handle = dead_letter_source_arn = sender_id = aws_trace_header = deduplication_id = None
     sns = pointer = decode_error = None
-    unfetched = unasked = is_wrapped = False
+    unfetched = unasked = False
 
     def __init__(self, engine: _Engine, stored: _Stored, handle: int) -> None:
         self._engine = engine
@@ -267,7 +267,8 @@ class _Delivery:
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
             wire = self._stored.wire
-            attributes = {"fanferro.sqs-id": self._stored.id, **wire.attributes, "fanferro.attempt": attempt}
+            first = {} if "fanferro.id" in wire.attributes else {"fanferro.sqs-id": self._stored.id}
+            attributes = {**first, **wire.attributes, "fanferro.attempt": attempt}
             copied = wire.replace(attributes=attributes)
             self._engine.sqs.send(copied, self._stored.group, delay or 0)
 

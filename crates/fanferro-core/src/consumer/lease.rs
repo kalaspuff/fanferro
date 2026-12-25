@@ -35,7 +35,7 @@ use crate::retry::Backoff;
 use crate::transport::{SQS_MAX_MESSAGE_SIZE, sns_notification};
 use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::text::is_sqs_safe_text;
-use crate::types::{AttributeValue, reserved};
+use crate::types::{AttributeValue, MessageAttributes, reserved};
 
 /// Lifecycle state of a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,8 +143,8 @@ pub struct Lease {
     /// Tracks the settlements of the records accepted with it (`external` messages, see
     /// [`ConsumerEngine::wait_settlements`](super::ConsumerEngine::wait_settlements)).
     accepted: Option<TaskTracker>,
-    /// See [`Lease::is_wrapped`].
-    wrapped: OnceLock<bool>,
+    /// Whether its publisher gave the message an id, once it is decoded.
+    pub(crate) identified: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -212,7 +212,7 @@ impl Lease {
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
             accepted,
-            wrapped: OnceLock::new(),
+            identified: OnceLock::new(),
         }
     }
 
@@ -627,14 +627,13 @@ impl Lease {
         // Nor with that of an earlier time: it would name another queue and reason.
         let mut plain = attributes.clone();
         plain.remove(reserved::DEAD_LETTER);
-        if plain.len() >= MAX_ATTRIBUTES {
-            // The reason, and where to redrive the message to, matter more than the SQS id that the message had first.
-            attributes.remove(reserved::SQS_ID);
-        }
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(sqs_safe_json(serde_json::Value::Object(info).to_string()));
             attributes.insert(reserved::DEAD_LETTER.into(), info);
-            if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
+            let too_large =
+                |attributes: &_| message.body.len() + attributes_encoded_len(attributes) > SQS_MAX_MESSAGE_SIZE;
+            // The reason, and where to redrive the message to, matter more than the SQS id that it had first.
+            if too_large(&attributes) && (attributes.remove(reserved::SQS_ID).is_none() || too_large(&attributes)) {
                 attributes.clone_from(&plain);
             }
         }
@@ -695,10 +694,18 @@ impl Lease {
         }
     }
 
-    /// Whether this is a notification that SNS wrapped, or looks like one: a copy does not name its first SQS id
-    /// (unless one that came with it does).
-    pub fn is_wrapped(&self) -> bool {
-        *self.wrapped.get_or_init(|| sns_notification::is_wrapped(&self.message.body, &self.message.attributes))
+    /// Whether a copy, which gets an SQS id of its own, is to name this message's: only that tells an idempotency store
+    /// that it knows a message without a publisher's id already.
+    ///
+    /// Not where consumers of 0.14 would read the message otherwise with one more attribute: they do not unwrap an SNS
+    /// notification then, and could not add the reason to a dead letter with 100 attributes (ADR 0028).
+    fn names_sqs_id(&self, attributes: &MessageAttributes) -> bool {
+        let has_id =
+            || attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty());
+        !attributes.contains_key(reserved::SQS_ID)
+            && attributes.len() + 1 < MAX_ATTRIBUTES
+            && !self.identified.get().copied().unwrap_or_else(has_id)
+            && !sns_notification::is_wrapped(&self.message.body, &self.message.attributes)
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
@@ -723,14 +730,7 @@ impl Lease {
             )))
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
-            // The copy gets an SQS id of its own. A message without a publisher's id keeps its first one here, or an
-            // idempotency store would not know it again. (Whether it has one is only known once it is decoded.) Not one
-            // that SNS wrapped, which consumers of 0.14 would not unwrap then.
-            let first = attributes.get(reserved::SQS_ID).and_then(AttributeValue::as_text);
-            if first.is_none_or(str::is_empty)
-                && (attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::SQS_ID))
-                && !self.is_wrapped()
-            {
+            if self.names_sqs_id(&attributes) {
                 attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
             }
             let request = SendRequest {

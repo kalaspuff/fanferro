@@ -421,7 +421,7 @@ The rows add up: from 0.11, read those of 0.12 and 0.13 too, like the notes for 
 
 | From | What needs the order |
 | --- | --- |
-| 0.14 | Nothing. Copies that later versions send back to the queue name the message's first SQS id (`fanferro.sqs-id`), but those of notifications that SNS wrapped. A consumer of 0.14 reads such a copy and passes the attribute on, but does not know the id: `message.id` of a message without a publisher's id is new for each copy there, as before, so while consumers of 0.14 run, such a message may still run again despite `idempotent()`. |
+| 0.14 | Nothing but `redrive()`: run it with the later version. Copies that this one sends back to the queue name the first SQS id of a message without a publisher's id (`fanferro.sqs-id`), so that `message.id` stays. Consumers of 0.14 ignore the attribute, and to them each copy has another `message.id`, as before. A redrive of 0.14 may move a message that is dead-lettered again with it a second time. |
 | 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
 | 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
 | 0.10 | Dataclass fields of type `timedelta` are ISO 8601 durations since 0.11.0, which 0.10 refuses ([message formats](message-formats.md#codecs)). Relays of 0.10 take ten attributes in a message, nine beside an offloaded payload: they give up a row with more, which stays in the table. Consumers of 0.10 dead-letter a message of ten attributes or more without the reason, and `redrive()` does not know where it came from: pass it the queue. |
@@ -459,9 +459,8 @@ handler has to stand:
   crashes can be dead-lettered unseen at any value: check for them and redrive them), and `max_attempts` on
   a standard queue without one or with an idempotency store. With an
   idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, for messages that go back
-  as copies: all if the consumer may send to its queue, but for those whose `key=` reads SQS's id (0.14 sends copies of these too): `message.sqs_message_id`,
-  or `message.id` of what SNS delivers without raw delivery and without a publisher's id.
-  Those go back themselves: 5 times at the defaults, 2 with a `DeadLetterQueue` of the defaults. On a FIFO queue it is about 9.
+  as copies: those with a publisher's id, if the consumer may send to its queue. One without goes back itself, unless your
+  `key=` does not read SQS's id: 5 times at the defaults, 2 with a `DeadLetterQueue` of the defaults. On a FIFO queue it is about 9.
 * **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
   and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
   queue's length, not on the event alone.

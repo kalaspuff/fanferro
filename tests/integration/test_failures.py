@@ -1198,23 +1198,20 @@ async def test_dead_letter_events_name_the_queue_that_holds_the_message(
     assert [event.fields["dead_letter_queue"] for event in events] == [expected]
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
 async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
-    client_factory: ClientFactory, name: Any, wrapped: bool
+    client_factory: ClientFactory, name: Any
 ) -> None:
-    # Its id is SQS's, and so is its default key. A copy has another SQS id, but keeps the message's: with a new one,
-    # which nobody had claimed, the handler ran beside the one of the worker that held the message. One that SNS wrapped
-    # goes back itself, as its copies do not name the id, which consumers of 0.14 would stumble over.
+    # Its id is SQS's, and so is its default key. A copy got another id, which nobody had claimed: the handler ran
+    # beside the one of the worker that held the message.
     client = client_factory()
     queue = client.queue(
         name("foreign"), dead_letter=fanferro.DeadLetterQueue(name("foreign-dlq"), max_receive_count=50)
     )
-    topic = client.topic(name("foreign-topic"))
-    client.subscription(topic, queue, raw_message_delivery=False)
     now = [0.0]
     store = InMemoryIdempotencyStore(clock=lambda: now[0])
     postponed: list[fanferro.Event] = []
-    client.on("message.retry_scheduled" if wrapped else "message.requeued", postponed.append)
+    client.on("message.requeued", postponed.append)
+    client.on("message.retry_scheduled", postponed.append)
     handled: list[tuple[str, int]] = []
 
     async def handler(message: fanferro.Message[bytes]) -> None:
@@ -1223,15 +1220,46 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
     consumer = client.consumer(queue, handler, wait_time=1, middleware=[idempotent(store, lock_ttl=60, retry_delay=1)])
     foreign = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
     async with client:
-        await (topic.publish if wrapped else queue.send)(b"from boto3", envelope=foreign)
-        (waiting,) = await queue.peek()
-        assert await store.claim(f"{queue.name}:{waiting.sqs_message_id}", lock_ttl=60) is Claim.ACQUIRED
+        sent = await queue.send(b"from boto3", envelope=foreign)
+        assert await store.claim(f"{queue.name}:{sent.transport_message_id}", lock_ttl=60) is Claim.ACQUIRED
         await consumer.start()
         await wait_for(lambda: len(postponed) >= 2 or bool(handled))
         assert handled == []
         now[0] = 61.0  # the claim of the other worker runs out
         await consume_until(consumer, lambda: bool(handled))
-    assert handled == [(waiting.sqs_message_id, 2)]  # the peek was a receive, the postponements are no attempts
+    assert handled == [(sent.transport_message_id, 1)]
+
+
+@pytest.mark.parametrize(
+    ("envelope", "named"),
+    [
+        (fanferro.envelopes.Raw(), False),
+        (fanferro.envelopes.CloudEvents(), False),
+        (fanferro.envelopes.Raw(id_attribute=None), True),
+    ],
+    ids=["raw", "cloudevents", "without"],
+)
+async def test_a_copy_names_the_sqs_id_only_where_the_publisher_gave_none(
+    client_factory: ClientFactory, name: Any, envelope: fanferro.envelopes.Envelope, named: bool
+) -> None:
+    # A redrive of 0.14 knows a message by its attributes, too: it would move one that came back with another again.
+    seen: list[tuple[str, str | None, bool]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        seen.append((message.id, message.sqs_message_id, "fanferro.sqs-id" in message.raw_attributes))
+        if len(seen) == 1:
+            raise RuntimeError("the handler fails")
+
+    client = client_factory()
+    queue = client.queue(name("copies"))
+    retry = fanferro.RetryPolicy(strategy="requeue", backoff=fanferro.Backoff.constant(1))
+    async with client.consumer(queue, handle, wait_time=1, retry=retry):
+        await queue.send({"n": 1}, envelope=envelope)
+        await wait_for(lambda: len(seen) == 2)
+    (first, its_sqs_id, before), (second, other_sqs_id, after) = seen
+    assert first == second
+    assert its_sqs_id != other_sqs_id
+    assert (before, after) == (False, named)
 
 
 async def test_a_copy_sent_while_a_codec_is_out_finds_what_was_done_with_the_message(

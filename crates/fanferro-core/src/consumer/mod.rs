@@ -911,7 +911,12 @@ impl EngineInner {
         }
         let unwrapped = match (&self.envelopes, &decoded) {
             (Some(envelopes), Ok(decoded)) => match envelopes.unwrap_indexed(&decoded.wire) {
-                Ok(Some((payload, envelope))) => Unwrapped::Payload { payload, envelope },
+                Ok(Some((payload, envelope))) => {
+                    if let Some(lease) = held {
+                        let _ = lease.identified.set(payload.id.as_ref().is_some_and(|id| !id.is_empty()));
+                    }
+                    Unwrapped::Payload { payload, envelope }
+                }
                 Ok(None) => Unwrapped::Unrecognised {
                     tried: envelopes.envelopes().iter().map(|e| e.name()).collect::<Vec<_>>().join(", "),
                 },

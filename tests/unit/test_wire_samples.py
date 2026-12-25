@@ -183,8 +183,7 @@ async def test_the_wire_format_is_that_of_the_latest_release(tmp_path: Path) -> 
             assert same(now["body"]) == same(before["body"]), case
     for case in latest["prepared"].keys() - CHANGED.keys():
         assert json.loads(_timeless(found["prepared"][case])) == json.loads(_timeless(latest["prepared"][case])), case
-    # Copies name the first SQS id in later releases (#670), which earlier versions ignore.
-    assert found["dead letter"]["attributes"].keys() == latest["dead letter"]["attributes"].keys() | {"fanferro.sqs-id"}
+    assert found["dead letter"]["attributes"].keys() == latest["dead letter"]["attributes"].keys()
     then, now = (json.loads(of["dead letter"]["attributes"]["fanferro.dead-letter"][1]) for of in (latest, found))
     assert now.keys() == then.keys()
     tables = [[line for line in of["outbox"] if line.startswith("CREATE")] for of in (latest, found)]

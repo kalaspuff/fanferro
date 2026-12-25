@@ -50,7 +50,7 @@ async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
 
 A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
 charge again until the row is deleted. For messages without a publisher's id (sent by boto3 or an AWS service), key the row on
-the payment's own id: `message.id` is SQS's then, and a redrive changes it (unless the message had been sent back as a copy that [keeps it](#retry-strategies)). Two copies are no case for a person, so let the row tell them apart. Store the outcome
+the payment's own id: `message.id` is SQS's then, which a redrive changes, and `strategy="requeue"` for some messages ([retry strategies](#retry-strategies)). Two copies are no case for a person, so let the row tell them apart. Store the outcome
 in it, and return when it says done. Store when the call began, and `raise fanferro.Retry(delay=60)` while the call may still
 run: that copy came beside the first. Look for rows that began long ago without an outcome too, as a crashed worker's message may
 not have reached the dead-letter queue yet.
@@ -83,8 +83,8 @@ it. So it comes back after its visibility timeout and crashes the next process, 
 has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `DeadLetterQueue` on a standard queue, 20 on a FIFO
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes): about two hours in all. It takes as many crashes as in the table on a standard queue then, also with a lower `maxReceiveCount`, since
-what waits for a claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. A message whose `key=` reads `message.sqs_message_id`,
-or `message.id` where [a copy does not keep it](#retry-strategies), goes back itself: 5 crashes at the defaults, in about an hour, and 2 with a
+what waits for a claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. A message without a publisher's id
+goes back itself, unless your `key=` reads neither `message.id` (SQS's then) nor `message.sqs_message_id`: 5 crashes at the defaults, in about an hour, and 2 with a
 `DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
 `max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does while copies are sent: it runs again after each claim
 until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
@@ -125,8 +125,8 @@ consumer = client.consumer(
 * `"visibility"` (default): `ChangeMessageVisibility` to the backoff delay. Cheap; the SQS receive
   count keeps growing; delays up to 12 hours; a FIFO group is blocked while its message waits.
 * `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. The copy has another
-  `message.sqs_message_id` and the same `message.id`, but for two kinds of messages without a publisher's id, whose `message.id` is SQS's:
-  those that SNS delivers without raw delivery (consumers of 0.14 could not read such a copy), and those with 99 attributes or more. Resets the SQS
+  `message.sqs_message_id`. Its `message.id` stays, except where that is SQS's as the publisher gave none, and SNS delivers without raw
+  delivery or the message has 98 attributes or more. Resets the SQS
   receive count (a queue `RedrivePolicy` never cuts the sequence short before `max_attempts`) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers
@@ -192,7 +192,7 @@ reached until its attempts were used up.
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
-| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO, or a key made of SQS's id: `message.retry_scheduled`) |
+| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO, or with SQS's id in the key: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
@@ -238,7 +238,7 @@ An idempotency store that fails to claim a message, or a codec that cannot reach
 ([how it says so](message-formats.md)), is no fault of the message either: the message goes back for 10 seconds, 80 seconds,
 11 minutes and 45 minutes, as above, with a `message.failed` event each time. This uses up its attempts, so after about an hour by
 default `on_exhausted` applies (`"discard"` dead-letters it, as no handler has seen it). With
-`RetryPolicy(strategy="requeue")` a standard queue gets a copy each time (not of a message whose key is made of SQS's id while the store is out), for 15 minutes at most, so that `on_exhausted`
+`RetryPolicy(strategy="requeue")` a standard queue gets a copy each time (not of a message with SQS's id in its key while the store is out), for 15 minutes at most, so that `on_exhausted`
 applies after about 27 minutes by default: raise `max_attempts` to survive a longer outage.
 
 A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
