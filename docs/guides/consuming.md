@@ -404,7 +404,8 @@ Shutdown follows `ShutdownPolicy`:
 5. pending acks are flushed: automatic acks run in the background and complete, and so does a
    settlement that started (`await message.ack()`...) even if its handler was cancelled. They take
    milliseconds; while SQS does not answer, the stop waits about 10 s more for them (14 s at most; after `drain_timeout` where a handler awaits its settlement), and messages whose settlement
-   got no answer (`message.ack_failed` for an ack) may be received again.
+   got no answer (`message.ack_failed` for an ack) may be received again. With `auto_ack=False` and
+   [`idempotent()`](patterns.md#idempotent-consumer-inbox), the store is told within the same time what became of the messages that were left.
 
 A handler that should not start something new then, or that waits for something and can hand its message back at once
 (`await message.release()`), learns of the stop as it begins, before the drain, from the event `consumer.stopping`:

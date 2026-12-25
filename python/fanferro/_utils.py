@@ -242,3 +242,12 @@ class LoopLocal[T]:
             value = self._factory()
             self._values[loop] = value
             return value
+
+
+def cancelled_by_itself() -> bool:
+    """Whether a ``CancelledError`` that the running task just caught is its callee's own: nobody cancelled the task.
+
+    A database driver raises one from a future of a connection that went away, or of a pool that closed.
+    """
+    task = asyncio.current_task()
+    return task is not None and not task.cancelling()
