@@ -268,6 +268,48 @@ async def test_a_group_begins_no_message_after_the_drain_deadline(
         assert (await queue.approximate_count()).visible == visible + (release_unfinished and not swallows)
 
 
+@pytest.mark.parametrize("release_unfinished", [True, False])
+@pytest.mark.parametrize("ending", ["requeue", "dead_letter", "raise"])
+async def test_a_handler_that_outlives_the_stop_adds_no_copy(
+    ending: str, release_unfinished: bool, memory_client: fanferro.Client
+) -> None:
+    # The consumer is closed and can no longer delete the message: a copy would be handled beside it.
+    queue = memory_client.queue("outlived", dead_letter=fanferro.DeadLetterQueue("outlived-dlq"))
+    let_go, results = asyncio.Event(), list[type[BaseException]]()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        while not let_go.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await let_go.wait()
+        if ending == "raise":
+            raise ValueError
+        try:
+            await (message.requeue() if ending == "requeue" else message.dead_letter("too late"))
+        except fanferro.FanferroError as error:
+            results.append(type(error))
+
+    consumer = memory_client.consumer(
+        queue,
+        handler,
+        wait_time=1,
+        retry=fanferro.RetryPolicy(strategy="requeue"),
+        shutdown=fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0.05, release_unfinished=release_unfinished),
+    )
+    async with memory_client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await wait_for(lambda: bool(consumer._tasks))
+        await consumer.stop()
+        [stuck] = consumer._tasks
+        let_go.set()
+        await asyncio.wait([stuck], timeout=5)
+        assert results == ([] if ending == "raise" else [fanferro.ShutdownError])
+        assert (await queue.approximate_count()).total == 1
+        dead_letters = queue.dead_letter_queue
+        assert dead_letters is not None
+        assert (await dead_letters.approximate_count()).total == 0
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("ends", ["stop", "close"])
 async def test_a_handler_stops_its_consumer_with_an_eager_task_factory(

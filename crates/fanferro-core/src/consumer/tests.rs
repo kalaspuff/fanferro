@@ -1402,6 +1402,83 @@ enum Settlement {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_settled_after_its_consumer_closed_gets_no_copy() {
+    // A handler that outlives the stop: the original can no longer be deleted, and may be another consumer's by now.
+    for settlement in [Settlement::Requeue, Settlement::DeadLetter, Settlement::Retry] {
+        for (release, during, left) in
+            [(true, false, false), (false, false, false), (true, true, false), (true, false, true)]
+        {
+            let case = format!("{settlement:?}, released: {release}, during the close: {during}, left: {left}");
+            let mut fx = fixture(ClientConfig::default()).await;
+            let mut backend = fx.broker.backend();
+            let slow = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(3));
+            backend.sqs = Arc::new(slow.only(Operation::ChangeVisibility));
+            fx.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+            let sqs = &fx.client.backend().sqs;
+            let dlq = sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+            fx.send("late").await;
+            let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+            let delivery = collect(&engine, 1).await.remove(0);
+            delivery.lease.mark_active();
+            if left {
+                delivery.lease.leave();
+            }
+            engine.stop_receiving(true).await;
+            let settle = async {
+                if during {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                match settlement {
+                    Settlement::Requeue => delivery.lease.requeue(None, 1, None).await,
+                    Settlement::DeadLetter => delivery.lease.dead_letter("failed", &BTreeMap::new()).await,
+                    _ => delivery.lease.nack(Duration::from_secs(60)).await,
+                }
+            };
+            let result = if during {
+                tokio::join!(engine.close(release), settle).1
+            } else {
+                engine.close(release).await;
+                settle.await
+            };
+            assert!(matches!(result, Err(Error::Shutdown(_))), "{case}: {result:?}");
+            assert_eq!(fx.stored().len(), 1, "{case}");
+            assert!(fx.broker.queue_messages(&dlq).unwrap().is_empty(), "{case}");
+            let metrics = engine.stats().metrics;
+            assert_eq!(metrics["messages_released"], i64::from(release && !left), "{case}");
+            assert_eq!(metrics["messages_retried"], 0, "{case}");
+            assert_eq!(metrics["in_flight"], 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_waits_for_a_requeue_that_began_meanwhile() {
+    // Its copy is under way when the rest is released: without the delete, the message would be there twice.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let releases = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(3)).only(Operation::ChangeVisibility);
+    backend.sqs = Arc::new(SlowSettlements::new(Arc::new(releases), Duration::from_secs(5)).only(Operation::Send));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("requeued").await;
+    let engine = fx.engine(|_| {});
+    let delivery = collect(&engine, 1).await.remove(0);
+    fx.send("waiting").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    engine.stop_receiving(true).await;
+    let requeue = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        settle_tracked(delivery, Settlement::Requeue);
+    };
+    tokio::join!(engine.close(true), requeue);
+    let mut bodies: Vec<_> = fx.stored().into_iter().map(|message| message.body).collect();
+    bodies.sort();
+    assert_eq!(bodies, ["requeued", "waiting"]);
+    assert_eq!(engine.stats().metrics["messages_requeued"], 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn closing_waits_briefly_for_a_slow_call_and_still_makes_those_after_it() {
     // One message is being settled and another one is in a handler, while SQS takes long to answer one kind of call,
     // or never does, and the others at once.
