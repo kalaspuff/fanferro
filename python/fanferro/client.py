@@ -1804,11 +1804,12 @@ def _place(relay: OutboxRelay) -> tuple[object, ...]:
 
 
 def _current(relays: Sequence[OutboxRelay]) -> list[OutboxRelay]:
-    """Those to run: none that the application drives itself, nor one that ended and has a successor."""
+    """Those to run: none that the application drives itself or removed, nor one that ended and has a successor."""
     return [
         relay
         for position, relay in enumerate(relays)
         if not relay._driven
+        and not relay._removed
         and not (
             relay.state == "stopped"
             and _place(relay) in {_place(later) for later in relays[position + 1 :] if not later._driven}

@@ -612,6 +612,12 @@ async def test_a_relay_that_is_stopping_leaves_once_its_round_has_ended(memory_c
         memory_client.remove(relay)
         assert memory_client.relays == [relay]  # close() still waits for it
         assert not memory_client.health().ready()
+        consumer = memory_client.consumer("stays", _ignore, wait_time=1)
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))  # without the relay
+        await wait_for(lambda: consumer.state == "running" or run.done())
+        memory_client.stop()
+        await run
+        memory_client.remove(consumer)
         store.hanging.clear()
         await running
         assert memory_client.relays == []
