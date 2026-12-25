@@ -47,7 +47,8 @@ has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `Dea
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes): over two hours in all. It takes 10 crashes on a standard queue then, also with a lower `maxReceiveCount`, since what waits for a
 claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. With `on_exhausted="retry"` or
-`max_attempts=None` only SQS ends it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
+`max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does: it runs again after each claim
+until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
 give up messages that no handler has run. On a standard queue that can still happen to a message that waits in the same
 process behind the crashing one each time (`concurrency=1`): the consumer gives it up at the table's bound, and SQS moves it at a lower `maxReceiveCount`.

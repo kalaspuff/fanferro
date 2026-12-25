@@ -434,11 +434,13 @@ Since 0.14, a message is given up only once a handler has had it, which changes 
   crash or a kill, or when another process had it. `max_attempts=1` never meant "at most once", and now a crash in the
   handler shows it. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
   than `max_attempts`: with a `DeadLetterQueue` of the defaults 5 times on a standard queue, as before, and 20 times on a FIFO
-  queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often.
+  queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often. With an idempotency store it
+  is 10 times on a standard queue whatever `max_receive_count` says (`max_attempts` lowers it there), and about 9 on a FIFO queue.
 * **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
   and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
   queue's length, not on the event alone.
-* `await message.requeue()` on the last attempt applies `on_exhausted`, as `raise Requeue` does. It went on for good.
+* `await message.requeue()` on the last attempt applies `on_exhausted` at once, as `raise Requeue` does. It sent one more
+  copy, which was given up when it arrived.
 * A message that `retry()`, `requeue()` or `dead_letter()` was to hand back, and that a policy dropped instead, is not marked as
   processed by `idempotent()`: sent again, it runs.
 * While consumers of 0.13 still run on the queue, use `on_exhausted="dead_letter"` rather than `"discard"`: what they give up
