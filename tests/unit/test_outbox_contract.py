@@ -468,6 +468,17 @@ async def test_records_given_up() -> None:
     assert error.rule == "given up for good"
     assert "relay 1 claimed a-2 after it was marked given up" in str(error)
 
+    class Denies(InMemoryOutbox):
+        """The relay would not report the record."""
+
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool:
+            await super().mark_abandoned(record, error)
+            return False
+
+    error = await broken(lambda: Denies(lease=LEASE))
+    assert error.rule == "given up for good"
+    assert "mark_abandoned() returned False for a-2, whose claim relay 2 held" in str(error)
+
     class Holds(InMemoryOutbox):
         """The claim of the abandoned row still blocks its group."""
 
