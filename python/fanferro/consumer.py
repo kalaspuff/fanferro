@@ -207,6 +207,13 @@ def _report_error(message: Message[Any] | _Held, text: str, error: BaseException
         settler._consumer._emit(EventKind.CONSUMER_ERROR, text, message=message, exception=error)
 
 
+def _warn(message: Message[Any], text: str) -> None:
+    """Reports what looks like a mistake in how middleware is set up (``config.warning``)."""
+    settler = message._settler
+    if isinstance(settler, _Settler):
+        settler._consumer._emit(EventKind.CONFIG_WARNING, text)
+
+
 def _within_invocation(consumer: Consumer, limit: float, clock: asyncio.Timeout | None = None) -> float:
     """``limit``, or what the invocation has left and half of the time from then on (see :func:`_after_handler`)."""
     deadline = consumer._deadline
