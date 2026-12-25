@@ -659,6 +659,9 @@ impl Lease {
                 // Its place is the attempt's again.
                 attributes
                     .extend(plain.get_key_value(reserved::ATTEMPT).map(|(name, value)| (name.clone(), value.clone())));
+                if too_large(&attributes) && plain.len() >= MAX_ATTRIBUTES {
+                    attributes.remove(reserved::ATTEMPT); // the reason alone may fit
+                }
             }
             if too_large(&attributes) {
                 attributes.clone_from(&plain);

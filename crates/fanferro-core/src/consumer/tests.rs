@@ -4059,6 +4059,19 @@ async fn a_message_keeps_its_first_sqs_id_whatever_the_number_of_its_attributes(
         assert!(letter.attributes.contains_key(reserved::DEAD_LETTER), "{count}");
         assert!(letter.attributes.contains_key(reserved::ATTEMPT), "{count}");
     }
+    // Nor does the attempt push out the reason: there is room for that and 11 bytes, and the attempt takes 23.
+    let mut attributes = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap().attributes;
+    attributes.remove(reserved::ATTEMPT);
+    let body = "x".repeat(SQS_MAX_MESSAGE_SIZE - attributes_encoded_len(&attributes) - 11);
+    attributes.remove(reserved::DEAD_LETTER);
+    attributes.insert(reserved::SQS_ID.into(), AttributeValue::string("1".repeat(36)));
+    attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number("1"));
+    let request = SendRequest { body, attributes, ..SendRequest::default() };
+    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+    collect(&engine, 1).await.remove(0).lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+    let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
+    assert!(letter.attributes.contains_key(reserved::DEAD_LETTER));
+    assert!(!letter.attributes.contains_key(reserved::ATTEMPT));
     engine.close(true).await;
 }
 
