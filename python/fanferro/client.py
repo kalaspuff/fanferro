@@ -1768,11 +1768,12 @@ class Client:
         """On-demand metrics: client counters (from Rust) and per-consumer statistics.
 
         ``client.metrics().client.messages_published``, ``client.metrics().consumers["orders"].processed``;
-        ``as_dict()`` gives the plain dictionary.
+        ``as_dict()`` gives the plain dictionary. A second consumer of the same name is
+        ``"orders#2"``, as in :meth:`health`.
         """
         return ClientMetrics(
             client=ClientCounters._from_core(self._core_client.metrics() if self._core_client is not None else None),
-            consumers={consumer.name: consumer.stats() for consumer in list(self._consumers)},
+            consumers=_by_name([(consumer.name, consumer.stats()) for consumer in list(self._consumers)]),
         )
 
     def health(self) -> ClientHealth:
