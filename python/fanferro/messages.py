@@ -684,7 +684,8 @@ class Message[T]:
     def retry(self, *, delay: Duration | None = None, error: BaseException | None = None) -> Settlement:
         """Retries later (after ``delay`` seconds or ``timedelta``, or the retry policy's backoff).
 
-        The delay is at most 12 hours less a minute (900 seconds with ``strategy="requeue"``).
+        The delay is at most 12 hours less a minute. With ``strategy="requeue"`` this is :meth:`requeue`, with its
+        limits.
 
         At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
 
@@ -700,7 +701,7 @@ class Message[T]:
         """Re-enqueues a copy (attempt counter + 1) and deletes this one.
 
         ``delay`` is at most 900 seconds. On a FIFO queue it has no effect, and the copy goes behind the later
-        messages of its group: use :meth:`retry` to keep the order.
+        messages of its group: use :meth:`retry` with the ``"visibility"`` strategy to keep the order.
 
         At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
 
