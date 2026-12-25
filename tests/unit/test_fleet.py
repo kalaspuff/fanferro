@@ -6,7 +6,8 @@ effects are done), stall past their leases or are replaced by a deployment, a me
 handles it, and an outage of what the handlers need. Whatever happens, no message may be lost, or given up by a
 consumer although no handler has failed on it (SQS moves those received ``maxReceiveCount`` times all the same); no
 process runs a message again that it saw fail its last attempt; a group is handled in order and one message at a time;
-a message has its effect once unless a process went away with it; and all of it ends in bounded time.
+a message has its effect once unless a process went away with it; and all of it ends in bounded time. What each process
+told (its events, ``consumer.stats()`` and ``health()``) agrees with what its handlers did, and the sum with the queue.
 
 ``FANFERRO_SOAK_ROUNDS=2000`` searches longer (about 30 a second), ``FANFERRO_SOAK_SEED`` is the first seed.
 """
@@ -28,10 +29,11 @@ import pytest
 import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.testing import memory_client
-from tests.fleet import Clock, Fleet, Process, Sqs
+from tests.fleet import Clock, Fleet, Process, Sqs, Told
+from tests.reports import CONSUMER, OUTCOMES
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Callable, Iterator
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +73,9 @@ class Plan:
     deployments: int = 0
     outage: float = 0.0
     """Seconds in which every handler fails."""
+    settles: bool = False
+    """Whether handlers settle some messages themselves, and fail after some of these settlements."""
+    drain_timeout: float | None = 30.0
     lasts: float = 600.0
     """Seconds in which the messages are sent and all of that happens."""
 
@@ -106,6 +111,8 @@ class Plan:
             concurrency=rng.choice((1, 3, 10)),
             batch_size=rng.choice((1, 10)),
             batch=rng.choice((None, fanferro.Batch(max_size=5, max_wait=rng.choice((0, 1, 20))))),
+            settles=rng.random() < 0.5,
+            drain_timeout=rng.choice((30.0, 0.1, 1.0, None)),
         )
 
 
@@ -125,6 +132,9 @@ class Ledger:
         self.order: dict[str, list[int]] = collections.defaultdict(list)
         """For each group, the messages in the order of their effects."""
         self.overlaps: list[str] = []
+        self.returned: collections.Counter[str] = collections.Counter()
+        """Messages whose handler returned, by process."""
+        self.raised: collections.Counter[str] = collections.Counter()
 
 
 @dataclasses.dataclass
@@ -134,6 +144,7 @@ class Report:
     sqs: Sqs
     took: float
     groups: dict[int, str]
+    told: list[Told]
 
 
 def simulate(plan: Plan) -> Report:
@@ -205,8 +216,32 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
                     if not ended and not process.dead:
                         ledger.cut_off[n] += 1
 
+        async def many(messages: list[fanferro.Message[Any]]) -> None:
+            try:
+                await handle(messages)
+            except Exception:
+                ledger.raised[process.name] += len(messages)
+                raise
+            ledger.returned[process.name] += len(messages)
+
         async def one(message: fanferro.Message[Any]) -> None:
-            await handle([message])
+            if not plan.settles or rng.random() < 0.3:
+                await many([message])
+                return
+            settle: Callable[[], Awaitable[None]] = message.ack
+            try:
+                await handle([message])
+            except (ConnectionError, ValueError):
+                settle = message.retry if plan.fifo else rng.choice((message.retry, message.requeue))
+            fails = rng.random() < 0.3
+            try:
+                await settle()
+                if fails:
+                    raise ConnectionError("what the handler does next fails")
+            except Exception:
+                ledger.raised[process.name] += 1
+                raise
+            ledger.returned[process.name] += 1
 
         options: dict[str, Any] = {}
         if plan.store:
@@ -218,10 +253,11 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
             batch_size=plan.batch_size,
             retry=fanferro.RetryPolicy(max_attempts=plan.max_attempts, strategy=plan.strategy),
             dead_letter=fanferro.DeadLetterPolicy(on_exhausted=plan.on_exhausted),
+            shutdown=fanferro.ShutdownPolicy(drain_timeout=plan.drain_timeout),
             **options,
         )
         if plan.batch:
-            consumer.router.route(batch=plan.batch)(handle)  # type: ignore[call-overload]
+            consumer.router.route(batch=plan.batch)(many)  # type: ignore[call-overload]
         return consumer
 
     fleet = Fleet(sqs, make_consumer, rng)
@@ -294,10 +330,12 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
     while (sqs.messages or tasks) and clock.now - began < 96 * 3600:  # noqa: ASYNC110 - of a clock that never waits
         await asyncio.sleep(1)
     took = clock.now - began
+    stalled = max((process.suspended_until for process in fleet.processes), default=0.0)
+    await asyncio.sleep(max(stalled - clock.now, 0) + 60)  # what they are at is done, and the last deletes answered
     await fleet.end()
     if errors:
         raise errors[0]
-    return Report(plan, ledger, sqs, took, groups)
+    return Report(plan, ledger, sqs, took, groups, fleet.told)
 
 
 def _problems(report: Report) -> list[str]:
@@ -331,6 +369,49 @@ def _problems(report: Report) -> list[str]:
             if first != sorted(first):
                 problems.append(f"group {group} had its effects in the order {first}")
     return problems
+
+
+def _wrong_reports(report: Report) -> list[str]:
+    """Where what the processes told differs from what their handlers did, what they did to the queue, or itself."""
+    ledger = report.ledger
+    wrong: list[str] = []
+    for told in report.told:
+        stats, events = told.stats, told.events
+        engine = {name: getattr(stats.engine, name) for name in OUTCOMES}
+
+        def check(what: str, low: int, value: int, high: int, told: Told = told) -> None:
+            if not low <= value <= high:
+                wrong.append(f"{told.name} ({told.end}): {what} is {value}, not {low} to {high}: {told}")
+
+        for kind, name in CONSUMER.items():
+            check(kind, getattr(stats, name), events[kind], getattr(stats, name))
+        returned, raised = ledger.returned[told.name], ledger.raised[told.name]
+        unmade = told.unmade  # the store did not answer a process that was suspended
+        # A stop may end while a handler that has returned still waits for its deletes: those of each running call.
+        running = report.plan.concurrency * (report.plan.batch.max_size if report.plan.batch else 1)
+        cut_off = {"killed": returned + raised, "stopped": running, "running": 0}[told.end]
+        # Not counted when the consumer waited for the delete, as in a FIFO group, and it failed.
+        check("processed", returned - engine["ack_failures"] - cut_off, stats.processed, returned)
+        check("failed", raised + unmade - cut_off, stats.failed, raised + unmade)
+        if told.end == "killed":
+            continue
+        if told.end == "stopped":
+            check("active", 0, told.health.active + told.health.in_flight + stats.engine.settling, 0)
+        if stats.active or stats.engine.leases or stats.engine.settling:
+            continue
+        failures = engine["retry_failures"] + engine["requeue_failures"]
+        retried = engine["messages_retried"] + engine["messages_requeued"]
+        check("retried", retried, stats.retried, retried + failures)
+        deleted = stats.processed + stats.duplicates + stats.discarded
+        acked = engine["messages_acked"] + engine["ack_failures"]
+        uncounted = returned - stats.processed  # as above, or the stop did not wait for the delete either
+        if not report.plan.settles:
+            check("deletes", engine["messages_acked"] - uncounted, deleted, acked)
+        received = stats.engine.messages_received
+        check("outcomes", received, sum(engine.values()), received)
+    if (received := sum(told.stats.engine.messages_received for told in report.told)) != report.sqs.receives:
+        wrong.append(f"the fleet tells of {received} receives, and there were {report.sqs.receives}")
+    return wrong
 
 
 @pytest.mark.parametrize(
@@ -427,5 +508,6 @@ _PARTS = 6
 def test_nothing_is_given_up_unseen_or_out_of_order_in_a_fleet(part: int) -> None:
     for seed in range(_FIRST + part, _FIRST + _ROUNDS, _PARTS):
         plan = Plan.drawn(seed)
-        problems = _problems(simulate(plan))
+        report = simulate(plan)
+        problems = _problems(report) + _wrong_reports(report)
         assert not problems, f"{plan}\n" + "\n".join(problems[:5])

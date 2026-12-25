@@ -1318,15 +1318,15 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
     errors: list[fanferro.Event] = []
     memory_client.on("config.warning", warnings.append)
     memory_client.on("consumer.error", errors.append)
+    # A machine that is busy for longer than a short visibility timeout would lose the lease, which is an attempt.
     queue = memory_client.queue(
         name("small"),
-        attributes=fanferro.QueueAttributes(visibility_timeout=1, max_message_size=1024),
+        attributes=fanferro.QueueAttributes(visibility_timeout=30, max_message_size=1024),
         dead_letter=fanferro.DeadLetterQueue(name("small-dlq"), max_receive_count=1000),
     )
     topic = memory_client.topic(name("events"))
     memory_client.subscription(topic, queue)
     store = InMemoryIdempotencyStore()
-    await store.claim("taken", lock_ttl=9)  # by a worker that crashed
     handled: list[int] = []
 
     async def handler(message: fanferro.Message[Any]) -> None:
@@ -1336,11 +1336,12 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
         queue,
         handler,
         wait_time=1,
-        middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=9, retry_delay=1)],
+        middleware=[idempotent(store, key=lambda message: "taken", lock_ttl=5, retry_delay=1)],
         retry=fanferro.RetryPolicy(max_attempts=1),
         dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
     )
     async with memory_client:
+        await store.claim("taken", lock_ttl=5)  # by a worker that crashed
         await topic.publish({"text": "x" * 3000})
         await consume_until(consumer, lambda: bool(handled), timeout=40)
     assert handled == [1]

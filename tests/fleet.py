@@ -38,6 +38,14 @@ if TYPE_CHECKING:
 _ARN = "arn:aws:sqs:us-east-1:000000000000:"
 ONE_BY_ONE = 900.0
 """How long a consumer receives one message at a time (the constant of poller.rs)."""
+FAILURES = {
+    "acked": "ack_failures",
+    "retried": "retry_failures",
+    "released": "release_failures",
+    "requeued": "requeue_failures",
+    "dead_lettered": "dead_letter_failures",
+}
+"""What the engine counts for a settlement that failed."""
 _EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC)
 
 
@@ -98,6 +106,7 @@ class Sqs:
         self.dead: list[tuple[int, str]] = []
         """The dead-letter queue: the message's number, and who moved it there."""
         self.history: collections.defaultdict[int, list[str]] = collections.defaultdict(list)
+        self.receives = 0
         self._sequence = 0
         self._arrived = asyncio.Event()
 
@@ -126,6 +135,7 @@ class Sqs:
         taken = [m for m in self.messages if m.visible_at <= now and m.group not in blocked][:limit]
         for message in taken:
             message.receives += 1
+            self.receives += 1
             message.visible_at = now + self.visibility
         return [(message, message.receives) for message in taken]
 
@@ -165,8 +175,10 @@ class _Delivery:
         self.raw_body = stored.wire.body
         self.raw_attributes = stored.wire.attributes
         self.lease_status = "buffered"
+        self._ended = False
         self.copy_refused = False
         self.remaining_visibility = engine.sqs.visibility
+        self.visible_until = asyncio.get_running_loop().time() + engine.sqs.visibility
         self.sent_at = self.received_at = self.first_received_at = _EPOCH
 
     @property
@@ -183,47 +195,58 @@ class _Delivery:
     def mark_awaited(self, waiting_handlers: int | None = None) -> None:
         pass
 
-    async def _settle(self, *calls: Callable[[], None]) -> None:
+    async def _settle(self, kind: str, *calls: Callable[[], None]) -> None:
         engine, sqs = self._engine, self._engine.sqs
         if self.lease_status not in ("buffered", "active"):
+            if not self._ended:
+                self._ended = True
+                engine.counters[FAILURES[kind]] += 1
             raise LeaseError(f"the message is {self.lease_status}")
+        self._ended = True
         deletes = len(calls) == 2 or calls[0] == self._delete
         self.lease_status = "settling"
         try:
             for call in calls:
                 await engine.process.gate(engine.process.latency())
-                if call == self._delete and not sqs.held(self._stored, self._handle):
+                deleted = not sqs.fifo and self._stored not in sqs.messages  # again: that changes nothing
+                if call == self._delete and not deleted and not sqs.held(self._stored, self._handle):
                     raise LeaseError("the receipt handle has expired")
                 call()
             if deletes:
                 await engine.process.gate(engine.process.latency())
+            engine.counters[f"messages_{kind}"] += 1
+        except LeaseError:
+            engine.counters[FAILURES[kind]] += 1
+            raise
         finally:
             self.lease_status = "settled"
             engine.leases.pop(self, None)
             engine.freed.set()
 
     def _delete(self) -> None:
-        self._engine.sqs.messages.remove(self._stored)
+        if self._stored in self._engine.sqs.messages:
+            self._engine.sqs.messages.remove(self._stored)
         self._engine.sqs.changed()
 
     def _change(self, delay: float) -> Callable[[], None]:
         def change() -> None:
             sqs = self._engine.sqs
-            if not sqs.held(self._stored, self._handle):
+            late = asyncio.get_running_loop().time() >= self.visible_until  # the engine drops only those it repeats
+            if late or not sqs.held(self._stored, self._handle):
                 raise LeaseError("the receipt handle has expired")
             self._stored.visible_at = asyncio.get_running_loop().time() + math.ceil(delay)
             sqs.changed()
 
         return change
 
-    def _begin(self, *calls: Callable[[], None]) -> asyncio.Future[None]:
+    def _begin(self, kind: str, *calls: Callable[[], None]) -> asyncio.Future[None]:
         # Like the engine's: it has begun when it is made, and goes on when its awaiter is cancelled.
         loop = asyncio.get_running_loop()
         answer: asyncio.Future[None] = loop.create_future()
 
         async def settle() -> None:
             try:
-                await self._settle(*calls)
+                await self._settle(kind, *calls)
             except LeaseError as error:
                 if not answer.done():
                     answer.set_exception(error)
@@ -243,26 +266,26 @@ class _Delivery:
         self._engine.freed.set()
 
     def ack_in_background(self) -> None:
-        self._begin(self._delete)
+        self._begin("acked", self._delete)
 
     def ack(self) -> Awaitable[None]:
-        return self._begin(self._delete)
+        return self._begin("acked", self._delete)
 
     def nack(self, delay: float) -> Awaitable[None]:
-        return self._begin(self._change(delay))
+        return self._begin("retried", self._change(delay))
 
     def release(self) -> Awaitable[None]:
-        return self._begin(self._change(0))
+        return self._begin("released", self._change(0))
 
     def extend(self, timeout: float) -> Awaitable[None]:
-        return self._begin(self._change(timeout))
+        raise NotImplementedError
 
     def dead_letter(self, reason: str, details: Any = None, *, patient: bool = True) -> Awaitable[None]:
         def copy() -> None:
             self._engine.sqs.dead.append((self._stored.number, reason))
             self._engine.sqs.note(self._stored.number, f"dead-lettered: {reason}")
 
-        return self._begin(copy, self._delete)
+        return self._begin("dead_lettered", copy, self._delete)
 
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
@@ -272,7 +295,7 @@ class _Delivery:
             copied = wire.replace(attributes=attributes)
             self._engine.sqs.send(copied, self._stored.group, delay or 0)
 
-        return self._begin(copy, self._delete)
+        return self._begin("requeued", copy, self._delete)
 
 
 def _holds_up_others(received: list[tuple[_Stored, int]], one: bool) -> bool:
@@ -291,6 +314,7 @@ class _Engine:
         self.leases: dict[_Delivery, None] = {}  # in order, so that a seed runs alike
         self.settling: dict[asyncio.Future[None], None] = {}
         self.freed = asyncio.Event()
+        self.counters: collections.Counter[str] = collections.Counter()
         self._buffered: list[_Delivery] = []
         self._ready = asyncio.Event()
         self._receiving = True
@@ -319,6 +343,7 @@ class _Engine:
                 self.sqs.note(stored.number, f"{self.process.name} receives it ({handle})")
                 delivery = _Delivery(self, stored, handle)
                 self.leases[delivery] = None
+                self.counters["messages_received"] += 1
                 self._buffered.append(delivery)
             if received:
                 self._ready.set()
@@ -334,6 +359,7 @@ class _Engine:
             for lease in list(self.leases):
                 if self.sqs.held(lease._stored, lease._handle):
                     lease._stored.visible_at = max(now + visibility, lease._stored.visible_at)
+                    lease.visible_until = now + visibility
                 elif lease.lease_status in ("buffered", "active"):
                     lease.lease_status = "lost"
                     self.leases.pop(lease, None)
@@ -346,6 +372,19 @@ class _Engine:
         await self.process.gate()
         batch, self._buffered = self._buffered[:limit], self._buffered[limit:]
         return batch
+
+    def stats(self) -> dict[str, Any]:
+        metrics = {**self.counters, "in_flight": len(self.leases), "settling": len(self.settling)}
+        return {
+            "state": "running",
+            "paused": False,
+            "leases": len(self.leases),
+            "available_permits": 0,
+            "metrics": metrics,
+        }
+
+    def receive_health(self) -> dict[str, Any]:
+        return {}
 
     def drain_buffered(self) -> list[_Delivery]:
         batch, self._buffered = self._buffered, []
@@ -377,6 +416,19 @@ class _Engine:
         self._tasks[1].cancel()
 
 
+@dataclasses.dataclass
+class Told:
+    """What a process told of its work when it ended (or when it was killed)."""
+
+    name: str
+    end: str
+    events: collections.Counter[str]
+    stats: fanferro.ConsumerStats
+    health: fanferro.ConsumerHealth
+    unmade: int
+    """Handler calls that could not be made."""
+
+
 class Process:
     """One process of the fleet."""
 
@@ -386,7 +438,10 @@ class Process:
         self.dead = False
         self.suspended_until = 0.0
         self.engine: _Engine | None = None
+        self.events: collections.Counter[str] = collections.Counter()
+        self.unmade = 0
         client = memory_client()
+        client.on("*", self._count)
         client._core_client = SimpleNamespace(consumer=self._engine)  # type: ignore[assignment]
         client._acquire_pump = client._release_pump = lambda: None  # type: ignore[method-assign]
         queue = client.queue("orders.fifo" if fleet.sqs.fifo else "orders")
@@ -403,6 +458,15 @@ class Process:
     def _engine(self, config: dict[str, Any], _envelopes: object) -> _Engine:
         self.engine = _Engine(self, config)
         return self.engine
+
+    def _count(self, event: fanferro.Event) -> None:
+        if event.kind != "message.failed" or not event.message.startswith("retries exhausted after"):
+            self.events[event.kind] += 1
+            self.unmade += event.message.startswith("handler could not run")
+
+    def tell(self, end: str) -> None:
+        stats, health = self.consumer.stats(), self.consumer.health()
+        self.fleet.told.append(Told(self.name, end, self.events.copy(), stats, health, self.unmade))
 
     def holds(self) -> list[int]:
         """The numbers of the messages it received and has not settled yet."""
@@ -463,6 +527,8 @@ class Fleet:
         self.never = asyncio.Event()
         """What the tasks of dead processes wait for: it keeps them from the garbage collector."""
         self.processes: list[Process] = []
+        self.told: list[Told] = []
+        """The reports of each process, in the order they ended."""
         self._started = 0
 
     async def start(self) -> Process:
@@ -473,17 +539,21 @@ class Fleet:
         return process
 
     def kill(self, process: Process) -> None:
+        process.tell("killed")
         process.dead = True
         self.processes.remove(process)
 
     async def stop(self, process: Process) -> None:
         self.processes.remove(process)
         await process.consumer.stop()
+        if not process.dead:
+            process.tell("stopped")
 
     async def end(self) -> None:
         """Ends what is left, with no effect on the queue."""
         self.over = True
         for process in self.processes:
+            process.tell("running")
             process.dead = True
         # Some begin others as they end: a cancelled stop finishes its cleaning up.
         for _ in range(10):
