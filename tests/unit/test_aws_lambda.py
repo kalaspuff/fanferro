@@ -1095,24 +1095,25 @@ async def test_an_invocation_waits_for_an_earlier_message_that_is_settled_as_it_
 async def _on_a_fast_enough_machine[T](
     monkeypatch: pytest.MonkeyPatch, invoke: Callable[[float, list[fanferro.Event]], Awaitable[T]]
 ) -> tuple[T, list[fanferro.Event]]:
-    """What ``invoke`` returns, and its events, once no pause kept its handler from starting or ending in time.
+    """What ``invoke`` returns, and its events, once no pauses kept its handler from starting or ending in time.
 
-    It gets the seconds of grace after an invocation's deadline: longer ones after each try that a pause of the event
-    loop spoiled. A message that was cut off without one is the test's to judge.
+    It gets the seconds of grace after an invocation's deadline: longer ones after each try that pauses of the event
+    loop spoiled, which add up. A message that was cut off without any is the test's to judge.
     """
-    longest = 0.0
+    paused = 0.0
 
     async def watch() -> None:
-        nonlocal longest
+        nonlocal paused
         while True:
             before = time.monotonic()
-            await asyncio.sleep(0.01)
-            longest = max(longest, time.monotonic() - before - 0.01)
+            await asyncio.sleep(0.005)
+            late = time.monotonic() - before - 0.005
+            paused += late if late > 0.002 else 0.0  # less is what a timer always takes
 
     for grace in (1.0, 3.0, 10.0):
         monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", grace)
         events: list[fanferro.Event] = []
-        longest = 0.0
+        paused = 0.0
         watching = asyncio.create_task(watch())
         try:
             async with asyncio.timeout(3 * grace + 5):
@@ -1121,9 +1122,9 @@ async def _on_a_fast_enough_machine[T](
             watching.cancel()
         released = any(event.kind == "message.released" for event in events)  # before its handler started
         cut_off = released or any("unfinished message tasks" in event.message for event in events)
-        if not cut_off or longest < 0.02 * grace:
+        if not cut_off or paused < 0.02 * grace:
             return result, events
-    raise AssertionError(f"pauses of the event loop of up to {longest:.1f} s cut the message off each time")
+    raise AssertionError(f"pauses of the event loop ({paused:.1f} s in all) cut the message off each time")
 
 
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
