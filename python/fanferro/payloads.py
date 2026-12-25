@@ -97,7 +97,7 @@ class LargePayloads:
     bucket_owner: str | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, LargePayloads)
         if not self.bucket:
             raise ConfigurationError("bucket must not be empty")
         if self.bucket_owner is not None:
@@ -196,7 +196,7 @@ class PayloadFetch:
     verify_checksum: bool = True
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, PayloadFetch)
         for bucket, owner in self.bucket_owners.items():
             _check_account_id(owner, f"bucket_owners[{bucket!r}]")
 

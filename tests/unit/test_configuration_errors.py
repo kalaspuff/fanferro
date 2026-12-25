@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 import pickle
 import re
+import threading
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar, cast
+from unittest.mock import Mock
 
 import pytest
 
@@ -193,6 +196,43 @@ def test_the_error_says_what_to_write(create: Callable[[], object], text: str | 
         create()
         return
     with pytest.raises((TypeError, fanferro.ConfigurationError), match=re.escape(text)):
+        create()
+
+
+class _Policy(fanferro.RetryPolicy):
+    """An application's own."""
+
+    shared: ClassVar[int] = 3
+
+
+def test_subclasses_are_checked_as_what_they_extend() -> None:
+    assert _Policy(max_attempts=2).max_attempts == 2
+    with pytest.raises(fanferro.ConfigurationError, match="strategy must be"):
+        _Policy(strategy="bogus")  # type: ignore[arg-type]
+
+
+def test_mocks_and_objects_of_ones_own_are_taken() -> None:
+    class OnlyWraps:
+        def wrap(self, payload: Any) -> Any: ...
+
+    mock: Any = Mock(return_value=None)  # it has any attribute: looking for the function of a partial never ended
+    assert fanferro.RetryPolicy(classify=mock).decide(ValueError()) == "retry"
+    fanferro.Client(naming=mock, envelope=cast("Any", OnlyWraps()), codecs=(codec for codec in ()))
+    idempotent(Mock(), key=functools.partial(lambda prefix, message: prefix + message.id, "orders:"))
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        lambda: fanferro.Client(envelope=logging.getLogger("x")),  # type: ignore[arg-type]  # both have a name
+        lambda: fanferro.Client(codecs=["json"]),  # type: ignore[list-item]  # "json".encode()
+        lambda: idempotent(threading.Lock()),  # type: ignore[arg-type]  # release()
+        lambda: fanferro.PayloadFetch(allowed_buckets=(name for name in ["a"])),  # type: ignore[arg-type]
+    ],
+    ids=["envelope", "codecs", "store", "generator"],
+)
+def test_what_is_only_a_little_like_it_is_refused(create: Callable[[], object]) -> None:
+    with pytest.raises(TypeError):
         create()
 
 

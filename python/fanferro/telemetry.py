@@ -87,7 +87,7 @@ class Propagation:
     propagator: TextMapPropagator | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Propagation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +113,7 @@ class Telemetry:
     meter_provider: MeterProvider | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Telemetry)
 
     @classmethod
     def disabled(cls) -> Telemetry:

@@ -315,7 +315,7 @@ class LoggingConfig:
     formatter: Callable[[Event], str] | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, LoggingConfig)
 
     def level_for(self, kind: EventKind) -> int | None:
         """The level ``kind`` is logged at, or ``None`` when it is not logged."""

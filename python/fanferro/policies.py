@@ -134,7 +134,7 @@ class RetryPolicy:
     dead_letter_unknown: bool = False
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, RetryPolicy)
         check_function(self.classify, "classify")
         if self.max_attempts is not None and self.max_attempts < 1:
             raise ConfigurationError("max_attempts must be at least 1 (or None)")
@@ -197,7 +197,7 @@ class DeadLetterPolicy:
     include_error: bool = True
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, DeadLetterPolicy)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -272,7 +272,7 @@ class Heartbeat:
     max_duration: Duration | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Heartbeat)
 
     def to_core(self) -> dict[str, object]:
         """The core representation."""
@@ -299,7 +299,7 @@ class RateLimit:
     burst: int | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, RateLimit)
         if not 0 < self.per_second < math.inf:  # also NaN
             raise ConfigurationError(f"per_second must be positive and finite, got {self.per_second!r}")
         if self.burst is not None and self.burst < 1:

@@ -228,7 +228,7 @@ class Fallback:
     handler: Callable[[ProvisioningFailure], FallbackResult | Awaitable[FallbackResult]]
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Fallback)
 
 
 type FailureMode = Literal["raise", "log", "ignore"] | Fallback
@@ -259,7 +259,7 @@ class Provisioning:
     on_error: FailureMode = "raise"
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Provisioning)
 
     @classmethod
     def existing(cls, **overrides: Unpack[ProvisioningOverrides]) -> Provisioning:
@@ -299,7 +299,7 @@ class Kms:
     data_key_reuse: Duration | None = None
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, Kms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +309,7 @@ class SqsManagedEncryption:
     enabled: bool = True
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, SqsManagedEncryption)
 
 
 def _bool(value: bool) -> str:
@@ -359,7 +359,7 @@ class QueueAttributes:
     extra: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, QueueAttributes)
 
     def to_aws(self) -> dict[str, str]:
         """AWS attribute names and values."""
@@ -427,7 +427,7 @@ class TopicAttributes:
     extra: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, TopicAttributes)
 
     def to_aws(self) -> dict[str, str]:
         """AWS attribute names and values."""
@@ -495,7 +495,7 @@ class DeadLetterQueue:
     prefixed: bool = True
 
     def __post_init__(self) -> None:
-        check_fields(self)
+        check_fields(self, DeadLetterQueue)
         if self.max_receive_count is not None and not 1 <= self.max_receive_count <= 1000:
             raise ConfigurationError("max_receive_count must be between 1 and 1000 (or None for the default)")
 

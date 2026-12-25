@@ -14,7 +14,7 @@ import inspect
 import sys
 import types
 import typing
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import Any, Literal
 
 from fanferro._utils import Duration, is_async_callable, seconds, unwrap_alias
@@ -81,9 +81,11 @@ def _is_function(annotation: Any) -> bool:
     return kind is collections.abc.Callable or "__call__" in _protocol(kind)
 
 
-def _protocol(kind: Any) -> frozenset[str]:
-    """The members of a protocol, none for other types (``typing.get_protocol_members()`` came with Python 3.13)."""
-    return frozenset(kind.__protocol_attrs__) if getattr(kind, "_is_protocol", False) else frozenset()
+def _protocol(kind: Any) -> list[str]:
+    """The methods of a protocol, none for other types (``typing.get_protocol_members()`` came with Python 3.13)."""
+    if not getattr(kind, "_is_protocol", False):
+        return []
+    return [name for name in kind.__protocol_attrs__ if callable(getattr(kind, name, None))]
 
 
 def _fits(value: object, annotation: Any) -> bool:
@@ -103,9 +105,10 @@ def _fits(value: object, annotation: Any) -> bool:
     if kind is type:
         bound = arguments[0] if arguments else object
         return isinstance(value, type) and (not isinstance(bound, type) or issubclass(value, bound))
-    if members := _protocol(kind):
+    if methods := _protocol(kind):
         # Applications write these: what lacks a method that is seldom used works for them.
-        return any(hasattr(value, name) for name in members)
+        found = sum(callable(getattr(value, name, None)) for name in methods)
+        return 2 * found >= len(methods) and not isinstance(value, str | bytes)  # a string has an encode(), too
     if issubclass(kind, enum.StrEnum):
         return value in list(kind)  # its text will do as well
     if not issubclass(kind, Iterable) or kind is str or not arguments:
@@ -115,10 +118,11 @@ def _fits(value: object, annotation: Any) -> bool:
         return isinstance(value, Mapping) and all(
             _matches(key, keys) and _matches(item, values) for key, item in value.items()
         )
-    # Any iterable will do for a sequence, as they are copied; only what can be read again is looked into.
-    if isinstance(value, str | bytes | Mapping) or not isinstance(value, Iterable if kind is not tuple else tuple):
+    # A set will do for a sequence. What can be read once only does where that is what is asked for, and is left unread.
+    wanted = kind if kind in (tuple, Iterable) else Collection
+    if isinstance(value, str | bytes | Mapping) or not isinstance(value, wanted):
         return False
-    return not isinstance(value, collections.abc.Collection) or all(_matches(item, arguments[0]) for item in value)
+    return not isinstance(value, Collection) or all(_matches(item, arguments[0]) for item in value)
 
 
 def _matches(value: object, annotation: Any) -> bool:
@@ -183,11 +187,10 @@ def check_options(function: Callable[..., Any], given: Mapping[str, object], *, 
             _check(name, given[name], annotation)
 
 
-def check_fields(options: Any, *, but: tuple[str, ...] = ()) -> None:
-    """Checks the fields of a dataclass as :func:`check_options` does arguments."""
-    for name, annotation in _annotations(type(options)).items():
-        if name not in but:
-            _check(name, getattr(options, name), annotation)
+def check_fields(options: Any, owner: type) -> None:
+    """Checks the fields that the dataclass ``owner`` declares, of which ``options`` is one, or one of a subclass."""
+    for name, annotation in _annotations(owner).items():
+        _check(name, getattr(options, name), annotation)
 
 
 def check_function(value: Callable[..., Any] | None, name: str) -> None:
