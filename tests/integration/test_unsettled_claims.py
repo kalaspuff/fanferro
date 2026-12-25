@@ -148,6 +148,36 @@ async def test_the_key_is_free_before_the_message_comes_back(memory_client: fanf
         await consumer.stop()
 
 
+async def test_a_settlement_that_outlasts_the_visibility_timeout_keeps_the_key(
+    memory_client: fanferro.Client, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SQS was slow to delete the message: its key was released meanwhile, and the message ran again.
+    queue = memory_client.queue(name("slow-ack"), attributes=fanferro.QueueAttributes(visibility_timeout=1))
+    kept: list[fanferro.Message[Any]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    store = _Store()
+    consumer = _consumer(memory_client, queue, handle, middleware=[idempotent(store)])
+    settler_ack = type(consumer._settler).ack
+
+    async def slow_ack(settler: Any, message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(1.2)
+        await settler_ack(settler, message)
+
+    monkeypatch.setattr(type(consumer._settler), "ack", slow_ack)
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().processed == 1)
+        with contextlib.suppress(fanferro.FanferroError):  # the lease is over by then
+            await kept[0].ack()
+        await consumer.stop()
+    assert store.told == ["complete"]
+    assert len(kept) == 1
+
+
 @pytest.mark.parametrize("settles", ["retry", "ack"])
 async def test_a_settlement_beside_the_release_drops_no_other_claim(
     memory_client: fanferro.Client, name: Any, settles: str
@@ -174,8 +204,14 @@ async def test_a_settlement_beside_the_release_drops_no_other_claim(
         settled = asyncio.create_task(_settle(kept[0], settles))
         await asyncio.sleep(0.05)
         assert store.told == ["release"]
+        if settles == "ack":
+            settled.cancel()  # not the ack, which goes on
+            [ack] = [task for task in asyncio.all_tasks() if task.get_name() == "fanferro-ack"]
+            ack.cancel()  # the application cancels every task
+            await asyncio.sleep(0.01)
         answers.set()
-        await settled
+        await asyncio.wait([settled])
+        await consumer.stop()
         assert store.told == ["release"] + ["complete"] * (settles == "ack")
         await consumer.stop()
 
@@ -398,15 +434,14 @@ async def test_an_application_that_cancels_every_task_leaves_no_key_behind(
         await consumer.start()
         await wait_for(lambda: consumer.stats().processed == 4)
         acked = kept[0].ack()
+        stopping = asyncio.create_task(consumer.stop() if when == "meanwhile" else asyncio.sleep(0))
         if when == "meanwhile":
-            stopping = asyncio.create_task(consumer.stop())
             await wait_for(lambda: begun >= 4, interval=0.001)
         for task in asyncio.all_tasks() - {asyncio.current_task()}:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await consumer.stop()
-        if when == "meanwhile":
-            await asyncio.wait([stopping])
+        await asyncio.wait([stopping])
         assert sorted(first.told) == sorted(second.told) == ["complete", "release", "release", "release"]
         assert (first._size(), second._size()) == (1, 1)
         assert acked.done()

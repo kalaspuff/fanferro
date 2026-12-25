@@ -263,14 +263,14 @@ class _Held:
     good holds it no longer.
     """
 
-    __slots__ = ("_came_back", "_consumer", "_ends", "_ids", "_lock", "_task", "_timer", "id", "settled")
+    __slots__ = ("_came_back", "_consumer", "_ends", "_ids", "_task", "_timer", "_told", "id", "settled")
 
     def __init__(self, message: Message[Any], consumer: Consumer) -> None:
         self._consumer = consumer
         self.id = message.id
         self._ids = _ids(message)
         self._ends: list[Callable[[_Held, bool], Awaitable[None]]] = []
-        self._lock = asyncio.Lock()  # what the middleware is told keeps its order
+        self._told: asyncio.Future[None] | None = None  # resolved once the middleware was told what it was told last
         self._timer: asyncio.TimerHandle | None = None
         self._task: asyncio.Task[None] | None = None  # kept: the loop holds tasks weakly
         self._came_back = False  # the middleware was told so, or is being told
@@ -303,6 +303,8 @@ class _Held:
     async def settle(self, message: Message[Any], settlement: Awaitable[None]) -> None:
         """Runs a ``settlement`` of ``message``, then tells the middleware what became of it."""
         settled = self.settled = asyncio.get_running_loop().create_future()
+        if self._timer is not None:  # the settlement decides, even if it takes longer
+            self._timer.cancel()
         self._consumer._held.add(self)  # again, when its visibility timeout has run out
         try:
             await settlement
@@ -321,14 +323,18 @@ class _Held:
         untold = processed or not self._came_back
         self._came_back = self._came_back or not processed
         cancelled: asyncio.CancelledError | None = None
+        before, told = self._told, asyncio.get_running_loop().create_future()
+        self._told = told
         try:
-            async with self._lock:  # also waits for what is being told
-                for end in reversed(self._ends) if untold else ():
-                    try:
-                        await end(self, processed)
-                    except asyncio.CancelledError as error:
-                        cancelled = error
+            if before is not None:
+                cancelled = await _outlast(before)
+            for end in reversed(self._ends) if untold else ():
+                try:
+                    await end(self, processed)
+                except asyncio.CancelledError as error:
+                    cancelled = error
         finally:
+            told.set_result(None)
             self._consumer._held.discard(self)
         if cancelled is not None:
             raise cancelled
