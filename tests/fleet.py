@@ -89,6 +89,8 @@ class _Stored:
     visible_at: float
     id: str = dataclasses.field(default_factory=fanferro.new_message_id)
     receives: int = 0
+    handed_back: int = 0
+    """The last receive whose consumer made it visible again itself."""
     held_until: float = 0.0
     """When its visibility was to end, if a receive before the last one made it visible sooner."""
 
@@ -156,8 +158,10 @@ class Sqs:
         return not self.fifo or (message.receives == handle and message.visible_at > asyncio.get_running_loop().time())
 
     def taken(self, message: _Stored, handle: int) -> bool:
-        """Whether a later receive than that of ``handle`` holds the message."""
-        return message.receives != handle and message.visible_at > asyncio.get_running_loop().time()
+        """Whether a later receive than that of ``handle`` holds the message (not one that postponed it itself)."""
+        if message.receives in (handle, message.handed_back):
+            return False
+        return message.visible_at > asyncio.get_running_loop().time()
 
     async def wait(self) -> None:
         """Until something may have become visible."""
@@ -190,7 +194,7 @@ class _Delivery:
         self.copy_refused = False
         self.remaining_visibility = engine.sqs.visibility
         self.visible_until = asyncio.get_running_loop().time() + engine.sqs.visibility
-        self.lapsed = False
+        self.shared = False
         self.sent_at = self.received_at = self.first_received_at = _EPOCH
 
     @property
@@ -240,19 +244,22 @@ class _Delivery:
             self._engine.sqs.messages.remove(self._stored)
         self._engine.sqs.changed()
 
-    def lapse(self) -> bool:
-        """Whether the message was visible at some time since it was received: another may hold it."""
-        self.lapsed = self.lapsed or asyncio.get_running_loop().time() >= self.visible_until
-        return self.lapsed
+    def visible(self) -> bool:
+        """Whether the message is visible by itself by now, and another may hold it."""
+        return asyncio.get_running_loop().time() >= self.visible_until
 
     def _change(self, delay: float) -> Callable[[], None]:
         def change() -> None:
             sqs, now = self._engine.sqs, asyncio.get_running_loop().time()
-            if self.lapse() or not sqs.held(self._stored, self._handle):
+            if (self.visible() and not sqs.fifo) or not sqs.held(self._stored, self._handle):
                 raise LeaseError("the visibility of the message has run out")
             if sqs.taken(self._stored, self._handle):
                 self._stored.held_until = self._stored.visible_at
-            self._stored.visible_at = now + math.ceil(delay)
+            elif self._stored.receives == self._handle:
+                self._stored.handed_back = self._handle
+                self._stored.held_until = 0.0
+            hidden = max(delay, sqs.visibility) if self.shared else delay
+            self._stored.visible_at = now + math.ceil(hidden)
             sqs.changed()
 
         return change
@@ -307,7 +314,7 @@ class _Delivery:
 
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
-            if self.lapse():
+            if self.visible() or self.shared:
                 raise LeaseError("the visibility of the message has run out")
             if self._engine.sqs.taken(self._stored, self._handle):
                 self._engine.sqs.needless.append(self._stored.number)
@@ -380,7 +387,7 @@ class _Engine:
             now = asyncio.get_running_loop().time()
             for lease in list(self.leases):
                 if self.sqs.held(lease._stored, lease._handle):
-                    lease.lapse()
+                    lease.shared = lease.shared or (lease.visible() and not self.sqs.fifo)  # EngineInner::hidden_for
                     lease._stored.visible_at = max(now + visibility, lease._stored.visible_at)
                     lease.visible_until = now + visibility
                 elif lease.lease_status in ("buffered", "active"):

@@ -645,3 +645,32 @@ async def test_a_handler_that_outlasts_its_claim_leaves_that_of_the_next_one(how
         await consumer.stop()
     assert store.told == []
     assert await store.claim("key", lock_ttl=60) == Claim.IN_PROGRESS
+
+
+async def test_a_message_postponed_after_its_visibility_ran_out_uses_no_attempt() -> None:
+    # No copy is sent then, as another consumer may have the message, which comes back itself.
+    client = memory_client()
+    queue = client.queue("postponed-late")
+    store = _Store()
+    attempts: list[int] = []
+
+    async def slow_at_first(message: fanferro.Message[Any], call_next: Callable[[fanferro.Message[Any]], Any]) -> None:
+        attempts.append(message.attempt)
+        if len(attempts) == 1:
+            await asyncio.sleep(1.3)
+        await call_next(message)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        pass
+
+    middleware = [slow_at_first, idempotent(store, key=lambda message: "key", retry_delay=1)]
+    options: dict[str, Any] = {"concurrency": 1, "prefetch": 0, "visibility_timeout": 1, "heartbeat": False}
+    consumer = client.consumer(queue, handle, wait_time=1, middleware=middleware, **options)
+    async with client:
+        await store.claim("key", lock_ttl=60)
+        await queue.send({"n": 1})
+        await consumer.start()
+        await wait_for(lambda: len(attempts) >= 3)
+        await consumer.stop()
+    assert set(attempts) == {1}
+    assert consumer.stats().engine.requeue_failures == 1

@@ -92,9 +92,25 @@ pub(crate) struct LeaseEntry {
     /// The visibility ran out while the lease was held, and was reported (once per lease, see
     /// [`LeaseEntry::lapse`]); set from the start where the engine cannot tell (`external`).
     pub lapsed: bool,
+    /// The message was visible for a while before it was extended again: another consumer may have received it.
+    pub shared: bool,
+}
+
+/// What is known of a message whose lease was left ([`Lease::leave`]).
+#[derive(Debug, Default)]
+struct Left {
+    visible_until: Option<Instant>,
+    /// See [`LeaseEntry::shared`].
+    shared: bool,
 }
 
 impl LeaseEntry {
+    /// Notes an extension by `timeout` that was sent at `started` (`watched`: [`EngineInner::watches_visibility`]).
+    pub(crate) fn extended(&mut self, started: Instant, timeout: Duration, watched: bool) {
+        self.shared |= watched && self.visible_until <= started;
+        self.visible_until = started + timeout;
+    }
+
     /// When the message's visibility ran out by `now` while the lease was held and this was not
     /// reported yet: marks it reported and returns how long ago it ran out.
     ///
@@ -131,7 +147,7 @@ pub struct Lease {
     /// Settling slot: held while the settlement is in progress.
     settling: Mutex<Option<OwnedSemaphorePermit>>,
     /// When the message becomes visible by itself, once the lease was left (see [`Lease::leave`]).
-    left: Mutex<Option<Instant>>,
+    left: Mutex<Left>,
     settled: AtomicBool,
     /// See [`Lease::copy_refused`].
     copy_refused: AtomicBool,
@@ -206,7 +222,7 @@ impl Lease {
             message,
             permit: Mutex::new(permit),
             settling: Mutex::new(None),
-            left: Mutex::new(None),
+            left: Mutex::default(),
             settled: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
@@ -257,8 +273,14 @@ impl Lease {
 
     /// When the message becomes visible by itself, or did, if known ([`EngineInner::visible_until`]).
     fn visible_until(&self) -> Option<Instant> {
-        let left = *self.left.lock();
+        let left = self.left.lock().visible_until;
         self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry)).or(left)
+    }
+
+    /// See [`LeaseEntry::shared`].
+    fn is_shared(&self) -> bool {
+        let left = self.left.lock().shared;
+        self.inner.leases.lock().get(&self.id).map_or(left, |entry| entry.shared)
     }
 
     /// Stops protecting the message without settling it: heartbeats stop, its in-flight slot is
@@ -272,7 +294,7 @@ impl Lease {
         {
             let mut leases = self.inner.leases.lock();
             if let Some(entry) = leases.remove(&self.id) {
-                *self.left.lock() = self.inner.visible_until(&entry);
+                *self.left.lock() = Left { visible_until: self.inner.visible_until(&entry), shared: entry.shared };
                 self.inner.metrics.in_flight.add(-1);
             }
         }
@@ -403,7 +425,7 @@ impl Lease {
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
         if matches!(kind, SettleKind::Visibility(_)) {
-            command.visible_until = self.visible_until();
+            command.visible_until = self.inner.handed_back_until(self.visible_until());
         }
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
@@ -471,7 +493,7 @@ impl Lease {
     /// [`Lease::nack`] once its settlement began.
     async fn go_back(&self, delay: Duration) -> Result<()> {
         self.inner.after_extension(self.id).await;
-        let delay = self.cap_visibility(self.inner.visibility_floor(delay));
+        let delay = self.cap_visibility(self.inner.hidden_for(delay, self.is_shared()));
         let result = self.settle(SettleKind::Visibility(delay)).await;
         self.finish(Outcome::Retried, &result);
         if result.is_ok() {
@@ -495,7 +517,8 @@ impl Lease {
             return result;
         }
         self.inner.after_extension(self.id).await;
-        let result = self.settle(SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO))).await;
+        let hidden = self.inner.hidden_for(Duration::ZERO, self.is_shared());
+        let result = self.settle(SettleKind::Visibility(hidden)).await;
         self.finish(Outcome::Released, &result);
         result
     }
@@ -520,15 +543,20 @@ impl Lease {
         self.settle(SettleKind::Extend(timeout)).await?;
         if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
             let settings = &self.inner.settings;
-            entry.visible_until = started + timeout;
+            entry.extended(started, timeout, self.inner.watches_visibility());
             // A heartbeat sets the visibility to `extend_by`: it must not shorten a longer extension,
             // so it takes over when as little is left as after its own extensions.
             let takeover =
                 (started + timeout).checked_sub(settings.extend_by).map(|at| at + settings.heartbeat_interval);
             entry.next_heartbeat =
                 (started + settings.heartbeat_interval.min(timeout / 2)).max(takeover.unwrap_or(started));
-        } else if let Some(left) = self.left.lock().as_mut() {
-            *left = started + timeout;
+        } else {
+            let mut left = self.left.lock();
+            if let Some(until) = left.visible_until.replace(started + timeout) {
+                left.shared |= self.inner.watches_visibility() && until <= started;
+            } else {
+                left.visible_until = None; // not known
+            }
         }
         Ok(())
     }
@@ -737,7 +765,7 @@ impl Lease {
     /// same delay ([`Lease::copy_refused`]).
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
-        if self.visible_until().is_some_and(|until| until <= Instant::now()) {
+        if self.is_shared() || self.visible_until().is_some_and(|until| until <= Instant::now()) {
             // A copy would be handled beside the message itself.
             let result = Err(too_late());
             self.finish(Outcome::Requeued, &result);
@@ -814,7 +842,7 @@ impl Drop for Lease {
         // Dropped without settlement: stop heartbeating and make the message visible again, once
         // an extension in flight ended (it would hide the message again).
         let inner = self.inner.clone();
-        let visible_until = inner.visible_until(&entry);
+        let visible_until = inner.handed_back_until(inner.visible_until(&entry));
         let message = self.message.clone();
         let release = move || {
             if let Some(queue) = inner.settle_queue() {
@@ -823,7 +851,7 @@ impl Drop for Lease {
                 let counted = Reply::Callback(Box::new(move |result| {
                     engine.report_release(&message.message_id, &result);
                 }));
-                let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
+                let timeout = SettleKind::Visibility(inner.hidden_for(Duration::ZERO, entry.shared));
                 let mut command = SettleCommand::new(handle, timeout, Some(counted));
                 command.visible_until = visible_until;
                 let _ = queue.push(command);

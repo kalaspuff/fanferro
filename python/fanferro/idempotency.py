@@ -346,7 +346,7 @@ class IdempotencyMiddleware:
         """Ends the claim of a message that its handler left, now that it is settled or comes back."""
         if processed:
             await self._complete(held, key)
-        elif time.monotonic() - claimed < self.lock_ttl:  # as below
+        elif time.monotonic() - claimed < self.lock_ttl:  # as in _give_back()
             await self._release(held, key, repeat=held.settled is None)
 
     async def _complete(self, message: Message[Any] | _Held, key: str) -> None:

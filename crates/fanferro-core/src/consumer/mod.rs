@@ -707,20 +707,33 @@ impl EngineInner {
             // Someone else received the messages, at a time and with a visibility timeout the
             // engine does not know: their lapses cannot be told.
             lapsed: self.settings.external,
+            shared: false,
         }
     }
 
     /// When the message of a lease becomes visible by itself (`None`: whoever received it knows, or an extension may
-    /// have changed it: one that was in flight as the entry was removed does not write its outcome there). Once it was
-    /// visible, that time stays, also when it was extended since: another consumer may hold it from then on.
+    /// have changed it: one that was in flight as the entry was removed does not write its outcome there).
     pub(crate) fn visible_until(&self, entry: &LeaseEntry) -> Option<Instant> {
-        if self.settings.external {
-            return None;
-        }
-        if entry.lapsed {
-            return Some(entry.received_at);
-        }
-        entry.extending.is_none().then_some(entry.visible_until)
+        (!self.settings.external && entry.extending.is_none()).then_some(entry.visible_until)
+    }
+
+    /// When a message that becomes visible then is not to be handed back any more ([`SettleCommand::visible_until`]).
+    /// A FIFO queue tells itself: it refuses the receipt handle, and knows better whether an extension came.
+    pub(crate) fn handed_back_until(&self, visible_until: Option<Instant>) -> Option<Instant> {
+        visible_until.filter(|_| self.watches_visibility())
+    }
+
+    /// Whether only the clock tells that another consumer may have received a message that is held here.
+    pub(crate) fn watches_visibility(&self) -> bool {
+        !self.settings.external && !self.settings.fifo
+    }
+
+    /// How long a message that goes back stays hidden, if `delay` is asked for. One that may be `shared` with another
+    /// consumer stays so for a whole visibility timeout: that ends no lease of the other sooner than it would, or than
+    /// its next heartbeat.
+    pub(crate) fn hidden_for(&self, delay: Duration, shared: bool) -> Duration {
+        let delay = self.visibility_floor(delay);
+        if shared { delay.max(self.settings.visibility_timeout) } else { delay }
     }
 
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it
@@ -1551,10 +1564,10 @@ impl ConsumerEngine {
             let mut replies = Vec::new();
             for (entry, outcome) in remaining {
                 let (reply, receiver) = tokio::sync::oneshot::channel();
-                let visible_until = self.inner.visible_until(&entry);
+                let visible_until = self.inner.handed_back_until(self.inner.visible_until(&entry));
                 let mut command = SettleCommand::new(
                     entry.message.receipt_handle.clone(),
-                    SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO)),
+                    SettleKind::Visibility(self.inner.hidden_for(Duration::ZERO, entry.shared)),
                     Some(Reply::Channel(reply)),
                 );
                 command.urgent = true;

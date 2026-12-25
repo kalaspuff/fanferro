@@ -281,7 +281,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
                 match outcome {
                     Ok(()) => {
                         lease.extension_failures = 0;
-                        lease.visible_until = started + due.timeout;
+                        lease.extended(started, due.timeout, inner.watches_visibility());
                         lease.next_heartbeat = started + interval.min(due.timeout / 2);
                         inner.metrics.lease_extensions.inc();
                         inner.client.events().emit(EventKind::LeaseExtended, || {

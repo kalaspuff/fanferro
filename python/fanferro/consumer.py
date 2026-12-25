@@ -3151,6 +3151,8 @@ class Consumer:
                     message, lambda delivery: delivery.nack(min(itself_after, _MAX_VISIBILITY_DELAY))
                 )
         except (LeaseError, ShutdownError) as settle_error:
+            if copy and not delivery.copy_refused:
+                self._note_handed_back(delivery)  # it comes back itself, and its next receive here is not an attempt
             self._emit(
                 EventKind.MESSAGE_ACK_FAILED,
                 "could not postpone message; it will be redelivered",
