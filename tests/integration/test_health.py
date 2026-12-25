@@ -527,3 +527,18 @@ async def test_consumers_made_side_by_side_replace_none_of_them(
         assert [first.state, second.state] == ["running", "running"]
         memory_client.stop()
         await asyncio.wait_for(run, 10)
+
+
+async def test_the_metrics_name_every_consumer_of_a_queue_as_the_health_does() -> None:
+    # The second hid the first.
+    client = fanferro.testing.memory_client()
+    queue = client.queue("orders")
+    first, second = client.consumer(queue), client.consumer(queue)
+
+    async def handle(message: fanferro.Message[bytes]) -> None: ...
+
+    async with client:
+        for consumer in (first, second):
+            consumer.default(handle)
+            await consumer.start()
+        assert list(client.metrics().consumers) == list(client.health().consumers) == ["orders", "orders#2"]

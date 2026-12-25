@@ -990,6 +990,16 @@ def test_msgspec_decode_errors_leave_out_the_values_of_the_body(target: Any, bod
     assert "SECRET" not in _error_chain(raised.value), _error_chain(raised.value)
 
 
+def test_msgspec_reports_a_body_nested_too_deeply_as_a_decode_error(registry: CodecRegistry) -> None:
+    deep = b'{"any": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"
+
+    class Loose(msgspec.Struct):
+        any: Any
+
+    with pytest.raises(fanferro.DecodeError, match="nested too deeply"):  # it was a RecursionError
+        registry.decode(deep, Loose, "application/json")
+
+
 def test_msgspec_decode_errors_escape_unknown_field_names() -> None:
     class Strict(msgspec.Struct, forbid_unknown_fields=True):
         pass

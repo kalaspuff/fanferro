@@ -66,6 +66,8 @@ INVALID: dict[str, Callable[[], object]] = {
     "sqs_handler timeout_margin": lambda: aws_lambda.sqs_handler(memory_client(), _noop, timeout_margin=61),
     "InMemoryIdempotencyStore": lambda: InMemoryIdempotencyStore(max_entries=0),
     "OutboxRelay": lambda: OutboxRelay(memory_client(), InMemoryOutbox(), max_attempts=0),
+    # With -5 the relay ran, published nothing and said that it was well.
+    "OutboxRelay batch_size": lambda: OutboxRelay(memory_client(), InMemoryOutbox(), batch_size=-5),
     "OutgoingMessage delay": lambda: fanferro.OutgoingMessage({}, delay=-1),
     "codec name": lambda: memory_client().queue("invalid", codec="jsn"),
 }
