@@ -188,7 +188,8 @@ class DeleteMessagesResult:
     """How many messages matched, by message type (``""`` for messages without one): those deleted and
     those in :attr:`not_deleted`, or, in a dry run, those that would be deleted. A dry run on a FIFO
     queue sees the front of each message group only: deleting it brings up the messages counted in
-    :attr:`unreached`, which a real run deletes too if they match."""
+    :attr:`unreached`, which a real run deletes too if they match, unless they are behind a message that does not
+    match or one in flight elsewhere."""
     skipped: int = 0
     """How many messages did not match. They stay in the queue as they were, visible again; only
     their receive count went up."""

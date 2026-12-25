@@ -367,7 +367,8 @@ def sqs_handler(
             source mapping must report them). ``False`` raises
             :class:`~fanferro.errors.BatchItemFailuresError` instead when records failed.
         timeout_margin: Seconds before the invocation times out at which handlers still running
-            are cancelled and their records reported as failed (0-60).
+            are cancelled and their records reported as failed (0-60). The invocation may need up to 0.9 seconds
+            of it to end, when clean-ups are slow or SQS or an idempotency store does not answer.
         name: Name of the consumers in events and metrics (default: the queue name).
         concurrency: Handlers that run at once.
         retry: Retry policy (default :class:`~fanferro.RetryPolicy`).

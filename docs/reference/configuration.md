@@ -139,7 +139,7 @@ records Lambda received: `name`, `concurrency`, `retry`, `dead_letter`, `handler
 | --- | --- | --- |
 | `queue` | each record's `eventSourceARN` | The queue the mapping receives from (a handle, or a name the `queue_prefix` is prepended to); records of other queues raise `ConfigurationError`. A queue declared with a `url` is the one of the URL, whatever `name` it was given |
 | `report_batch_item_failures` | `True` | Return failed records as `batchItemFailures` (the mapping must report them); `False` raises `BatchItemFailuresError` when records failed, so the whole batch comes back |
-| `timeout_margin` | `1.0` | Seconds before the invocation times out at which running handlers are cancelled and their records reported as failed (0-60) |
+| `timeout_margin` | `1.0` | Seconds before the invocation times out at which running handlers are cancelled and their records reported as failed (0-60; the invocation may need up to 0.9 seconds of it to end) |
 
 ## `fanferro.health.serve(client, ...)`
 

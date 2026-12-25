@@ -247,7 +247,8 @@ class ConsumerStats(_Snapshot):
             not run, since the idempotency store or what their codec asks was out.
         retried: Messages settled to be processed again: retried after a backoff (by the handler,
             an exception or a failure action) or requeued as a new copy. Settlements that failed
-            are not counted (the message comes back when its visibility timeout runs out).
+            are not counted (the message comes back when its visibility timeout runs out), but one that a
+            stop cut off may count as made.
         discarded: Messages deleted without being processed successfully: ``Discard``,
             ``message.discard()`` and the ``"discard"`` failure actions.
         duplicates: Messages skipped as duplicates by the idempotency store.
@@ -305,7 +306,7 @@ class ClientMetrics(_Snapshot):
 
     Attributes:
         client: Publishing and payload counters.
-        consumers: Statistics of each consumer, by consumer name.
+        consumers: Statistics of each consumer, by consumer name (a second one of the name is ``"orders#2"``).
     """
 
     client: ClientCounters

@@ -7,7 +7,9 @@ Everything notable is an `Event` of a stable `EventKind` (`"message.acked"`, `"l
 `fanferro events`). Events carry `level`, `message`, `time`, structured `fields` (`queue`,
 `message_id`, `sqs_message_id`, `message_type`, `attempt`, `duration`, ...), `error` details and,
 for Python-side failures, the `exception`. `queue` and `dead_letter_queue` are names in every event
-of a consumer and its messages, so that one search finds them all; durations are in seconds.
+of a consumer and its messages, so that one search finds them all; durations are in seconds. A `message.ack_failed` of a delete that
+SQS refused or did not answer has `queue` and `sqs_message_id` only: look for the message's other events by the latter. It
+may have no `message.processed`, as when the consumer waited for the delete to keep a FIFO group in order.
 
 Kinds that nobody logs or hooks are never produced (the Rust core checks a flag per kind).
 
@@ -176,7 +178,7 @@ The same numbers are available on demand without OpenTelemetry:
 ```python
 metrics = client.metrics()          # fanferro.ClientMetrics
 metrics.client.messages_published   # ClientCounters: publishing and payload counters
-metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (not of Lambda handlers)
+metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (a second one of the name: "orders#2"; not of Lambda handlers)
 
 stats = consumer.stats()            # fanferro.ConsumerStats
 stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too), or could not be made (store or registry out)

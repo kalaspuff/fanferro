@@ -241,7 +241,7 @@ applies after about 27 minutes by default: raise `max_attempts` to survive a lon
 
 A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
 reported (`consumer.error`), and the message goes on as its handler decided. These calls come after the handler, so their time does not
-count towards `handler_timeout`; in AWS Lambda they end with the time of the invocation. An error of the store that your own handler raises is an error of the handler, with the backoff of the
+count towards `handler_timeout`; in AWS Lambda they end with the invocation, within 0.9 seconds after the time of its handlers is up ([`timeout_margin`](deployment.md#lambda)). An error of the store that your own handler raises is an error of the handler, with the backoff of the
 `RetryPolicy`.
 
 ## Poison messages and redrive
@@ -351,7 +351,7 @@ deleted = await dlq.delete_messages(types=["inventory.reserved.v1"], reason="ret
 * `delete_messages` refuses to run without either; `purge()` empties a queue. With `dry_run=True` it
   only counts, receiving the messages as a real run does. On a FIFO queue a dry run sees the front of
   each message group only: a real run deletes that, and then what it finds behind it (`unreached`
-  counts it, whether it matches or not). The payload of a deleted message that was
+  counts it, whether it matches or not, and also what is behind a message that does not match or one in flight elsewhere, which a real run does not reach either). The payload of a deleted message that was
   offloaded stays in S3 (a lifecycle rule expires it), since copies of the message in other queues may
   point to it. Payloads are not fetched to find the type either.
 * `limit` counts the messages moved or deleted, and `max_per_second` those moved, not the ones

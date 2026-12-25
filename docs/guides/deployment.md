@@ -457,8 +457,9 @@ handler has to stand:
   redrive policy (on a FIFO queue not below twice `max_attempts`, for the messages behind one that fails; those received together with one that
   crashes can be dead-lettered unseen at any value: check for them and redrive them), and `max_attempts` on
   a standard queue without one or with an idempotency store. With an
-  idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, if the consumer may
-  send to its queue (fewer otherwise), and about 9 on a FIFO queue.
+  idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, for messages that go back
+  as copies: those with a publisher's id, if the consumer may send to its queue. One without goes back itself, unless your
+  `key=` does not read SQS's id: 5 times at the defaults, 2 with a `DeadLetterQueue` of the defaults. On a FIFO queue it is about 9.
 * **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
   and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
   queue's length, not on the event alone.
@@ -660,6 +661,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * A cancelled handler has a quarter of a second to end. One that is still at it then (a slow clean-up, a caught
   `CancelledError`, a blocking call in a thread) no longer holds the response: Lambda freezes it with the environment, and it
   goes on during the next invocation, while its record may be delivered again. Keep clean-ups short.
+* An invocation whose handlers are cut off ends up to 0.9 seconds later (0.7 with `auto_ack=True`) while clean-ups are slow or SQS or an idempotency store does not
+  answer. A `timeout_margin` below its default of 1 second may leave too little for that: the function then times out, and all its records come back.
 * Each record is handled as soon as its own payload is there. A batch route waits for the event's other records while one
   is still to come, but no longer than `Batch.max_wait`, and not in the second half of the invocation's time; what comes
   later forms another batch.

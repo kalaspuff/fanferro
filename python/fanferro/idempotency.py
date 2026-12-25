@@ -25,7 +25,8 @@ A store that fails to mark a key completed after the handler succeeded does not 
 the error is reported (``consumer.error``) and the message is acknowledged; its claim expires after
 ``lock_ttl``. One that fails to release a key is reported too, and the message goes on as its handler
 decided. A store that takes longer than 10 seconds has failed. What it takes once the handler is done
-does not count towards ``handler_timeout``; in AWS Lambda it ends with the time of the invocation.
+does not count towards ``handler_timeout``; in AWS Lambda it ends with the invocation, within
+0.9 seconds after the time of its handlers is up (``timeout_margin``).
 
 For exactly-once *effects*, record the key in the same database transaction as the handler's
 writes (see ``fanferro guide patterns``); :class:`InMemoryIdempotencyStore` is for tests and
@@ -254,8 +255,8 @@ class IdempotencyMiddleware:
             ``auto_ack=False`` that of a task that settles the message later).
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
-            (postponements do not count as attempts of the retry policy). On FIFO queues, and for messages without
-            a publisher's id whose ``key`` reads ``message.id`` (then SQS's), SQS counts them toward
+            (postponements do not count as attempts of the retry policy). On FIFO queues, and for messages whose
+            ``key`` reads SQS's id (``message.id`` is that without a publisher's id), SQS counts them toward
             ``maxReceiveCount``: there it doubles with each receive, up to 15 minutes, and is ``lock_ttl`` before
             the receive that is the last attempt for a process that has not seen the message.
 
