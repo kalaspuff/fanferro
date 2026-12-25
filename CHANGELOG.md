@@ -8,6 +8,64 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-25
+
+**Coming from 0.14 or before, on queues with messages that have no publisher's id** (sent by boto3, S3, EventBridge and other AWS services, not by fanferro, with two exceptions that the guide names): **stop the old consumers before the new ones start. If you cannot, upgrade them all to 0.15.0 first, beginning with whoever calls `redrive()`, and then to this version.** Consumers before 0.15 find no idempotency claim for the copies that this version sends back, and may run a message beside the worker that holds it, or once more. Whoever calls `redrive()` belongs to them. While 0.14 and 0.15.0 run side by side, neither finds the other's claim on a copy that 0.15.0 sent back: if the worker that has it crashes, outlives its visibility or cannot delete it, the other version may run it beside that worker, or once more. So a handler that must never run twice needs the stop. To go back to 0.14, follow [Rolling back to 0.14](https://github.com/kalaspuff/fanferro/blob/v0.16.0/docs/guides/deployment.md#rolling-back-to-014) (#694).
+
+**Coming from 0.15,** the order matters only for messages with 98 attributes and no publisher's id: upgrade whoever calls `redrive()` first, and roll them back last.
+
+**Consumers of standard queues with `idempotent()`, Lambda functions included, need `sqs:SendMessage` on their own queue now, also for messages without a publisher's id.** Such a message goes back to the queue as a copy while another worker holds its claim, as messages with a publisher's id did already. On a queue encrypted with a KMS key of your own they need `kms:GenerateDataKey` and `kms:Decrypt` on the key too. Without the permission such messages go back themselves, as in 0.15.0, and a `config.warning` says so. With `strategy="requeue"`, which needs it for every retry, there is no such way out: while the store is out, they come back after each visibility timeout and are given up within minutes at the defaults (#694).
+
+[Upgrading fanferro](https://github.com/kalaspuff/fanferro/blob/v0.16.0/docs/guides/deployment.md#upgrading-fanferro) has all of this in more detail.
+
+### Breaking changes
+
+- **idempotency:** Every copy that a consumer sends back to its queue keeps the `message.id`, also where SNS wrapped the message and where it has 98 attributes. So on standard queues a message without a publisher's id goes back as a copy too, where 0.15.0 sent it back itself: while another worker holds its claim, and with `strategy="requeue"` while the store is out. Neither uses up the queue's `maxReceiveCount` any more. What changes for such messages with `idempotent()` (#694):
+  - Each copy has a new `sqs_message_id` and starts at one receive. `message.requeued` tells of it instead of `message.retry_scheduled`.
+  - While another worker holds the claim, they are tried every `retry_delay` (30 seconds by default). 0.15.0 doubled the pause with each receive: raise `retry_delay` if you set it to a second or so.
+  - With `strategy="requeue"`, they are given up after about 27 minutes without the store at the defaults, as others are, where it was about an hour: a copy waits for 15 minutes at most. Raise `max_attempts` to survive a longer outage.
+  - One that kills its worker does so more often before it is given up: 10 times at the defaults (`max_attempts` + 5), where it was 5, or 2 with a `DeadLetterQueue` of the defaults.
+  - They still go back themselves on FIFO queues, with a `key=` that reads `message.sqs_message_id`, and in a Lambda function with `report_batch_item_failures=False`.
+- **consumer:** A message whose copy would have more than 100 attributes, `fanferro.attempt` and `fanferro.sqs-id` included, goes back itself with its delay, and a `config.warning` says so once: its receives count towards `maxReceiveCount`. `strategy="requeue"` failed for a message with 100 attributes, and gave the copy of one with 99 and no publisher's id another `message.id` (#694).
+
+### What handlers that take too long may notice
+
+A handler can outlive the visibility of its message with `heartbeat=False`, past `Heartbeat(max_duration=...)`, or when its process freezes or cannot reach SQS. Another consumer may have the message by then. The event `lease.lapsed` names such messages, in 0.15.0 too (but not those that their handler extended again with `message.extend()`): look for it before you upgrade. Nothing changes in Lambda functions, where the consumer does not know when the visibility runs out.
+
+- **`await message.retry()`, `requeue()` and `release()` raise `LeaseError` on standard queues** once the visibility has run out, where they returned before. No copy is sent, and the message comes back by itself, without the delay that was asked for. On FIFO queues all three raised an `AwsError` already; `requeue()` raises `LeaseError` there now, and no longer leaves a copy beside the message; the other two still raise `AwsError`. At the last attempt, `retry()` and `requeue()` still send the message to the dead-letter queue where `on_exhausted` says so. The handler has nothing to do about it, but what follows the call does not run, and a handler that lets the error out counts as failed: catch `fanferro.LeaseError` where that matters, on FIFO queues `fanferro.AwsError` too (#695).
+- **On a standard queue, a message that was extended again after its visibility ran out** can still be retried or released, but stays hidden for one visibility timeout at least. `requeue()` raises `LeaseError` for it (#695, #698).
+- **After its consumer has stopped,** a handler that goes on and calls `message.requeue()` or `message.dead_letter()` gets a `ShutdownError` as before, but no copy is sent any more (#697).
+
+### What your alerts and dashboards may show
+
+- **`failed` in `consumer.stats()` may rise:** it counts `message.retry()` and `message.requeue()` at the last attempt, when `on_exhausted` applies instead. Their `message.failed` event is not new (#693).
+- **`retry_failures`, `requeue_failures` and `release_failures` may rise** with the late calls above. On standard queues, a stop that comes after the visibility ran out has `message.release_failed` instead of `message.released`, and a handler that raises that late has `message.ack_failed` beside its `message.failed` (#695).
+- **`retried` and `discarded` may fall a little,** as they leave out what a stop cut off and SQS then refused, and `retried` also the late calls above. `message.dropped` comes only once SQS has deleted the message (#693, #695).
+- **`messaging.client.consumed.messages` may rise a little:** at a stop it takes in messages whose payload was still being fetched, and subscription confirmations of SNS (#693).
+- **`redrive()` and `delete_messages()` can return `unreached=None` with `ok` false** where they said that nothing was left. `fanferro dlq redrive` and `fanferro dlq delete` exit with 1 then. It means that the network lost the answer to a receive shortly before the end, so SQS may still hide up to ten messages that the run did not see. Run it again after the visibility timeout. A refused connection counts as a lost answer, so there may be none (#689).
+- **A FIFO consumer may be slower for longer after a failure:** when a message keeps coming back together with others of its group, the consumer receives one message at a time for as long as that message has been coming back, at least 15 minutes as before and at most an hour (#692).
+
+### Bug fixes
+
+- **consumer:** A message whose visibility ran out was handed on to a third consumer while the second was at work on it, when the first handler then failed, retried or released it, or its consumer stopped. On standard queues, in all versions since 0.1.0. The second delivery itself is SQS's, and stays: such handlers need heartbeats, a longer visibility timeout or a longer `max_duration` (#695, #698)
+- **idempotency:** A message without a publisher's id that had been handled, but could not be deleted, ran again after it was sent back as a copy, where SNS delivers without raw message delivery or the message has 98 or 99 attributes. This was left open in 0.15.0 (#694)
+- **idempotency:** A handler that failed after `lock_ttl` dropped the claim that another worker had taken by then, so that a further delivery could run beside it (#695)
+- **consumer:** A handler that outlived the stop of its consumer, and then requeued or dead-lettered its message, left it in the queue twice, or in the dead-letter queue as well as in the queue. In 0.15.0 and earlier (#697)
+- **consumer:** With `on_exhausted="leave"` on a FIFO queue and several processes, SQS moved messages to the dead-letter queue that no handler had seen. This is much rarer now, but from about 20 processes on one queue it can still happen now and then. `batch_size=1` avoids it, at one receive call for each message, and so does `on_exhausted="dead_letter"`; a higher `max_receive_count` makes it worse (#692)
+- **redrive:** A run that lost the answer to a receive said that nothing was left, although up to ten messages were (#689)
+
+### Performance
+
+- Consuming, publishing and `idempotent()` cost what they did in 0.15.0. Only messages that SNS wrapped take about 3 µs more CPU each, 52 instead of 49
+
+### Documentation
+
+- The upgrade notes for 0.16 name what an application notices (#699)
+
+### Tests
+
+- The fleet model compares what each process reports with what its handlers did, and tests that failed now and then on a busy machine no longer do (#691, #696)
+
 ## [0.15.0] - 2026-12-25
 
 **A handler that must never run twice needs care while 0.14 and 0.15 run side by side.** They have different idempotency keys for a copy that a consumer of 0.15 sent back to the queue, if its publisher gave the message no id (boto3 or an AWS service sent it): when the worker that has such a copy crashes or cannot delete it, the other version may run it again. This concerns `idempotent()` with its default key or a `key=` that reads `message.id`, and tables of your own keyed on `message.id`. A `key=` made from the body is not affected, nor are messages with a publisher's id, which fanferro gives by default. What to do (#680):

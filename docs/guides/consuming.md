@@ -290,8 +290,9 @@ So a consumer that receives a message for the third time or more together with o
 at a time from then on. SQS then hands out nothing behind the failing message, whose retries no longer add receives to the others.
 Each such message keeps it so for as long as it has been coming back, but at least 15 minutes and at most an hour. After
 that a consumer that has not seen the message again, because its retries are further apart or other consumers got them,
-receives the others along with it once more. So set a higher `max_receive_count` for some 20 processes or more on one queue with
-`on_exhausted="leave"`. Meanwhile this consumer makes a receive call for each
+receives the others along with it once more. With some 20 processes or more on one queue and
+`on_exhausted="leave"`, SQS may so move messages to the dead-letter queue that no handler has seen. `batch_size=1` avoids that, and so does
+`on_exhausted="dead_letter"`; a higher `max_receive_count` makes it worse, as the failing message then comes back for longer. Meanwhile this consumer makes a receive call for each
 message, of any group. That limits a consumer whose handlers are quick to one message per receive loop and round trip: at
 10 ms a receive to about 200 messages a second instead of 2,000 at the defaults (two loops), and to 1,100 instead of 10,000
 with `concurrency=100` (eleven). A higher `max_pollers` raises it, up to
