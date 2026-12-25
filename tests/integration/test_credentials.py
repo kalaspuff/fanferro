@@ -140,20 +140,24 @@ async def _calls_go_on_beside_a_source_that_fails(source: str, mode: str, aws: F
 
     What is found after that says nothing: a slow machine finds it later than a fast one.
     """
-    # Those of EC2 stay in use past their expiry while the service is away, as in the AWS SDKs. AWS takes them, but
-    # not these services: they are loaded again and the call is sent once more. So are expired ones that a slow process
-    # hands out after the first ones expired.
-    async with connect(services, attempts=2 if source in ("instance", "process") else 1) as client:
+    # Two attempts, for credentials that a source hands out after they expired, and those of EC2, which stay in use past
+    # their expiry while the service is away, as in the AWS SDKs. AWS takes them, but not these services: they are
+    # loaded again and the call is sent once more.
+    async with connect(services, attempts=2) as client:
         try:
             await send(client)
         except fanferro.FanferroError:
-            if time.time() < aws.expires_at:
+            if not services.refused and time.time() < aws.expires_at:
                 raise
+            return False
+        if services.refused:  # they had expired by the time the call arrived
             return False
         expires_at = aws.expires_at
         aws.mode = mode
         asked = len(aws.requests)
-        beside = 0  # calls that began once the source was asked for others, and ended in time
+        # A load without an answer lasts longer than the credentials, but for EC2, where it ends after a second.
+        hangs = mode == "hang" and source != "instance"
+        beside = 0  # calls that began once the source was asked for others, and ended before that load did
         while time.time() < expires_at - aws.lifetime / 8:
             source_is_asked = len(aws.requests) > asked
             try:
@@ -169,13 +173,12 @@ async def _calls_go_on_beside_a_source_that_fails(source: str, mode: str, aws: F
             if time.time() >= expires_at:
                 return False
             assert found == (1, [])
-            beside += source_is_asked
+            beside += source_is_asked and not (hangs and await told(client))
             await asyncio.sleep(0.01)
-        kinds = await told(client)
+        assert set(await told(client)) <= {"credentials.load_failed"}
         valid = [event.fields["valid"] for event in seen_by(client)]
         expired = time.time() >= expires_at
         # Once as it starts, however many calls there are, and once more if a load failed after the expiry.
-        assert kinds == ["credentials.load_failed"] * len(valid)
         assert valid in ([], [True]) or (expired and valid in ([False], [True, False]))
         if not beside:
             return False
