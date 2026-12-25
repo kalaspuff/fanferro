@@ -441,7 +441,7 @@ class TopicAttributes:
         if self.tracing is not None:
             out["TracingConfig"] = self.tracing
         if self.signature_version is not None:
-            out["SignatureVersion"] = str(self.signature_version)
+            out["SignatureVersion"] = str(int(self.signature_version))  # a member of an enum has a text of its own
         if self.max_message_size is not None:
             out["MaximumMessageSize"] = str(self.max_message_size)
         if self.fifo_throughput_scope is not None:

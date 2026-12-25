@@ -221,6 +221,10 @@ class _Setting(enum.StrEnum):
     BOGUS = "bogus"
 
 
+class _Version(int, enum.Enum):
+    TWO = 2
+
+
 def test_members_of_an_enum_whose_text_is_a_choice_are_taken() -> None:
     policy = fanferro.RetryPolicy(strategy=_Setting.REQUEUE)  # type: ignore[arg-type]
     consumer = memory_client().consumer("orders", _noop, retry=policy, ordering=_Setting.FIFO)  # type: ignore[arg-type]
@@ -230,6 +234,8 @@ def test_members_of_an_enum_whose_text_is_a_choice_are_taken() -> None:
         fanferro.RetryPolicy(strategy=_Setting.BOGUS)  # type: ignore[arg-type]
     with pytest.raises(fanferro.ConfigurationError, match="signature_version must be 1 or 2"):
         fanferro.TopicAttributes(signature_version=True)  # type: ignore[arg-type]  # which equals 1
+    topic = fanferro.TopicAttributes(signature_version=_Version.TWO)  # type: ignore[arg-type]
+    assert topic.to_aws()["SignatureVersion"] == "2"
 
 
 def test_mocks_and_objects_of_ones_own_are_taken() -> None:
