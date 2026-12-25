@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use super::*;
 use crate::backend::StringMap;
 use crate::backend::memory::{MemoryBroker, MemoryOptions};
@@ -38,6 +40,29 @@ const RATES: ChaosRates = ChaosRates {
 
 fn env_number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|value| value.parse().ok())
+}
+
+/// Which messages a FIFO queue took twice although SQS's deduplication, which lasts five minutes, should have kept
+/// the second copy out.
+#[derive(Default)]
+struct Duplicates {
+    /// The start of the run in which a message arrived first.
+    arrived: BTreeMap<usize, Instant>,
+    found: BTreeSet<usize>,
+}
+
+impl Duplicates {
+    /// Notes what `queue` holds after a run that began at `began`.
+    fn note(&mut self, broker: &MemoryBroker, queue: &str, began: Instant) {
+        let mut seen = BTreeSet::new();
+        for message in broker.queue_messages(queue).unwrap() {
+            let index = message.body.parse().unwrap();
+            let arrived = *self.arrived.entry(index).or_insert(began);
+            if !seen.insert(index) && arrived.elapsed() < Duration::from_secs(300) {
+                self.found.insert(index);
+            }
+        }
+    }
 }
 
 async fn run(seed: u64, messages: usize, fifo: bool) {
@@ -80,6 +105,7 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
     let mut runs = 0;
     let mut errors = 0;
     let mut at_limit = 0;
+    let mut duplicates = Duplicates::default();
     loop {
         if broker.queue_messages(&dlq).unwrap().is_empty() {
             break;
@@ -97,7 +123,9 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
             broker.queue_messages(&dlq).unwrap().iter().filter(|message| in_target.contains(&message.body)).count();
         let lost_before = chaos.counts.lost_answers.load(Ordering::Relaxed);
         // A run that a failed receive stops still reports what it did.
+        let began = Instant::now();
         let report = client.redrive(&dlq, &options).await.unwrap();
+        duplicates.note(&broker, &target, began);
         if let Some(error) = &report.error {
             errors += 1;
             at_limit += usize::from(error.to_string().contains("messages in flight"));
@@ -130,8 +158,9 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
     let mut order: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for message in &stored {
         let index: usize = message.body.parse().unwrap();
-        *copies.entry(index).or_default() += 1;
-        if let Some(group) = &message.group_id {
+        let copy = copies.entry(index).or_default();
+        *copy += 1;
+        if let (1, Some(group)) = (*copy, &message.group_id) {
             order.entry(group.clone()).or_default().push(index);
         }
     }
@@ -156,7 +185,8 @@ async fn run(seed: u64, messages: usize, fifo: bool) {
         chaos.counts
     );
     if fifo {
-        assert_eq!(extra, 0, "seed {seed}: FIFO deduplication keeps a message from being moved twice");
+        let twice = duplicates.found;
+        assert!(twice.is_empty(), "seed {seed}: FIFO deduplication keeps {twice:?} from being moved twice");
         for (group, indexes) in &order {
             let mut sorted = indexes.clone();
             sorted.sort_unstable();
@@ -218,9 +248,11 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
     let limit = seed.is_multiple_of(5).then_some(messages / 8 + 1);
     let max_per_second = seed.is_multiple_of(3).then_some(20.0);
     let (mut runs, mut deleted, mut dropped) = (0, 0, 0);
+    let mut duplicates = Duplicates::default();
     loop {
         runs += 1;
         assert!(runs < 300, "{what}: the runs never ended");
+        let began = Instant::now();
         if runs > 40 {
             chaos.set_rates(ChaosRates::NONE);
         }
@@ -268,6 +300,7 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
         };
         dropped += usize::from((taken, skipped, clean) == (1, 0, false));
         client.stop_background().await;
+        duplicates.note(&broker, &target, began);
         assert_eq!(stay(broker.queue_messages(&dlq).unwrap()), others, "{what}: run {runs} changed what should stay");
         assert!(skipped <= others.len(), "{what}: {skipped} skipped, a message counted twice");
         if runs > 40 {
@@ -295,8 +328,11 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
         let original = &initial[index].attributes;
         assert_eq!(&message.attributes, original, "{what}: message {index} changed");
         assert!(!fifo || !behind(index), "{what}: message {index} was moved ahead of one that stayed");
-        *copies.entry(index).or_default() += 1;
-        order.entry(message.group_id.unwrap_or_default()).or_default().push(index);
+        let copy = copies.entry(index).or_default();
+        *copy += 1;
+        if *copy == 1 {
+            order.entry(message.group_id.unwrap_or_default()).or_default().push(index);
+        }
     }
     let lost_answers = chaos.counts.lost_answers.load(Ordering::Relaxed);
     let not_applied = chaos.counts.deletes_not_applied.load(Ordering::Relaxed);
@@ -312,7 +348,7 @@ async fn filtered(seed: u64, messages: usize, fifo: bool, delete: bool) {
         let extra: usize = copies.values().map(|count| count - 1).sum();
         assert!(extra <= not_applied + 10 * lost_answers, "{what}: {extra} extra copies");
         if fifo {
-            assert_eq!(extra, 0, "{what}: FIFO deduplication keeps a message from being moved twice");
+            assert!(duplicates.found.is_empty(), "{what}: FIFO deduplication keeps a message from being moved twice");
             assert!(order.values().all(|indexes| indexes.is_sorted()), "{what}: a group was reordered");
         }
     }
