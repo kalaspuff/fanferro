@@ -98,7 +98,7 @@ def _fits(value: object, annotation: Any) -> bool:
         return any(value == choice and type(value) is type(choice) for choice in arguments)
     if _is_function(annotation):
         return callable(value) and not (isinstance(value, type) and _protocol(kind))
-    if isinstance(value, type) and kind is not type:
+    if isinstance(value, type) and kind is not type and not _protocol(kind):
         return False  # the class in place of an object of it: RetryPolicy for RetryPolicy()
     if kind in (int, float):
         return isinstance(value, int if kind is int else int | float) and not isinstance(value, bool)
@@ -108,6 +108,9 @@ def _fits(value: object, annotation: Any) -> bool:
     if methods := _protocol(kind):
         # Applications write these: what lacks a method that is seldom used works for them.
         found = [name for name in methods if callable(getattr(value, name, None))]
+        if isinstance(value, type):  # it will do if its methods need no object
+            own = (classmethod, staticmethod)
+            found = [name for name in found if isinstance(inspect.getattr_static(value, name), own)]
         enough = 2 * len(found) >= len(methods) or "encode" in found or "decode" in found  # a codec of one way
         return enough and not isinstance(value, str | bytes)  # which have these, too
     if issubclass(kind, enum.StrEnum):

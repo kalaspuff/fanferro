@@ -220,6 +220,16 @@ def test_mocks_and_objects_of_ones_own_are_taken() -> None:
 
         def encode(self, value: Any) -> Any: ...
 
+    class ClassStore:
+        @classmethod
+        async def claim(cls, key: str, *, lock_ttl: float) -> str: ...
+
+        @staticmethod
+        async def complete(key: str, *, ttl: float) -> None: ...
+
+        @classmethod
+        async def release(cls, key: str) -> None: ...
+
     class Traced:
         def __init__(self, function: Any) -> None:
             self.func = function
@@ -229,6 +239,7 @@ def test_mocks_and_objects_of_ones_own_are_taken() -> None:
 
     memory_client().queue("a", codec=cast("Any", OnlyEncodes()))
     fanferro.Router().add(Traced(_classify))
+    idempotent(cast("Any", ClassStore))
     mock: Any = Mock(return_value=None)  # it has any attribute: looking for the function of a partial never ended
     assert fanferro.RetryPolicy(classify=mock).decide(ValueError()) == "retry"
     fanferro.Client(naming=mock, envelope=cast("Any", OnlyWraps()), codecs=(codec for codec in ()))
@@ -241,9 +252,10 @@ def test_mocks_and_objects_of_ones_own_are_taken() -> None:
         lambda: fanferro.Client(envelope=logging.getLogger("x")),  # type: ignore[arg-type]  # both have a name
         lambda: fanferro.Client(codecs=["json"]),  # type: ignore[list-item]  # "json".encode()
         lambda: idempotent(threading.Lock()),  # type: ignore[arg-type]  # release()
+        lambda: idempotent(InMemoryIdempotencyStore),  # type: ignore[arg-type]  # without the parentheses
         lambda: fanferro.PayloadFetch(allowed_buckets=(name for name in ["a"])),  # type: ignore[arg-type]
     ],
-    ids=["envelope", "codecs", "store", "generator"],
+    ids=["envelope", "codecs", "lock", "class", "generator"],
 )
 def test_what_is_only_a_little_like_it_is_refused(create: Callable[[], object]) -> None:
     with pytest.raises(TypeError):
