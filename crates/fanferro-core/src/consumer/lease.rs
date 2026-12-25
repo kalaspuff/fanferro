@@ -360,7 +360,7 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            (Outcome::Released, result) => metrics.count_release(result.is_ok()),
+            (Outcome::Released, result) => self.inner.report_release(message_id, result.is_ok()),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),
             (Outcome::DeadLettered, Ok(())) => metrics.messages_dead_lettered.inc(),
@@ -483,13 +483,6 @@ impl Lease {
         self.inner.after_extension(self.id).await;
         let result = self.settle(SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO))).await;
         self.finish(Outcome::Released, &result);
-        if result.is_ok() {
-            self.inner.client.events().emit(EventKind::MessageReleased, || {
-                Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", self.inner.settings.queue_name())
-                    .field("sqs_message_id", &self.message.message_id)
-            });
-        }
         result
     }
 
@@ -764,14 +757,16 @@ impl Drop for Lease {
         // an extension in flight ended (it would hide the message again).
         let inner = self.inner.clone();
         let visible_until = inner.visible_until(&entry);
-        let receipt_handle = self.message.receipt_handle.clone();
+        let message = self.message.clone();
         let release = move || {
             if let Some(queue) = inner.settle_queue() {
                 // Counted once SQS answered (a closed queue leaves the message to time out).
-                let metrics = inner.metrics.clone();
-                let counted = Reply::Callback(Box::new(move |result| metrics.count_release(result.is_ok())));
+                let (engine, handle) = (inner.clone(), message.receipt_handle.clone());
+                let counted = Reply::Callback(Box::new(move |result| {
+                    engine.report_release(&message.message_id, result.is_ok());
+                }));
                 let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
-                let mut command = SettleCommand::new(receipt_handle, timeout, Some(counted));
+                let mut command = SettleCommand::new(handle, timeout, Some(counted));
                 command.visible_until = visible_until;
                 let _ = queue.push(command);
             }
