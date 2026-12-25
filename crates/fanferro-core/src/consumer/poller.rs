@@ -257,8 +257,9 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
         for (index, message) in messages.iter().enumerate() {
             let result = match &results {
                 Ok(results) => match results.get(index) {
+                    Some(Ok(_)) => Ok(()),
                     Some(Err(entry)) => Err(entry_error("ChangeMessageVisibilityBatch", entry)),
-                    _ => Ok(()),
+                    None => Err(crate::error::Error::Http("the answer of SQS does not tell of the message".into())),
                 },
                 Err(error) => Err(error.clone()),
             };

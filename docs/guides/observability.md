@@ -141,7 +141,7 @@ all. The ones to alert on:
   takes nothing, `dead_letter_failing_since` in `health().consumers[...]` tell;
 - `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
-  failed, so the message comes back only when its visibility timeout runs out.
+  failed, so the message comes back only when its visibility timeout runs out (`message.release_failed` says which message).
 - `leases_lost`, `leases_lapsed` and `leases_expired`: a message may be processed twice (its receipt handle became
   invalid, its visibility ran out while it was held, or its handler outlasted `Heartbeat(max_duration=)`: the events `lease.lost`,
   `lease.lapsed` and `lease.expired` say which message). Without heartbeats a lapse is noticed only as the handler ends, and in

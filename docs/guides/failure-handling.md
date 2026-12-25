@@ -464,7 +464,8 @@ handler rejects it, so most messages in a fanferro dead-letter queue are of the 
 * A queue that hands out nothing because too many of its messages are in flight is reported
   (`receive.in_flight_limit`, [below](#too-many-messages-in-flight)).
 * Settlement (deletes, visibility changes) is batched, and retried where that is safe. A delete that fails emits
-  `message.ack_failed`, a message that could not be handed back untried (a stop, a full consumer) `message.release_failed`, the retry of a failed handler `consumer.error`, and an awaited `message.retry()` or `release()` raises in the handler; the message is redelivered (handlers must be idempotent).
+  `message.ack_failed`, a release (`message.release()`, a stop, the messages of a FIFO group behind one that is retried) `message.release_failed`, the retry of a failed handler
+  or of a message that waits for an idempotency claim `consumer.error`, and an awaited `message.retry()` or `release()` raises in the handler too; the message is redelivered (handlers must be idempotent).
 * Publishing uses stable message ids, so retries are deduplicated on FIFO destinations and by
   idempotent consumers on standard ones.
 
