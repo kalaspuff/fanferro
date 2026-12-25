@@ -519,7 +519,12 @@ class _Settler:
         return message.delivery
 
     async def _call(
-        self, message: Message[Any], operation: Callable[[Delivery], Awaitable[None]], *, settlement: bool = True
+        self,
+        message: Message[Any],
+        operation: Callable[[Delivery], Awaitable[None]],
+        *,
+        settlement: bool = True,
+        made: Callable[[], None] | None = None,
     ) -> None:
         """Runs one settlement call on the message's delivery.
 
@@ -531,6 +536,7 @@ class _Settler:
 
         A settlement call that raises is noted on the message: its group's later messages are
         then handed back (see :class:`_GroupSequencer`). ``settlement=False`` (extensions) does not.
+        ``made`` is called once SQS took it, also when the wait for it was cancelled.
         """
         delivery = self._delivery(message)
         consumer = self._consumer
@@ -565,7 +571,7 @@ class _Settler:
                 await begin()
         except asyncio.CancelledError:
             if kept is not None:  # the engine has it, and completes it
-                kept.add_done_callback(functools.partial(consumer._count_answered, message.outcome))
+                kept.add_done_callback(functools.partial(consumer._count_answered, message.outcome, made))
             raise
         except Exception:
             if settlement:
@@ -574,6 +580,8 @@ class _Settler:
         # Here, and not once the handler returned: a task it started may settle the message later.
         if settlement:
             consumer._count_settled(message.outcome)
+        if made is not None:
+            made()
 
     async def ack(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.ack())
@@ -721,13 +729,11 @@ class _Settler:
         await self._call(message, lambda delivery: delivery.release())
 
     async def discard(self, message: Message[Any], reason: str) -> None:
-        text = f"message dropped: {reason}"
-        try:
-            await self._call(message, lambda delivery: delivery.ack())
-        except asyncio.CancelledError:  # the engine completes it, and it is counted
+        def report() -> None:
+            text = f"message dropped: {reason}"
             self._consumer._emit(EventKind.MESSAGE_DROPPED, text, message=message, reason=reason)
-            raise
-        self._consumer._emit(EventKind.MESSAGE_DROPPED, text, message=message, reason=reason)
+
+        await self._call(message, lambda delivery: delivery.ack(), made=report)
 
     async def extend(self, message: Message[Any], timeout: float) -> None:
         begun = monotonic()
@@ -2080,7 +2086,7 @@ class Consumer:
                 cancelled = await _outlast(release) or cancelled
             self._closes_at = None  # nothing waits for a message that is settled from now on
             closing.result()
-            # And those that never came here: undecodable, or their payloads were gone or still being downloaded.
+            # And those that never came here: confirmations of SNS, and those whose payload was still being downloaded.
             if (received := engine.stats()["metrics"].get("messages_received", 0)) > self._received:
                 self._note_received(received - self._received)
             if cancelled is not None:
@@ -2593,10 +2599,14 @@ class Consumer:
         elif outcome == "discarded":
             self._stats.discarded += 1
 
-    def _count_answered(self, outcome: Outcome | None, call: asyncio.Future[None]) -> None:
+    def _count_answered(
+        self, outcome: Outcome | None, made: Callable[[], None] | None, call: asyncio.Future[None]
+    ) -> None:
         """Counts a settlement that nobody waited for any more, once SQS took it."""
         if not call.cancelled() and call.exception() is None:
             self._count_settled(outcome)
+            if made is not None:
+                made()
 
     async def _process_message(self, message: Message[Any], slot: _Slot, started: float) -> Outcome | None:
         """Handles a message built from a delivery (or by :func:`fanferro.testing.dispatch`)."""

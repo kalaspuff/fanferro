@@ -393,6 +393,8 @@ async def test_a_settlement_whose_wait_is_cancelled_is_not_counted_when_sqs_refu
     queue = client.queue("cut-off-refused")
     held: list[fanferro.Message[Any]] = []
     logged: list[dict[str, Any]] = []
+    dropped: list[fanferro.Event] = []
+    client.on(fanferro.EventKind.MESSAGE_DROPPED, dropped.append)
     asyncio.get_running_loop().set_exception_handler(lambda _, context: logged.append(context))
 
     async def handle(message: fanferro.Message[Any]) -> None:
@@ -412,7 +414,7 @@ async def test_a_settlement_whose_wait_is_cancelled_is_not_counted_when_sqs_refu
         await asyncio.sleep(0)
         gc.collect()
         assert (consumer.stats().retried, consumer.stats().discarded) == (0, 0)
-    assert logged == []
+    assert (logged, dropped) == ([], [])
 
 
 async def test_a_message_retried_by_its_handler_at_the_last_attempt_counts_as_failed() -> None:

@@ -245,7 +245,8 @@ class ConsumerStats(_Snapshot):
             :class:`~fanferro.Requeue` or :class:`~fanferro.Reject` included (not
             :class:`~fanferro.Discard`, which counts as ``discarded``), and messages whose handler could
             not run, since the idempotency store or what their codec asks was out. Also messages that
-            their handler retried (``message.retry()``) at their last attempt.
+            their handler handed back (``message.retry()``, ``message.requeue()``) at their last attempt,
+            when ``on_exhausted`` applies instead: one for each ``message.failed`` event.
         retried: Messages settled to be processed again: retried after a backoff (by the handler,
             an exception or a failure action) or requeued as a new copy. Settlements that failed
             are not counted (the message comes back when its visibility timeout runs out).
