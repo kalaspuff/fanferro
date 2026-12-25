@@ -347,6 +347,10 @@ async def test_retries_until_the_service_is_back() -> None:
     assert attempts == [1, 2, 3]
 ```
 
+On a FIFO queue the messages of a group wait behind one that is to be retried, and stay visible: the queue is not idle,
+so `run_until_idle()` waits for the retry and handles them too, also without `pending=True`. When the backoff is longer
+than `timeout` (30 s), it raises `TimeoutError`, and the messages stay in the queue.
+
 It reads the queue's approximate counts: exact on the in-memory broker, delayed by up to a minute on
 SQS. Messages another consumer holds count as in flight too.
 
