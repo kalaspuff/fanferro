@@ -1537,7 +1537,7 @@ class Consumer:
 
         On a FIFO queue, the messages of a group behind one that waits for its retry stay visible, so the
         queue is not idle: this waits for the retry and then for them, with or without ``pending``. Give a
-        ``timeout`` longer than the retry's backoff.
+        ``timeout`` longer than the backoffs of a group's retries together.
 
         A stop meanwhile (a handler's ``consumer.stop()``, :meth:`request_stop`, ``client.close()``) ends it like
         :meth:`run`, whatever the queue still holds.
