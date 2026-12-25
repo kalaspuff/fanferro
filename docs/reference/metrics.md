@@ -45,7 +45,7 @@ One observation per queue, with the attributes `messaging.system` (`aws_sqs`) an
 | `messages_retried` | `fanferro.consumer.messages_retried` | counter | `{message}` | Messages whose visibility was changed for a retry. |
 | `retry_failures` | `fanferro.consumer.retry_failures` | counter | `{message}` | Retries whose visibility change failed (the message becomes visible again when its visibility timeout runs out instead). |
 | `messages_requeued` | `fanferro.consumer.messages_requeued` | counter | `{message}` | Messages re-enqueued as new messages. |
-| `requeue_failures` | `fanferro.consumer.requeue_failures` | counter | `{message}` | Requeues that failed (the copy could not be sent, or the original not deleted). |
+| `requeue_failures` | `fanferro.consumer.requeue_failures` | counter | `{message}` | Requeues that failed (the copy could not be sent, or came too late for one, or the original not deleted). |
 | `messages_dead_lettered` | `fanferro.consumer.messages_dead_lettered` | counter | `{message}` | Messages forwarded to the dead-letter queue. |
 | `dead_letter_failures` | `fanferro.consumer.dead_letter_failures` | counter | `{message}` | Dead-letter forwards that failed (the copy could not be sent, or the original not deleted). |
 | `messages_released` | `fanferro.consumer.messages_released` | counter | `{message}` | Messages released (made visible again) without processing: releases that succeeded, including those of messages released as soon as they were received, which `messages_received` does not count. |
