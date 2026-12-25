@@ -535,12 +535,19 @@ class _Destination(_Resource):
         except FanferroError:
             return False  # refused for something else, with or without the trace
 
-    async def _prepare_message(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
+    async def _prepare_message(
+        self, message: OutgoingMessage, info: Any, contexts: list[PublishContext] | None = None
+    ) -> PreparedMessage:
+        """Runs the publish middleware and encodes; ``contexts`` gets what they were given, the encoder's last."""
         if not self._client.publish_middleware:
             return self._encode_now(message, info)
         context = PublishContext(message=message, destination=self.name, kind=self.kind, fifo=self.fifo)  # type: ignore[arg-type]
+        if contexts is not None:
+            contexts.append(context)
 
         async def final(ctx: PublishContext) -> PreparedMessage:
+            if contexts is not None:
+                contexts.append(ctx)
             return await self._encode(ctx, info)
 
         return await chain_publish(self._client.publish_middleware, final)(context)
@@ -673,15 +680,18 @@ class _Destination(_Resource):
             # not sent, so that sending it again does not put it after them.
             failed_groups: dict[str, Exception] = {}
             for index, message in enumerate(outgoing):
+                contexts: list[PublishContext] = []
                 try:
                     if prepare_now:
                         prepared = self._encode_now(message, info)
                     else:
-                        prepared = await self._prepare_message(message, info)
+                        prepared = await self._prepare_message(message, info, contexts)
                     group = prepared.group_id
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
-                    if self.fifo and isinstance(group := self._group_of(message), str):
+                    # Middleware may have put another message in its place, with a group of its own.
+                    failed = contexts[-1].message if contexts else message
+                    if self.fifo and isinstance(group := self._group_of(failed), str):
                         failed_groups.setdefault(group, error)
                 else:
                     if isinstance(group, str) and group in failed_groups:

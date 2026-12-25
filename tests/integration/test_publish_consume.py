@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import decimal
 import gc
@@ -1353,6 +1354,28 @@ async def test_a_fifo_group_stops_at_a_message_that_cannot_be_encoded(
         result = await destination.publish_batch(messages, raise_on_failure=False)
         assert [failure.index for failure in result.failed] == [1, 2, 4]
         assert len({id(failure.error) for failure in result.failed}) == 1
+        assert sorted(message.json()["n"] for message in await drain(queue)) == [0, 3]
+
+
+@pytest.mark.parametrize(("way", "fault"), [("message", "codec"), ("message", "middleware"), ("context", "codec")])
+async def test_a_fifo_group_that_middleware_gave_stops_at_a_message_that_fails(way: str, fault: str) -> None:
+    # The middleware replaces the message, so the one that was passed in never has the group.
+    async def grouped(context: fanferro.PublishContext, call_next: Any) -> Any:
+        message = dataclasses.replace(context.message, group_id=context.message.source or "g")
+        if way == "context":
+            return await call_next(dataclasses.replace(context, message=message))
+        context.message = message
+        if fault == "middleware" and message.body == {"n": 1}:
+            raise RuntimeError("refused")
+        return await call_next(context)
+
+    client = fanferro.testing.memory_client(publish_middleware=[grouped])
+    queue = client.queue("orders.fifo")
+    bad: Any = object() if fault == "codec" else {"n": 1}
+    messages = [{"n": 0}, bad, {"n": 2}, fanferro.OutgoingMessage({"n": 3}, source="other")]
+    async with client:
+        result = await queue.send_batch(messages, raise_on_failure=False)
+        assert [failure.index for failure in result.failed] == [1, 2]
         assert sorted(message.json()["n"] for message in await drain(queue)) == [0, 3]
 
 
