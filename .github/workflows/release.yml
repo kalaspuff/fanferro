@@ -113,6 +113,9 @@ jobs:
               conclusion=$(jq -r .conclusion <<< "$run")
               echo "CI $conclusion: $(jq -r .url <<< "$run")"
               if [ "$conclusion" = success ]; then exit 0; fi
+              if [ "$conclusion" = cancelled ]; then
+                echo "::error::CI of $sha was cancelled, on main mostly because a newer commit replaced it before it began: open $(jq -r .url <<< "$run"), choose Re-run all jobs (nothing replaces a run started again), and run this workflow for $TAG again once it is green"; exit 1
+              fi
               echo "::error::CI of $sha ended in $conclusion: fix main and release a new version (or re-run CI, then this workflow)"; exit 1
             else
               echo "CI $(jq -r .status <<< "$run"): $(jq -r .url <<< "$run")"
