@@ -485,7 +485,20 @@ Also since 0.16, a message whose visibility ran out while a handler had it is no
 * **Look for such handlers before you upgrade:** `lease.lapsed` names each message whose visibility ran out (`leases_lapsed` in
   `consumer.stats().engine` counts them; since 0.11). They need heartbeats, a longer visibility timeout or a longer `Heartbeat(max_duration=...)`: a second consumer runs their messages
   in any version.
+* **A stop that comes that late has `message.release_failed` instead of `message.released`**, on standard queues too. A message that was extended once more
+  after its visibility ran out is handed back, but stays hidden for a whole visibility timeout at least.
+* `idempotent()` no longer drops its claim when a handler fails after `lock_ttl`, as another worker may have claimed the message by then.
+
+And since 0.16, some numbers and runs differ:
+
 * **`failed` in `consumer.stats()` rises** where handlers call `message.retry()` or `message.requeue()` at the last attempt: these count now, as their `message.failed` always told.
+* `retried` and `discarded` leave out settlements that a stop cut off and SQS then refused, and `messaging.client.consumed.messages` includes messages whose payload
+  was still being fetched at a stop.
+* **`redrive()` and `delete_messages()` can return `unreached=None` with `ok` false** where 0.15 said that nothing was left: when the network lost the answer to a receive
+  shortly before the end of the queue, SQS may hide messages that the run did not see. `fanferro redrive` says so and exits with an error. Run it again after the
+  visibility timeout ([redrives](failure-handling.md#poison-messages-and-redrive)).
+* A FIFO consumer whose failing message comes back together with others of its group receives one message at a time for up to an hour, not
+  15 minutes ([FIFO queues](consuming.md#fifo-queues)): expect less throughput there for longer after such a failure.
 
 Since 0.15, options and headers are checked, and what fanferro tells of its messages has changed:
 
