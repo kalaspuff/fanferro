@@ -331,12 +331,17 @@ impl Lease {
         }
     }
 
-    fn finish(&self, outcome: Outcome, result: &Result<()>) {
+    /// Forgets the lease, whose settlement has ended.
+    fn end(&self) {
         if self.inner.leases.lock().remove(&self.id).is_some() {
             self.inner.metrics.in_flight.add(-1);
         }
         self.permit.lock().take();
         self.end_settling();
+    }
+
+    fn finish(&self, outcome: Outcome, result: &Result<()>) {
+        self.end();
         let metrics = &self.inner.metrics;
         let queue = self.inner.settings.queue_name();
         let message_id = self.message.message_id.as_str();
@@ -360,8 +365,6 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            // The close hands the message back while its handler goes on, and tells how that went: this came too late.
-            (Outcome::Released, _) if self.inner.reported_by_close.lock().contains(&self.id) => {}
             (Outcome::Released, result) => self.inner.report_release(message_id, result),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),
@@ -480,10 +483,24 @@ impl Lease {
     /// Makes the message visible again immediately (no processing happened).
     pub async fn release(&self) -> Result<()> {
         self.begin(false).await?;
+        if let Some(result) = self.released_by_close().await {
+            self.end(); // which the close has told of
+            return result;
+        }
         self.inner.after_extension(self.id).await;
         let result = self.settle(SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO))).await;
         self.finish(Outcome::Released, &result);
         result
+    }
+
+    /// The outcome of the close's release of the message, if it took the message: one call for both, and one report.
+    async fn released_by_close(&self) -> Option<Result<()>> {
+        let mut outcome = self.inner.released_by_close.lock().get(&self.id)?.clone();
+        if outcome.borrow().is_some() {
+            return Some(Err(Error::Shutdown("the consumer is closed".into()))); // the message may be another's by now
+        }
+        // `None` if the close was cancelled before SQS answered, and has told nothing.
+        outcome.wait_for(Option::is_some).await.ok()?.clone()
     }
 
     /// Sets the visibility timeout to `timeout` from now without settling.
