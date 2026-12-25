@@ -225,7 +225,7 @@ _CONSUMER_INSTRUMENTS: tuple[tuple[str, str, str, str, str], ...] = (
 )
 
 # The numeric fields of ConsumerStats that have no instrument of their own: messaging.process.duration
-# records each message's processing (with error.type when the handler raised).
+# records each message's processing (with error.type when the handler raised, or a stop cut it off).
 _CONSUMER_STATS_RECORDED: tuple[str, ...] = ("processed", "failed", "handler_seconds")
 
 # The observable instruments of the client's counters (fanferro.stats.ClientCounters): (field, unit,

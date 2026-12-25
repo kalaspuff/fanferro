@@ -150,7 +150,7 @@ RECORDED_INSTRUMENTS = (
         "messaging.process.duration",
         "histogram",
         "s",
-        "Duration of message processing (with `error.type` when the handler raised).",
+        "Duration of message processing (with `error.type` when the handler raised, or a stop cut it off).",
     ),
 )
 
@@ -212,8 +212,9 @@ def render_metrics() -> str:
         "",
         f"`{processed}`, `{failed}` and `{handler_seconds}` have no instrument of their own:",
         "`messaging.process.duration` records each message's processing (handler and settlement; with",
-        "`error.type` when the handler raised). `decode_failures` is exported as `message_decode_failures`:",
-        "`fanferro.consumer.decode_failures` is the engine's, which counts transport failures only.",
+        "`error.type` when the handler raised, or a stop cut it off). `decode_failures` is exported as",
+        "`message_decode_failures`: `fanferro.consumer.decode_failures` is the engine's, which counts transport",
+        "failures only.",
     ]
     client_docs = attribute_docs(stats.ClientCounters)
     lines += [

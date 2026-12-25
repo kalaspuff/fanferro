@@ -2566,21 +2566,24 @@ class Consumer:
             error: BaseException | None = None
             try:
                 await self._handle(message, slot)
-            except asyncio.CancelledError:
+            except asyncio.CancelledError as cancelled:
                 if message._settlements is not None:
                     self._abandon_settlements(message)
                 if not message.settled:
+                    error = cancelled
                     if (cut_off := message._cut_off) is not None and asyncio.get_running_loop().time() >= cut_off[0]:
                         # Its handler had its time, and its clean-up outlasts the invocation: a failure all the same.
                         error = HandlerTimeoutError(cut_off[1])
                         telemetry.mark_error(span, error)
                         await self._failed(message, error)
-                    elif self.shutdown_policy.release_unfinished:
-                        with contextlib.suppress(Exception):
-                            message.outcome = "released"
-                            await delivery.release()
-                    elif not self._stopping:
-                        self._spawn(self._release_unless_stopping(delivery))
+                    else:
+                        telemetry.mark_error(span, error, "cancelled before the message was handled")
+                        if self.shutdown_policy.release_unfinished:
+                            with contextlib.suppress(Exception):
+                                message.outcome = "released"
+                                await delivery.release()
+                        elif not self._stopping:
+                            self._spawn(self._release_unless_stopping(delivery))
                 if message._held is not None:
                     await self._end_undecided(message._held, message)
                 raise
