@@ -127,6 +127,11 @@ impl SettleQueue {
         self.pending.lock().closed = true;
         self.wake.notify_one();
     }
+
+    /// Whether no settlement is accepted any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.pending.lock().closed
+    }
 }
 
 /// Settlements waiting to be sent (each kind becomes its own batch calls).
@@ -385,6 +390,11 @@ fn leave_visible(commands: Vec<SettleCommand>, refused: Option<&Error>) -> Vec<S
         reply(command, Err(error));
     }
     in_time
+}
+
+/// Why a settlement that comes after the engine closed is not made.
+pub(crate) fn closed() -> Error {
+    Error::Shutdown("the consumer is closed".into())
 }
 
 /// Why a message whose visibility ran out while it was held is not handed back.

@@ -27,7 +27,9 @@ use tokio_util::task::TaskTracker;
 
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
-use super::settle::{Reply, SettleCommand, SettleKind, gave_up, may_have_applied, too_late, unless_given_up};
+use super::settle::{
+    Reply, SettleCommand, SettleKind, SettleQueue, closed, gave_up, may_have_applied, too_late, unless_given_up,
+};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
@@ -447,7 +449,7 @@ impl Lease {
             return;
         }
         let Some(queue) = self.inner.settle_queue() else {
-            reply.send(Err(Error::Shutdown("the consumer is closed".into())));
+            reply.send(Err(closed()));
             return;
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
@@ -457,7 +459,7 @@ impl Lease {
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
         if let Err(Some(reply)) = queue.push(command) {
-            reply.send(Err(Error::Shutdown("the consumer is closed".into())));
+            reply.send(Err(closed()));
         }
     }
 
@@ -521,7 +523,7 @@ impl Lease {
     async fn go_back(&self, delay: Duration) -> Result<()> {
         self.inner.after_extension(self.id).await;
         let delay = self.cap_visibility(self.inner.hidden_for(delay, self.hand_back()));
-        let result = self.settle(SettleKind::Visibility(delay)).await;
+        let result = if self.is_closed() { Err(closed()) } else { self.settle(SettleKind::Visibility(delay)).await };
         self.finish(Outcome::Retried, &result);
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageRetryScheduled, || {
@@ -554,10 +556,17 @@ impl Lease {
     async fn released_by_close(&self) -> Option<Result<()>> {
         let mut outcome = self.inner.released_by_close.lock().get(&self.id)?.clone();
         if outcome.borrow().is_some() {
-            return Some(Err(Error::Shutdown("the consumer is closed".into()))); // the message may be another's by now
+            return Some(Err(closed())); // the message may be another's by now
         }
         // `None` if the close was cancelled before SQS answered, and has told nothing.
         outcome.wait_for(Option::is_some).await.ok()?.clone()
+    }
+
+    /// Whether the engine has closed as far as this message goes: the close hands it back, or no settlement is taken any
+    /// more. It may be another consumer's by now.
+    fn is_closed(&self) -> bool {
+        self.inner.released_by_close.lock().contains_key(&self.id)
+            || self.inner.settle_queue().is_some_and(SettleQueue::is_closed)
     }
 
     /// Sets the visibility timeout to `timeout` from now without settling.
@@ -669,10 +678,13 @@ impl Lease {
     }
 
     /// Sends the copy of a message that is deleted afterwards. None is begun once the closing engine gave up: with
-    /// too little time left for both, the message would stay beside its copy.
+    /// too little time left for both, the message would stay beside its copy. Nor after it closed, which deletes nothing.
     async fn send_copy(&self, queue_url: &str, request: SendRequest) -> Result<()> {
         if self.inner.give_up.is_cancelled() {
             return Err(gave_up());
+        }
+        if self.is_closed() {
+            return Err(closed());
         }
         let sending = self.inner.client.backend().sqs.send_message(queue_url, request);
         unless_given_up(&self.inner.give_up, sending).await.map(drop)

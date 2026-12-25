@@ -1584,11 +1584,13 @@ impl ConsumerEngine {
                 replies.push((entry.message, receiver, outcome));
             }
             for (message, receiver, outcome) in replies {
-                let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
+                let result = receiver.await.unwrap_or_else(|_| Err(settle::closed()));
                 self.inner.report_release(&message.message_id, &result);
                 outcome.send_replace(Some(result));
             }
         }
+        // Those that began meanwhile, such as a requeue, whose copy may be sent already: its original is to be deleted.
+        self.inner.settlements.wait().await;
         if let Some(queue) = self.inner.settle_queue() {
             queue.close();
         }
