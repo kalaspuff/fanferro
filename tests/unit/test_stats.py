@@ -375,9 +375,10 @@ async def test_a_discard_whose_wait_is_cancelled_is_counted_and_has_its_event() 
     async with client, client.consumer(queue, handle, wait_time=1, auto_ack=False) as consumer:
         await queue.send({"n": 1})
         await testing.wait_for(lambda: consumer.stats().processed == 1)
-        discard = asyncio.ensure_future(held[0].discard("not ours"))
-        await asyncio.sleep(0)
-        discard.cancel()
+        discard = held[0].discard("not ours")
+        # Its own task, as when a loop that ends cancels every task: whoever awaits it is shielded from it.
+        [task] = [task for task in asyncio.all_tasks() if task.get_name() == "fanferro-discard"]
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await discard
         await testing.wait_for(lambda: consumer.stats().engine.messages_acked == 1)
