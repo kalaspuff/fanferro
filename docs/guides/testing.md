@@ -367,8 +367,8 @@ noted.
   happening rather than with an empty queue.
 * `await drain(queue)` receives everything a queue holds, acks it and returns the messages, with
   their bodies encoded (`message.json()`, `message.data`), `message.type`, `message.attributes` and
-  `message.dead_letter_info`. `pending=True` waits for in-flight and delayed messages too. Messages it cannot decode, or that
-  the client's middleware refuses, stay in the queue unmentioned: assert that a queue is empty with `peek()`.
+  `message.dead_letter_info`. `pending=True` waits for in-flight and delayed messages too. Messages whose envelope or offloaded
+  payload it cannot read, or that the client's middleware refuses, stay in the queue unmentioned: assert that a queue is empty with `peek(queue)`.
 * `record_published(client)` records every message the client publishes, as a publish middleware
   (the innermost: it sees what other middleware changed). Each `PublishedMessage` has the
   `destination`, `kind`, `body` (not encoded), `type`, `id`, `attributes`, `headers`, `group_id`,
@@ -445,7 +445,7 @@ async def test_function() -> None:
 ```
 
 Hand-written events work too (`await handler.handle({"Records": [...]})`): each record needs a
-`receiptHandle`, for which any text will do, except for retries and releases, whose visibility change then fails (the record
+`receiptHandle`. Any text will do, but the visibility change of a retry or release then fails (the record
 is still reported as failed). For an invocation that runs out of time, pass `context=` (to `invoke_sqs_handler` or
 `handle`) an object of yours with a method `get_remaining_time_in_millis()`.
 
