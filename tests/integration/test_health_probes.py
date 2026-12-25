@@ -175,6 +175,35 @@ async def test_a_consumer_that_could_not_start_is_not_live(client_factory: Clien
         assert await get(server, "/livez") == (503, {"status": "not live", "reasons": reasons})
 
 
+async def test_a_failed_restart_is_not_put_down_to_receives_of_the_run_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # health() gave the reason why the last run had stopped, and counted its failed receives.
+    broker = testing.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    consumer = client.consumer(client.queue("restarted"), _ignore, wait_time=1, max_receive_failures=1)
+    async with client:
+        await client.provision()
+        broker.fail("sqs:ReceiveMessage", code="AccessDenied")
+        await consumer.start()
+        await wait_for(lambda: consumer.state == "stopped", timeout=20)
+        assert "AccessDenied" in consumer.health().problems()[0]
+        broker.clear_faults()
+
+        async def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise fanferro.ConfigurationError("no such dead-letter queue")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(consumer, "_start", refuse)
+            with pytest.raises(fanferro.ConfigurationError):
+                await consumer.start()
+        state = consumer.health()
+        assert state.problems() == (f"consumer {consumer.name} failed to start",)
+        assert (state.consecutive_receive_failures, state.last_error, state.last_receive_at) == (0, None, None)
+        await consumer.start()
+        await wait_for(lambda: consumer.health().ready(), timeout=20)
+
+
 async def test_a_cancelled_start_is_not_a_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     client = testing.memory_client()
     consumer = client.consumer(client.queue("cancelled-start"), _ignore, wait_time=1)

@@ -1050,6 +1050,7 @@ class Consumer:
         self.max_receive_failures = max_receive_failures
         self._state: ConsumerState = "created"
         self._engine: Any = None
+        self._engine_started = False  # whether it is of the latest start
         self._dispatcher: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._left_running: set[asyncio.Task[Any]] = set()  # handlers that ignored the cancellation of an earlier stop
@@ -1235,7 +1236,8 @@ class Consumer:
         no AWS call; safe to call from another thread.
         """
         engine = self._engine
-        raw: Mapping[str, Any] = engine.receive_health() if engine is not None else {}
+        # Not of an earlier run, while this one starts or could not.
+        raw: Mapping[str, Any] = engine.receive_health() if engine is not None and self._engine_started else {}
 
         def failure(name: str) -> ReceiveFailure | None:
             error = raw.get(name)
@@ -1331,6 +1333,7 @@ class Consumer:
             raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
         self._state = "starting"
         self._failure = None
+        self._engine_started = False
         self._dead_letter_failures, self._dead_letter_failing_since = 0, None
         self._last_dead_letter_error = None
         self._dispatched = None
@@ -1528,6 +1531,7 @@ class Consumer:
         # loop); custom ones here, for each message.
         builtin = [envelope for envelope in self._unwrap_with if isinstance(envelope, _BUILTIN_ENVELOPES)]
         self._engine = core.consumer(config, builtin if len(builtin) == len(self._unwrap_with) else None)
+        self._engine_started = True
         if self._paused and not external:
             self._engine.pause()
         self._semaphore = asyncio.Semaphore(self.concurrency)
