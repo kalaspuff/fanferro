@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import json
 import shutil
 import subprocess
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from email.message import Message
 from pathlib import Path
 from types import ModuleType
 
@@ -480,11 +485,107 @@ def test_changelog_template_lists_each_pull_request_once(tmp_path: Path) -> None
     )
 
 
-def test_release_notes_of_the_current_version_exist() -> None:
+def test_release_notes_of_the_current_version_exist(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     cargo = tomllib.loads((SCRIPTS.parent / "Cargo.toml").read_text(encoding="utf-8"))
-    version = cargo["workspace"]["package"]["version"]
-    notes = load("release_notes").section((SCRIPTS.parent / "CHANGELOG.md").read_text(encoding="utf-8"), version)
-    assert notes, f"CHANGELOG.md needs a section for {version}"
+    monkeypatch.setattr(sys, "argv", ["release_notes.py", "v" + cargo["workspace"]["package"]["version"]])
+    assert load("release_notes").main() == 0, capsys.readouterr().err
+    assert capsys.readouterr().out.strip()
+
+
+@pytest.mark.parametrize(
+    ("changelog", "problem"),
+    [
+        ("## [0.2.0] - 2026-12-24\n\n### Added\n\n- A thing.\n", None),
+        ("", "has no '## [0.2.0]' section"),
+        ("## [0.2.0]\n\n- A thing.\n", "needs the date"),
+        ("## [0.2.0] - Unreleased\n\n- A thing.\n", "needs the date"),
+        ("## [0.2.0] - 2026-02-30\n\n- A thing.\n", "needs the date"),
+        ("## [0.2.0] - 2026-12-24\n\n", "says nothing"),
+        ("## [0.2.0] - 2026-12-24\n\n### Added\n\n", "says nothing"),
+        ("## [0.3.0] - 2026-12-25\n\n- A.\n\n## [0.2.0] - 2026-12-24\n\n- B.\n", "the first one below"),
+        ("## [0.2.0] - 2026-12-24\n\n- A.\n\n## [0.2.0] - 2026-12-24\n\n- B.\n", "must have one"),
+    ],
+)
+def test_a_section_unfit_for_a_release_is_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    changelog: str,
+    problem: str | None,
+) -> None:
+    release_notes = load("release_notes")
+    text = "# Changelog\n\n## [Unreleased]\n\n" + changelog + "\n## [0.1.0] - 2026-10-12\n\n- First.\n"
+    monkeypatch.setattr(release_notes, "CHANGELOG", tmp_path / "CHANGELOG.md")
+    (tmp_path / "CHANGELOG.md").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["release_notes.py", "0.2.0"])
+    assert release_notes.main() == (1 if problem else 0)
+    output = capsys.readouterr()
+    assert (problem or "") in output.err
+    assert output.out == ("" if problem else "### Added\n\n- A thing.\n")
+
+
+@pytest.mark.parametrize("on_pypi", [[], ["a.whl"], ["a.whl", "b.whl", "arm.whl"]])
+def test_files_that_pypi_has_take_the_place_of_new_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_pypi: list[str]
+) -> None:
+    pypi_files = load("pypi_files")
+    pypi, built, published = (tmp_path / name for name in ("pypi", "dist", "published"))
+    pypi.mkdir()
+    built.mkdir()
+    for name in ("a.whl", "b.whl"):
+        (built / name).write_bytes(b"new " + name.encode())
+    urls = []
+    for name in on_pypi:
+        content = b"old " + name.encode()
+        (pypi / name).write_bytes(content)
+        digests = {"sha256": hashlib.sha256(content).hexdigest()}
+        urls.append({"filename": name, "url": (pypi / name).as_uri(), "digests": digests})
+    (pypi / "0.2.0.json").write_text(json.dumps({"urls": urls}), encoding="utf-8")
+    monkeypatch.setattr(pypi_files, "INDEX", pypi.as_uri() + "/{version}.json")
+    output = tmp_path / "output"
+    monkeypatch.setattr(
+        sys, "argv", ["pypi_files.py", "0.2.0", str(built), str(published), "--github-output", str(output)]
+    )
+    assert pypi_files.main() == 0
+    new = sorted({"a.whl", "b.whl"} - set(on_pypi))
+    assert sorted(path.name for path in built.iterdir()) == new
+    assert {path.name: path.read_bytes() for path in published.glob("*")} == {
+        name: b"old " + name.encode() for name in on_pypi
+    }
+    assert output.read_text(encoding="utf-8") == f"new={'true' if new else 'false'}\n"
+
+
+def test_a_version_that_pypi_does_not_know_is_new_and_other_failures_are_not_taken_for_that(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pypi_files = load("pypi_files")
+    (tmp_path / "a.whl").write_bytes(b"new")
+    codes = iter([503, 404, 503, 503, 503, 503, 503])
+
+    def urlopen(url: str, timeout: float) -> None:
+        raise urllib.error.HTTPError(url, next(codes), "refused", Message(), io.BytesIO())
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(pypi_files.time, "sleep", lambda seconds: None)
+    assert pypi_files.take_published("0.2.0", tmp_path, tmp_path / "published") == ["a.whl"]
+    with pytest.raises(urllib.error.HTTPError, match="503"):
+        pypi_files.take_published("0.2.0", tmp_path, tmp_path / "published")
+
+
+def test_a_file_that_is_not_what_pypi_describes_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pypi_files = load("pypi_files")
+    built = tmp_path / "dist"
+    built.mkdir()
+    (built / "a.whl").write_bytes(b"new")
+    (tmp_path / "a.whl").write_bytes(b"cut short")
+    file = {"filename": "a.whl", "url": (tmp_path / "a.whl").as_uri(), "digests": {"sha256": "0" * 64}}
+    (tmp_path / "0.2.0.json").write_text(json.dumps({"urls": [file]}), encoding="utf-8")
+    monkeypatch.setattr(pypi_files, "INDEX", tmp_path.as_uri() + "/{version}.json")
+    with pytest.raises(SystemExit, match="could not be downloaded"):
+        pypi_files.take_published("0.2.0", built, tmp_path / "published")
+    assert (built / "a.whl").read_bytes() == b"new"
 
 
 def test_python_mutants_leave_annotations_strings_and_keyword_markers_alone(tmp_path: Path) -> None:

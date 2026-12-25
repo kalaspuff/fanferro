@@ -116,6 +116,8 @@ jobs:
     name: Dependency audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version-changed: ${{ steps.changes.outputs.version }}  # for release-builds, which needs no job more for it
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -134,6 +136,13 @@ jobs:
             echo "audit=true" >> "$GITHUB_OUTPUT"
           else
             echo "audit=false" >> "$GITHUB_OUTPUT"
+          fi
+          version() { git show "$1:Cargo.toml" | python3 -c "import sys, tomllib; print(tomllib.loads(sys.stdin.read())['workspace']['package']['version'])"; }
+          if [ "$EVENT" = pull_request ]; then
+            before=$(version HEAD^1)
+            after=$(version HEAD)
+            echo "version: $before before, $after after"
+            if [ "$before" != "$after" ]; then echo "version=true" >> "$GITHUB_OUTPUT"; fi
           fi
       - if: steps.changes.outputs.audit == 'true'
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -359,13 +368,48 @@ jobs:
           unzip -l dist/*.whl fanferro/guides/patterns.md
           tar -tzf dist/*.tar.gz | grep -E '^fanferro-[^/]+/docs/guides/patterns.md$'
 
+  # A pull request that changes the version is a release, whose tag cannot be moved or used again: ci-ok
+  # waits until release.yml has built and smoke-tested every wheel of the same commit. Other pull requests
+  # skip this job. It starts once the tests are done, so as not to take a runner while they wait for one.
+  release-builds:
+    name: Release builds and smoke tests
+    needs: [audit, python, uvloop, other-platforms]
+    if: needs.audit.outputs.version-changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      actions: read  # the runs of release.yml
+    steps:
+      - name: Wait for the Release workflow's run of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for _ in $(seq 1 140); do
+            run=$(gh run list --repo "$REPO" --workflow release.yml --commit "$SHA" --event pull_request --limit 1 \
+              --json status,conclusion,url --jq 'first // empty') || run=""
+            if [ -z "$run" ]; then
+              echo "No run of release.yml for $SHA yet"
+            elif [ "$(jq -r .status <<< "$run")" = completed ]; then
+              conclusion=$(jq -r .conclusion <<< "$run")
+              echo "Release builds: $conclusion, $(jq -r .url <<< "$run")"
+              if [ "$conclusion" = success ]; then exit 0; fi
+              echo "::error::the release builds of $SHA ended in $conclusion: fix them, or run them again and then this job"; exit 1
+            else
+              echo "Release builds: $(jq -r .status <<< "$run"), $(jq -r .url <<< "$run")"
+            fi
+            sleep 30
+          done
+          echo "::error::no completed run of release.yml for $SHA"; exit 1
+
   # The one check the "main branch" ruleset requires (with the pull request title's), so that jobs
   # can be renamed, added or split into matrices without changing the ruleset. It runs even when a
   # job failed or the run was cancelled: a required check that is skipped counts as passed.
   ci-ok:
     name: ci-ok
     if: always()
-    needs: [lint, rust, msrv, audit, python, uvloop, other-platforms, package]
+    needs: [lint, rust, msrv, audit, python, uvloop, other-platforms, package, release-builds]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -376,10 +420,15 @@ jobs:
         # one through that job): with every job listed here, a skip is never a hidden failure.
         env:
           NEEDS: ${{ toJSON(needs) }}
+          HEAD_REF: ${{ github.head_ref }}
+          RELEASE_BUILDS: ${{ needs.release-builds.result }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           if echo "$NEEDS" | jq -e 'any(.[]; .result != "success" and .result != "skipped")' > /dev/null; then
             echo "::error::a job failed or was cancelled"; exit 1
+          fi
+          if [[ "$HEAD_REF" == release/v* ]] && [ "$RELEASE_BUILDS" != success ]; then
+            echo "::error::a release's pull request needs its release builds (does it change the version?)"; exit 1
           fi
       - name: As many pytest jobs succeeded as this run is to have
         # A matrix that comes out empty or too small by mistake leaves nothing that failed: it is skipped, or

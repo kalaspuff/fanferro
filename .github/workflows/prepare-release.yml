@@ -48,5 +48,5 @@ jobs:
 
             Review and polish the new `CHANGELOG.md` section (it becomes the GitHub release notes),
             then squash-merge. Merging tags the release and starts the release workflow (wheels,
-            GitHub release, PyPI).
+            PyPI once a person approved the upload, then the public GitHub release).
           labels: release

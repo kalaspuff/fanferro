@@ -3,11 +3,18 @@ name: Release
 # Builds, tests and publishes a tagged version. Runs when a `v1.2.3` tag is pushed and when
 # tag-release.yml dispatches it after a release PR is merged (tags pushed with the workflow token do
 # not trigger workflows; dispatches do). It publishes only a commit whose CI run on main succeeded.
+#
+# The GitHub release is a draft until PyPI has the files: the upload waits for a person's approval (the
+# environment `pypi`), and nobody should read of a version that pip cannot install. A later run for the
+# same tag, after a failure at any point, goes on with what there is: it makes the draft anew, takes the
+# files that PyPI has already from there, uploads the others and leaves a public release public.
+#
 # This must stay a top-level workflow: PyPI trusted publishing does not support reusable workflows.
 #
 # On pull requests that change the version or the build (release PRs from prepare-release.yml change
 # Cargo.toml), it builds and smoke-tests every artifact without publishing anything, so that a build
-# that only fails with the release's profile, targets or runners fails before the tag exists.
+# that only fails with the release's profile, targets or runners fails before the tag exists. When the
+# version changes, ci.yml's ci-ok waits for this run: the pull request cannot merge without it.
 # Release PRs trigger workflows only when prepare-release.yml opens them with the RELEASE_TOKEN
 # secret: pull requests opened with the workflow token start none.
 on:
@@ -72,12 +79,10 @@ jobs:
           version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
           if [ "$EVENT" != pull_request ]; then
             if [ "v$version" != "$TAG" ]; then echo "::error::tag $TAG does not match Cargo.toml version $version"; exit 1; fi
-            python3 scripts/release_notes.py "$version" > /dev/null
           elif [[ "$HEAD_REF" == release/v* ]]; then
-            # A release PR: the version it bumps to, with its section of CHANGELOG.md.
             if [ "release/v$version" != "$HEAD_REF" ]; then echo "::error::branch $HEAD_REF does not match Cargo.toml version $version"; exit 1; fi
-            python3 scripts/release_notes.py "$version" > /dev/null
           fi
+          python3 scripts/release_notes.py "$version" > /dev/null
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # Publish only a commit that passed CI: wait for the CI run of the push to main that the tag
@@ -371,7 +376,7 @@ jobs:
           done
 
   github-release:
-    name: GitHub release
+    name: Draft of the GitHub release
     needs: [verify, ci, linux, macos, windows, windows-arm, sdist, smoke-test, smoke-test-musl]
     # windows-arm may fail (best effort); everything else must have succeeded. Pull requests only
     # build and smoke-test.
@@ -386,6 +391,10 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+      # Whether PyPI has to get files: not without PUBLISH_TO_PYPI, nor when it has them all.
+      upload: ${{ steps.pypi.outputs.new == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -395,28 +404,49 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Files that PyPI has already, from an earlier run for this tag
+        # PyPI never replaces a file, and those built now are others: the release gets PyPI's.
+        id: pypi
+        if: vars.PUBLISH_TO_PYPI == 'true'
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: python3 scripts/pypi_files.py "$VERSION" dist published --github-output "$GITHUB_OUTPUT"
+      # What this run built. The run that built PyPI's files attested those.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.pypi.outputs.new != 'false'
         with:
           subject-path: dist/*
       - name: Release notes from CHANGELOG.md
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: python3 scripts/release_notes.py "$VERSION" > RELEASE_NOTES.md
+      - name: Delete the draft of an earlier run, which may have files that this one lacks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          drafts=$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[] | select(.draft and .tag_name == env.TAG) | .id')
+          for id in $drafts; do gh api --method DELETE "repos/$REPO/releases/$id"; echo "deleted draft $id"; done
       - uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        id: draft
         with:
+          # A new release stays a draft. One that is public already stays public, and gets the files at once.
+          draft: true
           tag_name: ${{ env.TAG }}
           name: fanferro ${{ needs.verify.outputs.version }}
           body_path: RELEASE_NOTES.md
           # GitHub picks the latest release by date and version: an older tag released again does not take over.
           make_latest: legacy
-          files: dist/*
+          files: |
+            dist/*
+            published/*
 
   pypi:
     name: Publish to PyPI
     needs: github-release
     # Set the repository variable PUBLISH_TO_PYPI=true after configuring trusted publishing
     # (workflow release.yml, environment pypi; see .claude/skills/fanferro-release).
-    if: ${{ !cancelled() && needs.github-release.result == 'success' && vars.PUBLISH_TO_PYPI == 'true' }}
+    if: ${{ !cancelled() && needs.github-release.result == 'success' && needs.github-release.outputs.upload == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -432,3 +462,25 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+          # Those of an earlier run for this tag, which the GitHub release has too (see that job).
+          skip-existing: true
+
+  publish-release:
+    name: Publish the GitHub release
+    needs: [github-release, pypi]
+    # After the upload, or at once when there is nothing to upload. An upload that failed or that a person
+    # rejected leaves the draft, which only people who can write to the repository see.
+    if: >-
+      ${{ !cancelled() && needs.github-release.result == 'success'
+      && (needs.pypi.result == 'success' || needs.github-release.outputs.upload == 'false') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Make the draft public
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: repos/${{ github.repository }}/releases/${{ needs.github-release.outputs.id }}
+        # With the tag: GitHub takes it off a draft that is edited without one.
+        run: gh api --method PATCH "$RELEASE" -f tag_name="$TAG" -F draft=false -f make_latest=legacy --jq .html_url

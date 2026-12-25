@@ -40,15 +40,19 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    names its pull request, `(#58)`, replaces the generated one, and the rest of a generated group
    joins the hand-written group of the same heading). It opens the PR
    `chore(release): v0.2.0` from the branch `release/v0.2.0`. With the `RELEASE_TOKEN` secret
-   (see the setup below; without it the release PR runs no workflows at all, and the release is
-   first built after tagging), the PR runs CI (all pytest jobs, which
-   other pull requests run half of) and the build and smoke-test jobs of `release.yml` (every wheel with the `dist` profile, the sdist; nothing
-   is published), and checks that the branch matches the version and that `CHANGELOG.md` has its
-   section: merge only when they pass, since a tag can't be moved or reused. `release.yml` builds
-   on every pull request that changes `Cargo.toml`, `Cargo.lock`, `pyproject.toml`,
+   (see the setup below; without it the release PR runs no workflows at all), the PR runs CI (all
+   pytest jobs, which other pull requests run half of) and the build and smoke-test jobs of
+   `release.yml` (every wheel with the `dist` profile, the sdist; nothing is published), and checks
+   that the branch matches the version. It can't merge before they pass, since a tag can't be moved
+   or reused: when a pull request changes the version, whatever its branch is called, `ci-ok` waits
+   for the Release workflow's run of the same commit (the job "Release builds and smoke tests"; after
+   a failed build that passes when run again, run that job again too). `release.yml` builds on every
+   pull request that changes `Cargo.toml`, `Cargo.lock`, `pyproject.toml`,
    `rust-toolchain.toml` or the workflow itself, the same way.
 2. Polish the changelog section in the PR (commits on its branch) - it becomes the GitHub release
-   notes. The PR description becomes the body of the release commit on main: replace the
+   notes. CI's lint job (`scripts/check_consistency.py`, with the rules of `scripts/release_notes.py`)
+   fails on every branch where the section of the version in `Cargo.toml` is missing, is not the first
+   one below `[Unreleased]`, has no date or says nothing. The PR description becomes the body of the release commit on main: replace the
    generated one, which tells the reviewer what to do, with the changelog section, each paragraph
    and list item on a single line (`gh pr edit <n> --body-file <section>`). Copied as wrapped in
    `CHANGELOG.md`, it comes out ragged on main (see the v0.4.0 and v0.5.0 commits). Then
@@ -56,11 +60,11 @@ uv run python scripts/check_upgrades.py sample 0.13.0
 3. **Tag release** (`tag-release.yml`, on the merged `chore(release): v…` commit) creates the tag
    and dispatches the release workflow for it.
 4. **Release** (`release.yml`, also runs when a `v*.*.*` tag is pushed by a person):
-   - verifies tag == Cargo version and that CHANGELOG.md has the section;
+   - verifies tag == Cargo version and that CHANGELOG.md has a section fit for the release notes;
    - waits for the CI run of the tagged commit's push to main (up to about 55 minutes), which has
      all pytest jobs (its `ci-ok` job fails with fewer; a pull request's run does not count), and
      publishes nothing unless it succeeded: a tag on a commit that is not on main, or whose CI
-     failed, stops before the GitHub release;
+     failed, stops before anything is uploaded;
    - builds wheels with `--profile dist`: Linux x86_64/aarch64 × manylinux2014/musllinux_1_2
      (maturin + zig), macOS arm64/x86_64 (11.0+), Windows x64, Windows arm64 (best effort: may
      fail without blocking the release), and the sdist (also built and smoke-tested from source).
@@ -70,12 +74,36 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    - smoke-tests every wheel natively with `scripts/smoke_test.py` on Python 3.12, 3.15 and the
      free-threaded versions (musl wheels in Alpine containers, Python 3.12, 3.14 and those), which
      install fanferro by name from the built wheels, so the installer has to pick the right one;
-   - creates the GitHub release, a full release (0.x ones too; an older tag released again does not
-     become the latest one), with build provenance attestations and notes from
-     `scripts/release_notes.py`;
-   - publishes to PyPI with trusted publishing when the variable `PUBLISH_TO_PYPI` is `true`.
+   - creates the GitHub release **as a draft**, which only people who can write to the repository see,
+     with all files, build provenance attestations and notes from `scripts/release_notes.py`;
+   - publishes to PyPI with trusted publishing when the variable `PUBLISH_TO_PYPI` is `true`, **once a
+     person has approved it** (step 5);
+   - makes the draft public after the upload (at once without `PUBLISH_TO_PYPI`), as a full release
+     (0.x ones too; an older tag released again does not become the latest one). So a version that is
+     announced can be installed.
+5. **Approval of the upload.** "Publish to PyPI" waits for a reviewer of the environment `pypi`
+   (`gh api repos/kalaspuff/fanferro/environments/pypi` names them), for up to 30 days. Tell them as soon
+   as it waits. They see it on the run's page (Actions → Release → the run of the tag → **Review
+   deployments**) and in GitHub's notification; for others, `gh run view <run>` lists the job as waiting. An agent
+   can't approve it. Meanwhile compare, so that they can decide:
 
-5. **Performance page**, after PyPI has the release, for each minor release (0.12 → 0.13) and for a
+   ```bash
+   gh run download <run> --dir /tmp/run                                 # what the run built
+   gh release download v0.2.0 --dir /tmp/release                        # what the draft has
+   (cd /tmp/run && find . -type f -exec sha256sum {} + | sed 's#\./.*/##' | sort) > /tmp/run.txt
+   (cd /tmp/release && sha256sum * | sort) > /tmp/release.txt
+   diff /tmp/run.txt /tmp/release.txt && wc -l /tmp/run.txt             # the same files in a first run; 25 in 0.13.0
+   uvx twine check --strict /tmp/release/*
+   for file in /tmp/release/*; do gh attestation verify "$file" --repo kalaspuff/fanferro --source-ref refs/tags/v0.2.0 > /dev/null || echo "$file"; done
+   ```
+
+   (`gh attestation verify` prints nothing without a terminal: its exit code counts.) All wheels are
+   there, the Windows arm64 one too unless its job failed, and the notes read well. After the approval,
+   check that the release is public, that PyPI has the same SHA-256 sums
+   (`https://pypi.org/pypi/fanferro/0.2.0/json`) and that a fresh environment installs it.
+   If the upload is rejected, the draft stays and nothing is public: delete it (`gh release delete v0.2.0`,
+   which leaves the tag) or go on with it by running Release for the tag again.
+6. **Performance page**, after PyPI has the release, for each minor release (0.12 → 0.13) and for a
    patch that changes what a message costs. Every minor one, since it takes one command and "nothing
    that costs time changed" is a guess that measuring settles:
 
@@ -94,7 +122,12 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    are too noisy.
 
 To rebuild or retry a release for an existing tag: Actions → Release → Run workflow → tag `v0.2.0`
-(`gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0`, as `tag-release.yml` does).
+(`gh workflow run release.yml --ref v0.2.0 -f tag=v0.2.0`, as `tag-release.yml` does), after a failure
+at any point. It makes the draft anew. PyPI never replaces a file, and a new run builds others: files
+that PyPI has already are taken from there for the GitHub release (`scripts/pypi_files.py`), and only
+the rest is uploaded. When PyPI has them all, nobody is asked to approve anything and the release goes
+public. One that is public stays public. "Re-run failed jobs" on the first run does as well, with the
+files that it had built.
 
 ## One-time repository setup
 
@@ -134,11 +167,13 @@ Commit as `chore(release): v0.2.0` through a PR; pushing a tag `v0.2.0` by hand 
 | Symptom | Fix |
 | --- | --- |
 | "tag vX does not match Cargo.toml version" | The tag points at a commit without the bump; delete the tag, release from the merged bump commit |
-| "CHANGELOG.md has no '## [X]' section" | Add the section on main through a PR, re-tag (or re-run with the new tag) |
+| "CHANGELOG.md has no '## [X]' section", "needs the date", "says nothing" | On a branch: write the section (`scripts/release.py` does). CI's lint job says so before the tag exists; on a tag pushed by hand, add it on main through a PR and re-tag |
+| "Release builds and smoke tests" fails in a pull request's CI | The Release workflow's run of the same commit failed (the log links it), or there is none. Fix it and push; after a flaky build, re-run that, then this job |
+| The GitHub release is still a draft | The upload to PyPI waits for its approval, was rejected or failed (step 5). Only the last job left out: `gh release edit v0.2.0 --draft=false`, or re-run the failed job |
 | "git-cliff failed with exit status 101" in Prepare release, "Could not get github metadata" | git-cliff looks up pull requests on the GitHub API and panics when a request fails, such as when the rate limit runs out (60 an hour per IP address without a token). `prepare-release.yml` passes the workflow token as `GITHUB_TOKEN`, and `release.py` run locally falls back to `gh auth token`; for a passing outage, run the workflow again |
 | "tag vX already exists" in Tag release | The version was released already; prepare a new version |
 | A release job failed and nothing was published | `release.yml` runs from the tag, so a workflow fix needs a new tag: fix on `main`, delete the tag (`git push origin :refs/tags/vX`), re-tag the fixed commit and run Release for it |
 | "CI of <sha> ended in failure" or "no completed CI run" in "CI passed on the tagged commit" | Nothing was published. A flaky CI job: re-run it, then run Release for the tag again. A real failure: fix main and release a new version. A tag on a commit outside main has no CI run: tag a commit on main |
 | Windows arm64 job failed | Best effort: the release continued without that wheel; fix in a patch release |
-| PyPI job skipped | `PUBLISH_TO_PYPI` is not `true`, or the GitHub release job failed |
+| PyPI job skipped | `PUBLISH_TO_PYPI` is not `true`, PyPI has all files already, or the job with the draft failed |
 | PyPI "invalid-publisher" | The trusted publisher must name workflow `release.yml` and environment `pypi` |

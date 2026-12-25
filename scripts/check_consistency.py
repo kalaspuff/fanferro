@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import generate_reference  # noqa: E402 - after sys.path setup
+import release_notes  # noqa: E402
 
 Check = Callable[[], Iterator[str]]
 CHECKS: list[Check] = []
@@ -429,9 +430,8 @@ def versions_agree() -> Iterator[str]:
     core_dependency = cargo["workspace"]["dependencies"]["fanferro-core"]["version"]
     if core_dependency != version:
         yield f"Cargo.toml workspace dependency fanferro-core = {core_dependency}, expected {version}"
-    changelog = read("CHANGELOG.md")
-    if "## [Unreleased]" not in changelog and f"## [{version}]" not in changelog:
-        yield f"CHANGELOG.md has neither an [Unreleased] section nor a [{version}] section"
+    # A branch that changes the version finds out here, and not when the release's tag exists.
+    yield from release_notes.problems(read("CHANGELOG.md"), version)
 
 
 @check
