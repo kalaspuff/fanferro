@@ -132,9 +132,10 @@ counters keep what closed clients counted. In Lambda the `fanferro.consumer.*` i
 all. The ones to alert on:
 
 - `dead_letter_failures`: the dead-letter queue did not take a message, mostly as the consumer may not
-  `sqs:SendMessage` to it, or took it, and the message itself could not be deleted. The message comes back until SQS moves it there itself after `maxReceiveCount` receives, without a
-  reason (or, without a redrive policy, until it expires). `health()` stays good, and no `message.dead_lettered` is emitted, but
-  `message.dead_letter_failed` is;
+  `sqs:SendMessage` to it, or took it, and the message itself could not be deleted. The message comes back until SQS moves it
+  there itself after `maxReceiveCount` receives, without a reason (or, without a redrive policy, until it expires). `healthy()` and
+  `ready()` stay true, and no `message.dead_lettered` is emitted: this counter, the event `message.dead_letter_failed` and, while it
+  takes nothing, `dead_letter_failing_since` in `health().consumers[...]` tell;
 - `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
   failed, so the message comes back only when its visibility timeout runs out.

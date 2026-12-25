@@ -28,7 +28,8 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
    its `max_receive_count` at least `RetryPolicy.max_attempts` (5 and 5 by default), and at least
    twice it on FIFO queues (their default is 20; see Ordering). fanferro sends rejected messages there itself: the consumer's
    role needs `sqs:SendMessage` on the dead-letter queue. Without it they come back until SQS moves them after
-   `max_receive_count` receives, without a reason, while the consumer looks healthy: alert on `message.dead_letter_failed` too.
+   `max_receive_count` receives, without a reason, while the consumer stays healthy and ready: alert on `message.dead_letter_failed` too, or on
+   `dead_letter_failing_since` of `consumer.health()`.
 7. **Return to ack, raise to retry.** Raise `fanferro.Reject` for permanent errors (dead-letter now),
    `fanferro.Discard` for messages that should not have arrived (logged as a warning; return for
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
