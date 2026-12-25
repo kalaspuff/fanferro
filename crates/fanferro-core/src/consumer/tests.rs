@@ -758,6 +758,47 @@ async fn a_message_handed_back_too_late_is_left_to_the_consumer_that_has_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_heartbeat_that_arrives_after_the_visibility_ran_out_tells_of_another_consumer() {
+    // The extensions fail for a while, and the one sent just before the message becomes visible is applied after that.
+    // SQS takes it, though a second consumer has the message by then.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let direct = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    let failing = FailingVisibility::new(backend.sqs.clone())
+        .with_error(AwsErrorKind::Throttling, "ThrottlingException")
+        .until(Instant::now() + Duration::from_secs(9));
+    let slow = SlowSettlements::new(Arc::new(failing), Duration::from_millis(2400)).only(Operation::ChangeVisibility);
+    backend.sqs = Arc::new(slow);
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let slow = Fixture { broker: broker.clone(), client, url: url.clone() };
+    let quick = Fixture { broker, client: direct, url };
+    slow.send("one").await;
+    let engine = |fx: &Fixture, interval: f64| {
+        fx.engine(|c| {
+            c.visibility_timeout = 10.0;
+            c.heartbeat.interval = Some(interval);
+            c.max_in_flight = 1;
+        })
+    };
+    let first = engine(&slow, 5.0);
+    let held = collect(&first, 1).await.remove(0);
+    first.pause();
+    let second = engine(&quick, 3.0);
+    let taken = collect_within(&second, 1, Duration::from_secs(12)).await.remove(0);
+    assert_eq!(taken.lease.message().system.approximate_receive_count, 2);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(first.stats().metrics["lease_extensions"], 1);
+    held.lease.nack(Duration::ZERO).await.unwrap();
+    let third = engine(&quick, 3.0);
+    assert!(collect_within(&third, 1, Duration::from_secs(5)).await.is_empty(), "a third consumer has it");
+    taken.lease.ack().await.unwrap();
+    for engine in [first, second, third] {
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibility_timeout() {
     // The extension failed but may have been made, or has no answer yet: the message is neither left hidden until it
     // ends nor handed to a third consumer.
@@ -1399,6 +1440,83 @@ enum Settlement {
     DeadLetter,
     Requeue,
     Retry,
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_settled_after_its_consumer_closed_gets_no_copy() {
+    // A handler that outlives the stop: the original can no longer be deleted, and may be another consumer's by now.
+    for settlement in [Settlement::Requeue, Settlement::DeadLetter, Settlement::Retry] {
+        for (release, during, left) in
+            [(true, false, false), (false, false, false), (true, true, false), (true, false, true)]
+        {
+            let case = format!("{settlement:?}, released: {release}, during the close: {during}, left: {left}");
+            let mut fx = fixture(ClientConfig::default()).await;
+            let mut backend = fx.broker.backend();
+            let slow = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(3));
+            backend.sqs = Arc::new(slow.only(Operation::ChangeVisibility));
+            fx.client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+            let sqs = &fx.client.backend().sqs;
+            let dlq = sqs.create_queue("dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+            fx.send("late").await;
+            let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+            let delivery = collect(&engine, 1).await.remove(0);
+            delivery.lease.mark_active();
+            if left {
+                delivery.lease.leave();
+            }
+            engine.stop_receiving(true).await;
+            let settle = async {
+                if during {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                match settlement {
+                    Settlement::Requeue => delivery.lease.requeue(None, 1, None).await,
+                    Settlement::DeadLetter => delivery.lease.dead_letter("failed", &BTreeMap::new()).await,
+                    _ => delivery.lease.nack(Duration::from_secs(60)).await,
+                }
+            };
+            let result = if during {
+                tokio::join!(engine.close(release), settle).1
+            } else {
+                engine.close(release).await;
+                settle.await
+            };
+            assert!(matches!(result, Err(Error::Shutdown(_))), "{case}: {result:?}");
+            assert_eq!(fx.stored().len(), 1, "{case}");
+            assert!(fx.broker.queue_messages(&dlq).unwrap().is_empty(), "{case}");
+            let metrics = engine.stats().metrics;
+            assert_eq!(metrics["messages_released"], i64::from(release && !left), "{case}");
+            assert_eq!(metrics["messages_retried"], 0, "{case}");
+            assert_eq!(metrics["in_flight"], 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_waits_for_a_requeue_that_began_meanwhile() {
+    // Its copy is under way when the rest is released: without the delete, the message would be there twice.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let releases = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(3)).only(Operation::ChangeVisibility);
+    backend.sqs = Arc::new(SlowSettlements::new(Arc::new(releases), Duration::from_secs(5)).only(Operation::Send));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    fx.send("requeued").await;
+    let engine = fx.engine(|_| {});
+    let delivery = collect(&engine, 1).await.remove(0);
+    fx.send("waiting").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    engine.stop_receiving(true).await;
+    let requeue = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        settle_tracked(delivery, Settlement::Requeue);
+    };
+    tokio::join!(engine.close(true), requeue);
+    let mut bodies: Vec<_> = fx.stored().into_iter().map(|message| message.body).collect();
+    bodies.sort();
+    assert_eq!(bodies, ["requeued", "waiting"]);
+    assert_eq!(engine.stats().metrics["messages_requeued"], 1);
 }
 
 #[tokio::test(start_paused = true)]
