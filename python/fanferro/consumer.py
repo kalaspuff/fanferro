@@ -128,7 +128,7 @@ def _unroutable(message: Message[Any]) -> str:
     return (
         "no route matched the message, which has no type: typed routes match the fanferro.type attribute (or the "
         "type an envelope reads, such as aws.s3.event for an S3 notification without fanferro.id and fanferro.type "
-        "attributes), and messages without one only match when= routes and the default route"
+        "attributes), and messages without one only match the default route and when= routes that name no type"
     )
 
 
@@ -1246,6 +1246,8 @@ class Consumer:
 
     def pause(self) -> None:
         """Stops receiving new messages until :meth:`resume` (in-flight messages continue).
+
+        A long poll that is in flight goes on, and may still deliver up to ``batch_size`` messages.
 
         A consumer that is paused before it runs, or while it starts, starts without receiving.
         """

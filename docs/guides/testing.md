@@ -406,11 +406,29 @@ async def test_invalid_payment_is_reported_and_dead_lettered() -> None:
     assert dead.dead_letter_info.reason == "retries exhausted"
 ```
 
+### A worker that dies
+
+A run that is cancelled or stopped drains and hands its messages back. A process that is killed does neither: its messages
+come back once their visibility timeout ran out. Stop it twice, which skips the drain, while SQS takes no calls:
+
+```python
+with broker.fail("sqs:*", code="ServiceUnavailable"):
+    client.stop()
+    client.stop()        # no drain: handlers are cancelled
+    await running        # the task of client.run()
+    await client.close()
+# a second client of the same broker receives the messages, after the queue's visibility timeout: 30 s, unless the queue
+# declares less for tests, such as QueueAttributes(visibility_timeout=2)
+```
+
+Unlike in a real kill, the `except` and `finally` blocks of your handlers run. Check that the application does not depend on
+them: a handler that notes in one that its call was cut off passes this test, and notes nothing when it is killed.
+
 ## Lambda functions
 
 A function from `fanferro.aws_lambda.sqs_handler` (see [deployment](deployment.md#lambda)) is
 tested against the queue it consumes: `invoke_sqs_handler` does what the event source mapping does
-once (receives up to ten messages, invokes the handler with them as an SQS event, deletes the
+once (receives up to ten messages, or `max_messages=1` for a `BatchSize` of 1, invokes the handler with them as an SQS event, deletes the
 records the response does not list), and `receive_sqs_event` only builds the event, with real
 receipt handles, to inspect or invoke yourself.
 
@@ -427,7 +445,8 @@ async def test_function() -> None:
 
 Hand-written events work too (`await handler.handle({"Records": [...]})`): settling them needs no
 receipt handle, except for retries and releases, whose visibility change then fails (the record
-is still reported as failed).
+is still reported as failed). For an invocation that runs out of time, pass `context=` (to `invoke_sqs_handler` or
+`handle`) an object of yours with a method `get_remaining_time_in_millis()`.
 
 ## Against an emulator
 

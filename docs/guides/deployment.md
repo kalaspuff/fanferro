@@ -69,7 +69,11 @@ round in progress and one more for what the last handlers added, which take mill
 at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay then still waits
 for its store to mark what was published. A database that hangs can hold up the shutdown for more
 than a minute (then the relay gives up, and publishes these records again after the next start): set a shorter timeout in
-your database driver. What did not go out stays in the outbox:
+your database driver. What did not go out stays in the outbox.
+
+As a sum, for the worst case at the defaults: 30 (`drain_timeout`) + 10 (`cancel_timeout`) + 14 seconds for a consumer; with an outbox
+relay 2 x 30 (`round_timeout`) more, 114 in all; with a `SqliteOutbox` whose database is locked by another writer, [2 x 3 x 30
+(`timeout`)](patterns.md#sqlite) on top; and what your web server takes. Shorten those timeouts, rather than the grace period, to get below a limit:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))
@@ -149,8 +153,8 @@ or until `client.remove(relay)`.
   records that go nowhere do not count: watch `oldest_pending_at` for them.
 
 A web application that takes orders into an outbox can go on doing so while SNS refuses them. If it
-runs the relay itself, don't let its readiness take it out of the load balancer: answer that probe
-from `client.health().connected`, or run the relay in a process of its own.
+runs the relay or consumers itself, don't let its probes stop that: answer them [from other
+figures](patterns.md#running-the-relay), or run those in a process of their own.
 
 The server listens on every interface (IPv4 and IPv6), since probes come from outside the
 container; `host="127.0.0.1"` keeps it inside. Answers say only `{"status": "not ready"}`:
@@ -169,7 +173,7 @@ can answer from `client.health()` in a route of its own.
 ### Kubernetes
 
 ```yaml
-terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; 120 with an outbox relay
+terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; with an outbox relay 120 or more, see above
 containers:
   - name: worker
     ports: [{name: health, containerPort: 8080}]
@@ -282,7 +286,8 @@ its health and the log tell.
 
 Choose a visibility timeout that covers retry delays you want SQS to apply (30-60 s is typical);
 heartbeats handle long processing. A short timeout recovers crashed workers' messages sooner; a long
-one tolerates longer stalls (GC, network partitions) before redelivery. The consumer's IAM policy
+one tolerates longer stalls (GC, network partitions) before redelivery. With `heartbeat=False` it must be longer than
+the slowest handler. The consumer's IAM policy
 needs `sqs:ChangeMessageVisibility` for heartbeats (a `config.warning` names it when it is missing).
 
 ## Throughput tuning
@@ -391,7 +396,7 @@ their queues. See [Provisioning → IAM permissions](provisioning.md#iam-permiss
 During a rolling deployment two versions of fanferro work side by side, and after a rollback the old
 one finds what the new one wrote. A version reads every format that earlier ones wrote: messages,
 dead letters, idempotency keys and outbox rows. Before each release every version since 0.10.1 is
-run against the new one, both ways. First do what "Before you upgrade" of each version in between
+run against the new one, both ways. First do what "Before you upgrade" or "Breaking changes" of each version in between
 says in the [changelog](https://github.com/kalaspuff/fanferro/blob/main/CHANGELOG.md): from 0.10,
 consumers need a route to SNS and the names of other services' payload buckets, and a PostgreSQL
 outbox store copied from the guide needs its table changed.
@@ -407,6 +412,8 @@ What a consumer cannot read goes to its dead-letter queue with `message.decode_f
 `on_decode_error` says otherwise), and `redrive()` brings it back once the consumer is upgraded. A
 row that a relay cannot read stays in the table, with an error in the log; a relay of 0.11 sends
 none of the others either until it is upgraded.
+
+The rows add up: from 0.11, read those of 0.12 and 0.13 too, like the notes for each version below.
 
 | From | What needs the order |
 | --- | --- |
@@ -432,8 +439,10 @@ While both versions run:
 Since 0.14, a message is given up only once a handler has had it, which changes what a handler has to stand:
 
 * **A message runs again past `max_attempts`** when it comes back and the consumer did not see its last attempt end: after a
-  crash or a kill, or when another process had it. `max_attempts=1` never meant "at most once", and now a crash in the
-  handler shows it. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
+  crash, a kill, or a stop whose drain ended before the handler did, or when another process had it. `max_attempts=1` never
+  meant "at most once", and now each deployment may show it: a handler that must not run twice needs [a record of its
+  own](failure-handling.md#at-most-once). Consumers of the version before left no such record: until none runs, reject
+  `message.attempt > 1` without one too. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
   than `max_attempts`: with a `DeadLetterQueue` of the defaults 5 times on a standard queue, as before, and 20 times on a FIFO
   queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often. With an idempotency store it
   is 10 times on a standard queue whatever `max_receive_count` says (`max_attempts` lowers it there), and about 9 on a FIFO queue.
@@ -468,6 +477,11 @@ Other changes of 0.14 that an application may notice:
 * With `delete_offloaded_payloads=True`, a message whose payload object no longer exists comes with a warning, `payload.missing`,
   which names the object: it is acked as a duplicate, [but may be lost](large-payloads.md#cleanup).
 * A message that is too large for its trace context goes out without that instead of raising `MessageTooLargeError`.
+
+Since 0.13, `client.run()` runs the outbox relays of its client. An application that still runs one in a task of its own gets a
+`RuntimeError` from whichever starts second. In a web application that is a task nobody awaits before the shutdown: orders
+are taken, and no consumer runs. Alarms that count `receive.failed` events no longer fire, as there is one a minute at most:
+count `consumer.stats().engine.receive_errors`.
 
 Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
 messages over the size limit has to give `large_payloads=` to that client too, not to the relay's
@@ -616,7 +630,7 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 | dead-lettered (`Reject`, exhausted retries, decode errors) | not listed | fanferro forwarded a copy to the dead-letter queue first (with `fanferro.dead-letter`); without one, `on_missing_queue` applies |
 | requeued | not listed | fanferro sent a copy with the next attempt number first |
 | retried (an exception, `Retry`) | listed | its visibility timeout is set to the retry policy's backoff (`ChangeMessageVisibility`; if that fails, it comes back after the queue's visibility timeout) |
-| released, not settled (`auto_ack=False`), settlement failed | listed | it comes back |
+| released, not settled (`auto_ack=False`), settlement failed | listed | it comes back, after the queue's visibility timeout where the settlement failed |
 | handler still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled and has failed (`HandlerTimeoutError`): retried with the policy's backoff, or dead-lettered after its last attempt |
 | payload or certificate not fetched, or idempotency store silent, by then | listed | it goes back [as in any consumer](failure-handling.md#when-s3-or-sns-cannot-be-reached): for 10 seconds, 80 seconds, 11 minutes and 45 minutes, then `on_exhausted` |
 | handler not started by then for another reason | listed | released: it comes back at once |
@@ -635,6 +649,12 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
   with its dead-letter queue (`DeadLetterPolicy(queue=...)`, the declaration's, or the redrive
   policy's target). Without `queue=`, the handler takes the queue each record names
   (`eventSourceARN`): a declared queue of that name, or the queue as it exists.
+* On a FIFO queue, use a `BatchSize` of 1 in the event source mapping. In a larger batch the messages behind a failing one are
+  received with it each time. SQS counts that, and another execution environment cannot know that no handler had them: when their
+  turn comes, their first failure is their last. (A consumer receives [one message at a time](consuming.md#fifo-queues)
+  in that case; a function cannot.) `maxReceiveCount` should be at least twice `max_attempts` there.
+* An invocation that Lambda throttles, or that dies before the handler, is a receive too and so counts as an attempt, unseen:
+  reserve enough concurrency, and allow a few attempts more than the handler needs.
 * Keep `RetryPolicy.max_attempts` at most the redrive policy's `maxReceiveCount`, as for consumers,
   and the queue's visibility timeout at least six times the function timeout (AWS's advice:
   Lambda may retry an invocation of a batch that is still invisible).

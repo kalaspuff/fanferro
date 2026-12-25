@@ -456,7 +456,8 @@ class Router:
             message_type: A message class (matches its type name and decodes into it) or a type name.
                 Omit it to route by the handler's annotation (typed handlers) or ``when`` only; a
                 handler of ``Message``, ``Message[Any]`` or an untyped body then matches every message.
-            when: Additional matcher (attributes, headers, body fields, topic...).
+            when: Additional matcher (attributes, headers, body fields, topic...): with ``message_type``, both
+                must match, so leave that out for messages without a type.
             priority: Higher priorities are evaluated first.
             name: Route name used in events (defaults to the handler's qualified name).
             batch: Collect the route's messages into batches and call the handler once per batch

@@ -26,7 +26,9 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
    "commit then publish" for business-critical events.
 6. **Always give queues a dead-letter queue** (`dead_letter=fanferro.DeadLetterQueue(...)`) and keep
    its `max_receive_count` at least `RetryPolicy.max_attempts` (5 and 5 by default), and at least
-   twice it on FIFO queues (their default is 20; see Ordering).
+   twice it on FIFO queues (their default is 20; see Ordering). fanferro sends rejected messages there itself: the consumer's
+   role needs `sqs:SendMessage` on the dead-letter queue. Without it they come back until SQS moves them after
+   `max_receive_count` receives, without a reason, while the consumer looks healthy: alert on `message.dead_letter_failed` too.
 7. **Return to ack, raise to retry.** Raise `fanferro.Reject` for permanent errors (dead-letter now),
    `fanferro.Discard` for messages that should not have arrived (logged as a warning; return for
    routine skips), `fanferro.Retry(delay=...)` for "not yet". Messages that do not decode or that
@@ -40,33 +42,12 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
    `content-type` for non-JSON payloads and `fanferro.encoding` for binary bodies sent
    base64-encoded; +1-2 for trace context). Messages are raw by default (the body is the JSON
    document); use `Client(envelope=fanferro.envelopes.CloudEvents())` when consumers need
-   CloudEvents metadata (`source`, `subject`, headers inside the body). To exchange messages with
-   tomodachi services, use `fanferro.envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`, or
-   `MetadataProtobuf("<envelope name>", version=..., correlation_id=...)` for services with a
-   protobuf data + metadata envelope of their own (envelope of their topics and queues, and in
-   `accept_envelopes` before `Raw`; correlation ids are the `correlationid` header); the tomodachi
-   topic is the message type (`@fanferro.message_type("order-created")` on the model), and the data decodes into and
-   encodes from models like any payload. S3 event and SES email notifications (from SNS or
-   straight to SQS) are recognised and typed by default: annotate handlers with
-   `fanferro.aws.S3Event`, `SesBounceNotification`, `SesComplaintNotification` or
-   `SesDeliveryNotification` (types `aws.s3.event`, `aws.ses.bounce`...), and SES's other events
-   with `SesNotification` (`aws.ses.open`...). EventBridge events delivered by a rule are
-   unwrapped: annotate handlers with the model of their `detail` (type `aws.<service>.<event>` for
-   AWS services, the `detail-type` otherwise);
-   `fanferro.aws.EventBridgeMetadata.of(message)` has the account, region and resources. Typed
-   AWS events: `S3ObjectEvent`, `ScheduledEvent` (no fields: take `Message[aws.ScheduledEvent]`
-   and read `message.time`, when the rule fired, and the rule's ARN in
-   `EventBridgeMetadata.of(message).resources`), `EcsTaskStateChange` (no task exit code: per
-   container, `failed_containers` has the non-zero ones; `container(name)`, `cluster_name`,
-   `stop_code`, `stopped_reason`),
-   `StepFunctionsExecutionStatusChange`, `Ec2SpotInstanceInterruptionWarning`,
-   `Ec2InstanceRebalanceRecommendation`, `Ec2InstanceStateChange`, `AutoScalingLifecycleAction`
-   (EventBridge or a hook's direct SQS/SNS notifications), `HealthEvent`. Also `CloudWatchAlarm`
-   (SNS) and `CloudWatchAlarmStateChange` (EventBridge), `LambdaInvocationRecord` (destinations);
-   Lambda dead letters are typed `aws.lambda.dead_letter` (`aws.LambdaDeadLetter.of(message)`).
-   A queue S3 or an EventBridge rule sends to directly needs a queue policy allowing
-   `sqs:SendMessage` to `s3.amazonaws.com` or `events.amazonaws.com` (with an `aws:SourceArn`
-   condition): fanferro does not provision it, so create it with the bucket or rule.
+   CloudEvents metadata (`source`, `subject`, headers inside the body). Services on tomodachi, or with a protobuf
+   envelope of their own: `fanferro guide message-formats`. Notifications and events of AWS (S3, SES, EventBridge,
+   CloudWatch alarms, ECS, Auto Scaling, Lambda dead letters) are recognised, unwrapped and typed by default: annotate the
+   handler with a class of `fanferro.aws` (`S3Event`, `SesBounceNotification`, `EcsTaskStateChange`...), or with your model of
+   an EventBridge event's `detail`, and read `fanferro guide aws-notifications` for the classes, their types and the queue
+   policy that S3 or a rule needs.
 10. **Test with `fanferro.testing.memory_client()`**, end to end with MiniStack.
 
 ## Minimal service
@@ -170,7 +151,10 @@ every class and function of fanferro documents its options in its docstring. For
 `concurrency`: receives follow (extra receive loops run while receives come back full), so `pollers`
 rarely needs changing. `client.run()` stops on SIGTERM/SIGINT: receiving stops, running handlers get
 `ShutdownPolicy.drain_timeout` (30 s) to finish, then they are cancelled and their messages released;
-give the container 60 s to stop (120 s with an outbox relay). Options and policy fields in seconds (and `delay=` in
+give the container 60 s to stop (120 s with an outbox relay). At worst it takes `drain_timeout` + `cancel_timeout` (10 s) + 14 s, and
+twice the relay's `round_timeout` (30 s), plus what your web server and a database that hangs take: lower these to fit
+a shorter limit. A handler learns of the stop as it begins from `client.on("consumer.stopping", hook)`, to start nothing
+that it could not finish. Options and policy fields in seconds (and `delay=` in
 publishes, `Retry`, `Requeue` and settlements) also take a `timedelta`.
 
 ## Credentials and region
@@ -315,7 +299,8 @@ then confirm no subscriptions either). A verified topic can still be one of the 
 account: compare the whole ARN where that matters.
 
 Typed routes match by message type name (and aliases). Messages without a type (from boto3 or
-other producers) only match `when=` routes and the default route.
+other producers) only match the default route and `when=` routes without a type, as a type and `when=` must both match:
+`@router.route(when=m.message_type().missing())`, where the handler's annotation says what to decode.
 
 ## Failure handling recipes
 
@@ -330,7 +315,9 @@ other producers) only match `when=` routes and the default route.
 | Many transient errors | `consumer.pause()`; `consumer.resume()` later |
 | Retry long sequences without SQS redrive interfering | `RetryPolicy(strategy="requeue")` |
 | Certain exception types are permanent | `RetryPolicy(dead_letter_on=(ValidationError,))` |
-| Slow handlers | nothing: heartbeats keep the message invisible (up to 12 h); set `handler_timeout` to bound it |
+| Slow handlers | nothing: heartbeats keep the message invisible (up to 12 h); set `handler_timeout` to bound it. Don't pass `heartbeat=False`: a handler slower than the visibility timeout then runs twice at once |
+| A handler waits minutes for something outside (a confirmation, an outage to end) | wait in the handler: it costs no attempt and no receive, unlike every way to hand the message back. Raise `concurrency` to the messages that may wait (hundreds are fine), limit the scarce call with a semaphore of your own, and store progress so that another process can go on |
+| A call that must not be made twice (a card without idempotency keys) | record the attempt before the call and reject a message that has one: `fanferro guide failure-handling`, "At most once". `max_attempts=1` and `idempotent()` do not promise it |
 
 ## Ordering
 
@@ -408,9 +395,10 @@ Don't run the relay in a task of your own or restart it: `client.run()` does, re
 and the database, and marks the last round before the client closes. A web application that runs the
 relay itself puts `asyncio.create_task(client.run(install_signal_handlers=False))` inside `async with client:`
 and calls `client.stop()` before it awaits that task (`stop()` reaches a run whose task has not begun too).
-Runs with targets of their own (`client.run(consumer)` beside `client.run(relay)`) stop together, but one that
-fails leaves the other running: prefer one `client.run()`.
-Its readiness is `client.health().connected`, not that of the relay.
+Pass `client.run()` no targets: `client.run(consumer)` leaves the relay out, and nothing is published.
+Its readiness is `client.health().connected`, so that it takes orders while AWS is away, and its liveness
+`client.health().healthy(max_receive_gap=math.inf)`, as a restart does not bring back a queue. Neither tells that messages wait or that
+the run has failed: export `client.health().not_ready()` as a metric and alert on it.
 A process that only relays creates its client like the application's (`large_payloads=`, prefixes), with
 `auto_provision=False`, so that it starts while AWS is away.
 
@@ -487,7 +475,8 @@ transaction as the handler's writes, and return without doing anything when it i
 `message.id` is the publisher's id (stable across its retries); messages without one (AWS
 notifications, other producers) get the SQS message id, which differs between AWS's own duplicate
 notifications: key those on the body (the key function gets the decoded message, of every route
-of the consumer):
+of the consumer). A key must differ from message to message: one made of an attribute that is missing
+(`message.attribute(...)` is `None`) is the same for all, and every message after the first is deleted as a duplicate:
 
 ```python
 def upload_key(message: fanferro.Message[Any]) -> str:
@@ -513,6 +502,11 @@ client = fanferro.Client(
 @client.on("message.dead_lettered")
 async def alert(event: fanferro.Event) -> None: ...
 ```
+
+Alert on: `message.dead_lettered` and `message.dead_letter_failed`, the length of dead-letter queues (SQS moves messages there
+without an event), `lease.lapsed` (handled twice), `payload.unavailable`, `client.health().not_ready()` for minutes,
+more `message.duplicate` than you expect, and `config.warning`: a warning, mostly logged only once per process, it often names the
+cause of messages that go missing without an error.
 
 Async hooks are bounded: at most `client.events.max_pending_hooks` (1,000) run at once (later
 events skip them and are reported as `events.dropped`), and `client.close()` cancels hooks still
@@ -591,21 +585,9 @@ async def test_flow() -> None:
 * Several services or pipelines: clients created with `memory_client(broker=broker)` around one
   `fanferro.testing.MemoryBroker()` share queues, topics and buckets; run a pipeline's consumers in
   order (`await first.run_until_idle(pending=True)`, then the next).
-* Topics and queues of other accounts: a client acts as its `account_id`, so
-  `memory_client(broker=broker, account_id="222222222222")` is the partner's side, and
-  `broker.create_topic(name, owner="222222222222", attributes={"Policy": json})` (or `create_queue`)
-  makes a partner's resource without one. The broker enforces policies as AWS does: SNS drops what a
-  queue's policy does not allow, silently and for topics of the same account too (a subscription with
-  `manage_queue_policy=False` receives nothing until something else allows the topic).
-* S3 in tests: `broker.create_bucket(name, owner="111122223333")` makes a bucket of another
-  account (a claim check another account's service offloads: its `LargePayloads(bucket_owner=...)`
-  and your `PayloadFetch(bucket_owners=...)` then match), `broker.put_object(bucket, key, data)` an
-  object your code reads through a fake S3 client of its own, and `broker.get_object(bucket, key)`
-  and `broker.object_keys(bucket, prefix=...)` show what is stored.
-* A queue at SQS's limit of messages in flight (about 120,000): `MemoryBroker(in_flight_limit=5)` lowers
-  it. The queue then hands out nothing until messages are settled: consumers emit
-  `receive.in_flight_limit` (`receive.failed` with `OverLimit` when they poll a standard queue with
-  `wait_time=0`), and a redrive, `delete_messages()` or peek raises a retryable error.
+* Other accounts, their policies and buckets, objects in the broker's S3 (`create_topic`, `create_queue`, `create_bucket` with
+  `owner=`, `put_object`, `get_object`, `object_keys`) and a queue at SQS's limit of messages in flight
+  (`MemoryBroker(in_flight_limit=5)`): `fanferro guide testing`.
 * AWS failing partway: `broker.fail(action, code=..., times=..., after=..., resource=...)` makes the
   memory broker's calls of an IAM action fail with an AWS error code, and clears the fault at the end
   of a `with` block (`fault.clear()`, `broker.clear_faults()`): `broker.fail("sns:Publish",
@@ -616,7 +598,9 @@ async def test_flow() -> None:
   classes, codes and `retryable` it would get on AWS. Don't patch fanferro's methods or construct
   `AwsError`/`RedriveError` yourself: their constructors are not part of the API.
 * Shutdown: `task = asyncio.create_task(client.run(install_signal_handlers=False))`, then
-  `client.stop()` and `await task`.
+  `client.stop()` and `await task`. A worker that dies (its messages come back only after the visibility timeout):
+  within `with broker.fail("sqs:*", code="ServiceUnavailable"):` call `client.stop()` twice (no drain), `await task` and
+  `await client.close()`; then a second client of the same broker takes over.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`
   for a retry, `("dead_letter", {"reason": ...})`, `("requeue", ...)`, `("release", {})`.
 
@@ -664,18 +648,14 @@ besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with
 `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry backoff), `sqs:SendMessage` on the
 dead-letter queue (and the queue, for `Requeue` and messages handed back untried), `s3:GetObject` and `s3:ListBucket` on payload buckets and
-`kms:Decrypt` for encrypted queues. Permissions and details:
+`kms:Decrypt` for encrypted queues. On a FIFO queue give the mapping `BatchSize: 1`, or the messages behind a failing one lose
+their attempts. Permissions and details:
 `fanferro guide deployment`.
 
 ## Common mistakes
 
-* A partner's topic delivering to your queue: subscribe from your own account
-  (`client.subscription(client.topic(arn=their_arn, provisioning=Provisioning.assume()), queue)`; their
-  topic policy allows your account `sns:Subscribe`), which needs no confirmation. If they subscribe your
-  queue instead, write the queue policy yourself (`QueueAttributes(policy=...)`), declare the
-  subscription with `Provisioning.assume()` and consume with `auto_confirm_subscriptions=True`; nothing
-  is delivered before that. Their side uses `queue(name, owner_account_id=...)` and
-  `manage_queue_policy=False`. `fanferro guide provisioning` has both policies.
+* A partner's topic delivering to your queue: subscribe from your own account, which needs no confirmation but their topic
+  policy. Whoever subscribes, `fanferro guide provisioning` has what each side declares and both policies.
 * Publishing before subscriptions exist: declare subscriptions on the client and enter it (`async with
   client:`) before publishing, or messages published to a topic with no subscribers are lost.
   Subscriptions declared inside `async with client:` are resolved before their topic's next publish;

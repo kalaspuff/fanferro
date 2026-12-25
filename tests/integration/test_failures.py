@@ -1056,7 +1056,7 @@ async def test_an_untyped_message_that_no_route_matches_says_why(memory_client: 
         await consume_until(consumer, lambda: len(events) == 2)
     texts = {event.fields.get("message_type"): event.message for event in events}
     assert "has no type" in texts[None]
-    assert "when= routes and the default route" in texts[None]
+    assert "the default route and when= routes that name no type" in texts[None]
     assert texts["unknown.type"] == "no route matched the message"
 
 
