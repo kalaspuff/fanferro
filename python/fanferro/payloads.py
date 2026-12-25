@@ -197,9 +197,6 @@ class PayloadFetch:
 
     def __post_init__(self) -> None:
         check_fields(self)
-        for name in ("allowed_url_hosts", "allowed_buckets"):
-            if isinstance(getattr(self, name), str):
-                raise TypeError(f"{name} must be a list of names, not a string")
         for bucket, owner in self.bucket_owners.items():
             _check_account_id(owner, f"bucket_owners[{bucket!r}]")
 

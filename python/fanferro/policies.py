@@ -62,8 +62,7 @@ class Backoff:
     def __init__(
         self, initial: Duration = 1.0, maximum: Duration = 300.0, multiplier: float = 2.0, jitter: bool = True
     ) -> None:
-        if isinstance(multiplier, bool) or not isinstance(multiplier, int | float):
-            raise TypeError(f"multiplier must be a number, got {type(multiplier).__name__}")
+        check_options(Backoff.__init__, locals())
         if not multiplier >= 1:  # also NaN
             raise ConfigurationError(f"multiplier must be at least 1, got {multiplier!r}")
         object.__setattr__(self, "initial", seconds(initial, "initial"))
@@ -103,6 +102,8 @@ class Backoff:
 type ErrorClassifier = Callable[[BaseException], Literal["retry", "dead_letter", "discard"] | None]
 """Custom error classification; ``None`` falls through to the default rules."""
 
+_DECISIONS = ("retry", "dead_letter", "discard")
+
 
 @dataclass(frozen=True, slots=True)
 class RetryPolicy:
@@ -119,7 +120,8 @@ class RetryPolicy:
         retry_on: Exceptions considered transient (others are dead-lettered immediately when
             ``dead_letter_unknown`` is set; by default every exception is retried).
         dead_letter_on: Exceptions that are never retried.
-        classify: Custom classification hook evaluated first.
+        classify: Custom classification hook evaluated first: returns ``"retry"``, ``"dead_letter"``, ``"discard"`` or
+            ``None`` (the rules below decide). Any other answer is reported (``consumer.error``) and counts as ``None``.
         dead_letter_unknown: Dead-letter exceptions not listed in ``retry_on`` immediately.
     """
 
@@ -133,18 +135,21 @@ class RetryPolicy:
 
     def __post_init__(self) -> None:
         check_fields(self)
-        if self.max_attempts is not None:
-            if isinstance(self.max_attempts, bool) or not isinstance(self.max_attempts, int):
-                raise TypeError(f"max_attempts must be an integer or None, got {type(self.max_attempts).__name__}")
-            if self.max_attempts < 1:
-                raise ConfigurationError("max_attempts must be at least 1 (or None)")
-        check_choice(self.strategy, "strategy", ("visibility", "requeue"))
+        check_function(self.classify, "classify")
+        if self.max_attempts is not None and self.max_attempts < 1:
+            raise ConfigurationError("max_attempts must be at least 1 (or None)")
 
     def decide(self, error: BaseException) -> Literal["retry", "dead_letter", "discard"]:
-        """Classifies an error raised by a handler."""
+        """Classifies an error raised by a handler.
+
+        Raises:
+            ConfigurationError: ``classify`` returned something else than ``None`` or one of the three decisions
+                (a consumer reports it as ``consumer.error`` and applies the default rules).
+        """
         if self.classify is not None:
             decision = self.classify(error)
             if decision is not None:
+                check_choice(decision, "what RetryPolicy.classify returns", _DECISIONS)
                 return decision
         if self.dead_letter_on and isinstance(error, self.dead_letter_on):
             return "dead_letter"
@@ -161,8 +166,6 @@ type FailureAction = Literal["dead_letter", "retry", "discard", "leave"]
 """What to do with a message: forward to the dead-letter queue, retry with backoff, delete it, or
 leave it: it comes back after the longest backoff (``Backoff.maximum``, 300 seconds by default), until SQS
 moves it if the queue has a ``RedrivePolicy``."""
-
-_FAILURE_ACTIONS: tuple[FailureAction, ...] = ("dead_letter", "retry", "discard", "leave")
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,10 +198,6 @@ class DeadLetterPolicy:
 
     def __post_init__(self) -> None:
         check_fields(self)
-        # Any other value fell through to "leave": on_exhausted="dead-letter" left messages to SQS.
-        for name in ("on_exhausted", "on_decode_error", "on_unroutable"):
-            check_choice(getattr(self, name), name, _FAILURE_ACTIONS)
-        check_choice(self.on_missing_queue, "on_missing_queue", ("retry", "leave", "discard"))
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -244,6 +243,7 @@ class ShutdownPolicy:
         release_prefetched: bool = True,
         abort_receives: bool = True,
     ) -> None:
+        check_options(ShutdownPolicy.__init__, locals())
         interval = seconds(progress_interval, "progress_interval")
         if interval <= 0:
             raise ConfigurationError(f"progress_interval must be positive, got {progress_interval!r}")
@@ -273,8 +273,6 @@ class Heartbeat:
 
     def __post_init__(self) -> None:
         check_fields(self)
-        for name in ("interval", "extend_by", "max_duration"):
-            optional_seconds(getattr(self, name), f"heartbeat.{name}")
 
     def to_core(self) -> dict[str, object]:
         """The core representation."""
@@ -302,12 +300,7 @@ class RateLimit:
 
     def __post_init__(self) -> None:
         check_fields(self)
-        if isinstance(self.per_second, bool) or not isinstance(self.per_second, int | float):
-            raise TypeError(f"per_second must be a number, got {type(self.per_second).__name__}")
         if not 0 < self.per_second < math.inf:  # also NaN
             raise ConfigurationError(f"per_second must be positive and finite, got {self.per_second!r}")
-        if self.burst is not None:
-            if isinstance(self.burst, bool) or not isinstance(self.burst, int):
-                raise TypeError(f"burst must be an integer or None, got {type(self.burst).__name__}")
-            if self.burst < 1:
-                raise ConfigurationError("burst must be at least 1")
+        if self.burst is not None and self.burst < 1:
+            raise ConfigurationError("burst must be at least 1")

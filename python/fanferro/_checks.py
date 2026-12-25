@@ -17,7 +17,7 @@ import typing
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
-from fanferro._utils import Duration, is_async_callable, unwrap_alias
+from fanferro._utils import Duration, is_async_callable, seconds, unwrap_alias
 from fanferro.errors import ConfigurationError
 
 __all__ = ["check_fields", "check_function", "check_options"]
@@ -28,6 +28,7 @@ _NAMED: dict[Any, str] = {
     float: "a number",
     bool: "True or False",
     type(None): "None",
+    Any: "anything",
 }
 
 _WHERE = ("collections.abc", "datetime", "fanferro", "fanferro.codecs", "fanferro.consumer", "fanferro.middleware")
@@ -89,7 +90,7 @@ def _fits(value: object, annotation: Any) -> bool:
     if annotation is Any or isinstance(annotation, typing.TypeVar):
         return True
     if annotation is Duration:
-        return True  # seconds() converts and checks it
+        return False  # seconds() has checked it, or it is None
     kind, arguments = typing.get_origin(annotation) or annotation, typing.get_args(annotation)
     if kind is Literal:
         return any(value == choice and type(value) is type(choice) for choice in arguments)
@@ -144,7 +145,7 @@ def _describe(annotation: Any) -> str:
         elif arguments and issubclass(kind, Mapping):
             text = f"a mapping of {_describe(arguments[0])} to {_describe(arguments[1])}"
         elif arguments and issubclass(kind, Iterable):
-            text = f"a {'tuple' if kind is tuple else 'list'}, each item {_describe(arguments[0])}"
+            text = f"a {'tuple' if kind is tuple else 'list'} (each item {_describe(arguments[0])})"
         else:
             text = f"{'an' if kind.__name__[0] in 'AEIOU' else 'a'} {kind.__name__}"
         if text not in words:
@@ -153,9 +154,13 @@ def _describe(annotation: Any) -> str:
 
 
 def _check(name: str, value: object, annotation: Any) -> None:
+    members = _members(annotation)
+    if Duration in members and (value is not None or types.NoneType not in members):
+        seconds(typing.cast("Duration", value), name)
+        return
     if _matches(value, annotation):
         return
-    choices = [member for member in _members(annotation) if typing.get_origin(member) is Literal]
+    choices = [member for member in members if typing.get_origin(member) is Literal]
     if isinstance(value, type):
         got = f"the class {value.__name__}"
     elif choices and isinstance(value, str | int | None):
