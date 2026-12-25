@@ -2430,7 +2430,8 @@ class Consumer:
                             await delivery.release()
                     elif not self._stopping:
                         self._spawn(self._release_unless_stopping(delivery))
-                await self._end_undecided(message)
+                if message._held is not None:
+                    await self._end_undecided(message._held, message)
                 raise
             except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 # The process is ending, or the coroutine is being closed (it must not await then):
@@ -2447,16 +2448,16 @@ class Consumer:
                 # garbage collector runs.
                 error = None
                 message._unprepared = None
-            await self._end_undecided(message)
+            if message._held is not None:
+                await self._end_undecided(message._held, message)
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
         return self._counted(None if message._settlement_failed else message.outcome)
 
-    async def _end_undecided(self, message: Message[Any]) -> None:
+    async def _end_undecided(self, held: _Held, message: Message[Any]) -> None:
         """Ends what middleware holds for a message that did not get to wait: one around it failed, or was cancelled."""
-        held: _Held | None = message._held
-        if held is not None and not held.waits:
+        if not held.waits:
             message._held = None
             await held.end(message if message.settled else None)
 
