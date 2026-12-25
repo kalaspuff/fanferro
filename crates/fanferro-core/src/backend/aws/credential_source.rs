@@ -147,7 +147,10 @@ impl Exchange {
                  answer there, such as a proxy?",
                 asked.describe()
             ),
-            _ => "the AWS SDK panicked as it loaded them (see standard error)".to_owned(),
+            // A relative AWS_CONTAINER_CREDENTIALS_FULL_URI does it, for one.
+            _ => "the AWS SDK panicked as it loaded them (see standard error): is the configuration of their source \
+                  complete, such as `http://` in AWS_CONTAINER_CREDENTIALS_FULL_URI?"
+                .to_owned(),
         }
     }
 

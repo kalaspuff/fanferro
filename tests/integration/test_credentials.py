@@ -345,6 +345,12 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("sso-expired", "ok", False, "run `aws sso login`"),
         ("sso-legacy-signed-out", "ok", False, "run `aws sso login`"),
         ("unreachable", "ok", True, f"the container credentials endpoint at .* {UNREACHABLE}"),
+        (
+            "url-without-scheme",
+            "ok",
+            True,
+            "is the .* complete, such as `http://` in AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        ),
         ("forbidden-url", "ok", False, "AWS_CONTAINER_CREDENTIALS_FULL_URI .* cannot be used"),
         ("no-token-file", "ok", False, "a file with a token .* cannot be read"),
         ("process-fails", "ok", False, "credential_process failed: it ended with exit (status|code): 3"),
@@ -369,6 +375,8 @@ async def test_failures_say_what_to_do_and_no_secret(
             environment.setenv("AWS_PROFILE", "nowhere")
         case "unreachable":
             environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:1/creds?id={SECRET}")
+        case "url-without-scheme":
+            environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "127.0.0.1:1234")
         case "forbidden-url":
             environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://192.0.2.1/creds?id={SECRET}")
         case "no-token-file":
