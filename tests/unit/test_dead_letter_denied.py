@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 import fanferro
-from fanferro.testing import MemoryBroker, memory_client
+from fanferro.testing import MemoryBroker, memory_client, wait_for
 
 
 @pytest.mark.parametrize(("code", "told"), [("AccessDenied", True), ("AWS.SimpleQueueService.NonExistentQueue", False)])
@@ -28,3 +28,35 @@ async def test_a_denied_forward_names_the_permission(code: str, told: bool) -> N
             await queue.send({})
             await fanferro.testing.consume_until(consumer, lambda: bool(failed))
     assert ("grant the consumer sqs:SendMessage" in failed[0].message) is told
+
+
+async def test_health_tells_since_when_the_dead_letter_queue_takes_no_messages() -> None:
+    # Only an event and a counter told, while the messages came back again and again.
+    broker = MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    retry = fanferro.RetryPolicy(max_attempts=1, backoff=fanferro.Backoff.constant(0))
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=2, retry=retry)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        raise fanferro.Reject("bad")
+
+    async with client, consumer:
+        assert (consumer.health().dead_letter_failures, consumer.health().dead_letter_failing_since) == (0, None)
+        with broker.fail("sqs:SendMessage", code="AccessDenied", resource="orders-dlq"):
+            await queue.send({"n": 1})
+            await queue.send({"n": 2})
+            await wait_for(lambda: consumer.health().dead_letter_failures >= 2)
+            health = client.health().consumers["orders"]
+            since, error = health.dead_letter_failing_since, health.last_dead_letter_error
+            assert since is not None
+            assert error is not None
+            assert since <= error.at
+            assert (error.category, error.code) == ("access_denied", "AccessDenied")
+            assert health.healthy(), "a restart does not help"
+            assert health.ready(), "it handles other messages"
+        await wait_for(lambda: consumer.stats().engine.messages_dead_lettered >= 1, timeout=20)
+        await wait_for(lambda: consumer.health().dead_letter_failures == 0)
+        assert consumer.health().dead_letter_failing_since is None
+        assert consumer.health().last_dead_letter_error is not None

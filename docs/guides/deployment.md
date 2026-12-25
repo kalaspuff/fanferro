@@ -256,6 +256,10 @@ What messages need from elsewhere has its own figures: `payload_failures`, since
 `sns_certificate_failing_since` and `last_sns_certificate_error` for the certificate of SNS signatures in the queue's own
 region, and `foreign_certificate_failures`, `foreign_certificate_failing_since` and `last_foreign_certificate_error` for those
 of other regions. A run of failures ends when a fetch succeeds, or when none failed for 6 minutes.
+`dead_letter_failures`, `dead_letter_failing_since` and `last_dead_letter_error` tell of a dead-letter queue that does not take
+the consumer's messages, mostly for want of `sqs:SendMessage`. That run ends only when the queue takes a message, as no other
+sign tells that it would, or when the consumer starts anew. It leaves the consumer `healthy()` and `ready()`, as it goes on
+handling the other messages: alert on it.
 
 Payloads, and the certificates of other regions, that cannot be fetched do not make a consumer unready, as anybody who may
 send to its queue can name an object that S3 denies or a region that does not exist: alarm on the
