@@ -246,7 +246,8 @@ with broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq
   still fail calls.
 * Each injected fault fails one call as its caller sees it. On AWS, the SDK retries throttling and
   server errors a few times first (`AwsRetry`), so `times=1` stands for a call that failed even
-  after those retries. fanferro itself repeats settlements (four attempts) and provisioning calls: leave `times` out to make those fail.
+  after those retries. fanferro itself repeats deletes and provisioning calls that failed so, and retries and releases
+  only after throttling (four attempts): leave `times` out to make those fail.
 * A fault fails whole calls, not single entries of a batch.
 
 SQS can also answer `GetQueueAttributes` with attributes from before a recent `SetQueueAttributes`
@@ -445,7 +446,7 @@ async def test_function() -> None:
 ```
 
 Hand-written events work too (`await handler.handle({"Records": [...]})`): each record needs a
-`receiptHandle`. Any text will do, but the visibility change of a retry or release then fails (the record
+`receiptHandle` of its own. Any text will do, but the visibility change of a retry or release then fails (the record
 is still reported as failed). For an invocation that runs out of time, pass `context=` (to `invoke_sqs_handler` or
 `handle`) an object of yours with a method `get_remaining_time_in_millis()`.
 
