@@ -654,6 +654,50 @@ def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
     assert counted == (1 if name.endswith(".fifo") else 50)  # towards max_attempts all the same
 
 
+@pytest.mark.parametrize("name", ["orders", "orders.fifo"])
+@pytest.mark.parametrize("locked", [1, 2])
+@pytest.mark.parametrize("timeout", [0.6, 30])  # the store's, or the round's cuts the call off
+def test_rows_that_stay_locked_keep_no_others_from_being_given_up(
+    monkeypatch: pytest.MonkeyPatch, name: str, locked: int, timeout: float
+) -> None:
+    clock = _Clock()
+
+    class RowsLocked(InMemoryOutbox):
+        async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
+            await self._wait(record)
+            await super().mark_failed(record, error)
+
+        async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+            await self._wait(record)
+            await super().mark_abandoned(record, error)
+
+        async def _wait(self, record: OutboxRecord) -> None:
+            if int(record.message.message_id) < locked:
+                await asyncio.sleep(timeout)
+                raise TimeoutError("canceling statement due to lock timeout")
+
+    async def refuse(messages: Sequence[fanferro.PreparedMessage]) -> None:
+        raise fanferro.ValidationError("refused")
+
+    async def main(client: fanferro.Client) -> tuple[float, list[str]]:
+        outbox = RowsLocked(lease=600)
+        for n in range(6):
+            group = f"g{n}" if prepared.group_id else None
+            outbox.add(replace(prepared, message_id=str(n), group_id=group))
+        relay = OutboxRelay(client, outbox, max_attempts=3)
+        longest = 0.0
+        for _ in range(12):
+            began = clock.now
+            await relay.run_once()
+            longest = max(longest, clock.now - began)
+        return longest, [record.message.message_id for record in outbox.pending]
+
+    prepared = _prepared(name)[name]
+    longest, left = _on_a_clock(monkeypatch, refuse, main, clock)
+    assert left == [str(n) for n in range(locked)]
+    assert longest < timeout + 10
+
+
 async def test_a_store_that_refuses_one_record_at_once_is_told_of_the_others(memory_client: fanferro.Client) -> None:
     class Picky(InMemoryOutbox):
         async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:

@@ -1278,6 +1278,11 @@ class OutboxRelay:
         """Those of the calls of the store in progress: they run from the stop on."""
         self._waited = 0.0
         """Seconds that calls of the store took in this round to fail, or to be cut off (a locked database)."""
+        self._untold: list[str] = []
+        """The records whose own calls of the store failed in this round."""
+        self._slow: set[str] = set()
+        """Those of rounds that waited too long for them: the store is told of the others first, until a round goes
+        without (one row may be locked for long, and the others would never be given up)."""
         self._answers_left: float | None = None
         """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
         self._cancelled = False
@@ -1439,7 +1444,12 @@ class OutboxRelay:
             self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
+        if self._waited < _FAILING_CALLS or len(self._slow) > _MAX_FAILING_RECORDS:
+            self._slow.clear()
+        else:
+            self._slow.update(self._untold)
         self._waited = 0.0
+        self._untold.clear()
         try:
             count = await self._run_round()
         except asyncio.CancelledError as error:
@@ -1719,7 +1729,7 @@ class OutboxRelay:
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:
                 del failures[next(iter(failures))]
-        if self._waited >= _FAILING_CALLS:
+        if self._waited >= _FAILING_CALLS or record.id in self._slow:
             return False  # released with the others, in one call: each of its own would wait for the store as long
         if self.max_attempts is not None and count >= self.max_attempts:
             abandon = getattr(self.store, "mark_abandoned", None)
@@ -1749,13 +1759,15 @@ class OutboxRelay:
         return await self._tells(record, error, "mark_failed", self.store.mark_failed)
 
     @contextlib.contextmanager
-    def _noting_waits(self) -> Generator[None]:
-        """Adds up how long the store's calls take to fail, or to be cut off."""
+    def _noting_waits(self, record: OutboxRecord | None = None) -> Generator[None]:
+        """Adds up how long the store's calls take to fail, or to be cut off, and notes the record one was about."""
         began = time.monotonic()
         try:
             yield
         except BaseException:
             self._waited += time.monotonic() - began
+            if record is not None:
+                self._untold.append(record.id)
             raise
 
     async def _tells(
@@ -1768,7 +1780,7 @@ class OutboxRelay:
         """Tells the store of a failed attempt: whether that worked (else the store's error is reported)."""
         self._calling = name
         try:
-            with self._noting_waits():
+            with self._noting_waits(record):
                 await self._answer(method(record, error))
         except Exception as store_error:  # noqa: BLE001 - reported, and the round goes on
             text = f"outbox store failed to record the failed attempt of record {record.id}"
