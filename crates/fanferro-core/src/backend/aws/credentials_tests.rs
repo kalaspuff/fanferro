@@ -653,11 +653,37 @@ async fn the_load_of_a_client_that_is_gone_ends() {
 async fn a_provider_that_panics_fails_its_load_only() {
     let (cache, source) = cache(Does::Panics);
     let error = call(&cache).await.0.unwrap_err();
-    assert!(error.kind.is_retryable() && error.message.contains("interrupted"), "{error:?}");
+    assert!(error.kind.is_retryable() && error.message.contains("panicked"), "{error:?}");
     source.does(Does::Refuses);
     assert_eq!(call(&cache).await.0.unwrap_err().message, "refused");
     source.does(Does::Unlimited);
     assert_eq!(call(&cache).await.0, ok(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_panics_is_told_of_like_one_that_fails() {
+    // It was taken for a load that ended with the runtime: nobody heard of it (#615).
+    let (cache, source) = cache(Does::Gives(60 * MINUTE, Duration::ZERO));
+    assert_eq!(call(&cache).await.0, ok(1));
+    source.does(Does::Panics);
+    use_for(&cache, 59 * MINUTE).await;
+    let events = cache.0.events.drain(10);
+    assert_eq!(events.iter().map(|event| event.kind).collect::<Vec<_>>(), [EventKind::CredentialsLoadFailed]);
+    let error = events[0].error.as_ref().unwrap();
+    assert!(error.retryable && error.message.contains("panicked"), "{error:?}");
+    assert!(!error.message.contains("a provider's bug"), "what it says may hold a part of an answer: {error:?}");
+}
+
+#[test]
+fn a_load_that_ends_with_its_runtime_is_not_told_of() {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (cache, _source) = cache(Does::Hangs);
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(Duration::from_millis(20), cache.awaited()).await;
+    });
+    drop(runtime);
+    assert!(cache.0.state.lock().load.is_none(), "it has ended");
+    assert!(cache.0.events.drain(10).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -334,6 +334,7 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("assumed-role", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRole"),
         ("assumed-role", "skewed", True, "403 SignatureDoesNotMatch: Signature expired: 2026"),
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
+        ("instance", "nonsense", True, r"could not read what the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered"),
         ("web-identity", "proxy", True, r"AWS STS at 127\.0\.0\.1:\d+ answered 403 without an error of AWS's"),
         ("sso", "proxy", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 403 without an error of AWS's"),
         ("sso-token-expired", "proxy", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 403 without an error"),
