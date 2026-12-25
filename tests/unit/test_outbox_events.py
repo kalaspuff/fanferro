@@ -384,10 +384,17 @@ async def test_a_record_given_up_in_a_round_that_is_cut_off_is_reported(monkeypa
         assert len(seen) == 2
 
 
-async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
+async def test_a_store_that_cancels_itself_fails_like_any_other() -> None:
+    # As a driver does whose pool closes. The round ended there: what it had published was not marked again soon, and
+    # went out twice once the claims ran out.
     class Outbox(InMemoryOutbox):
+        cancelled = 1
+
         async def mark_published(self, ids: Sequence[str]) -> None:
-            raise asyncio.CancelledError
+            if self.cancelled:
+                self.cancelled -= 1
+                raise asyncio.CancelledError
+            await super().mark_published(ids)
 
     client = memory_client()
     seen = _events(client)
@@ -395,12 +402,15 @@ async def test_a_store_that_cancels_itself_is_reported_by_its_method() -> None:
     async with client:
         outbox.add(await client.queue("events-cancelled").prepare({"n": 1}))
         relay = OutboxRelay(client, outbox)
-        with pytest.raises(RuntimeError, match="CancelledError"):
-            await relay.run_once()
+        assert await relay.run_once() == 1
         assert relay.health().consecutive_store_failures == 1
-    assert [(event.fields["method"], event.message) for event in seen] == [
-        ("mark_published", "outbox relay round failed")
-    ]
+        assert len(outbox.pending) == 1
+        assert await relay.run_once() == 0
+        assert outbox.pending == []
+    (event,) = seen
+    assert event.fields["method"] == "mark_published"
+    assert "failed to mark 1 published records" in event.message
+    assert "CancelledError" in str(event.exception)
 
 
 async def test_a_bucket_that_recovers_is_not_a_destination_that_does() -> None:

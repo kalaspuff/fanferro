@@ -42,15 +42,24 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
 from fanferro._fork import ForkSafeLock
-from fanferro._utils import Duration, seconds
+from fanferro._utils import Duration, cancelled_by_itself, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error, _warn
+from fanferro.consumer import (
+    Duplicate,
+    _after_handler,
+    _cut_short,
+    _Held,
+    _hold,
+    _Postpone,
+    _processed_again,
+    _report_error,
+    _warn,
+)
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from fanferro.consumer import _Held
     from fanferro.messages import Message
     from fanferro.middleware import HandlerNext
 
@@ -216,6 +225,10 @@ async def _answer[T](call: Awaitable[T], limit: float) -> T:
         if not clock.expired():
             raise  # the store's own
         raise TimeoutError(f"the idempotency store did not answer within {limit:.3g} s") from error
+    except asyncio.CancelledError as error:
+        if not cancelled_by_itself():
+            raise
+        raise RuntimeError("the idempotency store raised CancelledError, although nobody cancelled its call") from error
 
 
 def _default_key(message: Message[Any]) -> str:
@@ -359,7 +372,10 @@ class IdempotencyMiddleware:
         """
         try:
             with _after_handler(message, _STORE_TIMEOUT if patience is None else patience) as limit:
-                await _answer(call(), limit)
+                if isinstance(message, _Held) or (consumer := _cut_short(message, limit)) is None:
+                    await _answer(call(), limit)
+                else:
+                    await consumer._ask_late(message, lambda limit: _answer(call(), limit), limit, failure)
         except asyncio.CancelledError:
             if repeat:
                 await self._tell(message, call, failure, patience=_STORE_TIMEOUT / 2, repeat=False)

@@ -84,6 +84,40 @@ async def test_what_the_last_handlers_store_goes_out(stop: str, memory_client: f
         assert not outbox.pending
 
 
+async def test_what_the_last_handlers_store_goes_out_although_the_read_before_it_fails(
+    memory_client: fanferro.Client,
+) -> None:
+    # A database that was locked for a moment, just as the consumers had drained: the last round was left out, and what
+    # their handlers had stored waited for the next start.
+    class Store(InMemoryOutbox):
+        reading: asyncio.Event | None = None
+
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            if self.reading is not None and not self.reading.is_set():
+                self.reading.set()
+                await wait_for(lambda: relay.state == "stopping")
+                raise sqlite3.OperationalError("database is locked")
+            return await super().claim_batch(limit)
+
+    store = Store()
+    queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
+    relay = OutboxRelay(memory_client, store, poll_interval=0.01)
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        store.reading = asyncio.Event()
+        await store.reading.wait()
+        memory_client.stop()
+        store.add(await answers.prepare({"n": 1}))
+
+    async with memory_client:
+        await queue.send({"n": 0})
+        await asyncio.wait_for(memory_client.run(install_signal_handlers=False), 20)
+        assert relay.health().last_store_error is not None
+        assert not store.pending
+
+
 @pytest.mark.parametrize("ends", ["close", "stop"])
 @pytest.mark.parametrize("removed", [False, True])
 async def test_what_a_consumer_stopped_before_has_stored_goes_out(

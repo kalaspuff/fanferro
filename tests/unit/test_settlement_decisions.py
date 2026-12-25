@@ -554,3 +554,27 @@ async def test_a_message_that_failed_here_before_its_last_attempt_still_gets_tha
         message.delivery.sqs_message_id = "the same"
         await dispatch(consumer, message, dead_letter_queue=True)
     assert ran == [1, 6]
+
+
+@pytest.mark.parametrize(("call", "outcome"), [("complete", "acked"), ("release", "dead_lettered")])
+async def test_a_store_that_cancels_itself_does_not_change_what_became_of_a_message(call: str, outcome: str) -> None:
+    # As a driver does whose pool closes. The message was taken for one whose handler failed: one that was handled ran
+    # again, and one that its handler rejected was retried.
+    class Store(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            raise asyncio.CancelledError
+
+        async def release(self, key: str) -> None:
+            raise asyncio.CancelledError
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        if call == "release":
+            raise fanferro.Reject("never")
+
+    client = memory_client()
+    errors: list[fanferro.Event] = []
+    client.on("consumer.error", errors.append)
+    consumer = client.consumer(client.queue("orders"), handler, middleware=[idempotent(Store())])
+    result = await dispatch(consumer, build_message({"id": 1}), dead_letter_queue=True)
+    assert result.outcome == outcome
+    assert [type(event.exception) for event in errors] == [RuntimeError]

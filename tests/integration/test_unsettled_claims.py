@@ -449,6 +449,31 @@ async def test_a_stop_waits_until_the_store_knows_of_a_message_settled_meanwhile
         assert store.told == ["complete"]
 
 
+async def test_a_stop_waits_for_sqs_and_the_store_together_no_longer_than_for_sqs(
+    memory_client: fanferro.Client, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # While neither answered, 10 s for the store followed those for the settlement: 20 s, where the guides say 14.
+    monkeypatch.setattr("fanferro.consumer._CLOSES_WITHIN", 0.2)
+    client = memory_client
+    queue = client.queue(name("silent-while-stopping"))
+    kept: list[fanferro.Message[Any]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    store = _Store()
+    store.broken["complete"] = "hangs"
+    consumer = _consumer(client, queue, handle, middleware=[idempotent(store)])
+    async with client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().processed == 1)
+        kept[0].ack()  # not awaited
+        async with asyncio.timeout(5):
+            await consumer.stop()
+        assert store.told == ["complete"]
+
+
 @pytest.mark.parametrize("trouble", ["fails", "hangs"])
 async def test_a_store_that_fails_does_not_fail_the_settlement(
     memory_client: fanferro.Client, name: Any, trouble: str, monkeypatch: pytest.MonkeyPatch

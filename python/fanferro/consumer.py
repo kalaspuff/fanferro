@@ -117,6 +117,10 @@ _ANSWER_ON_ITS_WAY = 0.1
 """Seconds that ``run_until_idle()`` waits for the answer to a receive that SQS may have counted already."""
 _DECODED_TOGETHER = 0.05
 """Seconds an invocation waits for all of its records to be decoded, before it handles those that are."""
+_CLOSES_WITHIN = 14.0
+"""Seconds after which a stop waits no longer for stores that are told of messages settled late (``auto_ack=False``).
+
+As long as the engine waits for SQS at most: settlements come before the store, and one wait would follow the other."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
 
@@ -238,7 +242,13 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
     until the message's task is cancelled and what became of the message is lost (another middleware may ask, too).
     """
     if isinstance(message, _Held):  # its handler's time limit is over
-        yield _within_invocation(message._consumer, limit)
+        closes_at = message._consumer._closes_at
+        if closes_at is not None:
+            limit = min(limit, max(closes_at - time.monotonic(), 1.0))
+        within = _within_invocation(message._consumer, limit)
+        # The invocation waits for these at the end, for its grace at least: also when they are asked just before it is
+        # over (see Consumer._process_records).
+        yield min(limit, max(within, _DEADLINE_GRACE / 2))
         return
     loop = asyncio.get_running_loop()
     begun = loop.time()
@@ -260,6 +270,17 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
         ends += loop.time() - begun
         with contextlib.suppress(RuntimeError):
             clock.reschedule(ends if deadline is None else min(ends, deadline))
+
+
+def _cut_short(message: Message[Any], limit: float) -> Consumer | None:
+    """The consumer of ``message``, if the end of its invocation leaves a middleware less time than most stores take.
+
+    So does a clean-up of a handler that ends just before the message's task is cancelled (then there is more again).
+    """
+    settler = message._settler
+    if not isinstance(settler, _Settler) or settler._consumer._deadline is None or limit >= _DEADLINE_GRACE * 0.4:
+        return None
+    return settler._consumer
 
 
 class _Held:
@@ -639,9 +660,14 @@ class _Settler:
             await self._call(
                 message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient)
             )
-        except FanferroError:
+        except FanferroError as refusal:
             consumer._note_refused(message, reason, failure)
+            if getattr(refusal, "operation", "").startswith("DeleteMessage"):  # the dead-letter queue has its copy
+                consumer._dead_letters_arrive()
+            elif not isinstance(refusal, LeaseError | ShutdownError):  # else the dead-letter queue was not asked
+                consumer._dead_letters_fail(refusal)
             raise
+        consumer._dead_letters_arrive()
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())
@@ -1048,6 +1074,10 @@ class Consumer:
         self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
         # Messages that were to be dead-lettered and could not be: the reason and the error (by SQS message id).
         self._refused: dict[str, tuple[str, dict[str, str]]] = {}
+        # Messages that the dead-letter queue did not take since it last took one (see health()).
+        self._dead_letter_failures = 0
+        self._dead_letter_failing_since: datetime.datetime | None = None
+        self._last_dead_letter_error: ReceiveFailure | None = None
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
         self._copy_refused = False  # reported: SQS takes no copies of messages larger than its queue's limit
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
@@ -1084,10 +1114,12 @@ class Consumer:
         self._batch_context: contextvars.Context | None = None  # batch handlers run in a copy (from start)
         self._external = False  # processing records someone else received (no receives)
         self._deadline: float | None = None  # when handlers must end, in the event loop's time (an invocation)
+        self._late: set[asyncio.Task[None]] = set()  # calls of middleware that an invocation still waits for
         # How long batches wait for records whose payload may never come: half of that time, not each of them again.
         self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
         self._held: set[_Held] = set()  # of messages that their handlers left unsettled (auto_ack=False)
+        self._closes_at: float | None = None  # when a stop is to end that waits for these (monotonic)
 
     # -- routing shortcuts -----------------------------------------------------------------
 
@@ -1235,6 +1267,9 @@ class Consumer:
             foreign_certificate_failures=int(raw.get("foreign_certificate_failures", 0)),
             foreign_certificate_failing_since=raw.get("foreign_certificate_failing_since"),
             last_foreign_certificate_error=failure("last_foreign_certificate_error"),
+            dead_letter_failures=self._dead_letter_failures,
+            dead_letter_failing_since=self._dead_letter_failing_since,
+            last_dead_letter_error=self._last_dead_letter_error,
             last_dispatch_at=(
                 datetime.datetime.fromtimestamp(dispatched[1], datetime.UTC) if dispatched is not None else None
             ),
@@ -1300,6 +1335,8 @@ class Consumer:
             raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
         self._state = "starting"
         self._failure = None
+        self._dead_letter_failures, self._dead_letter_failing_since = 0, None
+        self._last_dead_letter_error = None
         self._dispatched = None
         self._stops_when_started = []
         # From now on, not from when it runs: request_stop() reaches a run that still starts.
@@ -1378,11 +1415,11 @@ class Consumer:
         else:
             settled.result()
         deleted = set(engine.take_deleted())
-        if self._held:  # what is not settled by now comes back, and the process may be frozen
+        if self._held or self._late:  # what is not settled by now comes back, and the process may be frozen
             left = None
             if self._deadline is not None:
                 left = max(self._deadline + _DEADLINE_GRACE - loop.time(), _DEADLINE_GRACE)
-            await asyncio.wait([asyncio.ensure_future(self._end_held())], timeout=left)
+            await asyncio.wait([asyncio.ensure_future(self._end_held()), *self._late], timeout=left)
         return deleted
 
     def _in_order(
@@ -1499,6 +1536,7 @@ class Consumer:
             self._engine.pause()
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._stopping = False
+        self._closes_at = None
         self._forget_finished_tasks()
         self._leave_running(self._tasks)  # handlers that an earlier stop could not end: no stop of this run waits
         self._tasks = set()
@@ -1978,6 +2016,7 @@ class Consumer:
             cancelled = await _outlast(stop_receiving)
             if self._abort_receiving is not None:
                 cancelled = await _outlast(self._abort_receiving) or cancelled
+            self._closes_at = time.monotonic() + _CLOSES_WITHIN
             closing = asyncio.ensure_future(engine.close(policy.release_unfinished))
             held = _begun_task(self._end_held(), f"fanferro-{self.name}-unsettled")
             cancelled = await _outlast(closing) or cancelled
@@ -1987,6 +2026,34 @@ class Consumer:
             closing.result()
             if cancelled is not None:
                 raise cancelled
+
+    async def _ask_late(
+        self, message: Message[Any], ask: Callable[[float], Coroutine[Any, Any, None]], limit: float, failure: str
+    ) -> None:
+        """Has a middleware ``ask`` with ``limit`` seconds to go, then lets the message go on without the answer.
+
+        What becomes of the message must not wait longer, but the invocation can: :meth:`_process_records` waits for the
+        answer last, and an error is reported as ``failure`` then.
+        """
+        asked = _begun_task(ask(_DEADLINE_GRACE), f"fanferro-{self.name}-late")
+        try:
+            await asyncio.wait([asked], timeout=limit)
+        except asyncio.CancelledError:
+            asked.cancel()
+            raise
+        if asked.done():
+            asked.result()
+            return
+
+        async def end() -> None:
+            try:
+                await asked
+            except Exception as error:  # noqa: BLE001 - reported: it changes nothing about the message
+                _report_error(message, failure, error)
+
+        late = _begun_task(end(), f"fanferro-{self.name}-late-end")
+        self._late.add(late)
+        late.add_done_callback(self._late.discard)
 
     async def _end_held(self) -> None:
         """Ends what middleware holds for unsettled messages, which come back, and waits for those being settled."""
@@ -2591,6 +2658,17 @@ class Consumer:
             self._refused[message.sqs_message_id] = (reason, failure)
             if len(self._refused) > _MAX_HANDED_BACK:
                 del self._refused[next(iter(self._refused))]
+
+    def _dead_letters_arrive(self) -> None:
+        """Ends the run of :meth:`_dead_letters_fail`: the dead-letter queue took a message."""
+        self._dead_letter_failures, self._dead_letter_failing_since = 0, None
+
+    def _dead_letters_fail(self, error: FanferroError) -> None:
+        """Counts a message that the dead-letter queue did not take, for :meth:`health`."""
+        now = datetime.datetime.now(datetime.UTC)
+        self._dead_letter_failures += 1
+        self._dead_letter_failing_since = self._dead_letter_failing_since or now
+        self._last_dead_letter_error = ReceiveFailure._from_error(error, now)
 
     async def _give_up(self, message: Message[Any]) -> None:
         """Settles a message that came back after its last attempt.

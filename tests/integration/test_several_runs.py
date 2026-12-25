@@ -568,3 +568,46 @@ async def test_a_run_that_ends_leaves_a_consumer_alone_that_the_application_star
         memory_client.stop()
         await asyncio.wait_for(run, 10)
         assert (relay.state, consumer.state) == ("stopped", "running")
+
+
+async def test_a_run_raises_what_the_stop_of_a_consumer_raised(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As consumer.run() and client.close() do: the run returned as if all had been handed back. The others still stop.
+    consumers = [memory_client.consumer(name, _ignore, wait_time=1) for name in ("runs-broken", "runs-beside")]
+    relay = OutboxRelay(memory_client, InMemoryOutbox())
+    shut_down = consumers[0]._shut_down
+
+    async def breaks() -> None:
+        await shut_down()
+        raise RuntimeError("the stop failed")
+
+    monkeypatch.setattr(consumers[0], "_shut_down", breaks)
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: relay.state == "running")
+        memory_client.stop()
+        with pytest.raises(RuntimeError, match="the stop failed"):
+            await asyncio.wait_for(run, 20)
+        assert [target.state for target in (*consumers, relay)] == ["stopped"] * 3
+
+
+async def test_a_run_that_a_relay_ended_raises_its_error_rather_than_that_of_a_stop(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Broken(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            raise ConnectionError("the database is gone")
+
+    consumer = memory_client.consumer("runs-broken", _ignore, wait_time=1)
+    OutboxRelay(memory_client, Broken(), max_store_failures=1)
+    shut_down = consumer._shut_down
+
+    async def breaks() -> None:
+        await shut_down()
+        raise RuntimeError("the stop failed")
+
+    monkeypatch.setattr(consumer, "_shut_down", breaks)
+    async with memory_client:
+        with pytest.raises(ConnectionError, match="the database is gone"):
+            await asyncio.wait_for(memory_client.run(install_signal_handlers=False), 20)
