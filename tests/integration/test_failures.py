@@ -1551,3 +1551,44 @@ async def test_a_release_after_a_stop_is_told_once(name: Any, stop: str) -> None
     engine = consumer.stats().engine
     assert [event.kind for event in events] == ["message.released" if stop == "releases" else "message.release_failed"]
     assert (engine.messages_released, engine.release_failures) == ((1, 0) if stop == "releases" else (0, 1))
+
+
+@pytest.mark.parametrize("fault_times", [2, 1000], ids=["works at last", "never works"])
+@pytest.mark.parametrize("awaited", [True, False])
+async def test_a_release_during_the_one_of_a_stop_is_told_once(name: Any, awaited: bool, fault_times: int) -> None:
+    # The stop still tries to hand the message back (SQS throttles it) when its handler does so too.
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    queue = client.queue(name("orders"))
+    events: list[fanferro.Event] = []
+    client.on(["message.release_failed", "message.released", "message.ack_failed"], events.append)
+    began, go_on, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        began.set()
+        while not go_on.is_set():
+            with contextlib.suppress(asyncio.CancelledError):
+                await go_on.wait()
+        released = message.release()
+        if awaited:
+            with contextlib.suppress(fanferro.FanferroError):
+                await released
+        done.set()
+
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=0)
+    consumer = client.consumer(queue, handler, wait_time=1, shutdown=shutdown)
+    async with client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await began.wait()
+        with broker.fail("sqs:ChangeMessageVisibility", code="Throttling", times=fault_times) as fault:
+            stop = asyncio.create_task(consumer.stop())
+            await wait_for(lambda: fault.failures > 0)
+            go_on.set()
+            await stop
+            await done.wait()
+            await asyncio.sleep(0.2)
+    engine = consumer.stats().engine
+    works = fault_times == 2
+    assert [event.kind for event in events] == ["message.released" if works else "message.release_failed"]
+    assert (engine.messages_released, engine.release_failures) == ((1, 0) if works else (0, 1))

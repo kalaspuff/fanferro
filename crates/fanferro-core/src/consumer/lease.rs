@@ -360,8 +360,8 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            // The close released the message while its handler went on, and has told how that went: this came too late.
-            (Outcome::Released, Err(Error::Shutdown(_))) if self.inner.reported_by_close.lock().contains(&self.id) => {}
+            // The close hands the message back while its handler goes on, and tells how that went: this came too late.
+            (Outcome::Released, _) if self.inner.reported_by_close.lock().contains(&self.id) => {}
             (Outcome::Released, result) => self.inner.report_release(message_id, result),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),

@@ -299,7 +299,8 @@ pub(crate) struct EngineInner {
     /// Receipt handles of messages settled with a delete, which an engine with
     /// `external` messages records instead of sending (see [`ConsumerEngine::take_deleted`]).
     pub(crate) deleted: Mutex<Vec<String>>,
-    /// The leases whose messages the close handed back, or could not, while their handlers went on: it told of each.
+    /// The leases whose messages the close hands back while their handlers go on, from when it takes them: it tells of
+    /// each, and a release by the handler, which may overlap with the close's, does not.
     pub(crate) reported_by_close: Mutex<HashSet<u64>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
@@ -1515,6 +1516,9 @@ impl ConsumerEngine {
         let remaining: Vec<(u64, LeaseEntry)> = self.inner.leases.lock().drain().collect();
         self.inner.metrics.in_flight.add(-i64::try_from(remaining.len()).unwrap_or(0));
         if release_unsettled && let Some(queue) = self.inner.settle_queue() {
+            let released = |entry: &LeaseEntry| matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active);
+            let ids = remaining.iter().filter(|(_, entry)| released(entry)).map(|(id, _)| *id);
+            self.inner.reported_by_close.lock().extend(ids);
             // After the extensions in flight, which would hide the messages again.
             let wait = self.inner.extension_wait();
             let extensions = remaining.iter().filter_map(|(_, entry)| entry.extending.clone());
@@ -1524,8 +1528,8 @@ impl ConsumerEngine {
             }))
             .await;
             let mut replies = Vec::new();
-            for (id, entry) in remaining {
-                if matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
+            for (_, entry) in remaining {
+                if released(&entry) {
                     let (reply, receiver) = tokio::sync::oneshot::channel();
                     let visible_until = self.inner.visible_until(&entry);
                     let mut command = SettleCommand::new(
@@ -1535,15 +1539,14 @@ impl ConsumerEngine {
                     );
                     command.urgent = true;
                     command.visible_until = visible_until;
-                    if queue.push(command).is_ok() {
-                        replies.push((id, entry.message, receiver));
-                    }
+                    // Refused by a queue that has closed, it drops the reply, which is reported as a failure below.
+                    let _ = queue.push(command);
+                    replies.push((entry.message, receiver));
                 }
             }
-            for (id, message, receiver) in replies {
+            for (message, receiver) in replies {
                 let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
                 self.inner.report_release(&message.message_id, &result);
-                self.inner.reported_by_close.lock().insert(id);
             }
         }
         if let Some(queue) = self.inner.settle_queue() {
