@@ -3082,9 +3082,15 @@ class Consumer:
                 now = time.monotonic()
                 told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
                 if not told:
+                    # Without the delete after it, each receive of the message and of its copies would add another copy.
+                    missing = (
+                        "send to its queue (sqs:SendMessage)"
+                        if settle_error.operation.startswith("SendMessage")
+                        else "delete from its queue (sqs:DeleteMessage)"
+                    )
                     self._emit(
                         EventKind.CONFIG_WARNING,
-                        f"consumer {self.name} may not send to its queue (sqs:SendMessage), as it does to hand back "
+                        f"consumer {self.name} may not {missing}, as it does to hand back "
                         "messages that were not tried: for the next ten minutes they go back themselves, which "
                         "counts towards the queue's maxReceiveCount",
                         message=message,
