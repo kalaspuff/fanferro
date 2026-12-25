@@ -9,6 +9,7 @@ from typing import Any, Literal
 import pytest
 
 import fanferro
+from fanferro import testing
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.testing import consume_until, drain, wait_for
 from tests.conftest import ClientFactory
@@ -1429,3 +1430,46 @@ async def test_an_ack_that_comes_after_the_client_closed_is_reported(
     await done.wait()
     await wait_for(lambda: len(failed) == 1)
     assert failed[0].fields["queue"] == queue.name
+
+
+@pytest.mark.parametrize("by", ["stop", "unawaited", "awaited"])
+async def test_each_message_that_cannot_be_handed_back_is_reported_once(name: Any, by: str) -> None:
+    # Only a counter told of it, and nothing which message stays away until its visibility timeout has run out.
+    broker = fanferro.MemoryBroker()
+    client = testing.memory_client(broker=broker)
+    queue = client.queue(name("orders"))
+    events: list[fanferro.Event] = []
+    client.on(["message.release_failed", "message.released", "message.ack_failed", "consumer.error"], events.append)
+    began, raised = asyncio.Event(), list[BaseException]()
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        began.set()
+        if by == "unawaited":
+            message.release()
+        elif by == "awaited":
+            try:
+                await message.release()
+            except fanferro.FanferroError as error:
+                raised.append(error)
+        else:
+            await asyncio.sleep(60)
+
+    shutdown = fanferro.ShutdownPolicy(drain_timeout=0, cancel_timeout=1)
+    consumer = client.consumer(queue, handler, concurrency=1, prefetch=1, wait_time=1, shutdown=shutdown)
+    async with client:
+        with broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied") as fault:
+            batch = await queue.send_batch([{"n": 1}, {"n": 2}] if by == "stop" else [{"n": 1}])
+            sent = batch.successful
+            await consumer.start()
+            await began.wait()
+            await wait_for(lambda: consumer.stats().engine.messages_received == len(sent))
+            if by != "stop":
+                await wait_for(lambda: bool(events))
+            await consumer.stop()
+        assert fault.failures
+    assert [event.kind for event in events] == ["message.release_failed"] * len(sent)
+    ids = {event.fields["sqs_message_id"] for event in events}
+    assert ids == {result.transport_message_id for result in sent}
+    assert all(event.error is not None and event.error.code == "AccessDenied" for event in events), events
+    assert consumer.stats().engine.release_failures == len(sent)
+    assert len(raised) == (by == "awaited")
