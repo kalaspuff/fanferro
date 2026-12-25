@@ -181,7 +181,7 @@ metrics.client.messages_published   # ClientCounters: publishing and payload cou
 metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (a second one of the name: "orders#2"; not of Lambda handlers)
 
 stats = consumer.stats()            # fanferro.ConsumerStats
-stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too), or could not be made (store or registry out); messages retried at their last attempt
+stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too), or could not be made (store or registry out); messages handed back with `retry()` or `requeue()` at their last attempt
 stats.retried, stats.discarded      # also duplicates, unroutable, decode_failures, handler_seconds
 stats.engine.messages_acked         # EngineStats: the receive engine's counters and gauges
 stats.engine.in_flight

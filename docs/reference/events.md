@@ -42,7 +42,7 @@ available as `fanferro events`.
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
 | `message.unroutable` | warning | No route matched a message. |
 | `message.processed` | debug | A handler returned without an error; the outcome field says how the message was settled. |
-| `message.failed` | warning | A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out, or handed it back at its last attempt. |
+| `message.failed` | warning | A handler raised an error for a message, could not run because the idempotency store or what a codec asks is out, or it asked for another try (`message.retry()`, `message.requeue()`) at its last attempt, when `on_exhausted` applies instead. |
 | `message.duplicate` | info | A message was skipped as an already processed duplicate. |
 | `message.acked` | debug | A message was deleted from the queue (in AWS Lambda: is to be deleted once the function returned). |
 | `message.ack_failed` | warning | Deleting a message failed, or its settlement came too late; it may be redelivered. |
