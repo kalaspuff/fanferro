@@ -37,6 +37,7 @@ from fanferro import testing
 from fanferro.aws_lambda import sqs_handler
 from tests.conftest import ClientFactory
 from tests.helpers import OrderCreated
+from tests.reports import Reports
 
 ROUNDS = int(os.environ.get("FANFERRO_SOAK_ROUNDS", "1"))
 
@@ -91,7 +92,9 @@ def rss_bytes() -> int:
     return pages * os.sysconf("SC_PAGE_SIZE")
 
 
-async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Ledger, first: int, count: int) -> None:
+async def soak_round(
+    client: fanferro.Client, queue: fanferro.Queue, ledger: Ledger, reports: Reports, first: int, count: int
+) -> None:
     """Publishes ``count`` messages from several tasks while consumers handle them, stopping and
     replacing the consumer mid-flight, until every message succeeded or was dead-lettered."""
     rng = ledger.rng
@@ -176,10 +179,8 @@ async def soak_round(client: fanferro.Client, queue: fanferro.Queue, ledger: Led
         took = time.monotonic() - stopping
         limit = (policy.drain_timeout or 0) + policy.cancel_timeout + 5
         assert took < limit, f"stopping took {took:.1f} s (policy: {policy})"
-        stats = running.stats()
-        assert stats.active == 0
-        assert stats.engine.in_flight == 0, stats
-        ledger.leases_lapsed += stats.engine.leases_lapsed
+        reports.add(running)
+        ledger.leases_lapsed += running.stats().engine.leases_lapsed
         client._forget(running)  # the client keeps the consumers it created
         dead_ids |= set(await dead_lettered(queue))
     await asyncio.gather(*publishers)
@@ -229,6 +230,7 @@ async def test_consumers_keep_every_message_under_faults(
     ledger = Ledger(rng=random.Random(seed), strategy="requeue" if seed % 2 == 0 else "visibility", offload=seed == 3)
     payloads = fanferro.LargePayloads(name("payloads"), always=True, create_bucket=True) if ledger.offload else None
     client = client_factory(large_payloads=payloads)
+    reports = Reports(client)
     # A stop that aborts the long poll leaves it to SQS (and MiniStack), which may still hand it
     # messages: they come back after this visibility timeout, their receive count raised.
     queue = client.queue(
@@ -243,7 +245,7 @@ async def test_consumers_keep_every_message_under_faults(
     try:
         async with client:
             for round_number in range(ROUNDS):
-                await soak_round(client, queue, ledger, round_number * count, count)
+                await soak_round(client, queue, ledger, reports, round_number * count, count)
                 # Every message succeeded or was dead-lettered after its attempts.
                 published = set(range(round_number * count, (round_number + 1) * count))
                 dead = await dead_lettered(queue)
@@ -273,6 +275,7 @@ async def test_consumers_keep_every_message_under_faults(
                 print(f"round {round_number}: {usage}, outcomes {dict(ledger.outcomes)}")
                 ledger.next_round()
             assert tasks <= 2, asyncio.all_tasks()
+            await reports.check()
     finally:
         tracemalloc.stop()
     # Handed out twice at once only when a lease lapsed or a settlement failed (reported).
@@ -408,6 +411,7 @@ async def test_fifo_groups_are_handled_in_order_under_faults(
         finally:
             running[group] -= 1
 
+    reports = Reports(client)
     async with client:
         for start in range(0, count, 10):
             chunk = range(start, min(start + 10, count))
@@ -436,13 +440,14 @@ async def test_fifo_groups_are_handled_in_order_under_faults(
             while time.monotonic() < stop_at and set(range(count)) - succeeded - set(dead):  # noqa: ASYNC110
                 await asyncio.sleep(0.05)
             await consumer.stop()
-            assert consumer.stats().engine.in_flight == 0
+            reports.add(consumer)
             client._forget(consumer)  # the client keeps the consumers it created
             # Drained rather than peeked: a peek of a FIFO queue sees ten messages of a group at most.
             assert queue.dead_letter_queue is not None
             for message in await testing.drain(queue.dead_letter_queue):
                 info = message.dead_letter_info
                 dead[message.json()["order_id"]] = info.attempt or 0 if info else 0
+        await reports.check()
     assert not overlaps, f"two messages of a group handled at once: {overlaps[:10]}"
     # A message handled before an earlier one of its group was done: only when that one was
     # dead-lettered (possibly without being handled again, after receives that a stop handed back).
@@ -551,6 +556,7 @@ async def test_batch_routes_keep_every_message_under_faults(
         return made
 
     dead: dict[int, int] = {}
+    reports = Reports(client)
     async with client:
         for start in range(0, count, 10):
             await queue.send_batch([OrderCreated(order_id=n) for n in range(start, min(start + 10, count))])
@@ -567,12 +573,11 @@ async def test_batch_routes_keep_every_message_under_faults(
             policy = made.shutdown_policy
             took = time.monotonic() - stopping
             assert took < (policy.drain_timeout or 0) + policy.cancel_timeout + 5, (took, policy)
-            stats = made.stats()
-            assert stats.active == 0, stats
-            assert stats.engine.in_flight == 0, stats
-            leases_lapsed += stats.engine.leases_lapsed
+            reports.add(made)
+            leases_lapsed += made.stats().engine.leases_lapsed
             client._forget(made)
             dead = await dead_lettered(queue)
+        await reports.check()
     print(f"batch soak seed {seed}: {dict(outcomes)}, {leases_lapsed} leases lapsed")
     assert not in_batch_twice, in_batch_twice
     early = {order_id: attempt for order_id, attempt in dead.items() if attempt < 3 and order_id not in rejected}

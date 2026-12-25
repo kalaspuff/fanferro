@@ -187,6 +187,9 @@ protocol issue), fix, keep the test.
   included. CI runs one round; search longer with `FANFERRO_SOAK_ROUNDS=20
   FANFERRO_SOAK_MESSAGES=1000 uv run pytest tests/integration/test_soak.py -n 4` (and
   `FANFERRO_TEST_EVENT_LOOP=uvloop`).
+* What an operator reads must agree: the consumer soaks count every event and compare them at the end with
+  `consumer.stats()` and the engine's counters, and the gauges must be 0 after a stop. `tests/reports.py` does it for
+  any Python test of consumers that fail and restart; a new event or counter that tells the same goes in its tables.
 * Fleets (`tests/unit/test_fleet.py`): several processes that share nothing but a queue, on a clock of their own that
   never waits, so an hour takes milliseconds. Each runs the real Python `Consumer` on a model of SQS and of the engine
   (`tests/fleet.py`: receive counts, FIFO groups, receipt handles, a redrive policy, heartbeats), while processes crash,
