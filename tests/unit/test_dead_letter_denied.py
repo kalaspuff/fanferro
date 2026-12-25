@@ -115,17 +115,18 @@ async def test_a_failed_delete_after_the_copy_is_told_from_a_failed_forward(deni
     assert ("grant the consumer sqs:DeleteMessage" in failed[0].message) is denied
 
 
-async def test_a_failed_delete_after_a_handed_back_copy_does_not_blame_the_send() -> None:
-    # The warning named sqs:SendMessage, and no copies were sent for ten minutes.
+async def test_a_denied_delete_after_a_handed_back_copy_names_its_permission_and_ends_the_copies() -> None:
+    # The warning named sqs:SendMessage. Without the pause each receive of the message and its copies adds a copy.
     broker = MemoryBroker()
     client = memory_client(broker=broker)
     queue = client.queue("orders")
     store = InMemoryIdempotencyStore()
-    consumer = client.consumer(queue, wait_time=1, middleware=[idempotent(store)])
+    middleware = [idempotent(store, retry_delay=1)]
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=2, middleware=middleware)
     warnings: list[str] = []
-    errors: list[fanferro.Event] = []
+    back: list[fanferro.Event] = []
     client.on("config.warning", lambda event: warnings.append(event.message))
-    client.on("consumer.error", errors.append)
+    client.on("message.retry_scheduled", back.append)
 
     @consumer.default
     async def handle(message: fanferro.Message[Any]) -> None: ...
@@ -134,8 +135,8 @@ async def test_a_failed_delete_after_a_handed_back_copy_does_not_blame_the_send(
         await store.claim("orders:order-1", lock_ttl=60)  # by another worker
         with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
             await queue.send({}, id="order-1")
-            await fanferro.testing.consume_until(consumer, lambda: bool(errors))
-        assert (await queue.approximate_count()).total == 2, "the copy was sent"
-    assert errors[0].error is not None
-    assert "sqs:DeleteMessage" in errors[0].error.message
-    assert not [text for text in warnings if "sqs:SendMessage" in text]
+            await fanferro.testing.consume_until(consumer, lambda: len(back) >= 3)
+        assert (await queue.approximate_count()).total == 2, "one copy was sent"
+    [text] = [text for text in warnings if "may not" in text]
+    assert "sqs:DeleteMessage" in text
+    assert "sqs:SendMessage" not in text

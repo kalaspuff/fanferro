@@ -3064,16 +3064,21 @@ class Consumer:
         except FanferroError as settle_error:
             # Refused credentials are access errors too, but they pass, and a receive needs them as well.
             denied = isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or "")
-            # Else it is the visibility change that was denied, or the delete after the copy.
-            if denied and copy and settle_error.operation.startswith("SendMessage"):
+            if denied and copy and not delivery.copy_refused:  # else it is the visibility change that was denied
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
                 # The consumer needs no permission to send to its queue otherwise.
                 now = time.monotonic()
                 told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
                 if not told:
+                    # Without the delete after it, each receive of the message and of its copies would add another copy.
+                    missing = (
+                        "send to its queue (sqs:SendMessage)"
+                        if settle_error.operation.startswith("SendMessage")
+                        else "delete from its queue (sqs:DeleteMessage)"
+                    )
                     self._emit(
                         EventKind.CONFIG_WARNING,
-                        f"consumer {self.name} may not send to its queue (sqs:SendMessage), as it does to hand back "
+                        f"consumer {self.name} may not {missing}, as it does to hand back "
                         "messages that were not tried: for the next ten minutes they go back themselves, which "
                         "counts towards the queue's maxReceiveCount",
                         message=message,
