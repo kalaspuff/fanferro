@@ -151,7 +151,7 @@ class _Delivery:
 
     receipt_handle = dead_letter_source_arn = sender_id = aws_trace_header = deduplication_id = None
     sns = pointer = decode_error = None
-    unfetched = unasked = False
+    unfetched = unasked = is_wrapped = False
 
     def __init__(self, engine: _Engine, stored: _Stored, handle: int) -> None:
         self._engine = engine

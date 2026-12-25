@@ -235,6 +235,7 @@ class FakeDelivery:
                 "sequence_number": None,
             }
         )
+        self.is_wrapped: bool = topic_arn is not None
         self.wire: Any = None
         self.decode_error: Any = None
         self.pointer: dict[str, Any] | None = None

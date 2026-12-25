@@ -177,7 +177,7 @@ class _Postpone(HandlerAction):
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
     for a ``RedrivePolicy``); FIFO queues, messages without room for what a copy adds and those
-    whose key reads ``sqs_message_id`` change the visibility, and only the consumer that postponed the message
+    whose key a copy would not have (``sqs_message_id``) change the visibility, and only the consumer that postponed the message
     knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
     """
@@ -3118,7 +3118,7 @@ class Consumer:
         delivery = message.delivery
         copy = _has_room_for_a_copy(message) and self._copies and time.monotonic() >= self._no_copies_until
         if claim is not None and message._keyed_by_sqs_id:
-            copy = False  # a copy has another ``sqs_message_id``, and with it a key that finds no claim
+            copy = False  # a copy has another SQS id, and with it a key that finds no claim
         itself_after = delay
         if claim is not None:
             # Its next receive is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
@@ -3290,7 +3290,7 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        # A copy is no receive for ``maxReceiveCount``. With ``sqs_message_id`` in its key it would have another one,
+        # A copy is no receive for ``maxReceiveCount``. With SQS's id in its key it may have another one,
         # which finds no claim once the store answers again (see _postpone()); a codec that failed says nothing of a
         # claim.
         keyless = message._unprepared is not None and message._keyed_by_sqs_id
@@ -3474,8 +3474,9 @@ def _is_missing_payload(error: BaseException) -> bool:
 
 
 def _has_room_for_a_copy(message: Message[Any]) -> bool:
-    """Whether a copy can carry its attempt and, if the publisher gave the message none, its id."""
-    added = {"fanferro.attempt"} if message.payload.id else {"fanferro.attempt", "fanferro.sqs-id"}
+    """Whether a copy can carry its attempt and, if it is to name it, the first SQS id."""
+    named = not message.payload.id and message.delivery is not None and not message.delivery.is_wrapped
+    added = {"fanferro.attempt", "fanferro.sqs-id"} if named else {"fanferro.attempt"}
     return len(message.raw_attributes.keys() | added) <= MAX_ATTRIBUTES
 
 

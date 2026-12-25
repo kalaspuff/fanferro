@@ -439,6 +439,12 @@ impl PyDelivery {
         self.inner.unasked()
     }
 
+    /// Whether SNS wrapped it: a copy sent back to the queue does not name its first SQS id then.
+    #[getter]
+    fn is_wrapped(&self) -> bool {
+        self.inner.lease.is_wrapped()
+    }
+
     /// The claim-check pointer when the payload was offloaded.
     #[getter]
     fn pointer<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {

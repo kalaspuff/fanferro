@@ -476,7 +476,7 @@ inbox pattern instead: insert `f"{message.queue}:{message.id}"` into a processed
 transaction as the handler's writes, and return without doing anything when it is already there.
 `message.id` is the publisher's id (stable across its retries); messages without one (AWS
 notifications, other producers) get the SQS message id, which copies sent back to the queue keep (`message.sqs_message_id`
-is new for each) and which differs between AWS's own duplicate
+is new for each; so is `message.id` of what SNS delivers without raw delivery, whose copies go without it) and which differs between AWS's own duplicate
 notifications: key those on the body (the key function gets the decoded message, of every route
 of the consumer). A key must differ from message to message: one made of an attribute that is missing
 (`message.attribute(...)` is `None`) is the same for all, and every message after the first is deleted as a duplicate:

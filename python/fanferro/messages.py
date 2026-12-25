@@ -496,14 +496,17 @@ class Message[T]:
     def id(self) -> str:
         """The message id (envelope id, or the SQS message id for envelope-less messages).
 
-        A copy that a consumer sent back to the queue has another SQS message id, and keeps this one.
+        A copy that a consumer sent back to the queue has another SQS message id, and keeps this one, unless SNS wrapped
+        the message.
         """
         if self.payload.id:
             return self.payload.id
         first = self.raw_attributes.get("fanferro.sqs-id")
         if first is not None and isinstance(first.value, str) and first.value:
             return first.value
-        return (self.delivery.sqs_message_id if self.delivery is not None else None) or ""
+        if self.delivery is not None and not self.delivery.is_wrapped:
+            return self.delivery.sqs_message_id
+        return self.sqs_message_id or ""  # which a copy has anew
 
     @property
     def type(self) -> str | None:

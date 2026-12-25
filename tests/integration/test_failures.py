@@ -1197,19 +1197,23 @@ async def test_dead_letter_events_name_the_queue_that_holds_the_message(
     assert [event.fields["dead_letter_queue"] for event in events] == [expected]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
-    client_factory: ClientFactory, name: Any
+    client_factory: ClientFactory, name: Any, wrapped: bool
 ) -> None:
     # Its id is SQS's, and so is its default key. A copy has another SQS id, but keeps the message's: with a new one,
-    # which nobody had claimed, the handler ran beside the one of the worker that held the message.
+    # which nobody had claimed, the handler ran beside the one of the worker that held the message. One that SNS wrapped
+    # goes back itself, as its copies do not name the id, which consumers of 0.14 would stumble over.
     client = client_factory()
     queue = client.queue(
         name("foreign"), dead_letter=fanferro.DeadLetterQueue(name("foreign-dlq"), max_receive_count=50)
     )
+    topic = client.topic(name("foreign-topic"))
+    client.subscription(topic, queue, raw_message_delivery=False)
     now = [0.0]
     store = InMemoryIdempotencyStore(clock=lambda: now[0])
     postponed: list[fanferro.Event] = []
-    client.on("message.requeued", postponed.append)
+    client.on("message.retry_scheduled" if wrapped else "message.requeued", postponed.append)
     handled: list[tuple[str, int]] = []
 
     async def handler(message: fanferro.Message[bytes]) -> None:
@@ -1218,14 +1222,15 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
     consumer = client.consumer(queue, handler, wait_time=1, middleware=[idempotent(store, lock_ttl=60, retry_delay=1)])
     foreign = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
     async with client:
-        sent = await queue.send(b"from boto3", envelope=foreign)
-        assert await store.claim(f"{queue.name}:{sent.transport_message_id}", lock_ttl=60) is Claim.ACQUIRED
+        await (topic.publish if wrapped else queue.send)(b"from boto3", envelope=foreign)
+        (waiting,) = await queue.peek()
+        assert await store.claim(f"{queue.name}:{waiting.sqs_message_id}", lock_ttl=60) is Claim.ACQUIRED
         await consumer.start()
         await wait_for(lambda: len(postponed) >= 2 or bool(handled))
         assert handled == []
         now[0] = 61.0  # the claim of the other worker runs out
         await consume_until(consumer, lambda: bool(handled))
-    assert handled == [(sent.transport_message_id, 1)]
+    assert handled == [(waiting.sqs_message_id, 1)]
 
 
 async def test_a_copy_sent_while_a_codec_is_out_finds_what_was_done_with_the_message(

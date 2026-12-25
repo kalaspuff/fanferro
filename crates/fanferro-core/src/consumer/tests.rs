@@ -3246,6 +3246,46 @@ async fn only_external_engines_accept_records() {
     assert!(error.to_string().contains("created"), "{error}");
 }
 
+/// Consumers of 0.14 do not unwrap a notification with an attribute that they do not know (ADR 0028), but this one does,
+/// so that a later release can name the id there too.
+#[tokio::test(start_paused = true)]
+async fn copies_of_a_wrapped_notification_name_no_sqs_id_unless_it_came_with_one() {
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|_| {});
+    let notification = r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"placed"}"#;
+    let first = AttributeValue::string("the first");
+    for named in [false, true] {
+        let mut attributes = MessageAttributes::new();
+        if named {
+            attributes.insert(reserved::SQS_ID.into(), first.clone());
+        }
+        let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
+        fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+        for attempt in 1..3 {
+            let delivery = collect(&engine, 1).await.remove(0);
+            let wire = &delivery.decoded.as_ref().unwrap().wire;
+            assert_eq!(&wire.body[..], b"placed");
+            assert_eq!(wire.attributes.get(reserved::SQS_ID), named.then_some(&first));
+            assert!(delivery.lease.is_wrapped());
+            if attempt == 1 {
+                delivery.lease.requeue(None, attempt, None).await.unwrap();
+            } else {
+                assert!(delivery.message().attributes.contains_key(reserved::ATTEMPT));
+                delivery.lease.ack().await.unwrap();
+            }
+        }
+    }
+    // Consumers of 0.14 do not unwrap this one either, as it was sent with an attribute of its own.
+    let attributes = MessageAttributes::from([("kind".to_string(), AttributeValue::string("mine"))]);
+    let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
+    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+    collect(&engine, 1).await.remove(0).lease.requeue(None, 1, None).await.unwrap();
+    let copy = collect(&engine, 1).await.remove(0);
+    assert!(copy.message().attributes.contains_key(reserved::SQS_ID));
+    copy.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn decoding_keeps_the_body_intact_and_shares_a_raw_one() {
     let fx = fixture(ClientConfig::default()).await;

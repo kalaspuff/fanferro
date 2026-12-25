@@ -200,12 +200,14 @@ async def test_a_message_goes_back_as_a_copy_unless_its_key_is_the_sqs_id(out: b
         middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
-    for identified in (True, False):
-        message = build_message({"id": 1})
+    for identified, topic in ((True, None), (False, None), (True, "orders"), (False, "orders")):
+        message = build_message({"id": 1}, topic_arn=topic and f"arn:aws:sns:us-east-1:000000000000:{topic}")
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
         [(called, _)] = (await dispatch(consumer, message)).calls
-        assert called == ("nack" if key == "sqs" else "requeue")
+        # A copy of what SNS wrapped does not name the id: consumers of 0.14 would not unwrap it then.
+        itself = key == "sqs" or (topic and not identified and key != "body")
+        assert called == ("nack" if itself else "requeue")
 
 
 async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:

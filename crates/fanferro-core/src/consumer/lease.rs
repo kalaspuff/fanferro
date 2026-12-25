@@ -13,8 +13,8 @@
 //! ([`ConsumerEngine::leave_unsettled`](super::ConsumerEngine::leave_unsettled)).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -32,7 +32,7 @@ use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
-use crate::transport::SQS_MAX_MESSAGE_SIZE;
+use crate::transport::{SQS_MAX_MESSAGE_SIZE, sns_notification};
 use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeValue, reserved};
@@ -143,6 +143,8 @@ pub struct Lease {
     /// Tracks the settlements of the records accepted with it (`external` messages, see
     /// [`ConsumerEngine::wait_settlements`](super::ConsumerEngine::wait_settlements)).
     accepted: Option<TaskTracker>,
+    /// See [`Lease::is_wrapped`].
+    wrapped: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -210,6 +212,7 @@ impl Lease {
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
             accepted,
+            wrapped: OnceLock::new(),
         }
     }
 
@@ -690,6 +693,12 @@ impl Lease {
         }
     }
 
+    /// Whether this is a notification that SNS wrapped, or looks like one: a copy does not name its first SQS id
+    /// (unless one that came with it does).
+    pub fn is_wrapped(&self) -> bool {
+        *self.wrapped.get_or_init(|| sns_notification::is_wrapped(&self.message.body, &self.message.attributes))
+    }
+
     /// Sends a copy of the message back to the queue with an incremented attempt counter
     /// (and optional delay on standard queues), then deletes the original.
     ///
@@ -713,10 +722,12 @@ impl Lease {
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
             // The copy gets an SQS id of its own. A message without a publisher's id keeps its first one here, or an
-            // idempotency store would not know it again. (Whether it has one is only known once it is decoded.)
+            // idempotency store would not know it again. (Whether it has one is only known once it is decoded.) Not one
+            // that SNS wrapped, which consumers of 0.14 would not unwrap then.
             let first = attributes.get(reserved::SQS_ID).and_then(AttributeValue::as_text);
             if first.is_none_or(str::is_empty)
                 && (attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::SQS_ID))
+                && !self.is_wrapped()
             {
                 attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
             }

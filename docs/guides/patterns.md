@@ -436,8 +436,8 @@ whose id another worker holds is postponed by `retry_delay` (30 s) until that cl
 or released, or expires after `lock_ttl` (15 minutes; a worker that crashed holds it that long).
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on
 standard queues the message is sent back as a copy that keeps its attempt number (which also resets
-SQS's receive count) and its `message.id`; on FIFO queues, for messages whose key reads `message.sqs_message_id` (a copy has
-another), and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or has no
+SQS's receive count) and its `message.id`; on FIFO queues, for messages whose key is made of SQS's id where a copy has another
+(`message.sqs_message_id`, or the default key of what SNS delivers without raw delivery and without a publisher's id), and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or has no
 attribute to spare, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS
 counts every receive toward `max_receive_count`. So there the delay doubles with each receive, up to 15
@@ -469,7 +469,8 @@ one runs again: send only those that were skipped.
 The message id is the publisher's (`fanferro.id`, stable across its retries). Messages without one
 (AWS notifications, producers outside fanferro) get the SQS message id. The copies that a consumer sends back to its queue
 keep it (in the attribute `fanferro.sqs-id`), so make a key of `message.id` rather than of `message.sqs_message_id`, which
-each copy has anew: a copy that is sent before the key is known, as while S3 is out, would find no claim. A redrive changes
+each copy has anew: a copy that is sent before the key is known, as while S3 is out, would find no claim. So it is with `message.id` where SNS delivers
+messages without a publisher's id and without raw delivery, whose copies do not name it yet: use raw delivery, or publish with an id. A redrive changes
 both, unless the message was such a copy, and AWS's own duplicate
 notifications arrive as separate SQS messages with ids of their own: key those on the body, such as
 an S3 event record's bucket, key and `sequencer` (or version id), with `key=`.
