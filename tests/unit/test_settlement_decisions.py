@@ -154,20 +154,23 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
 
 
 @pytest.mark.parametrize("out", [False, True])
-async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool) -> None:
+@pytest.mark.parametrize("key", ["default", "id", "body"])
+async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key: str) -> None:
     # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
-    # is claimed elsewhere nor when the store is out, as it may be claimed all the same.
+    # is claimed elsewhere nor when the store is out, as it may be claimed all the same. A key made of the body is the
+    # copy's too, and going back itself would only use up maxReceiveCount.
     class Store(InMemoryIdempotencyStore):
         async def claim(self, key: str, *, lock_ttl: float) -> Claim:
             if out:
                 raise ConnectionError("the store is out")
             return Claim.IN_PROGRESS
 
+    keys: dict[str, Any] = {"id": lambda message: f"mine:{message.id}", "body": lambda message: str(message.json())}
     client = memory_client()
     consumer = client.consumer(
         client.queue("orders"),
         fails,
-        middleware=[idempotent(Store(), retry_delay=7)],
+        middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
     for identified, operation in ((True, "requeue"), (False, "nack")):
@@ -175,7 +178,7 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool) -> 
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
         [(called, _)] = (await dispatch(consumer, message)).calls
-        assert called == operation
+        assert called == ("requeue" if key == "body" else operation)
 
 
 async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:

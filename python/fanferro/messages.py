@@ -345,6 +345,7 @@ class Message[T]:
         "_handed_back",
         "_held",
         "_json",
+        "_keyed_by_sqs_id",
         "_settled",
         "_settled_as",
         "_settlement_failed",
@@ -400,6 +401,7 @@ class Message[T]:
         self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
         self._held: Any = None  # what middleware does once the message is settled, when its handler has not
         self._cut_off: tuple[float, str] | None = None  # in an invocation: when that ends, and what its error says
+        self._keyed_by_sqs_id = False  # a copy would have another idempotency key (set by the middleware)
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -435,6 +437,7 @@ class Message[T]:
         message._clock = None
         message._held = None
         message._cut_off = None
+        message._keyed_by_sqs_id = False
         message._unprepared = None
         message._body = _UNSET
         message._data = None

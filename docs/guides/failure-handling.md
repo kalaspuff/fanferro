@@ -73,8 +73,8 @@ has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `Dea
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes): over two hours in all. It takes 10 crashes on a standard queue then, also with a lower `maxReceiveCount`, since what waits for a
 claim goes back as a copy whose receives SQS counts anew. It takes about 9 on a FIFO queue. A message without a publisher's
-id goes back itself: 5 crashes at the defaults, in about an hour, and 2 with a `DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
-`max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does: it runs again after each claim
+id goes back itself, unless a `key=` of yours leaves SQS's id out: 5 crashes at the defaults, in about an hour, and 2 with a `DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
+`max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does while copies are sent: it runs again after each claim
 until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
 price below: there each message behind a failing one is received with it several times, unseen, so that a lower bound would
 give up messages that no handler has run. On a standard queue that can still happen to a message that waits in the same
@@ -177,7 +177,7 @@ reached until its attempts were used up.
 | No route matches | `on_unroutable` (dead-letter) | `message.unroutable` |
 | Past `max_attempts`, and its last attempt failed in this process, or [far past `max_attempts`](#a-message-that-crashes-its-workers) | `on_exhausted` (dead-letter; `"retry"` runs the handler) | `message.dead_lettered` |
 | Idempotency: already processed | acked | `message.duplicate` |
-| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO, or without a publisher's id: `message.retry_scheduled`) |
+| Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO, or with SQS's id in the key: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
 | Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
@@ -223,7 +223,7 @@ An idempotency store that fails to claim a message, or a codec that cannot reach
 ([how it says so](message-formats.md)), is no fault of the message either: the message goes back for 10 seconds, 80 seconds,
 11 minutes and 45 minutes, as above, with a `message.failed` event each time. This uses up its attempts, so after about an hour by
 default `on_exhausted` applies (`"discard"` dead-letters it, as no handler has seen it). With
-`RetryPolicy(strategy="requeue")` a standard queue gets a copy each time (not of a message without a publisher's id while the store is out), for 15 minutes at most, so that `on_exhausted`
+`RetryPolicy(strategy="requeue")` a standard queue gets a copy each time (not of a message with SQS's id in its key while the store is out), for 15 minutes at most, so that `on_exhausted`
 applies after about 27 minutes by default: raise `max_attempts` to survive a longer outage.
 
 A call of the store that takes longer than 10 seconds has failed. If the store fails to complete or release a claim, that is
