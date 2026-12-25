@@ -23,6 +23,7 @@ use time::format_description::well_known::Rfc3339;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
@@ -139,6 +140,9 @@ pub struct Lease {
     /// How many settlements are awaited, when everything that could settle waits (0: unknown;
     /// see [`Lease::mark_awaited`]).
     waiting_handlers: AtomicUsize,
+    /// Tracks the settlements of the records accepted with it (`external` messages, see
+    /// [`ConsumerEngine::wait_settlements`](super::ConsumerEngine::wait_settlements)).
+    accepted: Option<TaskTracker>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -192,6 +196,7 @@ impl Lease {
         inner: Arc<EngineInner>,
         message: Arc<ReceivedMessage>,
         permit: Option<OwnedSemaphorePermit>,
+        accepted: Option<TaskTracker>,
     ) -> Self {
         Self {
             id,
@@ -204,7 +209,18 @@ impl Lease {
             copy_refused: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
+            accepted,
         }
+    }
+
+    /// Runs what the settlement still needs in the background.
+    /// [`ConsumerEngine::close`](super::ConsumerEngine::close) waits for it.
+    pub(crate) fn spawn_settlement(&self, settlement: impl Future<Output = ()> + Send + 'static) {
+        let EngineInner { settlements, runtime, .. } = &*self.inner;
+        match &self.accepted {
+            Some(accepted) => settlements.spawn_on(accepted.track_future(settlement), runtime),
+            None => settlements.spawn_on(settlement, runtime),
+        };
     }
 
     /// The raw received message.
@@ -747,13 +763,10 @@ impl Drop for Lease {
             None => release(),
             Some(extension) => {
                 let wait = self.inner.extension_wait();
-                self.inner.settlements.spawn_on(
-                    async move {
-                        let _ = tokio::time::timeout(wait, extension.cancelled()).await;
-                        release();
-                    },
-                    &self.inner.runtime,
-                );
+                self.spawn_settlement(async move {
+                    let _ = tokio::time::timeout(wait, extension.cancelled()).await;
+                    release();
+                });
             }
         }
     }
