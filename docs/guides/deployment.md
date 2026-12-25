@@ -474,7 +474,7 @@ Since 0.16, all copies that a consumer sends back to its queue keep the `message
 * That changes how such messages behave with `idempotent()`. **Give their consumers `sqs:SendMessage` on the queue** (and `kms:GenerateDataKey` where it has a key of its own), or a `config.warning` tells that
   they go back themselves. Each copy has a new `sqs_message_id` and starts at one receive. While another worker holds the claim they are tried
   every `retry_delay`, which 0.15 doubled each time: raise it if you set it to a second or so. And one that kills its worker does so
-  [more often](failure-handling.md#dead-letter-queues) before it is given up.
+  [more often](failure-handling.md#a-message-that-crashes-its-workers) before it is given up.
 * **A message whose copy would have more than 100 attributes goes back itself**, with its delay. That is one with 100 attributes, or 99
   and no publisher's id (or one that only an envelope of your own, written in Python, finds in the body). `strategy="requeue"` failed for 100, and gave the copy of 99 another `message.id`. A `config.warning` says so
   once, as the receives count towards `maxReceiveCount`.
@@ -490,9 +490,9 @@ Also since 0.16, a message whose visibility ran out while a handler had it is no
 * **Look for such handlers before you upgrade:** `lease.lapsed` names each message whose visibility ran out (`leases_lapsed` in
   `consumer.stats().engine` counts them; since 0.11). They need heartbeats, a longer visibility timeout or a longer `Heartbeat(max_duration=...)`: a second consumer runs their messages
   in any version.
-* **A stop that comes that late has `message.release_failed` instead of `message.released`** on standard queues, and `retry_failures`, `requeue_failures` and `release_failures`
-  in `consumer.stats().engine` rise.
-* A message that was extended once more after its visibility ran out can still be retried or released, but stays hidden for a whole visibility timeout at least.
+* **A stop that comes that late has `message.release_failed` instead of `message.released`** on standard queues.
+  `release_failures` in `consumer.stats().engine` rises with it, and `retry_failures` and `requeue_failures` with the late calls of handlers.
+* A message that was extended once more after its visibility ran out can still be retried or released (not requeued), but stays hidden for a whole visibility timeout at least.
 * `idempotent()` no longer drops its claim when a handler fails after `lock_ttl`, as another worker may have claimed the message by then.
 
 And since 0.16, some numbers and runs differ:
@@ -505,7 +505,7 @@ And since 0.16, some numbers and runs differ:
   visibility timeout ([redrives](failure-handling.md#poison-messages-and-redrive)).
 * A FIFO consumer whose failing message comes back together with others of its group receives one message at a time for up to an hour, not
   15 minutes ([FIFO queues](consuming.md#fifo-queues)): expect less throughput there for longer after such a failure.
-* A handler that outlives the stop of its consumer sends no copy any more: `message.requeue()` and `message.dead_letter()` raise `ShutdownError`, and the message comes back once, not twice.
+* A handler that outlives the stop of its consumer sends no copy any more: `message.requeue()` and `message.dead_letter()` raise `ShutdownError` as before, but the message comes back once, not twice.
 
 Since 0.15, options and headers are checked, and what fanferro tells of its messages has changed:
 
