@@ -454,7 +454,7 @@ look at the queues (`peek`, `drain`) to see what the relay published.
 A relay that dies between publishing and marking publishes those records again (at least once, with
 the same `message.id`), and the records it had claimed wait until its lease ends. A round ends after
 `OutboxRelay(round_timeout=30)` seconds, also when AWS or the database hangs: keep it below the
-store's lease. Marking has no such limit until the relay is to stop: it then cancels a call of the store after
+store's lease. Marking has no such limit until the relay is to stop or is cancelled: it then cancels a call of the store after
 30 seconds, or 5 more than twice the store's `timeout` attribute if that is longer (set it on a slow store of your
 own), so set a timeout in the database driver. A destination that accepts nothing is tried less and less often (up to
 10 seconds apart, or twice the time a try takes while others work), and the others go on. A record that is
@@ -655,7 +655,8 @@ backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin` (1 s before Lambda's deadline by default: handlers still running then are
-cancelled and retried with backoff like other failures; a lower `handler_timeout` leaves the
+cancelled and retried with backoff like other failures, and one that does not end within 0.25 s
+goes on during the next invocation: keep clean-ups short; a lower `handler_timeout` leaves the
 batch's other records their time), and the consumer's `concurrency`, `retry`, `dead_letter`,
 `handler_timeout`, `ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,

@@ -81,7 +81,7 @@ from fanferro.stats import ConsumerHealth, ConsumerStats, EngineStats, ReceiveFa
 from fanferro.telemetry import monotonic
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
     from types import TracebackType
 
     from fanferro.batching import Batch
@@ -477,12 +477,14 @@ class _Settler:
                 future.add_done_callback(slot.unblock)
                 await future
             elif consumer._sequenced and message.group_id is not None:
+                counts = consumer._counts
                 consumer._group_waits += 1
                 try:
                     delivery.mark_awaited(consumer._awaited_settlements() if consumer._all_waiting() else None)
                     await operation(delivery)
                 finally:
-                    consumer._group_waits -= 1
+                    if counts is consumer._counts:  # else its invocation, or run, is over (Consumer._count_anew)
+                        consumer._group_waits -= 1
             else:
                 await operation(delivery)
         except Exception:
@@ -1321,9 +1323,11 @@ class Consumer:
                 pending |= self._slot_waiters
                 for task in pending:
                     task.cancel()
-                await asyncio.wait(pending)
+                # Not for longer than the grace: a handler that is slow to end, or an SQS that is silent as messages go
+                # back, must not take the time in which what was handled is reported.
+                _done, slow = await asyncio.wait(pending, timeout=_DEADLINE_GRACE)
+                self._leave_running(slow)
                 self._tasks.difference_update(pending)
-                # A batch handler that is slow to end may still run: the next invocation does not wait for it.
                 self._count_anew()
                 self._semaphore = asyncio.Semaphore(self.concurrency)
                 self._close_batchers()
@@ -1363,6 +1367,7 @@ class Consumer:
         The others do not wait for one whose payload is long in coming. Like :class:`_GroupSequencer`, it hands back the
         rest of a group behind a record that comes back.
         """
+        counts = self._counts
         waiting = True
         try:
             while records:
@@ -1380,7 +1385,7 @@ class Consumer:
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             self._task_failed(error)
         finally:
-            if waiting:
+            if waiting and counts is self._counts:
                 self._waiting -= 1
                 self._flush_if_idle()
             self._task_ended()
@@ -1449,9 +1454,7 @@ class Consumer:
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._stopping = False
         self._forget_finished_tasks()
-        for task in self._tasks:  # handlers that an earlier stop could not end: no stop of this run waits for them
-            self._left_running.add(task)
-            task.add_done_callback(self._left_running.discard)
+        self._leave_running(self._tasks)  # handlers that an earlier stop could not end: no stop of this run waits
         self._tasks = set()
         self._count_anew()
         # A group task cancelled before it ran (stopping) left its group behind in the last one.
@@ -2187,6 +2190,12 @@ class Consumer:
     def _forget_finished_tasks(self) -> None:
         """Forgets tasks that ended without :meth:`_task_ended` (cancelled before they ever ran)."""
         self._tasks.difference_update([task for task in self._tasks if task.done()])
+
+    def _leave_running(self, tasks: Iterable[asyncio.Task[Any]]) -> None:
+        """Keeps cancelled tasks that have not ended until they do; nothing waits for them any more."""
+        for task in tasks:
+            self._left_running.add(task)
+            task.add_done_callback(self._left_running.discard)
 
     def _count_anew(self) -> None:
         """Counts handlers and waits from zero; those that still run no longer count, nor does their end."""
