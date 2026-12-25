@@ -1672,8 +1672,9 @@ class Client:
                     first.destination, [messages[i].core_entry() for i in indexes], transport=transport
                 )
             except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
-                self._telemetry.mark_error(span, error)
                 receipts = [error] * len(indexes)
+            errors = [receipt for receipt in receipts if isinstance(receipt, BaseException)]
+            self._telemetry.mark_failed_entries(span, errors, len(indexes))
         duration = monotonic() - started
         succeeded = 0
         for index, receipt in zip(indexes, receipts, strict=True):

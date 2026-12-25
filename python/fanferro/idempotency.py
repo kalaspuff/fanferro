@@ -254,9 +254,10 @@ class IdempotencyMiddleware:
             ``auto_ack=False`` that of a task that settles the message later).
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
-            (postponements do not count as attempts of the retry policy). On FIFO queues, where SQS
-            counts them toward ``maxReceiveCount``, it doubles with each receive, up to 15 minutes, and is
-            ``lock_ttl`` before the receive that is the last attempt for a process that has not seen the message.
+            (postponements do not count as attempts of the retry policy). On FIFO queues, and for messages without
+            a publisher's id whose ``key`` reads ``message.id`` (then SQS's), SQS counts them toward
+            ``maxReceiveCount``: there it doubles with each receive, up to 15 minutes, and is ``lock_ttl`` before
+            the receive that is the last attempt for a process that has not seen the message.
 
     The durations are given in seconds or as a ``timedelta`` and kept as float seconds.
     """
@@ -280,7 +281,10 @@ class IdempotencyMiddleware:
 
     async def __call__(self, message: Message[Any], call_next: HandlerNext) -> None:
         """Runs the handler unless the message was already processed."""
+        message._gave_sqs_id = False
         key = self.key(message)
+        if message._gave_sqs_id:
+            message._keyed_by_sqs_id = True  # the consumer sends no copy of it, whose key nobody has claimed
         claimed = time.monotonic()
         try:
             # A store may return strings.

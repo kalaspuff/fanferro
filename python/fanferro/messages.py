@@ -342,9 +342,11 @@ class Message[T]:
         "_clock",
         "_cut_off",
         "_data",
+        "_gave_sqs_id",
         "_handed_back",
         "_held",
         "_json",
+        "_keyed_by_sqs_id",
         "_settled",
         "_settled_as",
         "_settlement_failed",
@@ -400,6 +402,8 @@ class Message[T]:
         self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
         self._held: Any = None  # what middleware does once the message is settled, when its handler has not
         self._cut_off: tuple[float, str] | None = None  # in an invocation: when that ends, and what its error says
+        self._gave_sqs_id = False  # to whoever asked for it (see the idempotency middleware)
+        self._keyed_by_sqs_id = False  # a copy would have another idempotency key (set by the middleware)
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -435,6 +439,8 @@ class Message[T]:
         message._clock = None
         message._held = None
         message._cut_off = None
+        message._gave_sqs_id = False
+        message._keyed_by_sqs_id = False
         message._unprepared = None
         message._body = _UNSET
         message._data = None
@@ -491,9 +497,7 @@ class Message[T]:
         """The message id (envelope id, or the SQS message id for envelope-less messages)."""
         if self.payload.id:
             return self.payload.id
-        if self.delivery is not None:
-            return self.delivery.sqs_message_id
-        return ""
+        return self.sqs_message_id or ""
 
     @property
     def type(self) -> str | None:
@@ -541,6 +545,7 @@ class Message[T]:
     @property
     def sqs_message_id(self) -> str | None:
         """The SQS message id."""
+        self._gave_sqs_id = True
         return self.delivery.sqs_message_id if self.delivery is not None else None
 
     @property
@@ -684,6 +689,9 @@ class Message[T]:
     def retry(self, *, delay: Duration | None = None, error: BaseException | None = None) -> Settlement:
         """Retries later (after ``delay`` seconds or ``timedelta``, or the retry policy's backoff).
 
+        The delay is at most 12 hours less a minute. With ``strategy="requeue"`` this is :meth:`requeue`, with its
+        limits.
+
         At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
 
         Raises:
@@ -696,6 +704,9 @@ class Message[T]:
 
     def requeue(self, *, delay: Duration | None = None, error: BaseException | None = None) -> Settlement:
         """Re-enqueues a copy (attempt counter + 1) and deletes this one.
+
+        ``delay`` is at most 900 seconds. On a FIFO queue it has no effect, and the copy goes behind the later
+        messages of its group: use :meth:`retry` with the ``"visibility"`` strategy to keep the order.
 
         At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
 
@@ -710,12 +721,20 @@ class Message[T]:
     def dead_letter(
         self, reason: str = "dead-lettered by handler", *, error: BaseException | None = None
     ) -> Settlement:
-        """Forwards the message to the dead-letter queue."""
+        """Forwards the message to the dead-letter queue.
+
+        Without one, ``DeadLetterPolicy.on_missing_queue`` applies: by default the message stays in its queue.
+        """
         settler = self._begin("dead_lettered")
         return self._start("dead_letter", settler.dead_letter(self, reason, error) if settler is not None else None)
 
     def release(self) -> Settlement:
-        """Makes the message visible again immediately (no processing happened)."""
+        """Makes the message visible again immediately.
+
+        SQS counts the receive, so it counts as an attempt: a message released at its last one is given up
+        when it comes back (``DeadLetterPolicy.on_exhausted``), or may run again if it comes back to another consumer or
+        before this handler has returned.
+        """
         settler = self._begin("released")
         return self._start("release", settler.release(self) if settler is not None else None)
 
@@ -725,7 +744,9 @@ class Message[T]:
         return self._start("discard", settler.discard(self, reason) if settler is not None else None)
 
     def extend(self, timeout: Duration) -> Settlement:
-        """Keeps the message invisible for ``timeout`` more seconds (heartbeats do this automatically).
+        """Keeps the message invisible until ``timeout`` seconds from now (heartbeats do this automatically).
+
+        That shortens its visibility timeout if more was left.
 
         Raises:
             ConfigurationError: If ``timeout`` is negative or NaN.
@@ -764,7 +785,9 @@ class OutgoingMessage:
         data_schema: CloudEvents ``dataschema``.
         content_type: Overrides the codec's content type (for ``bytes``/``str`` bodies).
         group_id: Message group id (required for FIFO destinations).
-        deduplication_id: FIFO deduplication id (defaults to ``id``).
+        deduplication_id: FIFO deduplication id (defaults to ``id``). A destination with content-based
+            deduplication gets none by default, and drops a message with the body of another within five
+            minutes, whatever their ids.
         delay: Delivery delay in seconds or as a ``timedelta`` (standard queues only, at most 900
             seconds; kept as float seconds).
         sns_subject: SNS ``Subject`` (topics only; shown in email notifications).
@@ -932,7 +955,8 @@ class PreparedMessage:
     """A fully encoded message ready to be sent later, e.g. from a transactional outbox.
 
     Produced by ``topic.prepare(...)`` / ``queue.prepare(...)`` (codec, envelope, attributes and
-    trace context applied, no network call) and sent with ``client.publish_prepared(...)``.
+    trace context applied; only the destination is looked up, or created if ``provisioning`` says so, on first
+    use) and sent with ``client.publish_prepared(...)``.
     :meth:`to_json`/:meth:`from_json` round-trip it through a database column. Large payloads
     are offloaded at send time, not at prepare time, so the client that sends it needs the
     ``large_payloads`` of the one that prepared it.

@@ -19,7 +19,7 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
    A declared resource that is missing raises `fanferro.ProvisioningError` when the client
    provisions it (`error.report.status == "missing"`), not `ResourceNotFoundError`.
 3. **Name message types explicitly and version them**: `@fanferro.message_type("billing.invoice_paid.v1")`.
-4. **Handlers must be idempotent.** Delivery is at least once. Use `message.id` (stable across
+4. **Handlers must be idempotent.** Delivery is at least once. Use the queue with `message.id` (stable across
    producer retries) as the idempotency key; prefer the inbox pattern (dedup row in the same DB
    transaction) or `fanferro.idempotency.IdempotencyMiddleware`.
 5. **Publish from DB transactions with the outbox** (`topic.prepare()` + `OutboxRelay`), never
@@ -117,7 +117,7 @@ result = await events.publish(InvoicePaid(invoice_id="inv-1", amount_cents=1299)
 | Prepare (outbox) | `prepared = await topic.prepare(obj)`, `prepared.to_json()`, `await client.publish_prepared(prepared)` |
 | Consume | `consumer = client.consumer(queue, ...)`, `@consumer.route(Type)`, `await consumer.run()` |
 | Route | `fanferro.Router()`, `router.route(Type, when=matchers..., priority=...)`, `router.default` |
-| Batch handler | `@consumer.route(Type, batch=fanferro.Batch(max_size=100, max_wait=0.5))` on `async def h(messages: list[fanferro.Message[Type]]) -> fanferro.BatchResult \| None` (return `None` = ack all, raise = retry all, `BatchResult(failed=...)` = fail some) |
+| Batch handler | `@consumer.route(Type, batch=fanferro.Batch(max_size=100, max_wait=0.5))` on `async def h(messages: list[fanferro.Message[Type]]) -> fanferro.BatchResult \| None` (return `None` = ack all, raise = fail all, `BatchResult(failed=...)` = fail some) |
 | Type names | `client.types.name_of(InvoicePaid)` (`"billing.invoice_paid.v1"`, for filter policies) |
 | Idempotent consumer | `client.consumer(queue, middleware=[fanferro.idempotency.idempotent(store)])` (see Idempotency) |
 | Settle manually | `await message.ack() / retry(delay=) / requeue() / dead_letter(reason) / release() / discard(reason)` (settles when called; await the returned `Settlement` for SQS's confirmation) |
@@ -216,7 +216,7 @@ async def b(message: fanferro.Message[OrderPlaced]) -> None:  # message + metada
 
 
 @consumer.default
-async def c(message: fanferro.Message[bytes]) -> None: ...  # anything; never fails to decode
+async def c(message: fanferro.Message[bytes]) -> None: ...  # anything whose envelope and payload can be read
 ```
 
 Handlers that need dependencies (a database pool, an API client) are closures registered without the
@@ -260,14 +260,14 @@ batch route; each message still goes through decoding and middleware on its own:
 @consumer.route(OrderPlaced, batch=fanferro.Batch(max_size=100, max_wait=0.5))
 async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.BatchResult | None:
     failed = await db.insert_orders([message.body for message in messages])  # positions that failed
-    return fanferro.BatchResult(failed)  # None acks all; raising retries all
+    return fanferro.BatchResult(failed)  # None acks all; raising fails all
 ```
 
 `BatchResult({message_or_position: error})` gives each failed message its error (`Reject` →
 dead-letter, `Retry(delay=...)`, any exception → retry policy); `result = fanferro.BatchResult()`
-then `result.fail(message, error)` builds one. A batch handler that raises retries the whole batch,
-ignoring a `BatchResult` it was building: catch the error and fail the messages it concerns
-instead, so that rejected ones still go to the dead-letter queue. `concurrency` counts batch calls;
+then `result.fail(message, error)` builds one. A batch handler that raises fails the whole batch with
+that error (`Reject` dead-letters all of it, `Discard` drops it, others follow the retry policy), ignoring a `BatchResult` it was
+building: catch the error and fail the messages it concerns instead. `concurrency` counts batch calls;
 `prefetch` grows to fit `max_size` unless set explicitly. On FIFO queues a batch holds at most one
 message per group. A batch holds the messages of one route: for several types that go to one bulk
 API, register a batch route per type (each handler typed `list[fanferro.Message[ThatType]]`) around
@@ -314,10 +314,10 @@ other producers) only match the default route and `when=` routes without a type,
 | No route matches (an unknown type, or a message without a type that no `when=` or default route takes) | nothing: dead-lettered (`DeadLetterPolicy(on_unroutable="discard")` drops them instead) |
 | Retries used up | dead-lettered (`DeadLetterPolicy(on_exhausted=...)`); `RetryPolicy(max_attempts=None)` retries until SQS's redrive policy moves the message |
 | Many transient errors | `consumer.pause()`; `consumer.resume()` later |
-| Retry long sequences without SQS redrive interfering | `RetryPolicy(strategy="requeue")` |
+| Retry long sequences without SQS redrive interfering | `RetryPolicy(strategy="requeue")`, on standard queues only (it breaks FIFO order); delays up to 15 minutes; needs `sqs:SendMessage` on the queue itself |
 | Certain exception types are permanent | `RetryPolicy(dead_letter_on=(ValidationError,))` |
 | Slow handlers | nothing: heartbeats keep the message invisible (up to 12 h); set `handler_timeout` to bound it. Don't pass `heartbeat=False`: a handler slower than the visibility timeout then runs twice at once |
-| A handler waits minutes for something outside (a confirmation, an outage to end) | wait in the handler: it costs no attempt and no receive, unlike every way to hand the message back. Raise `concurrency` to the messages that may wait (hundreds are fine), limit the scarce call with a semaphore of your own, and store progress so that another process can go on |
+| A handler waits minutes for something outside (a confirmation, an outage to end) | wait in the handler: it costs no attempt and no receive, unlike every way to hand the message back. Raise `concurrency` to the messages that may wait (hundreds are fine), limit the scarce call with a semaphore of your own, and store progress so that another process can go on: a stop that outlasts `drain_timeout` cuts the wait off, which counts as an attempt |
 | A call that must not be made twice (a card without idempotency keys) | record the attempt before the call and reject a message that has one: `fanferro guide failure-handling`, "At most once". `max_attempts=1` and `idempotent()` do not promise it |
 
 ## Ordering
@@ -464,14 +464,15 @@ worker = client.consumer(queue, middleware=[dedup])
 ```
 
 The middleware claims a key (`"<queue>:<message.id>"`; `key=` to change it) before the handler
-runs (`ttl`: 7 days by default, for shared stores; the in-memory store holds every key of the
-last `ttl` in memory, so give it an hour: duplicates usually arrive within minutes), marks it completed when the handler succeeds, and acks later copies without running the
+runs (`ttl`: 7 days by default, for shared stores; the in-memory store holds the keys of the
+last `ttl`, 100,000 at most (`max_entries`), so give it an hour: duplicates usually arrive within minutes), marks it completed when the handler succeeds, and acks later copies without running the
 handler (`message.duplicate`, `consumer.stats().duplicates`). A copy that arrives while another
 consumer holds the claim is postponed by `retry_delay` (30 s; `idempotent(retry_delay=1)` in
-tests). While the store is out, messages go back for longer each time, for about an hour until they are dead-lettered
+tests). A claim lasts `lock_ttl` (15 minutes): make that longer than the handler can run, or a copy runs beside it; the
+message of a crashed worker waits as long. While the store is out, messages go back for longer each time, for about an hour until they are dead-lettered
 (a call of the store may take 10 s). With `auto_ack=False`, a message left unsettled keeps its claim until it is settled or comes back. Several processes need a shared store: implement `fanferro.idempotency.IdempotencyStore`
 (`claim`, `complete`, `release`) on Redis, DynamoDB or SQL. For exactly-once *effects*, use the
-inbox pattern instead: insert `message.id` into a processed-messages table in the same database
+inbox pattern instead: insert `f"{message.queue}:{message.id}"` into a processed-messages table in the same database
 transaction as the handler's writes, and return without doing anything when it is already there.
 `message.id` is the publisher's id (stable across its retries); messages without one (AWS
 notifications, other producers) get the SQS message id, which differs between AWS's own duplicate
@@ -579,7 +580,7 @@ async def test_flow() -> None:
   `message.json()` is its `detail`); `peek(queue)` shows the bodies as stored (`.data` as bytes,
   a body sent as bytes included; `.id` is the fanferro message id), to check that a
   dead-letter queue kept a whole message.
-* A test that waits with `run_until_idle()` while the idempotency middleware postpones a copy
+* A test that waits with `run_until_idle(pending=True)` while the idempotency middleware postpones a copy
   needs `idempotent(retry_delay=1)` (else it waits 30 s and times out); a Lambda test invokes
   until the queue is empty: `while (await fanferro.testing.peek(queue)): await invoke_sqs_handler(handler, queue)`
   (with `Backoff.immediate()`, retried records come back at once).
@@ -603,7 +604,7 @@ async def test_flow() -> None:
   within `with broker.fail("sqs:*", code="ServiceUnavailable"):` call `client.stop()` twice (no drain), `await task` and
   `await client.close()`; then a second client of the same broker takes over.
 * `dispatch()`'s `result.calls` are the delivery calls: `("ack", {})`, `("nack", {"delay": ...})`
-  for a retry, `("dead_letter", {"reason": ...})`, `("requeue", ...)`, `("release", {})`.
+  for a retry, `("dead_letter", {"reason": ..., "details": ...})`, `("requeue", ...)`, `("release", {})`.
 
 ## AWS Lambda
 
@@ -649,7 +650,7 @@ besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with
 `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry backoff), `sqs:SendMessage` on the
 dead-letter queue (and the queue, for `Requeue` and messages handed back untried), `s3:GetObject` and `s3:ListBucket` on payload buckets and
-`kms:Decrypt` for encrypted queues. On a FIFO queue give the mapping `BatchSize: 1`, or the messages behind a failing one lose
+`kms:Decrypt` for encrypted queues (`kms:GenerateDataKey` too for those it sends to, such as the dead-letter queue). On a FIFO queue give the mapping `BatchSize: 1`, or the messages behind a failing one lose
 their attempts. Permissions and details:
 `fanferro guide deployment`.
 
@@ -663,13 +664,12 @@ their attempts. Permissions and details:
   with `auto_provision=False`, `await subscription.resolve()` before publishing.
 * Sync handlers: handlers must be `async def`.
 * Reading SQS records by hand in Lambda: use `fanferro.aws_lambda.sqs_handler`, which undoes SNS
-  wrapping, claim checks and envelopes, and an event source mapping without
-  `ReportBatchItemFailures` (or the handler with `report_batch_item_failures=False`).
+  wrapping, claim checks and envelopes.
+* An event source mapping without `ReportBatchItemFailures`: Lambda deletes the failed records too. Set it, or
+  pass `report_batch_item_failures=False`.
 * Creating a client per request: create it once and share it.
 * `max_receive_count` (SQS redrive) lower than `RetryPolicy.max_attempts`: SQS moves messages before
-  fanferro's retries finish (fanferro logs a `config.warning`). On FIFO queues keep it at least twice
-  `max_attempts` (unset, it is 20): SQS also counts the receives of messages handed back while an
-  earlier message of their group was retried.
+  fanferro's retries finish (fanferro logs a `config.warning`); on FIFO queues keep it at least twice that (unset, it is 20).
 * Using more than 100 attributes, empty attribute values, or names starting with `fanferro.`.
 * Ordering numbers with a text operand: `m.header("schemaversion") >= "2"` compares text, so `"10"`
   is below it. Compare with a number: `>= 2`.

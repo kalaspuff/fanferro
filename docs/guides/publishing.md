@@ -32,7 +32,7 @@ a topic or `sns_subject=` on a queue. Options given together with an `OutgoingMe
 | `time`, `source`, `subject`, `data_schema` | CloudEvents attributes (not carried by the raw envelope) |
 | `content_type` | Override the codec's content type (for `bytes`/`str` bodies) |
 | `group_id` | Message group id (required for FIFO destinations; 1-128 ASCII letters, digits and punctuation) |
-| `deduplication_id` | FIFO deduplication id (defaults to `id`; 1-128 ASCII letters, digits and punctuation) |
+| `deduplication_id` | FIFO deduplication id (defaults to `id`, but none with content-based deduplication; 1-128 ASCII letters, digits and punctuation) |
 | `delay` | Delivery delay in seconds (standard queues, ≤ 900) |
 | `sns_subject` | SNS `Subject` (topics only) |
 | `codec`, `envelope` | Override codec or envelope for this message |

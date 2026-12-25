@@ -738,6 +738,19 @@ impl EngineInner {
         });
     }
 
+    /// Counts a release that SQS answered, and reports one that succeeded (`message.released`): each of them, also of a
+    /// message whose handler ignored a stop, or that no handler saw.
+    pub(crate) fn report_release(&self, message_id: &str, released: bool) {
+        self.metrics.count_release(released);
+        if released {
+            self.client.events().emit(EventKind::MessageReleased, || {
+                Event::new(EventKind::MessageReleased, "message released")
+                    .field("queue", self.settings.queue_name())
+                    .field("sqs_message_id", message_id)
+            });
+        }
+    }
+
     /// Counts newly leased messages and reports them (`message.received`).
     fn received(&self, leased: &[Lease]) {
         self.metrics.messages_received.add(leased.len() as u64);
@@ -1516,12 +1529,12 @@ impl ConsumerEngine {
                     command.urgent = true;
                     command.visible_until = visible_until;
                     if queue.push(command).is_ok() {
-                        replies.push(receiver);
+                        replies.push((entry.message, receiver));
                     }
                 }
             }
-            for receiver in replies {
-                self.inner.metrics.count_release(matches!(receiver.await, Ok(Ok(()))));
+            for (message, receiver) in replies {
+                self.inner.report_release(&message.message_id, matches!(receiver.await, Ok(Ok(()))));
             }
         }
         if let Some(queue) = self.inner.settle_queue() {

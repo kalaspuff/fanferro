@@ -10,7 +10,8 @@ calls its handler once per batch, with a list::
 
 * A batch is handed to the handler when it holds ``max_size`` messages, or ``max_wait`` seconds
   after its first message joined it, whichever comes first.
-* Returning ``None`` acks every message of the batch; raising applies the retry policy to every
+* Returning ``None`` acks every message of the batch (with ``auto_ack=False`` it leaves them
+  unsettled); raising applies the retry policy to every
   message, as if each one's handler had raised; returning a :class:`BatchResult` fails only the
   messages it lists (each with its own error) and acks the others. Messages the handler settled
   itself (``message.retry()``, ``message.dead_letter()``...) are left as they are.

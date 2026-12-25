@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 import fanferro
+from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.testing import MemoryBroker, memory_client, wait_for
 
 
@@ -89,3 +90,53 @@ async def test_health_counts_no_message_that_only_its_own_queue_kept() -> None:
             health = consumer.health()
         assert getattr(refused[1], "operation", "").startswith("DeleteMessage"), refused[1]
         assert (health.dead_letter_failures, health.dead_letter_failing_since) == (0, None)
+
+
+@pytest.mark.parametrize("denied", [True, False])
+async def test_a_failed_delete_after_the_copy_is_told_from_a_failed_forward(denied: bool) -> None:
+    # It named sqs:SendMessage, which the consumer had.
+    broker = MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    consumer = client.consumer(queue, wait_time=1)
+    failed: list[fanferro.Event] = []
+    client.on("message.dead_letter_failed", failed.append)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        raise fanferro.Reject("bad")
+
+    async with client:
+        with broker.fail("sqs:DeleteMessage", code="AccessDenied" if denied else "InvalidAddress"):
+            await queue.send({})
+            await fanferro.testing.consume_until(consumer, lambda: bool(failed))
+    assert "has a copy" in failed[0].message
+    assert "sqs:SendMessage" not in failed[0].message
+    assert ("grant the consumer sqs:DeleteMessage" in failed[0].message) is denied
+
+
+async def test_a_denied_delete_after_a_handed_back_copy_names_its_permission_and_ends_the_copies() -> None:
+    # The warning named sqs:SendMessage. Without the pause each receive of the message and its copies adds a copy.
+    broker = MemoryBroker()
+    client = memory_client(broker=broker)
+    queue = client.queue("orders")
+    store = InMemoryIdempotencyStore()
+    middleware = [idempotent(store, retry_delay=1)]
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=2, middleware=middleware)
+    warnings: list[str] = []
+    back: list[fanferro.Event] = []
+    client.on("config.warning", lambda event: warnings.append(event.message))
+    client.on("message.retry_scheduled", back.append)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None: ...
+
+    async with client:
+        await store.claim("orders:order-1", lock_ttl=60)  # by another worker
+        with broker.fail("sqs:DeleteMessage", code="AccessDenied"):
+            await queue.send({}, id="order-1")
+            await fanferro.testing.consume_until(consumer, lambda: len(back) >= 3)
+        assert (await queue.approximate_count()).total == 2, "one copy was sent"
+    [text] = [text for text in warnings if "may not" in text]
+    assert "sqs:DeleteMessage" in text
+    assert "sqs:SendMessage" not in text
