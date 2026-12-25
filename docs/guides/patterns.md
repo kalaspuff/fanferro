@@ -429,7 +429,8 @@ would take each other's for duplicates.
 
 Until 0.14 this recipe inserted `message.id` alone. If you copied it then and only one queue uses the table, it is still right:
 leave it as it is. To add the queue to the key, so that other queues can share the table, you have to deal with the old rows, which the
-new code does not find: a message applied before the switch would be applied again if it came once more. For a while, insert both keys:
+new code does not find: a message applied before the switch would be applied again if it came once more. The column must hold the longer
+key (`text`, not `uuid`). For a while, insert both keys:
 
 ```python
 async def apply_once(message: fanferro.Message[PaymentCaptured]) -> None:
@@ -442,10 +443,10 @@ async def apply_once(message: fanferro.Message[PaymentCaptured]) -> None:
         await db.execute("UPDATE balances SET ...")
 ```
 
-The old code may run beside this, as in a rolling deployment: it finds the row it looks for. The column must hold the longer key
-(`text`, not `uuid`). Once the last process with the old code has been gone for as long as a message may come back, insert the new key alone: that is
-the queue's retention period (4 days by default), and longer if you redrive dead letters later. Only then may another queue use the
-table: before that, its copy of a topic message would be taken for a duplicate, and be lost.
+The old code may run beside this, as in a rolling deployment: it finds the row it looks for. Once the last process with the old code has been gone for as long as a message may come back, insert the new key alone: that is
+the queue's retention period (4 days by default), and longer if you redrive dead letters later. Until then,
+another queue may use the table only with code that inserts the new key alone: with this code or the old one, its copy of a topic message
+would be taken for a duplicate, and be lost.
 
 Or do it at once, instead of that: stop all consumers, rewrite the rows, and start the code that inserts the new key alone.
 
@@ -455,7 +456,7 @@ UPDATE processed_messages SET id = 'orders:' || id;  -- the queue's name, as in 
 
 If several queues share a table with old rows already, a row does not say whose message it was. Give the new code a table of its own then, and switch
 once nothing can come back: stop the publishers, let the outbox relays finish, redrive or delete the dead letters, and let the old
-consumers empty the queues.
+consumers empty the queues. Until that is done, the old code goes on losing messages if these queues get copies from the same topic.
 
 For handlers whose effects are not in your database, `fanferro.idempotency.IdempotencyMiddleware`
 claims the message id in a store (as the key `"<queue>:<message id>"` by default, `key=` to change
