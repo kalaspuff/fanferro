@@ -82,10 +82,11 @@ class MyPostgresOutbox:   # implements fanferro.outbox.OutboxStore (asyncpg)
         await self.pool.execute(
             "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL WHERE id = $1", record.id)
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
-        await self.pool.execute(
-            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL, abandoned_at = now() WHERE id = $1",
-            record.id)
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool:
+        done = await self.pool.execute(
+            "UPDATE outbox SET attempts = attempts + 1, claimed_until = NULL, abandoned_at = now()"
+            " WHERE id = $1 AND published_at IS NULL AND abandoned_at IS NULL", record.id)
+        return done != "UPDATE 0"   # False: another relay was first, and this one does not report it as given up
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         await self.pool.execute(

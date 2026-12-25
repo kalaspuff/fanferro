@@ -169,12 +169,15 @@ class OutboxStore(Protocol):
         """Counts a failed attempt and ends the claim; the record stays pending, in its place."""
         ...
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool | None:
         """Gives a record up: it was refused ``OutboxRelay.max_attempts`` times for what it is.
 
         Keep the record for inspection and count the attempt, but never claim it again (and end its
         claim). Without this method the relay retries such records forever, and they hold back
         the records behind them.
+
+        Return ``False`` when you gave nothing up, because the claim had run out and the record is another
+        relay's now, or is published: the relay then does not report it as given up.
         """
         ...
 
@@ -874,14 +877,15 @@ class InMemoryOutbox:
                     current.id, current.message, current.attempts + 1, current.created_at
                 )
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
-        """Moves the record to :attr:`abandoned`."""
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool | None:
+        """Moves the record to :attr:`abandoned`; ``False`` if another relay took it over."""
         with self._lock:
             current = self._pending.pop(record.id, None) if self._let_go(record) else None
             if current is not None:
                 self.abandoned.append(
                     OutboxRecord(current.id, current.message, current.attempts + 1, current.created_at)
                 )
+            return current is not None
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
@@ -1059,9 +1063,9 @@ class SqliteOutbox:
         """Releases the claim and counts the attempt."""
         await self._failed(record, error, abandoned=0)
 
-    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> None:
-        """Keeps the record, with ``abandoned`` 1, but never claims it again."""
-        await self._failed(record, error, abandoned=1)
+    async def mark_abandoned(self, record: OutboxRecord, error: BaseException) -> bool | None:
+        """Keeps the record, with ``abandoned`` 1, but never claims it again; ``False`` if another relay took it over."""
+        return await self._failed(record, error, abandoned=1)
 
     async def release(self, records: Sequence[OutboxRecord]) -> None:
         """Releases the claims (the records stay pending, their attempts unchanged)."""
@@ -1069,15 +1073,24 @@ class SqliteOutbox:
             f"UPDATE {self.table} SET claimed_until = 0 WHERE {_ITS_CLAIM}", [(r.id, r._claimed_until) for r in records]
         )
 
-    async def _failed(self, record: OutboxRecord, error: BaseException, *, abandoned: int) -> None:
-        await self._write(
+    async def _failed(self, record: OutboxRecord, error: BaseException, *, abandoned: int) -> bool:
+        """Whether the record was still that of the claim."""
+        return 0 < await self._write(
             f"UPDATE {self.table} SET claimed_until = 0, attempts = attempts + 1, abandoned = max(abandoned, ?),"
             f" error = ? WHERE {_ITS_CLAIM}",
             [(abandoned, f"{type(error).__name__}: {error}", record.id, record._claimed_until)],
         )
 
-    async def _write(self, statement: str, rows: list[tuple[str | float | None, ...]]) -> None:
-        await self._run(lambda db: db.executemany(statement, rows))
+    async def _write(self, statement: str, rows: list[tuple[str | float | None, ...]]) -> int:
+        """Runs ``statement`` for each of ``rows``: how many rows of the table it changed."""
+        changed = 0
+
+        def write(db: sqlite3.Connection) -> None:
+            nonlocal changed
+            changed = db.executemany(statement, rows).rowcount
+
+        await self._run(write)
+        return changed
 
     def _begin(self, db: sqlite3.Connection) -> None:
         """Begins a write transaction, waiting up to ``timeout`` for other writers.
@@ -1812,7 +1825,8 @@ class OutboxRelay:
             abandon = getattr(self.store, "mark_abandoned", None)
             if abandon is not None:
                 try:
-                    if not await self._tells(record, error, "mark_abandoned", abandon):
+                    given_up = await self._tells(record, error, "mark_abandoned", abandon)
+                    if given_up is None:
                         if isinstance(self._store_error, _NoAnswer):  # as below
                             self._abandoned(record, error, count)
                         return False
@@ -1820,6 +1834,8 @@ class OutboxRelay:
                     # The store may have done it, and then no round sees the record again.
                     self._abandoned(record, error, count)
                     raise
+                if not given_up:  # the claim ran out: the relay that has the record now decides, and reports it
+                    return True
                 failures.pop(record.id, None)
                 self._abandoned(record, error, count)
                 self._cut_off.pop(record.id, None)
@@ -1833,7 +1849,7 @@ class OutboxRelay:
                     error,
                     type(self.store).__name__,
                 )
-        return await self._tells(record, error, "mark_failed", self.store.mark_failed)
+        return await self._tells(record, error, "mark_failed", self.store.mark_failed) is not None
 
     def _held_up(self) -> set[str]:
         """Ids of the records whose calls the store kept waiting, in this round or the last."""
@@ -1856,18 +1872,21 @@ class OutboxRelay:
         record: OutboxRecord,
         error: BaseException,
         name: str,
-        method: Callable[[OutboxRecord, BaseException], Awaitable[None]],
-    ) -> bool:
-        """Tells the store of a failed attempt: whether that worked (else the store's error is reported)."""
+        method: Callable[[OutboxRecord, BaseException], Awaitable[bool | None]],
+    ) -> bool | None:
+        """Tells the store of a failed attempt: whether it was the relay's to tell, or ``None`` if that failed.
+
+        The store's error is reported then.
+        """
         self._calling = name
         try:
             with self._noting_waits(record):
-                await self._answer(method(record, error))
+                answer = await self._answer(method(record, error))
         except Exception as store_error:  # noqa: BLE001 - reported, and the round goes on
             text = f"outbox store failed to record the failed attempt of record {record.id}"
             self._store_failed(store_error, text, record_id=record.id)
-            return False
-        return True
+            return None
+        return answer is not False
 
     def _abandoned(self, record: OutboxRecord, error: BaseException, attempts: int) -> None:
         """Reports a record as given up, not again within two minutes when the store has to be told again."""

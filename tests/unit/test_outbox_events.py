@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from collections.abc import Coroutine, Sequence
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,7 +16,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 import fanferro
 from fanferro import outbox as outbox_module
-from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay
+from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, SqliteOutbox
 from fanferro.testing import memory_client, wait_for
 from tests.helpers import with_size_limit
 
@@ -483,6 +485,46 @@ async def test_a_claim_that_fails_after_marking_failed_is_reported_too() -> None
         with pytest.raises(sqlite3.OperationalError):
             await relay.run_once()
     assert [event.fields["method"] for event in seen] == ["mark_published", "claim_batch"]
+
+
+@pytest.mark.parametrize("then", ["holds it", "gives it up", "publishes it"])
+@pytest.mark.parametrize("store", ["memory", "sqlite"])
+async def test_a_record_that_another_relay_took_over_is_not_reported_as_given_up(
+    store: str, then: str, tmp_path: Path
+) -> None:
+    client = memory_client()
+    seen = _events(client)
+    assert client.broker is not None
+    outbox = InMemoryOutbox(lease=0.05) if store == "memory" else SqliteOutbox(tmp_path / "outbox.db", lease=0.05)
+    give_up = outbox.mark_abandoned
+    async with client:
+        prepared = await client.queue("events-late").prepare({"n": 1})
+        if isinstance(outbox, SqliteOutbox):
+            await outbox.create_table()
+            with contextlib.closing(sqlite3.connect(outbox.path)) as db, db:
+                outbox.add(db, prepared)
+        else:
+            outbox.add(prepared)
+        late, other = (OutboxRelay(client, outbox, name=name, max_attempts=1) for name in ("late", "other"))
+
+        async def after_the_claim_ran_out(record: OutboxRecord, error: BaseException) -> bool | None:
+            setattr(outbox, "mark_abandoned", give_up)  # noqa: B010 - the other relay's call goes through
+            await asyncio.sleep(0.1)
+            outbox.lease = 60
+            if then == "holds it":
+                assert len(await outbox.claim_batch(10)) == 1
+            elif then == "gives it up":
+                await other.run_once()
+            else:
+                refusing.__exit__(None, None, None)
+                assert await other.run_once() == 1
+            return await give_up(record, error)
+
+        setattr(outbox, "mark_abandoned", after_the_claim_ran_out)  # noqa: B010
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400) as refusing:
+            await late.run_once()
+    reported = [event.fields["relay"] for event in seen if event.kind is fanferro.EventKind.OUTBOX_RECORD_ABANDONED]
+    assert reported == (["other"] if then == "gives it up" else [])
 
 
 async def test_a_store_that_hangs_giving_a_record_up_reports_it_once() -> None:
