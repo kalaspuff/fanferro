@@ -147,7 +147,7 @@ async def test_messages_whose_payload_is_still_fetched_at_a_stop_count_as_consum
         await queue.send({"text": "small"})
         await wait_for(lambda: consumer.stats().processed == 1, timeout=10)
         await queue.send({"text": "x" * 300_000})
-        await wait_for(lambda: proxy.of("s3:GetObject"), timeout=10)
+        await wait_for(lambda: bool(proxy.of("s3:GetObject")), timeout=10)
         await consumer.stop()
         assert consumer.stats().engine.messages_received == sum(consumed) == 2
 
