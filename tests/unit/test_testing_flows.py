@@ -275,6 +275,7 @@ def _arrives_beside_the_count(queue: fanferro.Queue, monkeypatch: pytest.MonkeyP
 
     sending: list[asyncio.Task[Any]] = []
     monkeypatch.setattr(queue, "approximate_count", approximate_count)
+    monkeypatch.setattr("fanferro.consumer._ANSWER_ON_ITS_WAY", 0.5)  # a busy machine sends late
 
 
 @pytest.mark.parametrize("noticed", [True, False])

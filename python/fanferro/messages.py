@@ -681,6 +681,8 @@ class Message[T]:
     def retry(self, *, delay: Duration | None = None, error: BaseException | None = None) -> Settlement:
         """Retries later (after ``delay`` seconds or ``timedelta``, or the retry policy's backoff).
 
+        At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
+
         Raises:
             ConfigurationError: If ``delay`` is negative or NaN (the message stays unsettled).
             LeaseError: If the message was already settled.
@@ -691,6 +693,8 @@ class Message[T]:
 
     def requeue(self, *, delay: Duration | None = None, error: BaseException | None = None) -> Settlement:
         """Re-enqueues a copy (attempt counter + 1) and deletes this one.
+
+        At the last attempt (``RetryPolicy.max_attempts``), ``DeadLetterPolicy.on_exhausted`` applies instead.
 
         Raises:
             ConfigurationError: If ``delay`` is negative or NaN (the message stays unsettled).
