@@ -1459,6 +1459,25 @@ async fn heartbeats_protect_a_message_while_it_is_forwarded_or_requeued() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_dead_letter_whose_delete_is_cut_off_by_the_close_is_said_to_have_its_copy() {
+    let (fx, slow, dlq) = slow_settlement_fixture(false, false).await;
+    fx.send("forwarded").await;
+    let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+    let delivery = collect(&engine, 1).await.remove(0);
+    fx.client.events().set_enabled(&[EventKind::MessageDeadLetterFailed]);
+    let settle = settle_in_background(delivery, Deleting::DeadLetter);
+    tokio::time::sleep(Duration::from_secs(21)).await; // the copy took 20 s, and so does the delete
+    assert_eq!(slow.deletes.load(Ordering::SeqCst), 1);
+    engine.close(true).await;
+    let (_, result) = settle.await.unwrap();
+    assert!(matches!(result, Err(crate::error::Error::Timeout(_))), "{result:?}");
+    assert_eq!(fx.broker.queue_messages(&dlq).unwrap().len(), 1);
+    let events = fx.client.events().drain(10);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].message.contains("has a copy"), "{}", events[0].message);
+}
+
+#[tokio::test(start_paused = true)]
 async fn extensions_after_the_delete_landed_are_not_reported_as_lost() {
     // The delete applies at once but its answer takes 20 s: the extensions meanwhile fail with an
     // invalid receipt handle, which is no lost lease and no failure to report.

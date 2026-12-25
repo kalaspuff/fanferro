@@ -543,8 +543,9 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
-        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
-        let result = match result {
+        let forwarded = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
+        let sent = forwarded.is_ok();
+        let result = match forwarded {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
         };
@@ -561,9 +562,7 @@ impl Lease {
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
-                let aws = error.aws();
-                let denied = aws.is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
-                let sent = aws.is_some_and(|aws| aws.operation.starts_with("DeleteMessage"));
+                let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
                 let text = match (sent, denied) {
                     (true, true) => {
                         "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
