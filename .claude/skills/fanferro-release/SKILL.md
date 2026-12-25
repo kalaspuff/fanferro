@@ -58,7 +58,8 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    `CHANGELOG.md`, it comes out ragged on main (see the v0.4.0 and v0.5.0 commits). Then
    **squash-merge**.
 3. **Tag release** (`tag-release.yml`, on the merged `chore(release): v…` commit) creates the tag
-   and dispatches the release workflow for it.
+   and dispatches the release workflow for it. It looks for `chore(release): v` in the whole commit message, so
+   leave these words out of the title and the description of any other pull request.
 4. **Release** (`release.yml`, also runs when a `v*.*.*` tag is pushed by a person):
    - verifies tag == Cargo version and that CHANGELOG.md has a section fit for the release notes;
    - waits for the CI run of the tagged commit's push to main (up to about 55 minutes), which has
@@ -98,9 +99,13 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    ```
 
    (`gh attestation verify` prints nothing without a terminal: its exit code counts.) All wheels are
-   there, the Windows arm64 one too unless its job failed, and the notes read well. After the approval,
+   there, the Windows arm64 one too unless its job failed, and the notes read well. The approval may take hours. If
+   the changelog section is corrected on main meanwhile, bring the draft's notes up to date, which come from the tag:
+   `python3 scripts/release_notes.py 0.2.0 | gh release edit v0.2.0 --notes-file -`, on main (a new run of Release for the
+   tag takes the tag's again). After the approval,
    check that the release is public, that PyPI has the same SHA-256 sums
-   (`https://pypi.org/pypi/fanferro/0.2.0/json`) and that a fresh environment installs it.
+   (`https://pypi.org/pypi/fanferro/0.2.0/json`) and that a fresh environment installs it. Installers may not find
+   the version for up to 10 minutes after that page shows it, as PyPI's index is cached: try again before you look for a fault.
    If the upload is rejected, the draft stays and nothing is public: delete it (`gh release delete v0.2.0`,
    which leaves the tag) or go on with it by running Release for the tag again.
 6. **Performance page**, after PyPI has the release, for each minor release (0.12 → 0.13) and for a
@@ -114,7 +119,8 @@ uv run python scripts/check_upgrades.py sample 0.13.0
    It installs both wheels from PyPI, measures them in turns with nothing else running on the machine
    and writes the tables of `docs/performance.md` (about nine minutes; four without `--against`). Commit
    them as `docs: performance of 0.13.0` in a pull request of its own, once the page's text still agrees
-   with them (`docs/guides/consuming.md` repeats the receive loops' numbers). It never holds up a
+   with them (`docs/guides/consuming.md` repeats the receive loops' numbers). Judge the release by the two columns measured
+   in turns, not by the page's old numbers: 0.13.0 itself took 990 µs a day after it had taken 1,400 for the same scenario. It never holds up a
    release: the release is out by then. If a scenario became slower by more than the quartiles
    overlap, find the version with `--only "http publish" --against …`, then explain the cost on the page
    or open an issue. To look before a release, pass main's wheel to `--against`
@@ -161,6 +167,12 @@ Commit as `chore(release): v0.2.0` through a PR; pushing a tag `v0.2.0` by hand 
 - `make check` green on main; the changelog section reads well for users (it is the release notes).
 - `fanferro guide` content matches the release (it ships in the wheel).
 - For breaking changes: migration notes in the changelog and an ADR if a wire format changed.
+- Somebody who did not write the changelog section (a subagent without your reasoning) has checked every statement of it,
+  and of "Upgrading fanferro" in `docs/guides/deployment.md`, against the code and by scripts on both versions, the last
+  release from PyPI and main: before the pull request is opened, and once more what was reworded. In 0.14.0's section the first look found
+  11 wrong statements, and the second 6 in their corrections.
+- Main against the last release with `scripts/performance_page.py` (step 6), and what that lacks in a script of its own,
+  such as `idempotent()`, batch routes and FIFO queues, if the consumer changed.
 
 ## Troubleshooting
 

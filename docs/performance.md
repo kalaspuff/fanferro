@@ -15,8 +15,8 @@ codecs, routing and your handlers.
   SQS, whatever its `concurrency`. By default more receives run while a backlog lasts (the second
   table).
 * **Subscribe queues with raw message delivery** (the default) unless you need the SNS notification:
-  unwrapping one and checking its signature, since 0.11.0, costs about 30 µs. That runs on the runtime's
-  threads, so throughput falls by less than a tenth.
+  unwrapping one and checking its signature, since 0.11.0, costs 20 to 30 µs. That runs on the runtime's
+  threads, so throughput hardly changes.
 * **Offload payloads only when they are large.** Each one adds a round trip to S3 on both sides, and
   hashing it takes about half a millisecond of CPU per MB.
 
@@ -24,24 +24,24 @@ codecs, routing and your handlers.
 
 <!-- numbers: written by scripts/performance_page.py -->
 
-fanferro 0.13.0 from PyPI, 2026-12-24: medians of 10 runs on
+fanferro 0.14.0 from PyPI, 2026-12-25: medians of 10 runs on
 Python 3.14.8, Linux aarch64 (4 CPUs, a VM on Apple silicon), MiniStack 1.6.4.
 
 | Scenario | CPU per message, in-memory broker | CPU per message, MiniStack over HTTP | Messages per second, in-memory broker |
 | --- | ---: | ---: | ---: |
-| `publish`: `await queue.send(...)`, one after another | 52 µs | 130 µs | 16,000 |
-| `publish-concurrent`: 64 sends at a time | 27 µs | 110 µs | 56,000 |
-| `publish-batch-10`: `send_batch()` of 10 messages | 15 µs | 24 µs | 64,000 |
-| `publish-batch-100`: `send_batch()` of 100 messages | 10 µs | 18 µs | 100,000 |
-| `consume`: handler taking `fanferro.Message`, concurrency 100 | 19 µs | 40 µs | 88,000 |
-| `consume-typed`: body decoded into a dataclass | 22 µs | 43 µs | 72,000 |
-| `consume --sns`: SNS notifications, without raw message delivery | 48 µs | - | 85,000 |
-| `publish --offload`: 1 MB bodies, stored in S3 | 1,200 µs | 850 µs | 850 |
-| `consume --offload`: 1 MB bodies, read from S3 | 490 µs | 1,400 µs | 7,000 |
+| `publish`: `await queue.send(...)`, one after another | 61 µs | 110 µs | 14,000 |
+| `publish-concurrent`: 64 sends at a time | 28 µs | 110 µs | 54,000 |
+| `publish-batch-10`: `send_batch()` of 10 messages | 15 µs | 22 µs | 61,000 |
+| `publish-batch-100`: `send_batch()` of 100 messages | 10 µs | 17 µs | 99,000 |
+| `consume`: handler taking `fanferro.Message`, concurrency 100 | 22 µs | 37 µs | 78,000 |
+| `consume-typed`: body decoded into a dataclass | 24 µs | 40 µs | 66,000 |
+| `consume --sns`: SNS notifications, without raw message delivery | 43 µs | - | 89,000 |
+| `publish --offload`: 1 MB bodies, stored in S3 | 1,100 µs | 770 µs | 880 |
+| `consume --offload`: 1 MB bodies, read from S3 | 490 µs | 990 µs | 7,100 |
 
 | Receive loops, 15 ms per call to SQS | Messages per second |
 | --- | ---: |
-| one at a time (`max_pollers=1`) | 429 |
+| one at a time (`max_pollers=1`) | 423 |
 | default (extra loops while receives come back full) | 1,810 |
 | `pollers=4` (four always running) | 1,860 |
 
@@ -56,8 +56,13 @@ In the second table a proxy in front of MiniStack adds 15 ms to every call, like
 inside its region. The handlers wait 50 ms with `concurrency=100`, so at most 2,000 messages per second are
 possible, and 3,000 messages are queued (`consume-io`).
 
+Compare versions only by numbers measured in turns: the same release differs by up to a third from one day to the
+next, as the virtual machine does. Measured that way, 0.14.0 costs what 0.13.0 does, within 5 % in every row. Only `idempotent()`,
+which the tables leave out, takes about 3 µs more CPU per message (25 instead of 22 µs with a store in memory and an empty
+handler, 17 µs without it): a store that hangs, or a stop, no longer loses the mark of a handled message.
+
 Versions 0.9.0 to 0.12.0 hash a payload twice when they read it from S3: measured in turns with 0.13.0, which
-does so once, 0.12.0 took about 1,800 µs of CPU to read 1 MB over HTTP.
+does so once, 0.12.0 took about 1,800 µs of CPU to read 1 MB over HTTP, and 0.13.0 1,400 µs.
 
 ## What keeps the cost down
 
