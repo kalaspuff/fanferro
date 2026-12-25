@@ -541,10 +541,19 @@ async def test_what_was_cut_off_while_sqs_is_slow_changes_nothing_for_the_next_i
         assert await handler.handle({"Records": [last]}, _Invocation(10)) == {"batchItemFailures": []}
 
 
-async def test_an_invocation_does_not_wait_for_the_retries_of_the_one_before_it(proxy: FaultProxy, name: Any) -> None:
+@pytest.mark.parametrize("ends", ["in time", "during the next one"])
+async def test_an_invocation_does_not_wait_for_the_retries_of_the_one_before_it(
+    proxy: FaultProxy, name: Any, ends: str
+) -> None:
     async def handle(message: fanferro.Message[Any]) -> None:
         if message.body["n"] == 0:
+            if ends != "in time":
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    await asyncio.sleep(1)
             raise RuntimeError("no")
+        await asyncio.sleep(1.5)
 
     async with emulator_client(proxy.url) as client:
         queue = client.queue(name("fn"))
@@ -554,7 +563,7 @@ async def test_an_invocation_does_not_wait_for_the_retries_of_the_one_before_it(
         handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
         proxy.fail("sqs:ChangeMessageVisibilityBatch", Fault("hang"))
         assert len((await handler.handle({"Records": records[:1]}, _Invocation(1.5)))["batchItemFailures"]) == 1
-        async with asyncio.timeout(2):  # it took as long as SQS was silent, up to its own time limit
+        async with asyncio.timeout(3.5):  # it took as long as SQS was silent, up to its own time limit
             assert await handler.handle({"Records": records[1:]}, _Invocation(10)) == {"batchItemFailures": []}
 
 
