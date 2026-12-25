@@ -496,7 +496,7 @@ async def _outlast(future: asyncio.Future[Any]) -> asyncio.CancelledError | None
     return cancelled
 
 
-def _begun_task(coroutine: Coroutine[Any, Any, None], name: str) -> asyncio.Task[None]:
+def _begun_task[T](coroutine: Coroutine[Any, Any, T], name: str) -> asyncio.Task[T]:
     """A task that has begun: one that is cancelled before that runs no code, and so cleans nothing up."""
     return asyncio.Task(coroutine, loop=asyncio.get_running_loop(), name=name, eager_start=True)
 
