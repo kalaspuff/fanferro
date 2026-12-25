@@ -421,7 +421,7 @@ The rows add up: from 0.11, read those of 0.12 to 0.15 too, like the notes for e
 
 | From | What needs the order |
 | --- | --- |
-| 0.15 | Nothing, unless messages have 98 attributes or more and no publisher's id: consumers of both versions read each other's copies, also after a rollback. With such messages, upgrade whoever calls `redrive()` first and roll them back last, once no consumer of this version runs: a redrive of 0.15 moves such a message again and again while its handler fails, as it does not recognise the dead letters of this version. And 0.15 gives no reason to one that it dead-letters after this version sent it back: pass `redrive()` the queue. |
+| 0.15 | Nothing, unless messages have 98 attributes and no publisher's id: consumers of both versions read each other's copies, also after a rollback. With such messages, upgrade whoever calls `redrive()` first and roll them back last, once no consumer of this version runs: a redrive of 0.15 moves such a message again and again while its handler fails, as it does not recognise the dead letters of this version. And 0.15 gives no reason to one that it dead-letters after this version sent it back: pass `redrive()` the queue. |
 | 0.14 and before | Consumers of queues with messages that have no publisher's id (from boto3, S3, EventBridge and other AWS services, not from fanferro, but for CloudEvents while their payload or certificate cannot be fetched): **upgrade them all to 0.15.0 first, or stop the old ones before the new ones start.** Copies that this version sends back to the queue name the first SQS id of such a message (`fanferro.sqs-id`), so that `message.id` stays. Consumers before 0.15 give each copy another `message.id`, so they find no idempotency claim and may run a message beside the worker that holds it, or once more. And where SNS delivers without raw delivery, they do not unwrap such a copy: a handler that takes any type gets SNS's document as its body, and others leave it to `on_unroutable`. Whoever calls `redrive()` belongs to them: a redrive before 0.15 may move such a message a second time if it is dead-lettered again. |
 | 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
 | 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
@@ -471,6 +471,10 @@ Since 0.16, all copies that a consumer sends back to its queue keep the `message
   `strategy="requeue"` while the store is out. So neither uses up `maxReceiveCount`, and `message.requeued` tells of it
   instead of `message.retry_scheduled`. As for all messages, this is on standard queues, with `sqs:SendMessage` on the queue, not in a Lambda function with
   `report_batch_item_failures=False`, and not with a `key=` that reads `message.sqs_message_id`: there they still go back themselves.
+* That changes how such messages behave with `idempotent()`. **Give their consumers `sqs:SendMessage` on the queue** (and `kms:GenerateDataKey` where it has a key of its own), or a `config.warning` tells that
+  they go back themselves. Each copy has a new `sqs_message_id` and starts at one receive. While another worker holds the claim they are tried
+  every `retry_delay`, which 0.15 doubled each time: raise it if you set it to a second or so. And one that kills its worker does so
+  [more often](failure-handling.md#a-message-that-crashes-its-workers) before it is given up.
 * **A message whose copy would have more than 100 attributes goes back itself**, with its delay. That is one with 100 attributes, or 99
   and no publisher's id (or one that only an envelope of your own, written in Python, finds in the body). `strategy="requeue"` failed for 100, and gave the copy of 99 another `message.id`. A `config.warning` says so
   once, as the receives count towards `maxReceiveCount`.
@@ -478,14 +482,30 @@ Since 0.16, all copies that a consumer sends back to its queue keep the `message
 
 Also since 0.16, a message whose visibility ran out while a handler had it is no longer handed on to a third consumer beside the second:
 
-* **`await message.retry()`, `requeue()` and `release()` raise `LeaseError` after that, on standard queues too**, where they returned before
-  ([visibility and heartbeats](consuming.md#visibility-and-heartbeats)). A handler has nothing to do about it: the message comes back by itself, without
+* **`await message.retry()`, `requeue()` and `release()` raise `LeaseError` after that on standard queues**, where they returned before
+  ([visibility and heartbeats](consuming.md#visibility-and-heartbeats)). On FIFO queues SQS refused the first and the last already, with an `AwsError`, and `requeue()` raises `LeaseError` now, without
+  a copy that would run beside the message. A handler has nothing to do about it: the message comes back by itself, without
   the delay it asked for. What follows the call does not run, though, and a handler that lets the error out counts as failed (`message.failed`), so catch
   `fanferro.LeaseError` where that matters. A handler that raises instead has `message.ack_failed` beside its `message.failed`.
 * **Look for such handlers before you upgrade:** `lease.lapsed` names each message whose visibility ran out (`leases_lapsed` in
   `consumer.stats().engine` counts them; since 0.11). They need heartbeats, a longer visibility timeout or a longer `Heartbeat(max_duration=...)`: a second consumer runs their messages
   in any version.
+* **A stop that comes that late has `message.release_failed` instead of `message.released`** on standard queues.
+  `release_failures` in `consumer.stats().engine` rises with it, and `retry_failures` and `requeue_failures` with the late calls of handlers.
+* A message that was extended once more after its visibility ran out can still be retried or released (not requeued), but stays hidden for a whole visibility timeout at least.
+* `idempotent()` no longer drops its claim when a handler fails after `lock_ttl`, as another worker may have claimed the message by then.
+
+And since 0.16, some numbers and runs differ:
+
 * **`failed` in `consumer.stats()` rises** where handlers call `message.retry()` or `message.requeue()` at the last attempt: these count now, as their `message.failed` always told.
+* `retried` and `discarded` leave out settlements that a stop cut off and SQS then refused, and `messaging.client.consumed.messages` includes messages whose payload
+  was still being fetched at a stop. `message.dropped` comes only once SQS deleted the message.
+* **`redrive()` and `delete_messages()` can return `unreached=None` with `ok` false** where 0.15 said that nothing was left: when the network lost the answer to a receive
+  shortly before the end of the queue, SQS may hide messages that the run did not see. A refused connection counts as such, so there may be none. `fanferro dlq redrive` and `fanferro dlq delete` say so and exit with an error. Run it again after the
+  visibility timeout ([redrives](failure-handling.md#poison-messages-and-redrive)).
+* A FIFO consumer whose failing message comes back together with others of its group receives one message at a time for up to an hour, not
+  15 minutes ([FIFO queues](consuming.md#fifo-queues)): expect less throughput there for longer after such a failure.
+* A handler that outlives the stop of its consumer sends no copy any more: `message.requeue()` and `message.dead_letter()` raise `ShutdownError` as before, but the message comes back once, not twice.
 
 Since 0.15, options and headers are checked, and what fanferro tells of its messages has changed:
 
