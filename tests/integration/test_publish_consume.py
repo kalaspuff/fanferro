@@ -1354,3 +1354,12 @@ async def test_a_fifo_group_stops_at_a_message_that_cannot_be_encoded(
         assert [failure.index for failure in result.failed] == [1, 2, 4]
         assert len({id(failure.error) for failure in result.failed}) == 1
         assert sorted(message.json()["n"] for message in await drain(queue)) == [0, 3]
+
+
+async def test_a_group_id_of_a_wrong_type_fails_its_message_only(memory_client: fanferro.Client) -> None:
+    queue = memory_client.queue("orders.fifo")
+    wrong: Any = ["g"]
+    messages = [fanferro.OutgoingMessage({"n": n}, group_id=group) for n, group in enumerate([wrong, "g", wrong])]
+    async with memory_client:
+        result = await queue.send_batch(messages, raise_on_failure=False)
+    assert [failure.index for failure in result.failed] == [0, 2]

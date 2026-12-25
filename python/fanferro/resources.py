@@ -680,10 +680,10 @@ class _Destination(_Resource):
                         prepared = await self._prepare_message(message, info)
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
-                    if self.fifo and (group := self._group_of(message)) is not None:
+                    if self.fifo and isinstance(group := self._group_of(message), str):
                         failed_groups.setdefault(group, error)
                 else:
-                    if failed_groups and prepared.group_id in failed_groups:
+                    if isinstance(prepared.group_id, str) and prepared.group_id in failed_groups:
                         results[index] = BatchFailure(index, message, failed_groups[prepared.group_id])
                     else:
                         entries.append((index, prepared))
