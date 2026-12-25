@@ -387,8 +387,9 @@ def _wrong_reports(report: Report) -> list[str]:
             check(kind, getattr(stats, name), events[kind], getattr(stats, name))
         returned, raised = ledger.returned[told.name], ledger.raised[told.name]
         unmade = told.unmade  # the store did not answer a process that was suspended
-        # A stop may end while a handler that has returned still waits for its delete: one of each of the running.
-        cut_off = {"killed": returned + raised, "stopped": report.plan.concurrency, "running": 0}[told.end]
+        # A stop may end while a handler that has returned still waits for its deletes: those of each running call.
+        running = report.plan.concurrency * (report.plan.batch.max_size if report.plan.batch else 1)
+        cut_off = {"killed": returned + raised, "stopped": running, "running": 0}[told.end]
         # Not counted when the consumer waited for the delete, as in a FIFO group, and it failed.
         check("processed", returned - engine["ack_failures"] - cut_off, stats.processed, returned)
         check("failed", raised + unmade - cut_off, stats.failed, raised + unmade)
