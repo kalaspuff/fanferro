@@ -14,7 +14,7 @@ import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
-from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek, wait_for
+from fanferro.testing import FakeDelivery, build_message, consume_until, dispatch, memory_client, peek, wait_for
 
 # Retries wait the attempt's delay (2 s for attempt 2), leaving a message waits the longest.
 _BACKOFF = fanferro.Backoff(initial=1.0, maximum=60.0, multiplier=2.0, jitter=False)
@@ -507,3 +507,50 @@ async def test_a_handler_that_waits_for_two_settlement_calls_at_once_counts_as_o
         await queue.send({"n": 1})
         await wait_for(lambda: consumer.stats().engine.messages_acked == 1)
     assert counts == [1, 0]
+
+
+@pytest.mark.parametrize(
+    ("group", "max_attempts", "attempt", "runs"),
+    [
+        (None, 5, 10, True),
+        (None, 5, 11, False),
+        ("g", 5, 20, True),
+        ("g", 5, 21, False),
+        ("g", 15, 30, True),
+        ("g", 15, 31, False),
+    ],
+)
+async def test_a_message_received_too_often_without_a_handler_is_given_up(
+    group: str | None, max_attempts: int, attempt: int, runs: bool
+) -> None:
+    # Receives that no handler saw add up behind failing messages of a FIFO group, for as many as each of those takes.
+    ran: list[int] = []
+    client = memory_client()
+    retry = fanferro.RetryPolicy(max_attempts=max_attempts)
+    consumer = client.consumer("orders.fifo" if group else "orders", retry=retry)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        ran.append(message.attempt)
+
+    result = await dispatch(consumer, build_message({}, attempt=attempt, group_id=group), dead_letter_queue=True)
+    assert (ran, result.outcome) == (([attempt], "acked") if runs else ([], "dead_lettered"))
+
+
+async def test_a_message_that_failed_here_before_its_last_attempt_still_gets_that_one() -> None:
+    # Other processes had the receives between, and handed it back unseen: only a last attempt uses a message up.
+    ran: list[int] = []
+    client = memory_client()
+    consumer = client.consumer("orders", retry=fanferro.RetryPolicy(max_attempts=5))
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        ran.append(message.attempt)
+        raise RuntimeError("no")
+
+    for attempt in (1, 6, 7):
+        message = build_message({}, attempt=attempt)
+        assert isinstance(message.delivery, FakeDelivery)
+        message.delivery.sqs_message_id = "the same"
+        await dispatch(consumer, message, dead_letter_queue=True)
+    assert ran == [1, 6]

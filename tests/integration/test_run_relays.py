@@ -643,9 +643,9 @@ async def test_a_relay_that_no_run_starts_is_told_once(
     memory_client.on("config.warning", lambda event: warnings.append(event.message))
     consumer = memory_client.consumer(memory_client.queue("run-alone", dead_letter=fanferro.DeadLetterQueue("d")))
     consumer.default(_ignore)
-    OutboxRelay(memory_client, InMemoryOutbox(), name="forgotten")
     by_hand = OutboxRelay(memory_client, InMemoryOutbox(), name="by hand")
     beside = OutboxRelay(memory_client, InMemoryOutbox(), name="beside")
+    OutboxRelay(memory_client, InMemoryOutbox(), name="forgotten")
     async with memory_client:
         await by_hand.run_once()
         runs = [
