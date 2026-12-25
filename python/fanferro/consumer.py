@@ -2509,7 +2509,8 @@ class Consumer:
                 # like a cancellation, the message stays unfinished.
                 raise
             except BaseException as exc:  # noqa: BLE001 - also libraries' own BaseExceptions
-                if not isinstance(exc, _Release):  # handed back before its handler started: no error
+                # Not of a message that was skipped or handed back before its handler started.
+                if not isinstance(exc, _Release | _Postpone | Duplicate):
                     error = exc
                     telemetry.mark_error(span, exc)
                 await self._failed(message, exc)
