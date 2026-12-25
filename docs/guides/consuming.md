@@ -228,7 +228,7 @@ The engine never leases more than `concurrency + prefetch` unsettled messages (w
 `prefetch`, plus one batch for each extra receive loop while it runs). A message gives
 its slot back as soon as its settlement starts (the handler returned or raised), so receiving and
 the next handlers do not wait for delete round trips; settlements in progress are bounded
-separately. `consumer.pause()` / `resume()` stop and restart receiving (also before the consumer starts) without affecting
+separately. A long poll in flight at `pause()` goes on, and may still deliver a batch. `consumer.pause()` / `resume()` stop and restart receiving (also before the consumer starts) without affecting
 in-flight messages (back-pressure, circuit breaking).
 
 ## Visibility and heartbeats
@@ -395,6 +395,14 @@ Shutdown follows `ShutdownPolicy`:
    settlement that started (`await message.ack()`...) even if its handler was cancelled. They take
    milliseconds; while SQS does not answer, the stop waits about 10 s for them (14 s at most), and messages whose settlement
    got no answer (`message.ack_failed` for an ack) may be received again.
+
+A handler that should not start something new then, or that waits for something and can hand its message back at once
+(`await message.release()`), learns of the stop as it begins, before the drain, from the event `consumer.stopping`:
+
+```python
+stopping = asyncio.Event()
+client.on("consumer.stopping", lambda event: stopping.set())
+```
 
 A second SIGINT/SIGTERM (or a second `request_stop()`/`client.stop()`) skips the drain: handlers
 are cancelled at once and the long poll in flight is aborted. `stop()` called while a stop is in

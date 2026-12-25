@@ -1220,6 +1220,8 @@ class Consumer:
     def pause(self) -> None:
         """Stops receiving new messages until :meth:`resume` (in-flight messages continue).
 
+        A long poll that is in flight goes on, and may still deliver up to ``batch_size`` messages.
+
         A consumer that is paused before it runs, or while it starts, starts without receiving.
         """
         self._paused = True

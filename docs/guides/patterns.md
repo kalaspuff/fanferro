@@ -220,9 +220,21 @@ async def lifespan(app: object) -> AsyncGenerator[None]:   # of FastAPI, Starlet
 
 `client.stop()` also ends a run whose task has not begun yet, as when the server is stopped while it starts.
 
-Its readiness must not depend on the relay, or it leaves the load balancer when a destination refuses messages that
-it could still take: answer that probe from `client.health().connected`
-([health checks](deployment.md#health-checks)).
+Give `client.run()` no targets here: `client.run(consumer)` runs that consumer alone, and nothing publishes what the
+outbox holds.
+
+Its probes must not depend on AWS, or the load balancer takes it out, or the orchestrator restarts it over and over, while it could
+still take orders:
+
+```python
+health = client.health()
+ready = health.connected                              # not that of consumers and relays
+live = health.healthy(max_receive_gap=math.inf)       # not a queue that is gone or denied, which no restart brings back
+health.not_ready()                                    # why messages wait: a metric of yours, with an alert
+```
+
+The third line matters: neither probe tells of a relay that nobody runs or that cannot publish, nor of a `client.run()` that
+failed, whose error comes only with `await running`.
 
 Any number of relays may share a table. Don't restart a relay or watch it with code of your own: nothing that
 AWS or the database does ends it, unless you ask for that with `OutboxRelay(max_store_failures=N)`; then
@@ -506,6 +518,22 @@ Ordering is per group; throughput scales with the number of groups (enable high 
 Run the same consumer in several processes/hosts - SQS distributes messages. Inside a process,
 tune `concurrency`/`prefetch`; protect fragile dependencies with `rate_limit`; stop receiving
 during an outage with `consumer.pause()` (e.g. from a circuit breaker hook) and `resume()` later.
+
+## Waiting for something outside
+
+A handler that has to wait for minutes, for a confirmation or until an API is back, waits best in the handler. Heartbeats
+keep the message, and no attempt and no receive is spent, as each `Retry`, `requeue()` or `release()` would. Raise
+`concurrency` to the number of messages that may wait (a waiting handler costs little), and limit what is scarce yourself:
+
+```python
+requests = asyncio.Semaphore(5)                       # at once, while hundreds of handlers wait
+consumer = client.consumer(queue, concurrency=500)
+```
+
+Store each step, so that the process that gets the message after a crash goes on from there, and hand messages back
+when the consumer [is stopping](consuming.md#lifecycle). What such a handler publishes at its end needs no outbox: the message
+it consumes is the durable record. Publish with an `id=` made from the consumed one, then return; a crash in between publishes the
+same id again.
 
 ## Long-running jobs
 

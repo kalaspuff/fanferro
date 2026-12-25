@@ -136,7 +136,10 @@ these instruments: consumers of the same queue and the counters of every client 
 counters keep what closed clients counted. The [metric reference](../reference/metrics.md) lists them
 all. The ones to alert on:
 
-- `ack_failures`, `dead_letter_failures`, `requeue_failures`: a delete failed, so the message comes
+- `dead_letter_failures`: the dead-letter queue did not take a message, mostly as the consumer may not
+  `sqs:SendMessage` to it. The message comes back until it expires, `health()` stays good, and no `message.dead_lettered`
+  is emitted: this counter or the event `message.dead_letter_failed` is all that tells;
+- `ack_failures`, `requeue_failures`: a delete or the sending of a copy failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
   failed, so the message comes back only when its visibility timeout runs out.
 - `leases_lost` and `leases_lapsed`: a message may be processed twice (its receipt handle became
@@ -144,8 +147,13 @@ all. The ones to alert on:
   which message).
 - `lease_extension_failures`, `receive_errors`: SQS calls failing; `in_flight`, `buffered`,
   `active` and `available_permits` show how full the consumer is.
+- `duplicates`, when there are more than your publishers can explain: an idempotency key that is the same for many
+  messages drops them;
 - `unroutable` and `message_decode_failures`: messages the application cannot handle (a producer
   sends a type no route takes, or a body that does not decode), which `DeadLetterPolicy` settles.
+
+Alert on the length of dead-letter queues too (CloudWatch's `ApproximateNumberOfMessagesVisible`): what SQS moves there
+after `maxReceiveCount` receives has no event and no counter.
 
 One event has no counter and is worth an alert too: `receive.in_flight_limit` says that a consumer gets
 nothing although the queue has messages, because [too many are in
@@ -196,7 +204,8 @@ A relay reports little, since it goes on by itself: what it cannot mend needs yo
 
 They reach `client.on("outbox.*", hook)` and the log (`fanferro.outbox`), with the exception. OpenTelemetry gets
 metrics for them: `fanferro.outbox.oldest_pending_age` (seconds since the oldest record that could not be
-published was prepared) and `store_failures` (rounds in a row), the two to alert on, `refusing` and
+published was prepared) and `store_failures` (rounds in a row), the two to alert on, with
+`relay.health().not_ready()` for a relay that does not run at all, of which they say nothing; `refusing` and
 `abandoned`, by relay (`fanferro.relay`). A publish that failed is a `publish.failed` event too, but not each time: a
 relay tries a destination that is out again and again, and reports the same error of it once a minute at most
 (`messaging.client.sent.messages` with `error.type` counts them all). A publish that got no answer before the

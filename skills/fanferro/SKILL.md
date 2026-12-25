@@ -30,7 +30,7 @@ it moves them but leaves requeued ones the attempts they have used.
 2. Declare topics/queues/subscriptions on the client with an explicit `Provisioning` policy.
 3. Explicit, versioned message type names: `@fanferro.message_type("domain.event_name.v1")`.
 4. Every queue gets `dead_letter=fanferro.DeadLetterQueue(...)`; `max_receive_count` ≥ `RetryPolicy.max_attempts`,
-   and ≥ twice it on FIFO queues (the FIFO default is 20).
+   and ≥ twice it on FIFO queues (the FIFO default is 20). The consumer's role needs `sqs:SendMessage` on it.
 5. Handlers are `async def`, idempotent (at-least-once delivery; key on `message.id`: the inbox pattern in the
    handler's DB transaction, or `middleware=[fanferro.idempotency.idempotent(store)]` on the consumer; AWS
    notifications have no publisher id, so key those on the body with `idempotent(key=...)`), and
@@ -55,18 +55,8 @@ it moves them but leaves requeued ones the attempts they have used.
    `Client(envelope=fanferro.envelopes.CloudEvents())`. tomodachi services: envelopes
    `fanferro.envelopes.compat.TomodachiJSON()`/`TomodachiProtobuf()`, or `MetadataProtobuf(name)`
    for a protobuf data + metadata envelope of their own (also in `accept_envelopes`, before `Raw`);
-   the tomodachi topic is the message type. S3 events and SES bounces, complaints
-   and deliveries are recognised by default: annotate handlers with `fanferro.aws.S3Event`,
-   `SesBounceNotification`, `SesComplaintNotification`, `SesDeliveryNotification` (other SES
-   events: `SesNotification`). EventBridge events: the body is the `detail`; type
-   `aws.<service>.<event>`, or the `detail-type` for other sources. Typed: `S3ObjectEvent`,
-   `ScheduledEvent` (empty: handle `Message[aws.ScheduledEvent]`, `message.time` is when the rule
-   fired, `EventBridgeMetadata.of(message).resources` its ARN), `EcsTaskStateChange` (exit codes
-   per container: `failed_containers`, `container(name)`; `cluster_name`, `stop_code`),
-   `StepFunctionsExecutionStatusChange`, EC2
-   Spot/rebalance/state events, `AutoScalingLifecycleAction`, `HealthEvent`, `CloudWatchAlarm`,
-   `CloudWatchAlarmStateChange`, `LambdaInvocationRecord`; Lambda dead letters are
-   `aws.lambda.dead_letter`.
+   the tomodachi topic is the message type. AWS's own notifications and events (S3, SES, EventBridge, CloudWatch alarms,
+   ECS, Lambda dead letters) are recognised and typed by default: `fanferro guide aws-notifications` has the classes.
 9. Tests: `fanferro.testing.memory_client()` + `consumer.run_until_idle(pending=True)` (waits for
    retries and delays too), `testing.drain(queue)`, `testing.consume_until(consumer, condition)`,
    `testing.wait_for(condition)`, `testing.record_published(client)` (what was published) and
@@ -95,7 +85,9 @@ it moves them but leaves requeued ones the attempts they have used.
     receives keep failing with an error that is not retryable (deleted queue, denied access).
     `client.run()` runs the client's outbox relays too, also without a consumer: no task of your own.
     A web application runs `asyncio.create_task(client.run(install_signal_handlers=False))` in its
-    lifespan, and at shutdown calls `client.stop()` and awaits that task.
+    lifespan, and at shutdown calls `client.stop()` and awaits that task. Without targets: `client.run(consumer)` leaves
+    the relay out, and nothing is published. Its probes: ready is `client.health().connected`, live
+    `client.health().healthy(max_receive_gap=math.inf)`; export `client.health().not_ready()` and alert on it.
     The probes and `client.health()` include outbox relays (`relay.health().not_ready()` says why one does
     not publish); a relay or consumer that is created but not run is not ready.
     Nor is one that stopped: `client.remove(consumer)` or `client.remove(relay)` after stopping it for good.

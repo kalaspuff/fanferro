@@ -32,6 +32,27 @@ queue's `maxReceiveCount` is no higher, as a `DeadLetterQueue`'s is by default (
 at `max_attempts` as before, with that error. A handler must therefore stand another run also with `max_attempts=1`, as
 delivery is at least once.
 
+### At most once
+
+Some calls must not be made twice, such as charging a card at a provider without idempotency keys. `max_attempts=1` does
+not promise that, and neither does `idempotent()`, whose claim expires so that a crashed worker's message runs again. Record the
+attempt in a database that all consumers share, before the call, and give up a message that has one:
+
+```python
+@consumer.route(PaymentCaptured)
+async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
+    begun = await db.execute(                         # committed before the call
+        "INSERT INTO charges (message_id) VALUES ($1) ON CONFLICT DO NOTHING", message.id)
+    if begun == "INSERT 0 0":
+        raise fanferro.Reject("tried before: ask the provider whether the card was charged")
+    await charge_card(message.body)
+```
+
+A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
+charge again until the row is deleted. Store the outcome in the row too, and return when it says done: a late copy of a message that
+succeeded is no case for a person. A `message.receive_count > 1` in place of the table misses copies that the publisher or an
+outbox relay sent twice.
+
 ### A message that crashes its workers
 
 A message whose handler takes the process down with it (out of memory, a segmentation fault) fails without anybody seeing
@@ -204,7 +225,8 @@ count towards `handler_timeout`; in AWS Lambda they end with the time of the inv
 ## Poison messages and redrive
 
 Look at what is in a dead-letter queue with `peek`, and move the messages back with `redrive` once
-the cause is fixed:
+the cause is fixed. A message there may have been handled already, if its handler was slower than the visibility timeout or its
+delete failed, so a redrive of handlers that are not idempotent repeats their effects:
 
 ```python
 dlq = queue.dead_letter_queue  # the queue of its DeadLetterQueue (None without one)
@@ -223,8 +245,8 @@ queue has no more visible ones) and makes them visible again before it returns. 
 `PeekedMessage` has the SQS body as received (the encoded message, or an SNS notification or
 claim-check pointer, which are not unwrapped or fetched), `raw_attributes` and `attributes`,
 `dead_letter_info`, `source` and `requeued_attempts`. A peek is a receive: it adds one to each
-message's `ApproximateReceiveCount`, which matters only for a dead-letter queue that has a redrive
-policy of its own. On a FIFO queue, SQS hands out no further messages of a group while
+message's `ApproximateReceiveCount`, which matters for a dead-letter queue that has a redrive
+policy of its own, and for a consumer of yours on the dead-letter queue: give that `RetryPolicy(max_attempts=None)`. On a FIFO queue, SQS hands out no further messages of a group while
 some are hidden, so a peek shows at most the first 10 messages of each group. A peek that takes longer than its
 `visibility_timeout` (30 seconds) ends once it receives only messages it already has, so it may show fewer than there are: give a longer one
 for a large `limit`.

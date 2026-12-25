@@ -395,6 +395,11 @@ impl PyInjectedFault {
 }
 
 /// The in-memory broker (SQS/SNS/S3 semantics in-process, for tests).
+///
+/// `MemoryBroker(region="us-east-1", account_id="000000000000", *, orphaned_polls=False, in_flight_limit=120_000)`:
+/// `account_id` owns what clients without an account of their own create. With `orphaned_polls`, long polls whose
+/// client aborted them go on until their wait time ends, as on SQS. `in_flight_limit` is how many messages of a queue
+/// can be in flight before receives return no more. Pass the broker to `fanferro.testing.memory_client(broker=...)`.
 #[pyclass(name = "MemoryBroker", module = "fanferro._core", frozen)]
 pub struct PyMemoryBroker {
     inner: MemoryBroker,

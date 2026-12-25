@@ -268,8 +268,9 @@ async def on_failed_upload(message: fanferro.Message[aws.S3Event]) -> None:
 
 Subscribe the queue to the topic S3 or SES publishes to like to any topic, raw message delivery
 or not; or let S3 send to the queue itself, or make it an EventBridge rule's target. The queue's
-policy must allow S3 (or EventBridge) to send to it (a topic's or queue's resource policy for S3,
-SES and EventBridge is not something fanferro provisions).
+policy must then allow `sqs:SendMessage` to `s3.amazonaws.com` (or `events.amazonaws.com`), with an `aws:SourceArn`
+condition for the bucket or rule. fanferro does not provision the resource policy of a topic or queue for S3,
+SES and EventBridge: create it with the bucket or rule.
 
 ```python
 client.topic("bucket-events", provisioning=fanferro.Provisioning.existing())

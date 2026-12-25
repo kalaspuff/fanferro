@@ -109,7 +109,8 @@ class RetryPolicy:
 
     Attributes:
         max_attempts: Processing attempts before a message is dead-lettered (``None`` = retry until
-            SQS' own redrive policy moves it). Counts SQS receives plus requeues.
+            SQS' own redrive policy moves it). Counts SQS receives plus requeues. No promise of at most as many
+            runs: a message whose last attempt did not end (a crash, a stop) runs again, also with 1.
         backoff: Delays between attempts.
         strategy: ``"visibility"`` changes the message visibility (cheap, keeps SQS receive count) -
             ``"requeue"`` sends a copy with ``fanferro.attempt`` and deletes the original.

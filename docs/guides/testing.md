@@ -406,6 +406,20 @@ async def test_invalid_payment_is_reported_and_dead_lettered() -> None:
     assert dead.dead_letter_info.reason == "retries exhausted"
 ```
 
+### A worker that dies
+
+A run that is cancelled or stopped drains and hands its messages back. A process that is killed does neither: its messages
+come back once their visibility timeout ran out. Stop it twice, which skips the drain, while SQS takes no calls:
+
+```python
+with broker.fail("sqs:*", code="ServiceUnavailable"):
+    client.stop()
+    client.stop()        # no drain: handlers are cancelled
+    await running        # the task of client.run()
+    await client.close()
+# a second client of the same broker receives the messages, after the queue's visibility timeout (2 s in tests)
+```
+
 ## Lambda functions
 
 A function from `fanferro.aws_lambda.sqs_handler` (see [deployment](deployment.md#lambda)) is
@@ -427,7 +441,8 @@ async def test_function() -> None:
 
 Hand-written events work too (`await handler.handle({"Records": [...]})`): settling them needs no
 receipt handle, except for retries and releases, whose visibility change then fails (the record
-is still reported as failed).
+is still reported as failed). For an invocation that runs out of time, pass `context=` (to `invoke_sqs_handler` or
+`handle`) an object of yours with a method `get_remaining_time_in_millis()`.
 
 ## Against an emulator
 
