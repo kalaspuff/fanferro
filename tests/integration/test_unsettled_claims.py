@@ -251,7 +251,8 @@ async def test_a_stop_waits_for_an_ack_that_came_beside_the_release(
         await queue.send(OrderCreated(order_id=1))
         await consumer.start()
         await wait_for(lambda: consumer.stats().processed == 1)
-        # As if its visibility timeout ran out, but the message stays away: a busy machine would receive it again.
+        # Told as if the visibility timeout had run out. With a really short one, a busy machine would receive the
+        # message again.
         [held] = consumer._held
         held.come_back_after(0)
         await wait_for(lambda: store.told == ["release"])

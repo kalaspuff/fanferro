@@ -330,7 +330,8 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
     while (sqs.messages or tasks) and clock.now - began < 96 * 3600:  # noqa: ASYNC110 - of a clock that never waits
         await asyncio.sleep(1)
     took = clock.now - began
-    await asyncio.sleep(1)  # the last deletes are answered
+    stalled = max((process.suspended_until for process in fleet.processes), default=0.0)
+    await asyncio.sleep(max(stalled - clock.now, 0) + 60)  # what they are at is done, and the last deletes answered
     await fleet.end()
     if errors:
         raise errors[0]
@@ -386,11 +387,16 @@ def _wrong_reports(report: Report) -> list[str]:
             check(kind, getattr(stats, name), events[kind], getattr(stats, name))
         returned, raised = ledger.returned[told.name], ledger.raised[told.name]
         unmade = told.unmade  # the store did not answer a process that was suspended
-        cut_off = 0 if told.end == "running" else returned + raised
+        # A stop may end while a handler that has returned still waits for its delete: one of each of the running.
+        cut_off = {"killed": returned + raised, "stopped": report.plan.concurrency, "running": 0}[told.end]
         # Not counted when the consumer waited for the delete, as in a FIFO group, and it failed.
         check("processed", returned - engine["ack_failures"] - cut_off, stats.processed, returned)
         check("failed", raised + unmade - cut_off, stats.failed, raised + unmade)
-        if told.end == "killed" or stats.active or stats.engine.leases or stats.engine.settling:
+        if told.end == "killed":
+            continue
+        if told.end == "stopped":
+            check("active", 0, told.health.active + told.health.in_flight + stats.engine.settling, 0)
+        if stats.active or stats.engine.leases or stats.engine.settling:
             continue
         failures = engine["retry_failures"] + engine["requeue_failures"]
         retried = engine["messages_retried"] + engine["messages_requeued"]
@@ -402,8 +408,6 @@ def _wrong_reports(report: Report) -> list[str]:
             check("deletes", engine["messages_acked"] - uncounted, deleted, acked)
         received = stats.engine.messages_received
         check("outcomes", received, sum(engine.values()), received)
-        if told.end == "stopped":
-            check("active", 0, told.health.active + told.health.in_flight, 0)
     if (received := sum(told.stats.engine.messages_received for told in report.told)) != report.sqs.receives:
         wrong.append(f"the fleet tells of {received} receives, and there were {report.sqs.receives}")
     return wrong

@@ -208,7 +208,8 @@ class _Delivery:
         try:
             for call in calls:
                 await engine.process.gate(engine.process.latency())
-                if call == self._delete and not sqs.held(self._stored, self._handle):
+                deleted = not sqs.fifo and self._stored not in sqs.messages  # again: that changes nothing
+                if call == self._delete and not deleted and not sqs.held(self._stored, self._handle):
                     raise LeaseError("the receipt handle has expired")
                 call()
             if deletes:
@@ -223,13 +224,14 @@ class _Delivery:
             engine.freed.set()
 
     def _delete(self) -> None:
-        self._engine.sqs.messages.remove(self._stored)
+        if self._stored in self._engine.sqs.messages:
+            self._engine.sqs.messages.remove(self._stored)
         self._engine.sqs.changed()
 
     def _change(self, delay: float) -> Callable[[], None]:
         def change() -> None:
             sqs = self._engine.sqs
-            late = asyncio.get_running_loop().time() >= self.visible_until  # settle.rs sends no such change
+            late = asyncio.get_running_loop().time() >= self.visible_until  # the engine drops only those it repeats
             if late or not sqs.held(self._stored, self._handle):
                 raise LeaseError("the receipt handle has expired")
             self._stored.visible_at = asyncio.get_running_loop().time() + math.ceil(delay)

@@ -1327,7 +1327,6 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
     topic = memory_client.topic(name("events"))
     memory_client.subscription(topic, queue)
     store = InMemoryIdempotencyStore()
-    await store.claim("taken", lock_ttl=5)  # by a worker that crashed
     handled: list[int] = []
 
     async def handler(message: fanferro.Message[Any]) -> None:
@@ -1342,6 +1341,7 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
         dead_letter=fanferro.DeadLetterPolicy(on_exhausted=on_exhausted),
     )
     async with memory_client:
+        await store.claim("taken", lock_ttl=5)  # by a worker that crashed
         await topic.publish({"text": "x" * 3000})
         await consume_until(consumer, lambda: bool(handled), timeout=40)
     assert handled == [1]
