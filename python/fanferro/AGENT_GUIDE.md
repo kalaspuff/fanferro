@@ -655,7 +655,8 @@ backoff as the record's visibility timeout). The event source mapping must have
 `FunctionResponseTypes: ["ReportBatchItemFailures"]`, or pass `report_batch_item_failures=False`
 (failures then raise `BatchItemFailuresError`). Options: `queue`, `report_batch_item_failures`,
 `timeout_margin` (1 s before Lambda's deadline by default: handlers still running then are
-cancelled and retried with backoff like other failures; a lower `handler_timeout` leaves the
+cancelled and retried with backoff like other failures, and one that does not end within 0.25 s
+goes on during the next invocation: keep clean-ups short; a lower `handler_timeout` leaves the
 batch's other records their time), and the consumer's `concurrency`, `retry`, `dead_letter`,
 `handler_timeout`, `ordering`, `strict_ordering`, `envelopes`, `middleware`, `auto_ack`, `sns_unwrap`,
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,
