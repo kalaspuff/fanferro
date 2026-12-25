@@ -299,8 +299,8 @@ pub(crate) struct EngineInner {
     /// Receipt handles of messages settled with a delete, which an engine with
     /// `external` messages records instead of sending (see [`ConsumerEngine::take_deleted`]).
     pub(crate) deleted: Mutex<Vec<String>>,
-    /// The leases whose messages the close handed back, while their handlers went on.
-    pub(crate) handed_back: Mutex<HashSet<u64>>,
+    /// The leases whose messages the close handed back, or could not, while their handlers went on: it told of each.
+    pub(crate) reported_by_close: Mutex<HashSet<u64>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
     /// When an empty receive may look at the queue's counts again (`None`: never; see
@@ -1237,7 +1237,7 @@ impl ConsumerEngine {
                 orphaned_receives_until: Mutex::new(None),
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
-                handed_back: Mutex::default(),
+                reported_by_close: Mutex::default(),
                 health: Mutex::new(HealthState::new()),
                 next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
@@ -1543,9 +1543,7 @@ impl ConsumerEngine {
             for (id, message, receiver) in replies {
                 let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
                 self.inner.report_release(&message.message_id, &result);
-                if result.is_ok() {
-                    self.inner.handed_back.lock().insert(id);
-                }
+                self.inner.reported_by_close.lock().insert(id);
             }
         }
         if let Some(queue) = self.inner.settle_queue() {
