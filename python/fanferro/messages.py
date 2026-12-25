@@ -725,8 +725,9 @@ class Message[T]:
     def release(self) -> Settlement:
         """Makes the message visible again immediately.
 
-        SQS counts the receive, so it counts as an attempt: a message released at its last one is given up when it
-        comes back (``DeadLetterPolicy.on_exhausted``).
+        SQS counts the receive, so it counts as an attempt: a message released at its last one is given up
+        (``DeadLetterPolicy.on_exhausted``) when it comes back to the same consumer. Another process, or a new
+        consumer, may run it again.
         """
         settler = self._begin("released")
         return self._start("release", settler.release(self) if settler is not None else None)

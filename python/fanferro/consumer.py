@@ -854,7 +854,7 @@ class Consumer:
     added directly on the consumer (``@consumer.route(...)``).
 
     Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``,
-    those of a wrong type ``TypeError``.
+    and seconds or counts of a wrong type ``TypeError``.
 
     Args:
         client: The client (``client.consumer(...)`` passes it).
