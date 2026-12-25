@@ -55,6 +55,7 @@ impl Fixture {
                 visibility_timeout: Some(Duration::from_secs(60)),
                 attempt_id: None,
                 repeats: false,
+                unanswered: None,
             })
             .await
             .unwrap();

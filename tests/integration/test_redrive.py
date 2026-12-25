@@ -876,3 +876,13 @@ def test_dlq_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
 
     assert cli.main(["dlq", "stats", "--queue-url", "memory://us-east-1/000000000000/missing"]) == 2
     assert "queue missing does not exist" in capsys.readouterr().err
+
+
+def test_the_cli_says_why_it_does_not_know_what_it_did_not_reach(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_left(fanferro.RedriveResult(moved=10, unreached=None), stopped=False)
+    out = capsys.readouterr().out
+    assert "did not reach an unknown number of message(s) (the queue's counts were out of date, or the answer" in out
+    cli._print_left(
+        fanferro.DeleteMessagesResult(deleted=0, matched={"a": 1}, unreached=None, dry_run=True), stopped=False
+    )
+    assert "deleting the messages in front" not in capsys.readouterr().out

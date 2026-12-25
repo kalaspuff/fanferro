@@ -18,6 +18,7 @@ pub(crate) mod testing;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -73,7 +74,7 @@ pub struct ReceivedMessage {
 }
 
 /// Parameters for `ReceiveMessage`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ReceiveRequest {
     /// Queue URL.
     pub queue_url: String,
@@ -88,6 +89,9 @@ pub struct ReceiveRequest {
     /// The caller receives again whatever happens, after a pause of its own, as receive loops do: it is to
     /// hear of a failure soon, rather than after minutes of attempts.
     pub repeats: bool,
+    /// Set once an attempt of the call had no answer that says what SQS did, also when a later one had: SQS may have
+    /// taken messages for it, which stay hidden for their visibility timeout.
+    pub unanswered: Option<Arc<AtomicBool>>,
 }
 
 /// Parameters for `SendMessage` / one `SendMessageBatch` entry.
