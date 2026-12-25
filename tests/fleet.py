@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import fanferro
 from fanferro.errors import LeaseError
+from fanferro.messages import MAX_ATTRIBUTES
 from fanferro.provisioning import QueueInfo
 from fanferro.testing import memory_client
 
@@ -89,6 +90,8 @@ class _Stored:
     visible_at: float
     id: str = dataclasses.field(default_factory=fanferro.new_message_id)
     receives: int = 0
+    document: dict[str, Any] = dataclasses.field(default_factory=dict)
+    """The attributes in the notification, if SNS wrapped the message: beside it are only fanferro's own."""
     first_receive: float = 0.0
 
     @property
@@ -114,10 +117,17 @@ class Sqs:
     def note(self, number: int, what: str) -> None:
         self.history[number].append(f"{asyncio.get_running_loop().time() - 1000:.1f} {what}")
 
-    def send(self, wire: fanferro.WireMessage, group: str | None, delay: float = 0.0) -> None:
+    def send(
+        self,
+        wire: fanferro.WireMessage,
+        group: str | None,
+        delay: float = 0.0,
+        document: dict[str, Any] | None = None,
+    ) -> None:
+        assert len(wire.attributes) <= MAX_ATTRIBUTES
         self._sequence += 1
-        now = asyncio.get_running_loop().time()
-        self.messages.append(_Stored(self._sequence, wire, group, now + math.ceil(delay)))
+        visible_at = asyncio.get_running_loop().time() + math.ceil(delay)
+        self.messages.append(_Stored(self._sequence, wire, group, visible_at, document=document or {}))
         self.changed()
 
     def changed(self) -> None:
@@ -173,7 +183,7 @@ class _Delivery:
         self.receive_count = handle
         self.group_id = stored.group
         self.sequence_number = str(stored.sequence)
-        self.wire = stored.wire
+        self.wire = stored.wire.replace(attributes={**stored.document, **stored.wire.attributes})
         self.raw_body = stored.wire.body
         self.raw_attributes = stored.wire.attributes
         self.lease_status = "buffered"
@@ -290,12 +300,16 @@ class _Delivery:
         return self._begin("dead_lettered", copy, self._delete)
 
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
+        stored = self._stored
+        first = {} if "fanferro.id" in self.wire.attributes else {"fanferro.sqs-id": stored.id}
+        attributes = {**first, **stored.wire.attributes, "fanferro.attempt": attempt}
+        if len(attributes) > MAX_ATTRIBUTES:
+            self.copy_refused = True
+            return self._begin("retried", self._change((delay if otherwise is None else otherwise) or 0))
+
         def copy() -> None:
-            wire = self._stored.wire
-            first = {} if "fanferro.id" in wire.attributes else {"fanferro.sqs-id": self._stored.id}
-            attributes = {**first, **wire.attributes, "fanferro.attempt": attempt}
-            copied = wire.replace(attributes=attributes)
-            self._engine.sqs.send(copied, self._stored.group, delay or 0)
+            copied = stored.wire.replace(attributes=attributes)
+            self._engine.sqs.send(copied, stored.group, delay or 0, stored.document)
 
         return self._begin("requeued", copy, self._delete)
 

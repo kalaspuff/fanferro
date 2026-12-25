@@ -236,7 +236,7 @@ impl Lease {
         self.settled.load(Ordering::SeqCst)
     }
 
-    /// Whether [`Lease::requeue`] made the message itself visible again, as SQS refused its copy for its size.
+    /// Whether [`Lease::requeue`] made the message itself visible again, as SQS takes no copy of it.
     pub fn copy_refused(&self) -> bool {
         self.copy_refused.load(Ordering::SeqCst)
     }
@@ -644,13 +644,26 @@ impl Lease {
         // Nor with that of an earlier time: it would name another queue and reason.
         let mut plain = attributes.clone();
         plain.remove(reserved::DEAD_LETTER);
+        // The hundredth place goes to the reason rather than to the attempt of a copy that names its first SQS id: a
+        // redrive resets the attempts, but it keeps the id (ADR 0028).
+        if plain.len() >= MAX_ATTRIBUTES && plain.contains_key(reserved::SQS_ID) {
+            attributes.remove(reserved::ATTEMPT);
+        }
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(sqs_safe_json(serde_json::Value::Object(info).to_string()));
             attributes.insert(reserved::DEAD_LETTER.into(), info);
             let too_large =
                 |attributes: &_| message.body.len() + attributes_encoded_len(attributes) > SQS_MAX_MESSAGE_SIZE;
             // The reason, and where to redrive the message to, matter more than the SQS id that it had first.
-            if too_large(&attributes) && (attributes.remove(reserved::SQS_ID).is_none() || too_large(&attributes)) {
+            if too_large(&attributes) && attributes.remove(reserved::SQS_ID).is_some() {
+                // Its place is the attempt's again.
+                attributes
+                    .extend(plain.get_key_value(reserved::ATTEMPT).map(|(name, value)| (name.clone(), value.clone())));
+                if too_large(&attributes) && plain.len() >= MAX_ATTRIBUTES {
+                    attributes.remove(reserved::ATTEMPT); // the reason alone may fit
+                }
+            }
+            if too_large(&attributes) {
                 attributes.clone_from(&plain);
             }
         }
@@ -712,25 +725,31 @@ impl Lease {
     }
 
     /// Whether a copy, which gets an SQS id of its own, is to name this message's: only that tells an idempotency store
-    /// that it knows a message without a publisher's id already.
+    /// that it knows a message without a publisher's id already (ADR 0028).
     ///
-    /// Not where consumers of 0.14 would read the message otherwise with one more attribute: they do not unwrap an SNS
-    /// notification then, and could not add the reason to a dead letter with 100 attributes (ADR 0028).
+    /// Of a message that could not be read, for its payload or certificate, the attributes tell, also those in a
+    /// notification of SNS.
     fn names_sqs_id(&self, attributes: &MessageAttributes) -> bool {
-        let has_id =
-            || attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty());
-        !attributes.contains_key(reserved::SQS_ID)
-            && attributes.len() + 1 < MAX_ATTRIBUTES
-            && !self.identified.get().copied().unwrap_or_else(has_id)
-            && !sns_notification::is_wrapped(&self.message.body, &self.message.attributes)
+        let named = |attributes: &MessageAttributes| {
+            attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty())
+        };
+        let has_id = || {
+            let wrapped = || match sns_notification::unwrap(&self.message.body, sns_notification::SnsUnwrap::Auto) {
+                Ok(Some(document)) => named(&document.attributes),
+                _ => false,
+            };
+            named(attributes) || sns_notification::may_be_wrapped(&self.message.attributes) && wrapped()
+        };
+        !attributes.contains_key(reserved::SQS_ID) && !self.identified.get().copied().unwrap_or_else(has_id)
     }
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
     /// (and optional delay on standard queues), then deletes the original.
     ///
     /// SQS refuses a copy that is larger than the queue's `MaximumMessageSize`, which limits what is sent, not what SNS
-    /// delivers (nor what was sent before it was lowered). Then the message goes back itself, after `otherwise` or the
-    /// same delay ([`Lease::copy_refused`]).
+    /// delivers (nor what was sent before it was lowered), and one that has more than [`MAX_ATTRIBUTES`] with its attempt
+    /// and first SQS id. Then the message goes back itself, after `otherwise` or the same delay
+    /// ([`Lease::copy_refused`]).
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
         let message = &self.message;
@@ -740,16 +759,12 @@ impl Lease {
             if fifo { None } else { delay.map(|d| crate::util::whole_seconds(d.min(crate::publish::MAX_DELAY))) };
         let mut attributes = message.attributes.clone();
         make_numbers_sendable(&mut attributes);
-        let result = if attributes.len() >= MAX_ATTRIBUTES && !attributes.contains_key(reserved::ATTEMPT) {
-            Err(Error::validation(format!(
-                "cannot requeue: the message already has {} attributes (no room for fanferro.attempt)",
-                attributes.len()
-            )))
-        } else {
-            attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
-            if self.names_sqs_id(&attributes) {
-                attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
-            }
+        attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
+        if self.names_sqs_id(&attributes) {
+            attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
+        }
+        let fits = attributes.len() <= MAX_ATTRIBUTES;
+        let result = if fits {
             let request = SendRequest {
                 body: message.body.clone(),
                 attributes,
@@ -762,8 +777,10 @@ impl Lease {
                 Ok(()) => self.settle(SettleKind::Delete).await,
                 Err(error) => Err(error),
             }
+        } else {
+            Ok(()) // nothing sent
         };
-        if refusal(&result) == Some(TOO_LARGE) {
+        if !fits || refusal(&result) == Some(TOO_LARGE) {
             self.copy_refused.store(true, Ordering::SeqCst);
             if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
                 entry.deleting = false; // as a retry's: no extension after it
