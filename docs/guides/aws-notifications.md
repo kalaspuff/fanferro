@@ -285,7 +285,8 @@ The classes encode back into AWS's documents. `fanferro.testing.build_message()`
 recognises it: the notifications AWS sends to SNS and SQS (S3, SES, CloudWatch alarms, Auto
 Scaling, Lambda records) as they are, and the classes of EventBridge events, which hold the
 event's `detail`, wrapped in an EventBridge event of their type (`detail-type` and `source` of the
-AWS service, the message's id and time, `resources` empty). An Auto Scaling lifecycle action is
+AWS service, the message's id and time, `resources` empty; `S3ObjectEvent` is
+`Object Created` unless you give another `type=`, such as `aws.s3.object_deleted`). An Auto Scaling lifecycle action is
 sent as the hook's direct notification when its `service` is `AWS Auto Scaling`, and as an
 EventBridge event otherwise.
 

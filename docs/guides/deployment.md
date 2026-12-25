@@ -61,19 +61,18 @@ Orchestrators send SIGTERM and kill after a grace period (ECS: 30 s by default, 
 `terminationGracePeriodSeconds`, 30 s by default). `consumer.run()` / `client.run()` handle
 SIGTERM (and SIGINT): stop receiving (the long poll in flight is aborted; with
 `ShutdownPolicy(abort_receives=False)` it may finish instead, ≤ `wait_time`), drain handlers,
-release the rest; a second signal skips the drain. Make sure `ShutdownPolicy.drain_timeout` +
-`cancel_timeout` (and `wait_time` with `abort_receives=False`) fit in the grace period, plus
-about 10 s (14 at most) for the last acks and releases while SQS does not answer (milliseconds otherwise), and the
-last rounds of an outbox relay: `client.run()` ends its relays once the consumers (of every run of the client) have drained, each after the
-round in progress and one more for what the last handlers added, which take milliseconds while AWS answers and
-at most `round_timeout` (30 s) each if not. A second signal cuts these rounds off too, but a relay then still waits
-for its store to mark what was published. A database that hangs can hold up the shutdown for more
-than a minute (then the relay gives up, and publishes these records again after the next start): set a shorter timeout in
-your database driver. What did not go out stays in the outbox.
+release the rest; a second signal skips the drain. Then `client.run()` ends its outbox relays, each after the round in progress and
+one more for what the last handlers added. The grace period has to cover the worst case, which at the defaults is the sum of:
 
-As a sum, for the worst case at the defaults: 30 (`drain_timeout`) + 10 (`cancel_timeout`) + 14 seconds for a consumer; with an outbox
-relay 2 x 30 (`round_timeout`) more, 114 in all; with a `SqliteOutbox` whose database is locked by another writer, [2 x 3 x 30
-(`timeout`)](patterns.md#sqlite) on top; and what your web server takes. Shorten those timeouts, rather than the grace period, to get below a limit:
+* 30 seconds (`ShutdownPolicy.drain_timeout`) + 10 (`cancel_timeout`), and `wait_time` with `abort_receives=False`;
+* 14 seconds for the last acks and releases while SQS does not answer (milliseconds otherwise);
+* with an outbox relay, 2 x 30 seconds (`round_timeout`) while AWS does not answer (milliseconds otherwise): 114 in all;
+* with a `SqliteOutbox` whose database is locked by another writer, [2 x 3 x 30 seconds (`timeout`)](patterns.md#sqlite). Another database
+  that hangs can take more than a minute: set a shorter timeout in its driver. What the relay could not mark, it publishes again
+  after the next start;
+* what your web server takes, and threads: Python waits up to 5 minutes for a function in `asyncio.to_thread` to return.
+
+Shorten those timeouts, rather than the grace period, to get below a limit:
 
 ```python
 client.consumer(queue, wait_time=10, shutdown=fanferro.ShutdownPolicy(drain_timeout=15, cancel_timeout=5))
@@ -90,7 +89,7 @@ worker would finish starting and work until it is killed. Let it exit, before `a
 def exit_on_sigterm(signum: int, frame: types.FrameType | None) -> None:
     raise SystemExit(128 + signum)
 
-signal.signal(signal.SIGTERM, exit_on_sigterm)   # client.run() replaces it while it runs
+signal.signal(signal.SIGTERM, exit_on_sigterm)   # client.run() replaces it
 asyncio.run(main())
 ```
 
@@ -122,8 +121,8 @@ throttles it; it raises, and so ends the process, for other errors, such as a mi
 * a consumer's dispatcher, which hands messages to handlers, has not run for `max_dispatch_gap`
   (30 s by default; it runs at least twice a second);
 * a consumer has received nothing for `max_receive_gap` (60 s by default; an empty long poll
-  counts as a receive), and receives hang or fail with an error that retrying cannot fix (a
-  deleted queue, revoked credentials, a missing `sqs:ReceiveMessage` permission). The time a
+  counts as a receive), and receives fail with an error that retrying cannot fix (a
+  deleted queue, revoked credentials, a missing `sqs:ReceiveMessage` permission) or do not even time out. The time a
   consumer waits for free in-flight slots, the rate limiter or a resume does not count. Keep the
   gap well above the consumers' `wait_time` (20 s by default): a long poll on an empty queue
   counts only when it ends;
@@ -173,7 +172,7 @@ can answer from `client.health()` in a route of its own.
 ### Kubernetes
 
 ```yaml
-terminationGracePeriodSeconds: 60     # drain_timeout + cancel_timeout + 14 s; with an outbox relay 120 or more, see above
+terminationGracePeriodSeconds: 60     # with an outbox relay 120 or more, see above
 containers:
   - name: worker
     ports: [{name: health, containerPort: 8080}]
@@ -214,8 +213,7 @@ async with fanferro.health.touch_file(client, path="/tmp/fanferro-live"), client
 }
 ```
 
-`stopTimeout` is the time to drain after SIGTERM (30 seconds unless set, less than the default
-`drain_timeout` + `cancel_timeout`). Set 120, the most that Fargate allows, with an outbox relay ([why](#graceful-shutdown)). In an image without a shell (distroless), let Python check it, without importing fanferro:
+`stopTimeout` is the time to drain after SIGTERM (30 seconds unless set). Set 120, the most that Fargate allows, with an outbox relay ([why](#graceful-shutdown)). In an image without a shell (distroless), let Python check it, without importing fanferro:
 
 ```json
 "command": ["CMD", "python", "-c", "import os, sys, time; sys.exit(time.time() - os.stat('/tmp/fanferro-live').st_mtime >= 30)"]
@@ -286,8 +284,8 @@ its health and the log tell.
 
 Choose a visibility timeout that covers retry delays you want SQS to apply (30-60 s is typical);
 heartbeats handle long processing. A short timeout recovers crashed workers' messages sooner; a long
-one tolerates longer stalls (GC, network partitions) before redelivery. With `heartbeat=False` it must be longer than
-the slowest handler. The consumer's IAM policy
+one tolerates longer stalls (GC, network partitions) before redelivery. With `heartbeat=False` it must cover
+the slowest handler and the [wait for a free one](consuming.md#visibility-and-heartbeats). The consumer's IAM policy
 needs `sqs:ChangeMessageVisibility` for heartbeats (a `config.warning` names it when it is missing).
 
 ## Throughput tuning
@@ -303,8 +301,8 @@ needs `sqs:ChangeMessageVisibility` for heartbeats (a `config.warning` names it 
 ## Credentials and regions
 
 Without `credentials=`, fanferro uses the default credential provider chain of the AWS SDK for
-Rust. It reads the same environment variables and files as boto3 and the AWS CLI, so a setup that
-works for them works for fanferro. The first source that provides credentials wins:
+Rust. It reads the same environment variables and files as boto3 and the AWS CLI, so most setups that
+work for them work for fanferro (not sessions of `aws login`, nor roles that need MFA). The first source that provides credentials wins:
 
 1. **Environment variables**: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and optionally
    `AWS_SESSION_TOKEN`.
@@ -355,7 +353,8 @@ there, not when `Client(...)` is constructed. Set `region=` explicitly in multi-
 
 Without `endpoint_url=`, the SDK takes the endpoint from `AWS_ENDPOINT_URL` when it is set, as
 boto3 and the AWS CLI do, else AWS's. fanferro does not infer anything else from it: a client for an
-emulator still needs `verify_sns_signatures=False` (emulators do not sign SNS notifications).
+emulator still needs `verify_sns_signatures=False` (emulators do not sign SNS notifications), and `endpoint_url=` itself for
+[large payloads](large-payloads.md) (S3 buckets in the path).
 
 Without `account_id=`, fanferro looks the account id up once with STS `GetCallerIdentity` when it
 needs it (topic ARNs, assumed queue URLs). Pass `account_id=` to skip that call. For
@@ -450,9 +449,11 @@ handler has to stand:
   `max_attempts`: `max_attempts` + 5 times on a standard queue and 20 times on a FIFO queue (twice `max_attempts` if that is
   more), unless SQS moves it before. With a `DeadLetterQueue` of the defaults on a standard queue that is 5 times, also with
   `max_attempts=1`, where it was once. Where that is too often, lower `max_receive_count` if the queue has a
-  redrive policy (on a FIFO queue not below twice `max_attempts`, or SQS moves messages behind it unseen), and `max_attempts` on
+  redrive policy (on a FIFO queue not below twice `max_attempts`, for the messages behind one that fails; those received together with one that
+  crashes can be dead-lettered unseen at any value: check for them and redrive them), and `max_attempts` on
   a standard queue without one or with an idempotency store. With an
-  idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, and about 9 on a FIFO queue.
+  idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, if the consumer may
+  send to its queue (fewer otherwise), and about 9 on a FIFO queue.
 * **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
   and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
   queue's length, not on the event alone.
@@ -473,7 +474,7 @@ Other changes of 0.14 that an application may notice:
 * A handler that runs an outbox relay gets a `RuntimeError`, and `run_until_idle()` raises what made its consumer fail.
   `pause()` before a start, or in between two, holds until `resume()`. A stop reaches a `run()` whose task has not begun.
 * A relay that is to stop gives a store that does not answer [30 seconds](../reference/life-cycle.md#outbox-relay), then cancels
-  the call and publishes again what it could not mark. A store whose own calls take longer needs a longer `timeout`.
+  the call and publishes again what it could not mark; as marking is tried twice, the stop can take over a minute. A store whose own calls take longer needs a longer `timeout`.
 * In Lambda, one event may reach a batch route in several batches. A payload that S3 is slow to deliver goes back for 10 seconds
   to 45 minutes, which counts as an attempt, instead of holding the invocation. A handler that does not end
   when it is cancelled no longer holds it either.
@@ -491,7 +492,7 @@ Other changes of 0.14 that an application may notice:
 
 Since 0.13, `client.run()` runs the outbox relays of its client. An application that still runs one in a task of its own gets a
 `RuntimeError` from whichever starts second. In a web application that is a task nobody awaits before the shutdown: orders
-are taken, and no consumer runs. Alarms that count `receive.failed` events no longer fire, as there is one a minute at most:
+are taken, and no consumer runs. Alarms that count `receive.failed` events no longer fire, as there is one a minute at most for the same error:
 count `consumer.stats().engine.receive_errors`.
 
 Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares
@@ -599,8 +600,8 @@ The prefix also scopes IAM permissions to one environment. A role for staging (a
 ```
 
 Where an environment provisions its own resources, add the create and update actions from
-[Provisioning → IAM permissions](provisioning.md#iam-permissions). Unless the client has
-`account_id=`, it also needs `sts:GetCallerIdentity`, which cannot be scoped to resources.
+[Provisioning → IAM permissions](provisioning.md#iam-permissions). Without
+`account_id=` the client also calls STS, which needs a route to it but no permission.
 Choose prefixes that do not start with another environment's prefix: `dev-*` also matches the
 resources of `dev-eu-`.
 
@@ -641,7 +642,8 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 | dead-lettered (`Reject`, exhausted retries, decode errors) | not listed | fanferro forwarded a copy to the dead-letter queue first (with `fanferro.dead-letter`); without one, `on_missing_queue` applies |
 | requeued | not listed | fanferro sent a copy with the next attempt number first |
 | retried (an exception, `Retry`) | listed | its visibility timeout is set to the retry policy's backoff (`ChangeMessageVisibility`; if that fails, it comes back after the queue's visibility timeout) |
-| released, not settled (`auto_ack=False`), settlement failed | listed | it comes back, after the queue's visibility timeout where the settlement failed |
+| released | listed | it comes back at once |
+| not settled (`auto_ack=False`), settlement failed | listed | it comes back after the queue's visibility timeout |
 | handler still running `timeout_margin` (1 s) before the invocation times out | listed | the handler is cancelled and has failed (`HandlerTimeoutError`): retried with the policy's backoff, or dead-lettered after its last attempt |
 | payload or certificate not fetched, or idempotency store silent, by then | listed | it goes back [as in any consumer](failure-handling.md#when-s3-or-sns-cannot-be-reached): for 10 seconds, 80 seconds, 11 minutes and 45 minutes, then `on_exhausted` |
 | handler not started by then for another reason | listed | released: it comes back at once |
@@ -672,7 +674,7 @@ without it, pass `report_batch_item_failures=False`: an invocation with failed r
 * Besides what the event source mapping needs (`sqs:ReceiveMessage`, `sqs:DeleteMessage`,
   `sqs:GetQueueAttributes`), the function's role needs `sqs:GetQueueUrl` (queue resolution, unless
   the queue is declared with `Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry
-  backoff), `sqs:SendMessage` on the dead-letter queue (and on the queue for `Requeue` and for messages that go back
+  backoff), `sqs:SendMessage`, `sqs:GetQueueUrl` and `sqs:GetQueueAttributes` on the dead-letter queue (`sqs:SendMessage` also on the queue for `Requeue` and for messages that go back
   [untried](failure-handling.md#when-s3-or-sns-cannot-be-reached)),
   `s3:GetObject` and `s3:ListBucket` on payload buckets (claim checks), and `kms:Decrypt` for encrypted queues (also
   `kms:GenerateDataKey` for those it sends to).

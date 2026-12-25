@@ -233,8 +233,7 @@ live = health.healthy(max_receive_gap=math.inf)       # not a queue that is gone
 health.not_ready()                                    # why messages wait: a metric of yours, with an alert
 ```
 
-The third line matters: neither probe tells of a relay that nobody runs or that cannot publish, nor of a `client.run()` that
-failed, whose error comes only with `await running`.
+The third line matters: neither probe tells of a relay that nobody runs or that cannot publish.
 
 Any number of relays may share a table. Don't restart a relay or watch it with code of your own: nothing that
 AWS or the database does ends it, unless you ask for that with `OutboxRelay(max_store_failures=N)`; then
@@ -291,19 +290,13 @@ of a FIFO group then goes out after later ones of its group.
 
 **A destination in trouble holds up no other.** One that accepted nothing when it was last tried is in trouble,
 whatever the reason: it refuses every message, AWS throttles or fails, or there was no answer. Its rows then wait, and
-the relay looks past up to 1,000 of them for those of other destinations, twice as far with each claim and at once. It
-is tried again with one row, after pauses that double from `poll_interval` to 10 seconds. Once another destination has
-accepted a row after the last try, they last at least twice as long as the last try took, so that tries that hang
-leave the larger part of the time to the others. So they do while there are rows of others to publish. A row for a
-destination that had none for a while may still wait for such a try to end, one `round_timeout` at most. One row that
-is accepted ends the trouble. So what waits goes out at most 10 seconds after the trouble ends, plus one
-`round_timeout` if a try without an answer is under way then. With other destinations that work, it is twice the time
-the last try took if that is longer (three `round_timeout`s in all if there was no answer), and one `round_timeout`
-later when another destination gives no answer then. While many rows wait and none can go out, rounds are further
-apart, at most 10 seconds, to spare the database; new rows for a destination that works may wait that long too. A row
-(or FIFO group) that gets no answer while others of its destination do is treated as a destination of its own from
-then on, and rows whose large payload S3 does not take as one for the bucket (while S3 gives no answer, each new one
-holds up one round first).
+the relay looks past up to 1,000 of them for those of other destinations. It is tried again with one row, after pauses that
+double from `poll_interval` to 10 seconds; one row that is accepted ends the trouble. A row (or FIFO group) that gets no answer
+while others of its destination do is treated as a destination of its own from then on, and so is a bucket that does not take large payloads.
+
+* What waits goes out at most 10 seconds after the trouble ends, or up to three `round_timeout`s after it where tries got no
+  answer (four when another destination gives none then).
+* Rows for destinations that work may wait 10 seconds as well, or one `round_timeout` while a try gets no answer.
 
 **An error of the store ends no relay**, nor the round if it was about one row. The relay pauses for longer after
 each round that fails, up to 10 seconds. Rows that were published but could not be marked are marked again after
@@ -341,7 +334,7 @@ What needs you is also an event, with an entry in the log (`fanferro.outbox`): a
 message and its recovery, a store that fails, and a row given up.
 [Observability](observability.md#outbox-relays) has their fields and the OpenTelemetry metrics. An outage that
 passes by itself is none of them. It is a `publish.failed` event, once a minute at most for each destination and
-error, and the relay is not ready after a minute of it. When AWS does not answer at all, the round ends at its
+error, and the relay is not ready after a minute of it. When AWS takes requests and does not answer them, the round ends at its
 `round_timeout`: that is a warning in the log for each such round, and no event.
 
 ```python
@@ -423,11 +416,15 @@ Make side effects and "I processed message X" one atomic step:
 async def apply(message: fanferro.Message[PaymentCaptured]) -> None:
     async with db.transaction():
         inserted = await db.execute(
-            "INSERT INTO processed_messages (id) VALUES ($1) ON CONFLICT DO NOTHING", message.id)
+            "INSERT INTO processed_messages (id) VALUES ($1) ON CONFLICT DO NOTHING",
+            f"{message.queue}:{message.id}")
         if inserted == "INSERT 0 0":
             return                                  # duplicate: already applied
         await db.execute("UPDATE balances SET ...")
 ```
+
+The queue belongs in the key: the copies of one topic message in several queues have the same id, and consumers that share the table
+would take each other's for duplicates.
 
 For handlers whose effects are not in your database, `fanferro.idempotency.IdempotencyMiddleware`
 claims the message id in a store (as the key `"<queue>:<message id>"` by default, `key=` to change
@@ -438,8 +435,8 @@ whose id another worker holds is postponed by `retry_delay` (30 s) until that cl
 or released, or expires after `lock_ttl` (15 minutes; a worker that crashed holds it that long).
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on
 standard queues the message is sent back as a copy that keeps its attempt number (which also resets
-SQS's receive count); on FIFO queues, and where the message is larger than its queue's `MaximumMessageSize` (SQS takes no
-copy then), its visibility changes, and only the consumer that postponed it
+SQS's receive count); on FIFO queues, and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or has no
+attribute to spare, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS
 counts every receive toward `max_receive_count`. So there the delay doubles with each receive, up to 15
 minutes, and lasts `lock_ttl` once the next receive is another process's last attempt, so that a crashed worker's message is
@@ -532,7 +529,7 @@ during an outage with `consumer.pause()` (e.g. from a circuit breaker hook) and 
 
 A handler that has to wait for minutes, for a confirmation or until an API is back, waits best in the handler. Heartbeats
 keep the message, and no attempt and no receive is spent, as each `Retry`, `requeue()` or `release()` would. Raise
-`concurrency` to the number of messages that may wait (a waiting handler costs little), and limit what is scarce yourself:
+`concurrency` to the number of messages that may wait (a waiting handler costs little), with `idempotent()` a `lock_ttl` longer than they may wait, and limit what is scarce yourself:
 
 ```python
 requests = asyncio.Semaphore(5)                       # at once, while hundreds of handlers wait
@@ -546,8 +543,8 @@ same id again.
 
 ## Long-running jobs
 
-Heartbeats keep messages invisible for up to 12 hours. Use `Heartbeat(max_duration=...)` to give up
-earlier, `handler_timeout` to cancel stuck handlers, and make jobs resumable. For jobs longer than
+Heartbeats keep messages invisible for up to 12 hours. Use `handler_timeout` to cancel stuck
+handlers, and make jobs resumable. (`Heartbeat(max_duration=...)` only stops the heartbeats: the handler goes on beside the redelivered message.) For jobs longer than
 12 hours, acknowledge the message and track the job elsewhere (e.g. Step Functions).
 
 ## Large documents

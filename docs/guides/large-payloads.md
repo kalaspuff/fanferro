@@ -23,7 +23,7 @@ resolve pointers before your handler runs; handlers never notice. Per destinatio
 `create_bucket=True` creates the bucket when the client provisions (`async with client` or
 `client.provision()`), the client's and those of topics and queues, each once; otherwise the
 bucket must exist (publishing fails with `NoSuchBucket`). `fanferro.testing.memory_client()` creates
-the buckets either way, unless its provisioning policy creates nothing.
+them without `create_bucket` too, when it provisions, unless its provisioning policy creates nothing.
 `Client(bucket_prefix="staging-")` prepends an environment prefix to every bucket name (opt one
 out with `prefixed=False`); see
 [Deployment → Several environments in one AWS account](deployment.md#several-environments-in-one-aws-account). The
@@ -93,7 +93,7 @@ their own. `PayloadFetch` (client option `payload_fetch=`) limits what consumers
   checksum S3 stores with it, if any; one fetched by URL is not checked beyond its size.
 
 A pointer whose payload is fetched by URL must record its SHA-256, which fanferro writes in every
-pointer: a crafted one without it fails to decode, so that whatever a host answers cannot become a
+pointer with a URL: a crafted one without it fails to decode, so that whatever a host answers cannot become a
 message body. Redirects are not followed: a URL that answers with one fails to decode, so a pointer
 cannot lead a consumer to a host outside the list.
 
@@ -147,7 +147,8 @@ library before 2.0, the Python ones with `use_legacy_attribute=True`).
 
 Objects are kept by default because SNS fan-out delivers the same pointer to several queues. Use
 an S3 lifecycle rule on the prefix (fanferro creates none, even with `create_bucket=True`), or `client.consumer(queue, delete_offloaded_payloads=True)` on
-point-to-point queues. The key is derived from the message id and the body, so publish retries
+point-to-point queues. That deletes on ack only, so keep such a rule for the objects of discarded and dead-lettered messages, and it
+does nothing with `reference="url"`, whose pointers do not name the object. The key is derived from the message id and the body, so publish retries
 of the same bytes overwrite the same object instead of creating new ones, while a message published
 again with the same id but another body (CloudEvents stamp a new time) gets its own object rather
 than replacing the one an earlier copy points to.
@@ -168,8 +169,7 @@ Take into account before enabling it:
   object. Keep a lifecycle rule's expiry well above the longest time a message can wait in the
   queue (its retention period, and the time it spends in redrive from a dead-letter queue), and
   enable the option only on point-to-point queues. Alarm on `payload.missing`: duplicates are few, so more than one
-  now and then means that messages are lost. Leave the option off where that must not happen: the message is
-  dead-lettered then.
+  now and then means that messages are lost. Leave the option off where that must not happen: a missing object is then a
+  decode failure, and the message is dead-lettered.
 * A missing bucket (`NoSuchBucket`), denied access and other errors are not affected: the message fails to
   decode (`on_decode_error`), or [goes back to its queue](failure-handling.md#when-s3-or-sns-cannot-be-reached).
-* Without the option, a missing object stays a decode failure and the message is dead-lettered.

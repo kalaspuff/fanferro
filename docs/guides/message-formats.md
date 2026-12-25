@@ -208,7 +208,7 @@ async def on_direct(message: fanferro.Message[OrderCreated]) -> None: ...  # dec
 whether tomodachi published them to a topic (delivered with or without raw message delivery) or
 sent them to a queue (`aws_sns_sqs_send_message`, which wraps the envelope in a document shaped
 like an SNS notification), and read data tomodachi compressed (`base64_gzip_json`, `gzip_proto`,
-and the older `base64` and `base64_gzip_proto`). A message's type is its `metadata.topic`, so
+and the older `base64` and `base64_gzip_proto`). A message of a tomodachi service has its `metadata.topic` as its type, so
 routes are declared for the topic name (`client.types.register(cls, "topic")` or
 `@fanferro.message_type("topic")`); messages tomodachi sent straight to a queue have no topic and
 reach the default route. `message.id` is the `message_uuid` without the service uuid in front,
