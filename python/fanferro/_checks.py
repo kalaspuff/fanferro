@@ -15,6 +15,7 @@ import sys
 import types
 import typing
 from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any, Literal
 
 from fanferro._utils import Duration, is_async_callable, seconds, unwrap_alias
@@ -148,6 +149,30 @@ def _matches(value: object, annotation: Any) -> bool:
     return any(_fits(value, member) for member in _members(annotation))
 
 
+def _misfit(value: object, annotation: Any) -> str | None:
+    """Which item of a mapping or list does not fit, in words: ``"int as the value of 'size'"``."""
+    for member in _members(annotation):
+        kind, arguments = typing.get_origin(member) or member, typing.get_args(member)
+        if not arguments or not isinstance(kind, type) or not issubclass(kind, Iterable):
+            continue
+        if issubclass(kind, Mapping):
+            for key, item in value.items() if isinstance(value, Mapping) else ():
+                if not _matches(key, arguments[0]):
+                    return f"{_got(key)} as a key"
+                if not _matches(item, arguments[1]):
+                    return f"{_got(item)} as the value of {key!r}"
+        elif isinstance(value, kind if kind is tuple else Collection) and not isinstance(value, str | bytes | Mapping):
+            for index, item in enumerate(typing.cast("Collection[object]", value)):
+                if not _matches(item, arguments[0]):
+                    return f"{_got(item)} as {'an item' if isinstance(value, AbstractSet) else f'item {index}'}"
+    return None
+
+
+def _got(value: object) -> str:
+    """What was given, but not the value: it may be a secret."""
+    return f"the class {value.__name__}" if isinstance(value, type) else type(value).__name__
+
+
 def _describe(annotation: Any) -> str:
     """What to write for an option, in words."""
     words: list[str] = []
@@ -184,12 +209,12 @@ def _check(name: str, value: object, annotation: Any) -> None:
     if _matches(value, annotation):
         return
     choices = [member for member in members if typing.get_origin(member) is Literal]
-    if isinstance(value, type):
-        got = f"the class {value.__name__}"
-    elif choices and isinstance(value, str | int | None):
+    if choices and isinstance(value, str | int | None):
         got = repr(value)
-    else:  # not the value: it may be a secret
-        got = type(value).__name__
+    elif not isinstance(value, type) and (item := _misfit(value, annotation)):  # an Enum class has items
+        got = f"{_got(value)} with {item}"
+    else:
+        got = _got(value)
     error = ConfigurationError if choices else TypeError
     raise error(f"{name} must be {_describe(annotation)}, got {got}")
 
