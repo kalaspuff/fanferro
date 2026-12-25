@@ -187,6 +187,8 @@ async def _calls_go_on_beside_a_source_that_fails(source: str, mode: str, aws: F
         await wait_for(lambda: time.time() > expires_at + 0.1, timeout=60)
         await send(client)
         assert services.distinct == 2
+        # The second attempt hides no call that was signed with credentials known to have expired.
+        assert source == "instance" or services.keys[0] not in services.refused
         return True
 
 
