@@ -139,7 +139,7 @@ all. The ones to alert on:
   there itself after `maxReceiveCount` receives, without a reason (or, without a redrive policy, until it expires). `healthy()` and
   `ready()` stay true, and no `message.dead_lettered` is emitted: this counter, the event `message.dead_letter_failed` and, while it
   takes nothing, `dead_letter_failing_since` in `health().consumers[...]` tell;
-- `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed, so the message comes
+- `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed (or no copy was sent, as the visibility had run out), so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
   failed, or was not made as the visibility had run out already, so the message comes back only when its visibility timeout runs out (the event `message.release_failed` says which message was not released).
 - `leases_lost`, `leases_lapsed` and `leases_expired`: a message may be processed twice (its receipt handle became

@@ -25,6 +25,7 @@ use super::EngineInner;
 use super::config::MAX_VISIBILITY;
 use super::lease::{LeaseEntry, LeaseStatus, is_lost};
 use super::reports::Reports;
+use super::settle::may_have_applied;
 use crate::backend::{ReceivedMessage, VisibilityChange};
 use crate::error::{AwsError, AwsErrorKind, Error};
 use crate::events::{Event, EventKind};
@@ -281,7 +282,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
                 match outcome {
                     Ok(()) => {
                         lease.extension_failures = 0;
-                        lease.extended(started, due.timeout, inner.watches_visibility());
+                        lease.extended(started, due.timeout, started);
                         lease.next_heartbeat = started + interval.min(due.timeout / 2);
                         inner.metrics.lease_extensions.inc();
                         inner.client.events().emit(EventKind::LeaseExtended, || {
@@ -319,6 +320,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
                                 .error(&error)
                             });
                         } else {
+                            lease.unsure |= may_have_applied(&error);
                             lease.extension_failures = lease.extension_failures.saturating_add(1);
                             let retry_in = retry_delay(&error, lease.extension_failures, interval);
                             lease.next_heartbeat = Instant::now() + retry_in;
@@ -334,6 +336,7 @@ async fn extend_chunk(inner: &Arc<EngineInner>, call: CancellationToken, chunk: 
             for due in &chunk {
                 if let Some(lease) = leases.get_mut(&due.id) {
                     lease.extending = None;
+                    lease.unsure |= may_have_applied(&error);
                     lease.extension_failures = lease.extension_failures.saturating_add(1);
                     let retry_in = retry_delay(&error, lease.extension_failures, interval);
                     longest = longest.max(retry_in);

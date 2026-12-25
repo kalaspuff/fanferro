@@ -758,6 +758,52 @@ async fn a_message_handed_back_too_late_is_left_to_the_consumer_that_has_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibility_timeout() {
+    // The extension failed but may have been made, or has no answer yet: the message is neither left hidden until it
+    // ends nor handed to a third consumer.
+    for failed in [true, false] {
+        let (_, engine, delivery) = throttled_changes(9).await;
+        engine.pause();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let lease = &delivery.lease;
+        {
+            let mut leases = engine.inner.leases.lock();
+            let entry = leases.get_mut(&lease.id).unwrap();
+            entry.unsure = failed;
+            entry.extending = (!failed).then(CancellationToken::new);
+        }
+        assert!(!lease.hand_back().shared, "it is not visible yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        lease.leave();
+        let message = lease.hand_back();
+        assert!(message.shared, "failed: {failed}");
+        assert_eq!(engine.inner.given_up_at(message), None);
+        assert_eq!(engine.inner.hidden_for(Duration::ZERO, message), Duration::from_secs(5));
+        lease.requeue(None, 1, None).await.unwrap_err();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_that_failed_without_an_answer_leaves_its_lease_unsure() {
+    for (kind, unsure) in [(AwsErrorKind::Transient, true), (AwsErrorKind::Throttling, false)] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(FailingVisibility::new(backend.sqs.clone()).with_error(kind, "Failed"));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        fx.send("one").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 6.0;
+            c.heartbeat.interval = Some(2.0);
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(engine.inner.leases.lock().get(&delivery.lease.id).unwrap().unsure, unsure, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_fifo_message_requeued_too_late_gets_no_copy() {
     // SQS would take the copy and refuse the delete: the message would be there twice.
     let fx = fifo_fixture(ClientConfig::default()).await;
