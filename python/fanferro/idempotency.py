@@ -8,6 +8,9 @@ handlers with side effects should be idempotent. The :class:`IdempotencyMiddlewa
   the handler hands the message back for another attempt (``message.retry()``, ``requeue()``,
   ``release()``, or ``dead_letter()``, which a redrive may undo; a message handed back without a
   delay may arrive again before the handler returned, and is then retried after ``retry_delay``);
+  With ``auto_ack=False``, a message that its handler left unsettled keeps its claim: the key is marked
+  completed or released once the message is settled (by a task the handler started), and released when it
+  comes back unsettled: its visibility timeout runs out, the consumer stops or the invocation ends;
 * completed key: the message is acknowledged without running the handler (``message.duplicate``);
 * key in progress elsewhere: the message is postponed by ``retry_delay`` seconds (another consumer
   is working on it, or crashed while holding the claim, which expires after ``lock_ttl``).
@@ -236,7 +239,8 @@ class IdempotencyMiddleware:
             than 200 characters replaced by ``"sha256:<hex digest>"`` of them, since senders choose
             ids and stores limit the length of keys).
         ttl: How long completed keys are remembered (seconds; cover your maximum redelivery window).
-        lock_ttl: How long an in-progress claim is held (should exceed the handler's run time).
+        lock_ttl: How long an in-progress claim is held (should exceed the handler's run time, and with
+            ``auto_ack=False`` that of a task that settles the message later).
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
             (postponements do not count as attempts of the retry policy). On FIFO queues, where SQS

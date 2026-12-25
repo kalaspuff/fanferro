@@ -114,7 +114,9 @@ Also `requeue(delay=...)`, `dead_letter(reason)`, `release()`, `discard(reason)`
 `auto_ack=False`, unsettled messages are left to time out: heartbeats stop and the handler slot is
 free when the handler ends, and the message can still be settled (by a task the handler started)
 until its visibility timeout runs out, while the consumer runs: once it stopped, settlements raise
-`ShutdownError` and the message comes back when its visibility timeout ends.
+`ShutdownError` and the message comes back when its visibility timeout ends. With the
+[idempotency middleware](patterns.md#idempotent-consumer-inbox), the message's id stays claimed until then, and the
+settlement also waits until the store knows of it.
 
 An explicit `await message.ack()` (or any other settlement) inside a handler resolves once SQS
 confirmed it, and the handler keeps its concurrency slot until then. Returning instead hands the
