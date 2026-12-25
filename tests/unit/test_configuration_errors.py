@@ -215,6 +215,20 @@ def test_mocks_and_objects_of_ones_own_are_taken() -> None:
     class OnlyWraps:
         def wrap(self, payload: Any) -> Any: ...
 
+    class OnlyEncodes:
+        name = "one-way"
+
+        def encode(self, value: Any) -> Any: ...
+
+    class Traced:
+        def __init__(self, function: Any) -> None:
+            self.func = function
+
+        def __call__(self, message: Any) -> Any:
+            return self.func(message)
+
+    memory_client().queue("a", codec=cast("Any", OnlyEncodes()))
+    fanferro.Router().add(Traced(_classify))
     mock: Any = Mock(return_value=None)  # it has any attribute: looking for the function of a partial never ended
     assert fanferro.RetryPolicy(classify=mock).decide(ValueError()) == "retry"
     fanferro.Client(naming=mock, envelope=cast("Any", OnlyWraps()), codecs=(codec for codec in ()))
@@ -243,6 +257,7 @@ def test_hooks_whose_result_is_used_at_once_are_no_async_functions() -> None:
     # The coroutine was no decision that anyone knew: each message was retried.
     for create in (
         lambda: fanferro.RetryPolicy(classify=_classify),  # type: ignore[arg-type]
+        lambda: fanferro.RetryPolicy(classify=functools.partial(_classify)),  # type: ignore[arg-type]
         lambda: idempotent(key=_classify),  # type: ignore[arg-type]
         lambda: fanferro.Client(naming=_classify),  # type: ignore[arg-type]
     ):

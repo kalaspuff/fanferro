@@ -214,8 +214,9 @@ def printable(text: str) -> str:
 
 def is_async_callable(function: Callable[..., Any]) -> bool:
     """Whether calling ``function`` returns a coroutine (functions, methods, callables, partials)."""
-    while isinstance(function, functools.partial):  # not hasattr(function, "func"): a Mock has any attribute
-        function = function.func
+    # A partial's, or a wrapper's of the application. Not hasattr(function, "func"): a Mock has any attribute.
+    while inspect.getattr_static(function, "func", None) is not None:
+        function = function.func  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
     if inspect.iscoroutinefunction(function):
         return True
     call = getattr(function, "__call__", None)  # noqa: B004 - callable objects with async __call__

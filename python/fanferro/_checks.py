@@ -107,8 +107,9 @@ def _fits(value: object, annotation: Any) -> bool:
         return isinstance(value, type) and (not isinstance(bound, type) or issubclass(value, bound))
     if methods := _protocol(kind):
         # Applications write these: what lacks a method that is seldom used works for them.
-        found = sum(callable(getattr(value, name, None)) for name in methods)
-        return 2 * found >= len(methods) and not isinstance(value, str | bytes)  # a string has an encode(), too
+        found = [name for name in methods if callable(getattr(value, name, None))]
+        enough = 2 * len(found) >= len(methods) or "encode" in found or "decode" in found  # a codec of one way
+        return enough and not isinstance(value, str | bytes)  # which have these, too
     if issubclass(kind, enum.StrEnum):
         return value in list(kind)  # its text will do as well
     if not issubclass(kind, Iterable) or kind is str or not arguments:
