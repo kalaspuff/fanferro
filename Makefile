@@ -9,7 +9,7 @@ help:  ## List targets
 sync:  ## Install dependencies and build the extension
 	uv sync
 
-check: lint typecheck docs-check test-rust test  ## Everything CI runs
+check: lint typecheck docs-check test-rust test  ## Most of what CI runs
 
 lint:  ## Format check and lint (Rust + Python)
 	cargo fmt --all -- --check
