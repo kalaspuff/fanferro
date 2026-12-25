@@ -1775,7 +1775,7 @@ async fn heartbeats_take_over_an_extension_shorter_than_their_interval_halfway_t
 #[tokio::test(start_paused = true)]
 async fn a_requeue_reports_the_delay_that_sqs_was_asked_for() {
     // A FIFO queue takes no delay for one message, and the event promised a minute.
-    for (fifo, asked, sent) in [(true, 60, 0.0), (false, 60, 60.0), (false, 3_600, 900.0)] {
+    for (fifo, asked, sent) in [(true, 60.0, 0.0), (false, 60.0, 60.0), (false, 0.2, 1.0), (false, 3_600.0, 900.0)] {
         let fx =
             if fifo { fifo_fixture(ClientConfig::default()).await } else { fixture(ClientConfig::default()).await };
         fx.client.events().set_enabled(&[EventKind::MessageRequeued]);
@@ -1783,7 +1783,7 @@ async fn a_requeue_reports_the_delay_that_sqs_was_asked_for() {
         let engine = fx.engine(|_| {});
         let delivery = collect(&engine, 1).await.remove(0);
         let started = tokio::time::Instant::now();
-        delivery.lease.requeue(Some(Duration::from_secs(asked)), 1, None).await.unwrap();
+        delivery.lease.requeue(Some(Duration::from_secs_f64(asked)), 1, None).await.unwrap();
         let [event] = &fx.client.events().drain(10)[..] else { panic!("one event") };
         let delay = event.fields.iter().find(|(key, _)| *key == "delay_seconds").map(|(_, value)| value.clone());
         assert_eq!(delay, Some(FieldValue::Float(sent)), "fifo: {fifo}, asked for {asked} s");
@@ -1792,6 +1792,19 @@ async fn a_requeue_reports_the_delay_that_sqs_was_asked_for() {
         copy.lease.ack().await.unwrap();
         engine.close(true).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_reports_the_whole_seconds_that_sqs_was_asked_for() {
+    let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::MessageRetryScheduled]);
+    fx.send("again").await;
+    let engine = fx.engine(|_| {});
+    collect(&engine, 1).await.remove(0).lease.nack(Duration::from_millis(1_200)).await.unwrap();
+    let [event] = &fx.client.events().drain(10)[..] else { panic!("one event") };
+    assert_eq!(event.fields.get("delay_seconds"), Some(&FieldValue::Float(2.0)));
+    assert_eq!(event.message, "message will be retried in 2s");
+    engine.close(true).await;
 }
 
 #[tokio::test(start_paused = true)]
