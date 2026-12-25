@@ -1168,7 +1168,7 @@ fn settle_tracked(delivery: Delivery, settlement: Settlement) {
         match settlement {
             Settlement::Ack => lease.ack().await,
             Settlement::DeadLetter => lease.dead_letter("handler failed", &BTreeMap::new()).await,
-            Settlement::Requeue => lease.requeue(None, 1).await,
+            Settlement::Requeue => lease.requeue(None, 1, None).await,
             Settlement::Retry => lease.nack(Duration::from_secs(1)).await,
         }
     };
@@ -1377,7 +1377,7 @@ fn settle_in_background(
         let result = match settlement {
             Deleting::Ack => lease.ack().await,
             Deleting::DeadLetter => lease.dead_letter("handler failed", &BTreeMap::new()).await,
-            Deleting::Requeue => lease.requeue(None, 1).await,
+            Deleting::Requeue => lease.requeue(None, 1, None).await,
         };
         (delivery, result)
     })
@@ -1616,7 +1616,7 @@ async fn failed_retries_releases_and_requeues_are_counted() {
     let mut next = || deliveries.next().unwrap();
     next().lease.nack(Duration::from_secs(5)).await.unwrap_err();
     next().lease.release().await.unwrap_err();
-    next().lease.requeue(None, 2).await.unwrap_err();
+    next().lease.requeue(None, 2, None).await.unwrap_err();
     drop(next()); // released in the background
     let unsettled = next(); // released by close()
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1758,7 +1758,7 @@ async fn dead_letter_and_requeue() {
             let details = BTreeMap::from([("error_type".to_string(), "ValueError".to_string())]);
             delivery.lease.dead_letter("handler failed", &details).await.unwrap();
         } else {
-            delivery.lease.requeue(Some(Duration::from_secs(2)), 1).await.unwrap();
+            delivery.lease.requeue(Some(Duration::from_secs(2)), 1, None).await.unwrap();
         }
     }
     let dead = fx.broker.queue_messages(&dlq).unwrap();
@@ -1781,6 +1781,47 @@ async fn dead_letter_and_requeue() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_whose_copy_is_too_large_goes_back_itself() {
+    // SNS delivers messages larger than the queue's MaximumMessageSize, which SQS then refuses from a sender.
+    for (code, delay, otherwise, comes_back) in [
+        ("InvalidParameterValue", 40, None, Some(40)),
+        ("AWS.SimpleQueueService.InvalidParameterValue", 40, Some(90), Some(90)),
+        ("InvalidAddress", 40, Some(90), None),
+    ] {
+        let fx = fixture(ClientConfig::default()).await;
+        fx.send("m").await;
+        let engine = fx.engine(|_| {});
+        let delivery = collect(&engine, 1).await.remove(0);
+        fx.broker.fail(Fault { times: Some(1), ..Fault::new("sqs:SendMessage", code) }).unwrap();
+        let since = Instant::now();
+        let otherwise = otherwise.map(Duration::from_secs);
+        let result = delivery.lease.requeue(Some(Duration::from_secs(delay)), 1, otherwise).await;
+        assert_eq!(
+            (result.is_ok(), delivery.lease.copy_refused()),
+            (comes_back.is_some(), comes_back.is_some()),
+            "{code}"
+        );
+        if let Some(seconds) = comes_back {
+            tokio::time::sleep(Duration::from_secs(seconds - 5)).await;
+            assert!(
+                collect(&engine, 0).await.is_empty() && engine.stats().metrics["in_flight"] == 0,
+                "{code}: too early"
+            );
+            let again = collect(&engine, 1).await.remove(0);
+            assert_eq!(again.message().system.approximate_receive_count, 2);
+            assert!(!again.message().attributes.contains_key("fanferro.attempt"));
+            let waited = since.elapsed().as_secs();
+            assert!((seconds..seconds + 25).contains(&waited), "{code}: {waited} s");
+            let metrics = engine.stats().metrics;
+            let counted = ["messages_retried", "messages_requeued", "requeue_failures"].map(|name| metrics[name]);
+            assert_eq!(counted, [1, 0, 0]);
+            again.lease.ack().await.unwrap();
+        }
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn long_numbers_are_dead_lettered_and_requeued_in_a_form_sqs_takes() {
     // docs/parity M11, M12: SQS returns 1E+40 with its 40 zeros, which it refuses from a sender.
     let fx = fixture(ClientConfig::default()).await;
@@ -1799,7 +1840,7 @@ async fn long_numbers_are_dead_lettered_and_requeued_in_a_form_sqs_takes() {
         if body(&delivery) == "dead" {
             delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
         } else {
-            delivery.lease.requeue(None, 1).await.unwrap();
+            delivery.lease.requeue(None, 1, None).await.unwrap();
         }
     }
     assert_eq!(fx.broker.queue_messages(&dlq).unwrap()[0].attributes["n"], long);
@@ -3539,9 +3580,9 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
             // No room for fanferro.dead-letter: forwarded without it.
             "dead" => delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap(),
             // fanferro.attempt is replaced.
-            "counted" => delivery.lease.requeue(None, 2).await.unwrap(),
+            "counted" => delivery.lease.requeue(None, 2, None).await.unwrap(),
             _ => {
-                let error = delivery.lease.requeue(None, 2).await.unwrap_err();
+                let error = delivery.lease.requeue(None, 2, None).await.unwrap_err();
                 assert!(error.to_string().contains("no room for fanferro.attempt"), "{error}");
             }
         }
@@ -3799,13 +3840,13 @@ async fn a_lease_is_settled_only_once() {
     let [released, retried, requeued, dead] = <[Delivery; 4]>::try_from(deliveries).ok().unwrap();
     released.lease.release().await.unwrap();
     retried.lease.nack(Duration::from_secs(5)).await.unwrap();
-    requeued.lease.requeue(None, 2).await.unwrap();
+    requeued.lease.requeue(None, 2, None).await.unwrap();
     dead.lease.dead_letter("failed", &BTreeMap::new()).await.unwrap();
     for lease in [&released.lease, &retried.lease, &requeued.lease, &dead.lease] {
         let again = [
             lease.release().await,
             lease.nack(Duration::ZERO).await,
-            lease.requeue(None, 3).await,
+            lease.requeue(None, 3, None).await,
             lease.dead_letter("again", &BTreeMap::new()).await,
             lease.ack().await,
         ];

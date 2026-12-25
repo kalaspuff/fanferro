@@ -240,6 +240,7 @@ class FakeDelivery:
         self.pointer: dict[str, Any] | None = None
         self.remaining_visibility: float = visibility_timeout
         self.lease_status: str = "active"
+        self.copy_refused: bool = False
         self.calls: list[tuple[str, dict[str, Any]]] = []
         """The delivery calls made to settle the message, in order."""
 
@@ -288,7 +289,7 @@ class FakeDelivery:
         """Records a forward to the dead-letter queue."""
         self._record("dead_letter", reason=reason, details=dict(details or {}))
 
-    async def requeue(self, attempt: int, delay: float | None = None) -> None:
+    async def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> None:
         """Records a re-enqueued copy (whose next receive is attempt ``attempt + 1``)."""
         self._record("requeue", attempt=attempt, delay=delay)
 

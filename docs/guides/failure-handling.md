@@ -86,7 +86,9 @@ consumer = client.consumer(
   receive count (a queue `RedrivePolicy` never cuts the sequence short) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers
-  emit a `config.warning`); keep `"visibility"` there.
+  emit a `config.warning`); keep `"visibility"` there. SQS refuses a copy larger than the queue's `MaximumMessageSize`,
+  which SNS deliveries need not keep to: such a message goes back itself after the same delay, as with
+  `"visibility"`, and the consumer says so once (`config.warning`).
 
 `message.attempt` counts processing attempts across both (SQS receives plus requeues; not the
 receives of FIFO messages handed back unprocessed, see [FIFO queues](consuming.md#fifo-queues)).
