@@ -178,6 +178,19 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool) -> 
         assert called == operation
 
 
+async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:
+    class Registry(fanferro.codecs.JsonCodec):
+        def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
+            raise ConnectionError("the registry is out")
+
+    client = memory_client(codecs=[Registry()])
+    consumer = client.consumer(client.queue("orders"), fails, retry=fanferro.RetryPolicy(strategy="requeue"))
+    message = build_message({"id": 1})
+    message.payload = Payload(message.data, content_type=message.content_type)
+    [(called, _)] = (await dispatch(consumer, message)).calls
+    assert called == "requeue"
+
+
 @pytest.mark.parametrize(
     ("max_attempts", "on_exhausted", "receive", "delay"),
     [

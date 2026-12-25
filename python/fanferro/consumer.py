@@ -3170,8 +3170,9 @@ class Consumer:
             error_type=type(error).__qualname__,
         )
         # A copy is no receive for ``maxReceiveCount``. Without a publisher's id it would have another key, which finds
-        # no claim once the store answers again (see _postpone()).
-        copy = self.retry_policy.strategy == "requeue" and self._copies and bool(message.payload.id)
+        # no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
+        keyless = message._unprepared is not None and not message.payload.id
+        copy = self.retry_policy.strategy == "requeue" and self._copies and not keyless
         if action == "retry" and copy:
             await self._settle_safely(message, "requeue", error, delay=delay)
         else:
