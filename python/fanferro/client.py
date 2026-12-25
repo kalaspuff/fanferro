@@ -76,6 +76,8 @@ _PUBLISH_CONCURRENCY = 8
 _REDRIVE_STOP_TIMEOUT = 30.0
 """Seconds ``client.close()`` waits for redrives and deletes to stop and release their messages: they
 let a receive in progress finish (up to 20 seconds of long polling), which would take messages otherwise."""
+_RELAYS_START_WITHIN = 10.0
+"""Seconds after a run with targets began before the client's other relays, if nothing runs them, are warned of."""
 
 
 type _Provisioned = dict[int | str, ProvisioningReport | BaseException]
@@ -440,6 +442,8 @@ class Client:
         """How often a consumer stopped: its handlers may have added to an outbox since the relay last looked."""
         self._relays: list[OutboxRelay | weakref.ref[OutboxRelay]] = []
         """Outbox relays created with this client: held weakly those that the application drives itself."""
+        self._idle_relays_told: weakref.WeakSet[OutboxRelay] = weakref.WeakSet()
+        """The relays that a warning has said nobody runs."""
         this = weakref.ref(self)  # telemetry outlives a client that is gone
         self._telemetry.watch_relays(lambda: client.relays if (client := this()) is not None else ())
         self._pump_users = 0
@@ -1407,7 +1411,8 @@ class Client:
         :meth:`stop` and :meth:`close` reach a run from this call on, also before its task has begun: it then
         starts nothing. Several runs may go on side by side, each with targets of its own (consumers in one task,
         a relay in another). They are stopped together, relays after the consumers of the other runs too, but one
-        that ends by itself ends none of the others.
+        that ends by itself ends none of the others. A relay that no run has started 10 seconds after one began
+        with targets gets a ``config.warning``: what its store holds would wait for ever.
         """
         # Not an async function: that would run no code before its task begins, and miss a stop() until then.
         run = _Run()
@@ -1421,6 +1426,7 @@ class Client:
         self._begun_runs.add(run)
         run.consumers = consumers
         cancelled = False
+        look: asyncio.TimerHandle | None = None
         remove_signal_handler = self._on_signals(run.request_stop) if install_signal_handlers else None
         try:
             for consumer in consumers:
@@ -1436,11 +1442,15 @@ class Client:
                 task.add_done_callback(run.relay_ended)
             if relays and not run.consumers and not run.relaying:  # its relays were stopped, as if they had ended
                 run.stop()
+            if targets:  # without any, it runs them all
+                look = run.loop.call_later(_RELAYS_START_WITHIN, self._warn_of_idle_relays)
             await run.stopping.wait()
         except asyncio.CancelledError:
             cancelled = True
             raise
         finally:
+            if look is not None:
+                look.cancel()
             # The handlers stay installed while consumers drain: a second signal cuts it short.
             others = False
             try:
@@ -1490,6 +1500,21 @@ class Client:
                     " not tell them apart, pass OutboxRelay(name=...)"
                 )
         return consumers, relays
+
+    def _warn_of_idle_relays(self) -> None:
+        """Tells of relays that no run has started a while after one began with other targets: nobody else would."""
+        for relay in self.relays:
+            if relay.state != "created" or relay._driven or relay in self._idle_relays_told:
+                continue
+            self._idle_relays_told.add(relay)
+            self.events.emit(
+                EventKind.CONFIG_WARNING,
+                f"outbox relay {relay.name!r} does not run, so nothing publishes what its store holds: client.run() was"
+                " given other consumers or relays and runs only those. Call it without arguments, which runs all of the"
+                " client's, or pass the relay too; client.remove(relay) if another process publishes for it."
+                " Ignore this for a relay whose run_once() you call yourself",
+                relay=relay.name,
+            )
 
     async def _other_consumers_ended(self, run: _Run) -> bool:
         """Waits for consumers outside ``run`` that are being stopped too, whose handlers add to the outbox.
