@@ -468,7 +468,7 @@ or released, or expires after `lock_ttl` (15 minutes; a worker that crashed hold
 Postponements are not processing attempts, so they never use up `RetryPolicy.max_attempts`: on
 standard queues the message is sent back as a copy that keeps its attempt number (which also resets
 SQS's receive count); on FIFO queues, with a `key=` that reads `message.sqs_message_id` (a copy
-has another), and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or would have more than
+has another), in a Lambda function with `report_batch_item_failures=False`, and where SQS takes no copy (the message is larger than its queue's `MaximumMessageSize` or would have more than
 100 attributes, or the consumer lacks `sqs:SendMessage` on the queue), its visibility changes, and only the consumer that postponed it
 leaves its next receive out of the attempt count (another consumer process counts it), and SQS
 counts every receive toward `max_receive_count`. So there the delay doubles with each receive, up to 15

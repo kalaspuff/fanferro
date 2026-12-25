@@ -125,14 +125,12 @@ consumer = client.consumer(
 * `"visibility"` (default): `ChangeMessageVisibility` to the backoff delay. Cheap; the SQS receive
   count keeps growing; delays up to 12 hours; a FIFO group is blocked while its message waits.
 * `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. The copy has another
-  `message.sqs_message_id`. Its `message.id` stays. SQS takes no copy that is larger than the
-  queue's `MaximumMessageSize` or has more than 100 attributes, `fanferro.attempt` and (without a publisher's id) `fanferro.sqs-id` included: such a
-  message goes back itself, as with `"visibility"`, and a `config.warning` says so once. Resets the SQS
+  `message.sqs_message_id`. Its `message.id` stays. Resets the SQS
   receive count (a queue `RedrivePolicy` never cuts the sequence short before `max_attempts`) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers
   emit a `config.warning`); keep `"visibility"` there. SQS refuses a copy larger than the queue's `MaximumMessageSize`,
-  which SNS deliveries need not keep to: such a message goes back itself after the same delay, as with
+  which SNS deliveries need not keep to, or with more than 100 attributes, `fanferro.attempt` and (without a publisher's id) `fanferro.sqs-id` included: such a message goes back itself after the same delay, as with
   `"visibility"`, and the consumer says so once (`config.warning`).
 
 `message.attempt` counts processing attempts across both (SQS receives plus requeues; not the

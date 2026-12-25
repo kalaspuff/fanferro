@@ -83,7 +83,7 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   | A copy without the first id (0.15) | another id with each copy: runs twice | the same | |
   | The message itself | receives count: see "The message itself" above | the same | |
   | The first id in the reason of a dead letter only | copies keep it, a redrive has to bring it back | no place in a copy | 0.15 and before redrive it under another id |
-  | The attempt in the reason of a dead letter (chosen for 98) | keeps the id, in 0.15 too | no place in a copy | the attempts are lost for `reset_attempts=False` |
+  | The attempt in the reason of a dead letter (chosen for 98) | keeps the id, in 0.15 too | no place in a copy | the attempts are lost for `reset_attempts=False`; a redrive of 0.15 does not recognise the letter if it comes back, and moves it again |
   | The first id in the data type of the attempt (`Number.<id>`), which SQS does not interpret | keeps the id | keeps the id | 0.15 reads the attempt and not the id, so it is another first step and a second place to read for good |
   | No attempt on copies that spent none | | keeps the id until the first attempt is spent, then goes back itself | a rule more; 0.15 cannot requeue such a copy |
 
@@ -105,7 +105,8 @@ in S3, those that need nothing of it went from over 1,000 a second to 0.2 to 2 a
   forth between releases). They do not unwrap a notification that has it, and to them each copy is another message: they find no claim of a later version and run
   it at once. Their redrive takes a dead letter that comes back with the attribute, but did not have it before, for another message and moves it once more. So all of
   them go to 0.15.0 first, or stop before those of 0.16 start.
-* While 0.15 runs beside a later version, it dead-letters a copy with 98 attributes of its own without the reason.
+* While 0.15 runs beside a later version, it dead-letters a copy with 98 attributes of its own without the reason, and its redrive moves the dead letters of such
+  messages from a later version again for as long as they fail. So whoever redrives those is upgraded first.
 * It takes up to 57 bytes, so a message without a publisher's id that is that close to its queue's `MaximumMessageSize` goes back itself, where a copy still fitted before.
 * A key made of `message.sqs_message_id` is another for each copy: with a source or codec out, such a message still escapes its claim.
 * Consumers need `s3:ListBucket`. Without it S3 denies access to an object that does not exist, so its message waits

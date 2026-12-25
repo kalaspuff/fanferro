@@ -421,7 +421,7 @@ The rows add up: from 0.11, read those of 0.12 to 0.15 too, like the notes for e
 
 | From | What needs the order |
 | --- | --- |
-| 0.15 | Nothing: consumers of both versions read each other's copies, also after a rollback. (Only a message with 98 attributes and without a publisher's id gets no reason if 0.15 dead-letters it after this version sent it back: pass `redrive()` the queue.) |
+| 0.15 | Nothing, unless messages have 98 attributes or more and no publisher's id: consumers of both versions read each other's copies, also after a rollback. With such messages, upgrade whoever calls `redrive()` first and roll them back last, once no consumer of this version runs: a redrive of 0.15 moves such a message again and again while its handler fails, as it does not recognise the dead letters of this version. And 0.15 gives no reason to one that it dead-letters after this version sent it back: pass `redrive()` the queue. |
 | 0.14 and before | Consumers of queues with messages that have no publisher's id (from boto3, S3, EventBridge and other AWS services, not from fanferro, but for CloudEvents while their payload or certificate cannot be fetched): **upgrade them all to 0.15.0 first, or stop the old ones before the new ones start.** Copies that this version sends back to the queue name the first SQS id of such a message (`fanferro.sqs-id`), so that `message.id` stays. Consumers before 0.15 give each copy another `message.id`, so they find no idempotency claim and may run a message beside the worker that holds it, or once more. And where SNS delivers without raw delivery, they do not unwrap such a copy: a handler that takes any type gets SNS's document as its body, and others leave it to `on_unroutable`. Whoever calls `redrive()` belongs to them: a redrive before 0.15 may move such a message a second time if it is dead-lettered again. |
 | 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
 | 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
@@ -465,13 +465,14 @@ def first_id(message: fanferro.Message[object]) -> str:
 
 ### What each version changed
 
-Since 0.16, all copies of a message keep its `message.id`, also where SNS wrapped it and where the message has 98 attributes:
+Since 0.16, all copies that a consumer sends back to its queue keep the `message.id`, also where SNS wrapped the message and where it has 98 attributes:
 
 * **Messages without a publisher's id go back as copies** where 0.15 sent them back themselves: while another worker holds their claim, and with
-  `strategy="requeue"` while the store is out. So an outage or a crashed worker no longer uses up `maxReceiveCount`, and `message.requeued` tells of it
-  instead of `message.retry_scheduled`, on standard queues. Only with a `key=` that reads `message.sqs_message_id` they still go back themselves.
+  `strategy="requeue"` while the store is out. So neither uses up `maxReceiveCount`, and `message.requeued` tells of it
+  instead of `message.retry_scheduled`. As for all messages, this is on standard queues, with `sqs:SendMessage` on the queue, not in a Lambda function with
+  `report_batch_item_failures=False`, and not with a `key=` that reads `message.sqs_message_id`: there they still go back themselves.
 * **A message whose copy would have more than 100 attributes goes back itself**, with its delay. That is one with 100 attributes, or 99
-  and no publisher's id. `strategy="requeue"` failed for 100, and gave the copy of 99 another `message.id`. A `config.warning` says so
+  and no publisher's id (or one that only an envelope of your own, written in Python, finds in the body). `strategy="requeue"` failed for 100, and gave the copy of 99 another `message.id`. A `config.warning` says so
   once, as the receives count towards `maxReceiveCount`.
 * A dead letter with 98 attributes of its own and a `fanferro.sqs-id` has no `fanferro.attempt`: `dead_letter_info.attempt` tells it.
 

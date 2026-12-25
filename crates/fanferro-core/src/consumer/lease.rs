@@ -655,7 +655,12 @@ impl Lease {
             let too_large =
                 |attributes: &_| message.body.len() + attributes_encoded_len(attributes) > SQS_MAX_MESSAGE_SIZE;
             // The reason, and where to redrive the message to, matter more than the SQS id that it had first.
-            if too_large(&attributes) && (attributes.remove(reserved::SQS_ID).is_none() || too_large(&attributes)) {
+            if too_large(&attributes) && attributes.remove(reserved::SQS_ID).is_some() {
+                // Its place is the attempt's again.
+                attributes
+                    .extend(plain.get_key_value(reserved::ATTEMPT).map(|(name, value)| (name.clone(), value.clone())));
+            }
+            if too_large(&attributes) {
                 attributes.clone_from(&plain);
             }
         }

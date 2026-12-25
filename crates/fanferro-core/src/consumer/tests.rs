@@ -4044,15 +4044,21 @@ async fn a_message_keeps_its_first_sqs_id_whatever_the_number_of_its_attributes(
         // The publisher's id and an attempt fill the hundred here, as before.
         assert_eq!(letter.attributes.contains_key(reserved::DEAD_LETTER), count < 98 || !publishers, "{case}");
     }
-    // So near the size limit that only one of the two fits.
-    let named = MessageAttributes::from([(reserved::SQS_ID.to_string(), AttributeValue::string("1".repeat(300)))]);
-    let request =
-        SendRequest { body: "x".repeat(SQS_MAX_MESSAGE_SIZE - 500), attributes: named, ..SendRequest::default() };
-    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
-    collect(&engine, 1).await.remove(0).lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
-    let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
-    assert!(!letter.attributes.contains_key(reserved::SQS_ID));
-    assert!(letter.attributes.contains_key(reserved::DEAD_LETTER));
+    // So near the size limit that only one of the two fits: the attempt, by which a redrive knows a copy, stays then.
+    for count in [0, 98] {
+        let mut attributes: MessageAttributes =
+            (0..count).map(|index| (format!("a{index}"), AttributeValue::string("x"))).collect();
+        attributes.insert(reserved::SQS_ID.into(), AttributeValue::string("1".repeat(300)));
+        attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number("1"));
+        let body = "x".repeat(SQS_MAX_MESSAGE_SIZE - attributes_encoded_len(&attributes) - 100);
+        let request = SendRequest { body, attributes, ..SendRequest::default() };
+        fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+        collect(&engine, 1).await.remove(0).lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
+        assert!(!letter.attributes.contains_key(reserved::SQS_ID), "{count}");
+        assert!(letter.attributes.contains_key(reserved::DEAD_LETTER), "{count}");
+        assert!(letter.attributes.contains_key(reserved::ATTEMPT), "{count}");
+    }
     engine.close(true).await;
 }
 
