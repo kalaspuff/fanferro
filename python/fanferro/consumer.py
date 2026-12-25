@@ -427,10 +427,13 @@ class _Settler:
     async def _send_back_copy(self, message: Message[Any], attempt: int, delay: float, otherwise: float) -> None:
         """Sends a copy in place of the message, which itself comes back after ``otherwise`` if it is too large."""
         copy_after, back_after = min(delay, _MAX_REQUEUE_DELAY), min(otherwise, _MAX_VISIBILITY_DELAY)
-        await self._call(message, lambda delivery: delivery.requeue(attempt, copy_after, otherwise=back_after))
-        if self._delivery(message).copy_refused:
-            message.outcome = "retried"
-            self._consumer._warn_of_refused_copy(message)
+        delivery = self._delivery(message)
+        try:
+            await self._call(message, lambda delivery: delivery.requeue(attempt, copy_after, otherwise=back_after))
+        finally:  # also when the message could not go back itself either
+            if delivery.copy_refused:
+                message.outcome = "retried"
+                self._consumer._warn_of_refused_copy(message)
 
     async def dead_letter(self, message: Message[Any], reason: str, error: BaseException | None) -> None:
         consumer = self._consumer
@@ -2753,9 +2756,11 @@ class Consumer:
             if copy:
                 # The copy's receive is attempt (attempt - 1) + 1: the same attempt as this one.
                 attempt = message.attempt - 1
-                await self._settler_of(message)._send_back_copy(message, attempt, delay, itself_after)
-                if delivery.copy_refused:
-                    self._note_handed_back(delivery)
+                try:
+                    await self._settler_of(message)._send_back_copy(message, attempt, delay, itself_after)
+                finally:
+                    if delivery.copy_refused:
+                        self._note_handed_back(delivery)
             else:
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
                 await self._settler_of(message)._call(
@@ -2770,7 +2775,8 @@ class Consumer:
             )
         except FanferroError as settle_error:
             # Refused credentials are access errors too, but they pass, and a receive needs them as well.
-            if copy and isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or ""):
+            denied = isinstance(settle_error, AccessDeniedError) and "AccessDenied" in (settle_error.code or "")
+            if denied and copy and not delivery.copy_refused:  # else it is the visibility change that was denied
                 self._note_handed_back(delivery)  # its next receive here is not an attempt
                 # The consumer needs no permission to send to its queue otherwise.
                 now = time.monotonic()

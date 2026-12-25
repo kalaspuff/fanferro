@@ -1231,6 +1231,37 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
     assert len([event for event in warnings if "refused the copy" in event.message]) == 1
 
 
+async def test_a_claimed_message_is_not_tried_by_a_copy_and_a_visibility_change_that_are_refused(name: Any) -> None:
+    broker = fanferro.MemoryBroker()
+    client = fanferro.testing.memory_client(broker=broker)
+    warnings: list[fanferro.Event] = []
+    errors: list[fanferro.Event] = []
+    client.on("config.warning", warnings.append)
+    client.on("consumer.error", errors.append)
+    queue = client.queue(
+        name("small"), attributes=fanferro.QueueAttributes(visibility_timeout=1, max_message_size=1024)
+    )
+    topic = client.topic(name("events"))
+    client.subscription(topic, queue)
+    store = InMemoryIdempotencyStore()
+    await store.claim("taken", lock_ttl=2)
+    attempts: list[int] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+
+    middleware = [idempotent(store, key=lambda message: "taken", lock_ttl=2, retry_delay=1)]
+    consumer = client.consumer(queue, handler, wait_time=1, heartbeat=False, middleware=middleware)
+    async with client:
+        await topic.publish({"text": "x" * 3000})
+        with broker.fail("sqs:ChangeMessageVisibility", code="AccessDenied", times=1) as fault:
+            await consume_until(consumer, lambda: bool(attempts), timeout=20)
+    assert fault.failures == 1
+    assert len(errors) == 1, "the message came back after its visibility timeout"
+    assert attempts == [1]
+    assert len([event for event in warnings if "refused the copy" in event.message]) == 1
+
+
 @pytest.mark.parametrize("by", ["policy", "action", "call"])
 async def test_a_message_too_large_for_a_copy_is_retried_with_its_delay(
     memory_client: fanferro.Client, name: Any, by: str
