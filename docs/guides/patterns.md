@@ -481,7 +481,7 @@ again. With [`auto_ack=False`](consuming.md#settling-explicitly), a message that
 settles it later: the id is completed or released with the settlement, and released when the message comes back unsettled
 (up to a second before its visibility timeout runs out, when the consumer stops or the Lambda invocation ends). Give such a task a
 longer `lock_ttl` than it takes, and let it call `message.extend()` in good time: once the id is free, a copy of the message may
-run beside it. When a stop cancels a message whose handler is done, the store is told all the same, for up to 5 seconds;
+run beside it. A handler that fails after `lock_ttl` leaves the claim alone too, which may be another delivery's by then. When a stop cancels a message whose handler is done, the store is told all the same, for up to 5 seconds;
 only the release of a message that was handed back is not repeated, so its claim may last until `lock_ttl`. When the store fails to mark an id completed after the handler succeeded, the message is
 still acknowledged and the error reported (`consumer.error`): its claim then expires after
 `lock_ttl`. `InMemoryIdempotencyStore` suits tests and single-process workers. It forgets

@@ -74,8 +74,8 @@ pub(crate) struct SettleCommand {
     /// while fewer are pending, some of them were sent already, and their completion will soon
     /// make room for handlers that settle more.
     pub waiting_handlers: Option<usize>,
-    /// When the message becomes visible by itself, if known. A retry or release that SQS did not take until then is
-    /// given up: another consumer may hold the message, and the change would make it visible for a third.
+    /// When the message becomes visible by itself, if that ends its hand-back (`EngineInner::given_up_at`). A retry or release is not sent after that, nor sent again:
+    /// another consumer may hold the message, and the change would make it visible for a third.
     pub visible_until: Option<Instant>,
     /// When the command was queued (the linger counts from the oldest pending command).
     pub queued_at: Instant,
@@ -292,6 +292,7 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
     let max_attempts = retry.max_attempts.max(1);
     let mut attempt = 0;
     let mut refused = None;
+    pending = leave_visible(pending, None);
     while !pending.is_empty() {
         let is_delete = pending[0].kind == SettleKind::Delete;
         let operation = if is_delete { "DeleteMessageBatch" } else { "ChangeMessageVisibilityBatch" };
@@ -364,17 +365,35 @@ async fn flush(context: &SettleContext, mut pending: Vec<SettleCommand>) {
             () = give_up.cancelled() => {}
         }
         attempt += 1;
-        let now = Instant::now();
-        let (late, in_time): (Vec<_>, Vec<_>) = pending.into_iter().partition(|command| {
-            matches!(command.kind, SettleKind::Visibility(_)) && command.visible_until.is_some_and(|until| until <= now)
-        });
-        for command in late {
-            let refused = refused.as_ref().map(ToString::to_string).unwrap_or_default();
-            let text = format!("SQS did not take the change before the visibility of the message ran out: {refused}");
-            reply(command, Err(Error::Lease(text)));
-        }
-        pending = in_time;
+        pending = leave_visible(pending, refused.as_ref());
     }
+}
+
+/// Fails the retries and releases of messages that are visible by themselves by now, and returns the other commands.
+fn leave_visible(commands: Vec<SettleCommand>, refused: Option<&Error>) -> Vec<SettleCommand> {
+    let now = Instant::now();
+    let (late, in_time): (Vec<_>, Vec<_>) = commands.into_iter().partition(|command| {
+        matches!(command.kind, SettleKind::Visibility(_)) && command.visible_until.is_some_and(|until| until <= now)
+    });
+    for command in late {
+        let error = match refused {
+            Some(refused) => Error::Lease(format!(
+                "SQS did not take the change before the visibility of the message ran out: {refused}"
+            )),
+            None => too_late(),
+        };
+        reply(command, Err(error));
+    }
+    in_time
+}
+
+/// Why a message whose visibility ran out while it was held is not handed back.
+pub(crate) fn too_late() -> Error {
+    Error::Lease(
+        "the visibility of the message ran out before it was handed back, so another consumer may hold it: it is left \
+         to come back by itself"
+            .into(),
+    )
 }
 
 #[cfg(test)]

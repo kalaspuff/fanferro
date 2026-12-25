@@ -667,8 +667,8 @@ async fn throttled_changes(passing: usize) -> (Arc<FailingVisibility>, ConsumerE
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_throttled_change_of_a_message_that_is_visible_again_is_tried_once() {
-    for (waited, expected) in [(0, 3), (6, 1)] {
+async fn a_change_of_a_message_that_is_visible_again_is_not_sent() {
+    for (waited, expected) in [(0, 3), (6, 0)] {
         for how in ["retry", "left", "dropped", "closed"] {
             let (throttled, engine, delivery) = throttled_changes(0).await;
             tokio::time::sleep(Duration::from_secs(waited)).await;
@@ -693,8 +693,222 @@ async fn a_throttled_change_of_a_message_that_is_visible_again_is_tried_once() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_message_handed_back_too_late_is_left_to_the_consumer_that_has_it() {
+    // A standard queue takes the earlier receipt handle, and would hand the message to a third.
+    for how in ["retry", "requeue", "release", "left", "dropped", "closed", "in time"] {
+        let fx = fixture(ClientConfig::default()).await;
+        fx.send("slow").await;
+        let engine = |fx: &Fixture| {
+            fx.engine(|c| {
+                c.visibility_timeout = 5.0;
+                c.heartbeat.enabled = false;
+                c.max_in_flight = 1;
+            })
+        };
+        let first = engine(&fx);
+        let slow = collect(&first, 1).await.remove(0);
+        first.pause();
+        if how == "in time" {
+            slow.lease.nack(Duration::ZERO).await.unwrap();
+        }
+        let second = engine(&fx);
+        let held = collect(&second, 1).await.remove(0);
+        assert_eq!(held.lease.message().system.approximate_receive_count, 2);
+        let failures = match how {
+            "retry" => {
+                let error = slow.lease.nack(Duration::ZERO).await.unwrap_err();
+                assert!(matches!(&error, Error::Lease(text) if text.contains("another consumer")), "{error:?}");
+                "retry_failures"
+            }
+            "requeue" => {
+                let error = slow.lease.requeue(None, 1, None).await.unwrap_err();
+                assert!(matches!(&error, Error::Lease(text) if text.contains("another consumer")), "{error:?}");
+                "requeue_failures"
+            }
+            "release" => {
+                slow.lease.release().await.unwrap_err();
+                "release_failures"
+            }
+            "left" => {
+                slow.lease.leave();
+                slow.lease.nack(Duration::ZERO).await.unwrap_err();
+                "retry_failures"
+            }
+            "dropped" => {
+                drop(slow);
+                "release_failures"
+            }
+            "closed" => {
+                first.close(true).await;
+                "release_failures"
+            }
+            _ => "",
+        };
+        let third = engine(&fx);
+        assert!(collect_within(&third, 1, Duration::from_secs(3)).await.is_empty(), "{how}: a third consumer has it");
+        if !failures.is_empty() {
+            assert_eq!(first.stats().metrics[failures], 1, "{how}");
+        }
+        held.lease.ack().await.unwrap();
+        assert!(fx.stored().is_empty(), "{how}");
+        for engine in [first, second, third] {
+            engine.close(true).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibility_timeout() {
+    // The extension failed but may have been made, or has no answer yet: the message is neither left hidden until it
+    // ends nor handed to a third consumer.
+    for (failed, leave_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (_, engine, delivery) = throttled_changes(9).await;
+        engine.pause();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let lease = &delivery.lease;
+        {
+            let mut leases = engine.inner.leases.lock();
+            let entry = leases.get_mut(&lease.id).unwrap();
+            entry.unsure = failed;
+            entry.extending = (!failed).then(CancellationToken::new);
+        }
+        assert!(!lease.hand_back().is_shared(), "it is not visible yet");
+        if leave_first {
+            lease.leave();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        lease.leave();
+        let message = lease.hand_back();
+        assert!(message.is_shared(), "failed: {failed}, left first: {leave_first}");
+        assert_eq!(engine.inner.given_up_at(message), None);
+        assert_eq!(engine.inner.hidden_for(Duration::ZERO, message), Duration::from_secs(5));
+        lease.requeue(None, 1, None).await.unwrap_err();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requeue_waits_for_an_extension_that_is_overdue() {
+    for (fifo, extended, copied) in [(true, true, true), (true, false, false), (false, false, false)] {
+        let fx =
+            if fifo { fifo_fixture(ClientConfig::default()).await } else { fixture(ClientConfig::default()).await };
+        fx.send("slow").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 5.0;
+            c.heartbeat.enabled = false;
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        engine.pause();
+        let (id, answered) = (delivery.lease.id, CancellationToken::new());
+        engine.inner.leases.lock().get_mut(&id).unwrap().extending = Some(answered.clone());
+        if extended {
+            let handle = delivery.lease.message().receipt_handle.clone();
+            let change = crate::backend::VisibilityChange { receipt_handle: handle, timeout: Duration::from_secs(60) };
+            fx.client.backend().sqs.change_visibility_batch(&fx.url, vec![change]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let requeue = async { delivery.lease.requeue(None, 1, None).await };
+        let answer = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut leases = engine.inner.leases.lock();
+            let entry = leases.get_mut(&id).unwrap();
+            entry.extending = None;
+            if extended {
+                let started = entry.received_at;
+                entry.extended(started, Duration::from_secs(60), started);
+            }
+            answered.cancel();
+        };
+        let (result, ()) = tokio::join!(requeue, answer);
+        assert_eq!(result.is_ok(), copied, "fifo: {fifo}, extended: {extended}: {result:?}");
+        assert_eq!(fx.stored().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_that_failed_without_an_answer_leaves_its_lease_unsure() {
+    for (kind, unsure) in [(AwsErrorKind::Transient, true), (AwsErrorKind::Throttling, false)] {
+        let broker = MemoryBroker::new("us-east-1", "000000000000");
+        let mut backend = broker.backend();
+        backend.sqs = Arc::new(FailingVisibility::new(backend.sqs.clone()).with_error(kind, "Failed"));
+        let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+        let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+        let fx = Fixture { broker, client, url };
+        fx.send("one").await;
+        let engine = fx.engine(|c| {
+            c.visibility_timeout = 6.0;
+            c.heartbeat.interval = Some(2.0);
+        });
+        let delivery = collect(&engine, 1).await.remove(0);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(engine.inner.leases.lock().get(&delivery.lease.id).unwrap().unsure, unsure, "{kind:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fifo_message_requeued_too_late_gets_no_copy() {
+    // SQS would take the copy and refuse the delete: the message would be there twice.
+    let fx = fifo_fixture(ClientConfig::default()).await;
+    fx.send("slow").await;
+    let engine = fx.engine(|c| {
+        c.visibility_timeout = 5.0;
+        c.heartbeat.enabled = false;
+    });
+    let delivery = collect(&engine, 1).await.remove(0);
+    engine.pause();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    delivery.lease.requeue(None, 1, None).await.unwrap_err();
+    assert_eq!(fx.stored().len(), 1);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_extended_after_it_was_visible_stays_hidden_for_a_visibility_timeout() {
+    // Another consumer may have received it in between, and the extension went to its lease. Alone, the message is not
+    // to wait for the end of the extension.
+    for how in ["retry", "left", "release", "dropped", "closed", "requeue"] {
+        let (_, engine, delivery) = throttled_changes(9).await;
+        engine.pause();
+        let (client, queue) = (engine.inner.client.clone(), engine.inner.settings.queue_url.clone());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        if how == "left" {
+            delivery.lease.leave();
+        }
+        delivery.lease.extend(Duration::from_secs(600)).await.unwrap();
+        let handed_back = Instant::now();
+        let hidden = match how {
+            "retry" | "left" => {
+                delivery.lease.nack(Duration::ZERO).await.unwrap();
+                5
+            }
+            "release" => {
+                delivery.lease.release().await.unwrap();
+                5
+            }
+            "requeue" => {
+                delivery.lease.requeue(None, 1, None).await.unwrap_err();
+                600
+            }
+            "dropped" => {
+                drop(delivery);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                5
+            }
+            _ => {
+                engine.close(true).await;
+                5
+            }
+        };
+        let other = ConsumerEngine::new(&client, ConsumerConfig::new(queue)).unwrap();
+        other.start().unwrap();
+        assert_eq!(collect_within(&other, 1, Duration::from_secs(700)).await.len(), 1);
+        let waited = handed_back.elapsed().as_secs_f64();
+        assert!((waited - f64::from(hidden)).abs() < 1.5, "{how}: {waited} s");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_extension_of_a_message_that_was_left_tells_when_it_is_visible_again() {
-    for (extended, waited, expected) in [(30, 6, 3), (1, 3, 1)] {
+    for (extended, waited, expected) in [(30, 6, 3), (1, 3, 0)] {
         let (throttled, _engine, delivery) = throttled_changes(1).await;
         delivery.lease.leave();
         delivery.lease.extend(Duration::from_secs(extended)).await.unwrap();

@@ -703,7 +703,8 @@ class Message[T]:
 
         Raises:
             ConfigurationError: If ``delay`` is negative or NaN (the message stays unsettled).
-            LeaseError: If the message was already settled.
+            LeaseError: If the message was already settled, or, when awaited, if its visibility ran out before: another
+                consumer may have it then, and it comes back by itself, without the delay.
         """
         delay = optional_seconds(delay, "delay")  # before _begin: an invalid delay settles nothing
         settler = self._begin("retried")
@@ -719,7 +720,8 @@ class Message[T]:
 
         Raises:
             ConfigurationError: If ``delay`` is negative or NaN (the message stays unsettled).
-            LeaseError: If the message was already settled.
+            LeaseError: If the message was already settled, or, when awaited, if its visibility ran out before: another
+                consumer may have it then, and it comes back by itself, without the delay.
         """
         delay = optional_seconds(delay, "delay")  # before _begin: an invalid delay settles nothing
         settler = self._begin("requeued")
@@ -741,6 +743,10 @@ class Message[T]:
         SQS counts the receive, so it counts as an attempt: a message released at its last one is given up
         when it comes back (``DeadLetterPolicy.on_exhausted``), or may run again if it comes back to another consumer or
         before this handler has returned.
+
+        Raises:
+            LeaseError: If the message was already settled, or, when awaited, if its visibility ran out before: another
+                consumer may have it then, and it comes back by itself.
         """
         settler = self._begin("released")
         return self._start("release", settler.release(self) if settler is not None else None)

@@ -68,7 +68,7 @@ use crate::transport::sns_signature::is_served_in;
 use crate::types::attributes::{md5_of_attributes, md5_of_body};
 use crate::types::{Payload, reserved};
 use config::Settings;
-use lease::LeaseEntry;
+use lease::{HandBack, LeaseEntry};
 use reports::Reports;
 use settle::{Reply, SettleCommand, SettleKind, SettleQueue};
 
@@ -708,13 +708,39 @@ impl EngineInner {
             // Someone else received the messages, at a time and with a visibility timeout the
             // engine does not know: their lapses cannot be told.
             lapsed: self.settings.external,
+            shared: false,
+            unsure: false,
         }
     }
 
-    /// When the message of a lease becomes visible by itself (`None`: whoever received it knows, or an extension may
-    /// have changed it: one that was in flight as the entry was removed does not write its outcome there).
-    pub(crate) fn visible_until(&self, entry: &LeaseEntry) -> Option<Instant> {
-        (!self.settings.external && entry.extending.is_none()).then_some(entry.visible_until)
+    /// What the clock tells of a held message that is to go back: nothing if someone else received it (`external`).
+    /// Whether another consumer may have it is seen when it goes back, which may be much later. A FIFO queue tells
+    /// itself: it refuses the receipt handle of a message that was visible.
+    pub(crate) fn hand_back(&self, entry: &LeaseEntry) -> HandBack {
+        if self.settings.external {
+            return HandBack::default();
+        }
+        HandBack {
+            visible_until: Some(entry.visible_until),
+            shared: !self.settings.fifo && entry.shared,
+            unsure: !self.settings.fifo && entry.unsure,
+            in_flight: !self.settings.fifo && entry.extending.is_some(),
+        }
+    }
+
+    /// When a retry or release is given up ([`SettleCommand::visible_until`]): not that of a message which
+    /// may be another's, as it takes nothing from anyone ([`Self::hidden_for`]), or which an extension in flight likely
+    /// hides, nor on a FIFO queue, which refuses the receipt handle itself.
+    pub(crate) fn given_up_at(&self, message: HandBack) -> Option<Instant> {
+        message.visible_until.filter(|_| !message.is_shared() && !message.in_flight && !self.settings.fifo)
+    }
+
+    /// How long a message that goes back stays hidden, if `delay` is asked for. One that may be shared with another
+    /// consumer stays so for a whole visibility timeout: long enough for a lease of the other that its heartbeats
+    /// extend, or that nothing extended.
+    pub(crate) fn hidden_for(&self, delay: Duration, message: HandBack) -> Duration {
+        let delay = self.visibility_floor(delay);
+        if message.is_shared() { delay.max(self.settings.visibility_timeout) } else { delay }
     }
 
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it
@@ -1545,14 +1571,14 @@ impl ConsumerEngine {
             let mut replies = Vec::new();
             for (entry, outcome) in remaining {
                 let (reply, receiver) = tokio::sync::oneshot::channel();
-                let visible_until = self.inner.visible_until(&entry);
+                let hand_back = self.inner.hand_back(&entry);
                 let mut command = SettleCommand::new(
                     entry.message.receipt_handle.clone(),
-                    SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO)),
+                    SettleKind::Visibility(self.inner.hidden_for(Duration::ZERO, hand_back)),
                     Some(Reply::Channel(reply)),
                 );
                 command.urgent = true;
-                command.visible_until = visible_until;
+                command.visible_until = self.inner.given_up_at(hand_back);
                 // Refused by a queue that has closed, it drops the reply, which is reported as a failure below.
                 let _ = queue.push(command);
                 replies.push((entry.message, receiver, outcome));

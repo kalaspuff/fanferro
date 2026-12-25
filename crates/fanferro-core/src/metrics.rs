@@ -129,7 +129,7 @@ metric_set! {
         retry_failures: Counter,
         /// Messages re-enqueued as new messages.
         messages_requeued: Counter,
-        /// Requeues that failed (the copy could not be sent, or the original not deleted).
+        /// Requeues that failed (the copy could not be sent, or was not, as the visibility had run out, or the original was not deleted).
         requeue_failures: Counter,
         /// Messages forwarded to the dead-letter queue.
         messages_dead_lettered: Counter,

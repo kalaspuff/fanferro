@@ -476,6 +476,17 @@ Since 0.16, all copies that a consumer sends back to its queue keep the `message
   once, as the receives count towards `maxReceiveCount`.
 * A dead letter with 98 attributes of its own and a `fanferro.sqs-id` has no `fanferro.attempt`: `dead_letter_info.attempt` tells it.
 
+Also since 0.16, a message whose visibility ran out while a handler had it is no longer handed on to a third consumer beside the second:
+
+* **`await message.retry()`, `requeue()` and `release()` raise `LeaseError` after that, on standard queues too**, where they returned before
+  ([visibility and heartbeats](consuming.md#visibility-and-heartbeats)). A handler has nothing to do about it: the message comes back by itself, without
+  the delay it asked for. What follows the call does not run, though, and a handler that lets the error out counts as failed (`message.failed`), so catch
+  `fanferro.LeaseError` where that matters. A handler that raises instead has `message.ack_failed` beside its `message.failed`.
+* **Look for such handlers before you upgrade:** `lease.lapsed` names each message whose visibility ran out (`leases_lapsed` in
+  `consumer.stats().engine` counts them; since 0.11). They need heartbeats, a longer visibility timeout or a longer `Heartbeat(max_duration=...)`: a second consumer runs their messages
+  in any version.
+* **`failed` in `consumer.stats()` rises** where handlers call `message.retry()` or `message.requeue()` at the last attempt: these count now, as their `message.failed` always told.
+
 Since 0.15, options and headers are checked, and what fanferro tells of its messages has changed:
 
 * **Options of a wrong type are refused** when they are set, with `TypeError` (`ConfigurationError` where an option has a set of choices): also text

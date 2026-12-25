@@ -27,7 +27,7 @@ use tokio_util::task::TaskTracker;
 
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
-use super::settle::{Reply, SettleCommand, SettleKind, gave_up, unless_given_up};
+use super::settle::{Reply, SettleCommand, SettleKind, gave_up, may_have_applied, too_late, unless_given_up};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
@@ -92,9 +92,58 @@ pub(crate) struct LeaseEntry {
     /// The visibility ran out while the lease was held, and was reported (once per lease, see
     /// [`LeaseEntry::lapse`]); set from the start where the engine cannot tell (`external`).
     pub lapsed: bool,
+    /// The message was visible for a while before it was extended again: another consumer may have received it.
+    pub shared: bool,
+    /// An extension since the last that succeeded may have been applied, although it failed.
+    pub unsure: bool,
+}
+
+/// What the clock tells of a message that is to go back ([`EngineInner::hand_back`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HandBack {
+    /// When it becomes visible by itself, or did, as far as SQS answered (`None`: whoever received it knows).
+    pub visible_until: Option<Instant>,
+    /// It was visible for a while before it was extended again.
+    pub shared: bool,
+    /// An extension that failed without an answer may hide it for longer.
+    pub unsure: bool,
+    /// An extension was in flight as its lease was given up, which likely hides it for longer.
+    pub in_flight: bool,
+}
+
+impl HandBack {
+    /// Whether its visibility has run out by now, unless an extension that is not known of was made.
+    fn ran_out(self) -> bool {
+        self.visible_until.is_some_and(|until| until <= Instant::now())
+    }
+
+    /// Whether another consumer may have received it although it may be hidden now.
+    pub(crate) fn is_shared(self) -> bool {
+        self.shared || ((self.unsure || self.in_flight) && self.ran_out())
+    }
+
+    /// Whether another consumer may have the message by now.
+    fn may_be_taken(self) -> bool {
+        self.shared || self.ran_out()
+    }
+
+    /// Notes an extension by `timeout` that was sent at `started` and answered now.
+    fn extended(&mut self, started: Instant, timeout: Duration, fifo: bool) {
+        // It may have been sent more than once, and applied as late as now.
+        self.shared |= !fifo && self.may_be_taken();
+        (self.unsure, self.in_flight) = (false, false);
+        self.visible_until = self.visible_until.map(|_| started + timeout);
+    }
 }
 
 impl LeaseEntry {
+    /// Notes an extension by `timeout` that was sent at `started` and reached SQS until `applied`.
+    pub(crate) fn extended(&mut self, started: Instant, timeout: Duration, applied: Instant) {
+        self.shared |= self.visible_until <= applied;
+        self.unsure = false;
+        self.visible_until = started + timeout;
+    }
+
     /// When the message's visibility ran out by `now` while the lease was held and this was not
     /// reported yet: marks it reported and returns how long ago it ran out.
     ///
@@ -131,7 +180,7 @@ pub struct Lease {
     /// Settling slot: held while the settlement is in progress.
     settling: Mutex<Option<OwnedSemaphorePermit>>,
     /// When the message becomes visible by itself, once the lease was left (see [`Lease::leave`]).
-    left: Mutex<Option<Instant>>,
+    left: Mutex<HandBack>,
     settled: AtomicBool,
     /// See [`Lease::copy_refused`].
     copy_refused: AtomicBool,
@@ -206,7 +255,7 @@ impl Lease {
             message,
             permit: Mutex::new(permit),
             settling: Mutex::new(None),
-            left: Mutex::new(None),
+            left: Mutex::default(),
             settled: AtomicBool::new(false),
             copy_refused: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
@@ -255,6 +304,12 @@ impl Lease {
             .map_or(Duration::ZERO, |entry| entry.visible_until.saturating_duration_since(Instant::now()))
     }
 
+    /// See [`EngineInner::hand_back`].
+    pub(crate) fn hand_back(&self) -> HandBack {
+        let left = *self.left.lock();
+        self.inner.leases.lock().get(&self.id).map_or(left, |entry| self.inner.hand_back(entry))
+    }
+
     /// Stops protecting the message without settling it: heartbeats stop, its in-flight slot is
     /// freed, and it becomes visible again when its visibility timeout runs out (instead of right
     /// away, as when an unsettled lease is dropped). Until then it can still be settled. Does
@@ -266,7 +321,7 @@ impl Lease {
         {
             let mut leases = self.inner.leases.lock();
             if let Some(entry) = leases.remove(&self.id) {
-                *self.left.lock() = self.inner.visible_until(&entry);
+                *self.left.lock() = self.inner.hand_back(&entry);
                 self.inner.metrics.in_flight.add(-1);
             }
         }
@@ -397,9 +452,7 @@ impl Lease {
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
         if matches!(kind, SettleKind::Visibility(_)) {
-            let left = *self.left.lock();
-            let held = self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
-            command.visible_until = held.or(left);
+            command.visible_until = self.inner.given_up_at(self.hand_back());
         }
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
@@ -467,7 +520,7 @@ impl Lease {
     /// [`Lease::nack`] once its settlement began.
     async fn go_back(&self, delay: Duration) -> Result<()> {
         self.inner.after_extension(self.id).await;
-        let delay = self.cap_visibility(self.inner.visibility_floor(delay));
+        let delay = self.cap_visibility(self.inner.hidden_for(delay, self.hand_back()));
         let result = self.settle(SettleKind::Visibility(delay)).await;
         self.finish(Outcome::Retried, &result);
         if result.is_ok() {
@@ -491,7 +544,8 @@ impl Lease {
             return result;
         }
         self.inner.after_extension(self.id).await;
-        let result = self.settle(SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO))).await;
+        let hidden = self.inner.hidden_for(Duration::ZERO, self.hand_back());
+        let result = self.settle(SettleKind::Visibility(hidden)).await;
         self.finish(Outcome::Released, &result);
         result
     }
@@ -513,18 +567,25 @@ impl Lease {
         }
         let timeout = self.cap_visibility(timeout);
         let started = Instant::now();
-        self.settle(SettleKind::Extend(timeout)).await?;
+        let result = self.settle(SettleKind::Extend(timeout)).await;
+        if result.as_ref().is_err_and(may_have_applied) {
+            if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
+                entry.unsure = true;
+            }
+            self.left.lock().unsure = !self.inner.settings.fifo;
+        }
+        result?;
         if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
             let settings = &self.inner.settings;
-            entry.visible_until = started + timeout;
+            entry.extended(started, timeout, Instant::now()); // it may have been sent more than once
             // A heartbeat sets the visibility to `extend_by`: it must not shorten a longer extension,
             // so it takes over when as little is left as after its own extensions.
             let takeover =
                 (started + timeout).checked_sub(settings.extend_by).map(|at| at + settings.heartbeat_interval);
             entry.next_heartbeat =
                 (started + settings.heartbeat_interval.min(timeout / 2)).max(takeover.unwrap_or(started));
-        } else if let Some(left) = self.left.lock().as_mut() {
-            *left = started + timeout;
+        } else {
+            self.left.lock().extended(started, timeout, self.inner.settings.fifo);
         }
         Ok(())
     }
@@ -752,6 +813,16 @@ impl Lease {
     /// ([`Lease::copy_refused`]).
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
+        let overdue = self.inner.leases.lock().get(&self.id).is_some_and(|entry| entry.visible_until <= Instant::now());
+        if overdue {
+            self.inner.after_extension(self.id).await; // it tells whether the message was visible
+        }
+        if self.hand_back().may_be_taken() {
+            // A copy would be handled beside the message itself.
+            let result = Err(too_late());
+            self.finish(Outcome::Requeued, &result);
+            return result;
+        }
         let message = &self.message;
         let fifo = self.inner.settings.fifo;
         // SQS delays no single message of a FIFO queue, none for longer than 15 minutes, and all by whole seconds.
@@ -821,7 +892,7 @@ impl Drop for Lease {
         // Dropped without settlement: stop heartbeating and make the message visible again, once
         // an extension in flight ended (it would hide the message again).
         let inner = self.inner.clone();
-        let visible_until = inner.visible_until(&entry);
+        let hand_back = inner.hand_back(&entry);
         let message = self.message.clone();
         let release = move || {
             if let Some(queue) = inner.settle_queue() {
@@ -830,9 +901,9 @@ impl Drop for Lease {
                 let counted = Reply::Callback(Box::new(move |result| {
                     engine.report_release(&message.message_id, &result);
                 }));
-                let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
+                let timeout = SettleKind::Visibility(inner.hidden_for(Duration::ZERO, hand_back));
                 let mut command = SettleCommand::new(handle, timeout, Some(counted));
-                command.visible_until = visible_until;
+                command.visible_until = inner.given_up_at(hand_back);
                 let _ = queue.push(command);
             }
         };
