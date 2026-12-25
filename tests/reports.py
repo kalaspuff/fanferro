@@ -62,9 +62,7 @@ class Reports:
         client.on("*", self._count)
 
     def _count(self, event: fanferro.Event) -> None:
-        if event.kind != "message.failed" or not event.message.startswith("retries exhausted after"):
-            # else it tells of message.retry() at the last attempt: no failure of a handler
-            self._events[event.fields.get("queue"), event.kind] += 1
+        self._events[event.fields.get("queue"), event.kind] += 1
 
     def add(self, consumer: fanferro.Consumer) -> None:
         """Adds the counters of a consumer that has stopped: its gauges are at rest."""
@@ -95,10 +93,8 @@ class Reports:
         assert not wrong, f"events and counters differ: {wrong}"
         # The event also tells of a retry that came too late, which the engine counts as failures of these.
         assert events["message.ack_failed"] >= counters["ack_failures"], (events, counters)
-        # A settlement whose wait a stop cuts off is counted as made, and may fail after that.
         retried = counters["messages_retried"] + counters["messages_requeued"]
-        failed = counters["retry_failures"] + counters["requeue_failures"]
-        assert retried <= counters["retried"] <= retried + failed, f"retried is {counters['retried']}: {dict(counters)}"
+        assert retried == counters["retried"], f"retried is {counters['retried']}: {dict(counters)}"
         outcomes = sum(counters[name] for name in OUTCOMES)
         received = counters["messages_received"]
         assert outcomes >= received, f"{received} messages received, {outcomes} outcomes: {dict(counters)}"

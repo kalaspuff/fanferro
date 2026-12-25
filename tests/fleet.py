@@ -37,8 +37,8 @@ if TYPE_CHECKING:
     from fanferro.idempotency import IdempotencyStore
 
 _ARN = "arn:aws:sqs:us-east-1:000000000000:"
-ONE_BY_ONE = 900.0
-"""How long a consumer receives one message at a time (the constant of poller.rs)."""
+ONE_BY_ONE = 900.0, 3600.0
+"""How long a consumer receives one message at a time, at least and at most (the constants of poller.rs)."""
 FAILURES = {
     "acked": "ack_failures",
     "retried": "retry_failures",
@@ -92,6 +92,7 @@ class _Stored:
     receives: int = 0
     document: dict[str, Any] = dataclasses.field(default_factory=dict)
     """The attributes in the notification, if SNS wrapped the message: beside it are only fanferro's own."""
+    first_receive: float = 0.0
 
     @property
     def number(self) -> int:
@@ -145,6 +146,7 @@ class Sqs:
         taken = [m for m in self.messages if m.visible_at <= now and m.group not in blocked][:limit]
         for message in taken:
             message.receives += 1
+            message.first_receive = message.first_receive or now
             self.receives += 1
             message.visible_at = now + self.visibility
         return [(message, message.receives) for message in taken]
@@ -312,10 +314,16 @@ class _Delivery:
         return self._begin("requeued", copy, self._delete)
 
 
-def _holds_up_others(received: list[tuple[_Stored, int]], one: bool) -> bool:
-    """Whether a message that keeps coming back brought others of its group (``holds_up_others`` in poller.rs)."""
+def _one_by_one_for(received: list[tuple[_Stored, int]], one: bool, now: float) -> float:
+    """How long to receive one by one if a message that keeps coming back brought others of its group (poller.rs)."""
     groups = [stored.group for stored, _ in received]
-    return any(count > 2 and (one or groups[n] in groups[n + 1 :]) for n, (_, count) in enumerate(received))
+    least, most = ONE_BY_ONE
+    windows = [
+        min(max(now - stored.first_receive, least), most)
+        for n, (stored, count) in enumerate(received)
+        if count > 2 and (one or groups[n] in groups[n + 1 :])
+    ]
+    return max(windows, default=0.0)
 
 
 class _Engine:
@@ -351,8 +359,8 @@ class _Engine:
             now = asyncio.get_running_loop().time()
             limit = 1 if now < self._one_by_one_until else self.config["batch_size"]
             received = self.sqs.receive(min(free, limit))
-            if self.sqs.fifo and _holds_up_others(received, limit == 1):
-                self._one_by_one_until = now + ONE_BY_ONE
+            if self.sqs.fifo and (window := _one_by_one_for(received, limit == 1, now)):
+                self._one_by_one_until = max(self._one_by_one_until, now + window)
             for stored, handle in received:
                 self.sqs.note(stored.number, f"{self.process.name} receives it ({handle})")
                 delivery = _Delivery(self, stored, handle)
@@ -474,9 +482,8 @@ class Process:
         return self.engine
 
     def _count(self, event: fanferro.Event) -> None:
-        if event.kind != "message.failed" or not event.message.startswith("retries exhausted after"):
-            self.events[event.kind] += 1
-            self.unmade += event.message.startswith("handler could not run")
+        self.events[event.kind] += 1
+        self.unmade += event.message.startswith(("handler could not run", "retries exhausted after"))
 
     def tell(self, end: str) -> None:
         stats, health = self.consumer.stats(), self.consumer.health()

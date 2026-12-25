@@ -399,9 +399,8 @@ def _wrong_reports(report: Report) -> list[str]:
             check("active", 0, told.health.active + told.health.in_flight + stats.engine.settling, 0)
         if stats.active or stats.engine.leases or stats.engine.settling:
             continue
-        failures = engine["retry_failures"] + engine["requeue_failures"]
         retried = engine["messages_retried"] + engine["messages_requeued"]
-        check("retried", retried, stats.retried, retried + failures)
+        check("retried", retried, stats.retried, retried)
         deleted = stats.processed + stats.duplicates + stats.discarded
         acked = engine["messages_acked"] + engine["ack_failures"]
         uncounted = returned - stats.processed  # as above, or the stop did not wait for the delete either
@@ -421,12 +420,14 @@ def _wrong_reports(report: Report) -> list[str]:
         Plan(outage=300, lasts=300, messages=120),
         # Until SQS moves them: each of them is left for five minutes, twenty times.
         Plan(processes=1, on_exhausted="leave", failing=0.4, failures=(99,), messages=30, groups=3),
+        # Each process sees a failing message again only after most of an hour, and must not have forgotten it.
+        Plan(seed=2, processes=9, on_exhausted="leave", max_attempts=4, failing=0.4, groups=2),
         # A stop hands back what its consumer prefetched.
         Plan(fifo=False, max_receive_count=5, max_attempts=1, on_exhausted="discard", deployments=5, concurrency=1),
         # And a crash costs the message, those prefetched and those behind it a receive.
         Plan(crashes=10, store=True, max_attempts=2, failing=0),
     ],
-    ids=["an outage", "left in the queue", "deployments", "crashes"],
+    ids=["an outage", "left in the queue", "left in the queue of many", "deployments", "crashes"],
 )
 def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> None:
     # Only the process that handed a message back knows that its receive was no attempt: another one gave it up.
