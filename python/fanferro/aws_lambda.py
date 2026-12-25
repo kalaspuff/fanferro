@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, overload
 
+from fanferro._checks import check_options
 from fanferro._utils import Duration, optional_seconds, seconds
 from fanferro.consumer import Consumer
 from fanferro.errors import BatchItemFailuresError, ConfigurationError
@@ -390,6 +391,7 @@ def sqs_handler(
     Returns:
         The handler: assign it to the name the function's handler setting names.
     """
+    check_options(sqs_handler, locals(), but=("client", "handler"))
     margin = seconds(timeout_margin, "timeout_margin")
     if margin > 60:
         raise ConfigurationError(f"timeout_margin must be between 0 and 60 seconds, got {margin}")
