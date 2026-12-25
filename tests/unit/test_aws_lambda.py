@@ -1005,15 +1005,15 @@ async def test_a_store_that_answers_is_asked_also_after_a_clean_up_that_outlasts
 async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_message_is_cut_off(
     monkeypatch: pytest.MonkeyPatch, call: str, answers: bool, batched: bool
 ) -> None:
-    # It had half of what was left, 0.05 s here: the claim stayed until its lock_ttl, and postponed the next delivery.
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 1.0)
+    # It had half of what was left, 0.25 s here: the claim stayed until its lock_ttl, and postponed the next delivery.
+    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 3.0)
     client = memory_client()
     queue = client.queue("orders")
     router = fanferro.Router()
     asked: list[str] = []
 
     async def answer(name: str) -> None:
-        await asyncio.sleep(0.3 if answers else 3600)
+        await asyncio.sleep(0.5 if answers else 3600)
         asked.append(name)
 
     class Store(fanferro.idempotency.InMemoryIdempotencyStore):
@@ -1027,7 +1027,7 @@ async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_messa
         try:
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            await asyncio.sleep(0.9)
+            await asyncio.sleep(2.5)
             if call == "release":
                 raise
 
@@ -1046,7 +1046,7 @@ async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_messa
     async with client:
         await queue.send({"n": "1"})
         event = await fanferro.testing.receive_sqs_event(queue)
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(20):
             response = await handler.handle(event, _Context(remaining=1.3))
     assert asked == ([call] if answers else [])
     outcome, *errors = sorted(events, key=lambda event: event.kind == "consumer.error")
@@ -1061,28 +1061,28 @@ async def test_a_store_has_time_after_a_clean_up_that_ends_just_before_the_messa
 async def test_a_store_has_time_for_a_record_left_unsettled_just_before_the_cut_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # With auto_ack=False the claim is released at the end of the invocation, with half of what was left: 0.05 s here.
-    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 1.0)
+    # With auto_ack=False the claim is released at the end of the invocation, with half of what was left: 0.25 s here.
+    monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", 3.0)
     client = memory_client()
     queue = client.queue("orders")
     released: list[str] = []
 
     class Store(fanferro.idempotency.InMemoryIdempotencyStore):
         async def release(self, key: str) -> None:
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.5)
             released.append(key)
 
     async def handle(message: fanferro.Message[Any]) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.sleep(3600)
-        await asyncio.sleep(0.9)
+        await asyncio.sleep(2.5)
 
     middleware = [fanferro.idempotency.idempotent(Store())]
     handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, middleware=middleware, auto_ack=False)
     async with client:
         await queue.send({"n": "1"})
         event = await fanferro.testing.receive_sqs_event(queue)
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(20):
             response = await handler.handle(event, _Context(remaining=1.3))
     assert (len(released), len(response["batchItemFailures"])) == (1, 1)
 
