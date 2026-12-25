@@ -561,12 +561,23 @@ impl Lease {
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
-                let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
-                let text = if denied {
-                    "failed to forward message to the dead-letter queue: access denied; grant the consumer \
-                     sqs:SendMessage on it, or its messages come back to their own queue until they expire"
-                } else {
-                    "failed to forward message to the dead-letter queue"
+                let aws = error.aws();
+                let denied = aws.is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
+                let sent = aws.is_some_and(|aws| aws.operation.starts_with("DeleteMessage"));
+                let text = match (sent, denied) {
+                    (true, true) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         access denied; grant the consumer sqs:DeleteMessage on its queue, or each receive adds a copy"
+                    }
+                    (true, false) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         it comes back and may be sent there again"
+                    }
+                    (false, true) => {
+                        "failed to forward message to the dead-letter queue: access denied; grant the consumer \
+                         sqs:SendMessage on it, or its messages come back to their own queue until they expire"
+                    }
+                    (false, false) => "failed to forward message to the dead-letter queue",
                 };
                 Event::new(EventKind::MessageDeadLetterFailed, text)
                     .field("queue", queue)
