@@ -101,22 +101,37 @@ pub(crate) struct LeaseEntry {
 /// What the clock tells of a message that is to go back ([`EngineInner::hand_back`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HandBack {
-    /// When it becomes visible by itself, or did, if known.
+    /// When it becomes visible by itself, or did, as far as SQS answered (`None`: whoever received it knows).
     pub visible_until: Option<Instant>,
-    /// Another consumer may have received it, although it may be hidden now.
+    /// It was visible for a while before it was extended again.
     pub shared: bool,
+    /// An extension that failed without an answer may hide it for longer.
+    pub unsure: bool,
+    /// An extension was in flight as its lease was given up, which likely hides it for longer.
+    pub in_flight: bool,
 }
 
 impl HandBack {
+    /// Whether its visibility has run out by now, unless an extension that is not known of was made.
+    fn ran_out(self) -> bool {
+        self.visible_until.is_some_and(|until| until <= Instant::now())
+    }
+
+    /// Whether another consumer may have received it although it may be hidden now.
+    pub(crate) fn is_shared(self) -> bool {
+        self.shared || ((self.unsure || self.in_flight) && self.ran_out())
+    }
+
     /// Whether another consumer may have the message by now.
     fn may_be_taken(self) -> bool {
-        self.shared || self.visible_until.is_some_and(|until| until <= Instant::now())
+        self.shared || self.ran_out()
     }
 
     /// Notes an extension by `timeout` that was sent at `started` and answered now.
     fn extended(&mut self, started: Instant, timeout: Duration, fifo: bool) {
         // It may have been sent more than once, and applied as late as now.
         self.shared |= !fifo && self.may_be_taken();
+        (self.unsure, self.in_flight) = (false, false);
         self.visible_until = self.visible_until.map(|_| started + timeout);
     }
 }
@@ -553,10 +568,11 @@ impl Lease {
         let timeout = self.cap_visibility(timeout);
         let started = Instant::now();
         let result = self.settle(SettleKind::Extend(timeout)).await;
-        if result.as_ref().is_err_and(may_have_applied)
-            && let Some(entry) = self.inner.leases.lock().get_mut(&self.id)
-        {
-            entry.unsure = true;
+        if result.as_ref().is_err_and(may_have_applied) {
+            if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
+                entry.unsure = true;
+            }
+            self.left.lock().unsure = !self.inner.settings.fifo;
         }
         result?;
         if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {

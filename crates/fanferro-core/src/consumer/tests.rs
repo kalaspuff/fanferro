@@ -761,7 +761,7 @@ async fn a_message_handed_back_too_late_is_left_to_the_consumer_that_has_it() {
 async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibility_timeout() {
     // The extension failed but may have been made, or has no answer yet: the message is neither left hidden until it
     // ends nor handed to a third consumer.
-    for failed in [true, false] {
+    for (failed, leave_first) in [(true, true), (true, false), (false, true), (false, false)] {
         let (_, engine, delivery) = throttled_changes(9).await;
         engine.pause();
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -772,11 +772,14 @@ async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibilit
             entry.unsure = failed;
             entry.extending = (!failed).then(CancellationToken::new);
         }
-        assert!(!lease.hand_back().shared, "it is not visible yet");
+        assert!(!lease.hand_back().is_shared(), "it is not visible yet");
+        if leave_first {
+            lease.leave();
+        }
         tokio::time::sleep(Duration::from_secs(2)).await;
         lease.leave();
         let message = lease.hand_back();
-        assert!(message.shared, "failed: {failed}");
+        assert!(message.is_shared(), "failed: {failed}, left first: {leave_first}");
         assert_eq!(engine.inner.given_up_at(message), None);
         assert_eq!(engine.inner.hidden_for(Duration::ZERO, message), Duration::from_secs(5));
         lease.requeue(None, 1, None).await.unwrap_err();

@@ -713,25 +713,26 @@ impl EngineInner {
         }
     }
 
-    /// What the clock tells of a held message that is to go back: nothing if someone else received it (`external`), and
-    /// not when it becomes visible while an extension of it is in flight. Such a message, or one whose extension
-    /// failed although SQS may have made it, counts as shared once its visibility would have run out. On a FIFO queue
-    /// none does: SQS takes no receipt handle of a message that was visible.
+    /// What the clock tells of a held message that is to go back: nothing if someone else received it (`external`).
+    /// Whether another consumer may have it is seen when it goes back, which may be much later. A FIFO queue tells
+    /// itself: it refuses the receipt handle of a message that was visible.
     pub(crate) fn hand_back(&self, entry: &LeaseEntry) -> HandBack {
         if self.settings.external {
             return HandBack::default();
         }
-        let unsure = entry.unsure || entry.extending.is_some();
         HandBack {
-            visible_until: entry.extending.is_none().then_some(entry.visible_until),
-            shared: !self.settings.fifo && (entry.shared || (unsure && entry.visible_until <= Instant::now())),
+            visible_until: Some(entry.visible_until),
+            shared: !self.settings.fifo && entry.shared,
+            unsure: !self.settings.fifo && entry.unsure,
+            in_flight: !self.settings.fifo && entry.extending.is_some(),
         }
     }
 
-    /// When a retry or release is given up ([`SettleCommand::visible_until`]): one of a `shared` message never is, as it
-    /// takes nothing from anyone ([`Self::hidden_for`]). A FIFO queue refuses the receipt handle itself.
+    /// When a retry or release is given up ([`SettleCommand::visible_until`]): not that of a message which
+    /// may be another's, as it takes nothing from anyone ([`Self::hidden_for`]), or which an extension in flight likely
+    /// hides, nor on a FIFO queue, which refuses the receipt handle itself.
     pub(crate) fn given_up_at(&self, message: HandBack) -> Option<Instant> {
-        message.visible_until.filter(|_| !message.shared && !self.settings.fifo)
+        message.visible_until.filter(|_| !message.is_shared() && !message.in_flight && !self.settings.fifo)
     }
 
     /// How long a message that goes back stays hidden, if `delay` is asked for. One that may be shared with another
@@ -739,7 +740,7 @@ impl EngineInner {
     /// extend, or that nothing extended.
     pub(crate) fn hidden_for(&self, delay: Duration, message: HandBack) -> Duration {
         let delay = self.visibility_floor(delay);
-        if message.shared { delay.max(self.settings.visibility_timeout) } else { delay }
+        if message.is_shared() { delay.max(self.settings.visibility_timeout) } else { delay }
     }
 
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it

@@ -74,7 +74,7 @@ pub(crate) struct SettleCommand {
     /// while fewer are pending, some of them were sent already, and their completion will soon
     /// make room for handlers that settle more.
     pub waiting_handlers: Option<usize>,
-    /// When the message becomes visible by itself, if known. A retry or release is not sent after that, nor sent again:
+    /// When the message becomes visible by itself, if that ends its hand-back (`EngineInner::given_up_at`). A retry or release is not sent after that, nor sent again:
     /// another consumer may hold the message, and the change would make it visible for a third.
     pub visible_until: Option<Instant>,
     /// When the command was queued (the linger counts from the oldest pending command).
