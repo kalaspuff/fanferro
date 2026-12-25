@@ -407,6 +407,8 @@ def _check_the_table(played: dict[str, Role]) -> None:
         missing = called - set[str]().union(*(table[activity] for activity in given))
         assert not missing, f"{scenario}: {sorted(missing)} is called, and none of the rows {given} names it"
         for activity in given:
+            # Another role may call the same: without this, one that the proxy saw nothing of would go unnoticed.
+            assert called & table[activity], f"{scenario}: it calls nothing that the row {activity!r} names"
             others = set[str]().union(*(table[other] for other in given if other != activity))
             used[activity] |= called - others
     uncalled = {row(start): actions for start, actions in UNCALLED.items()}
