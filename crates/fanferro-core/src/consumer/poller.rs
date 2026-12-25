@@ -246,20 +246,17 @@ async fn take_free_batch(inner: &EngineInner, batch_size: usize) -> Option<Vec<O
 /// another poller is over.
 async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
     let timeout = inner.visibility_floor(std::time::Duration::ZERO);
-    let mut entries: Vec<VisibilityChange> =
-        messages.into_iter().map(|m| VisibilityChange { receipt_handle: m.receipt_handle, timeout }).collect();
-    while !entries.is_empty() {
-        let rest = entries.split_off(entries.len().min(crate::publish::MAX_BATCH_ENTRIES));
-        let count = entries.len() as u64;
+    for messages in messages.chunks(crate::publish::MAX_BATCH_ENTRIES) {
+        let entries = messages
+            .iter()
+            .map(|message| VisibilityChange { receipt_handle: message.receipt_handle.clone(), timeout })
+            .collect();
         let releasing = inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries);
         // A stop that aborts the receives waits for them.
-        let released = match unless_given_up(&inner.abort_token, releasing).await {
-            Ok(results) => results.iter().filter(|result| result.is_ok()).count() as u64,
-            Err(_) => 0,
-        };
-        inner.metrics.messages_released.add(released);
-        inner.metrics.release_failures.add(count.saturating_sub(released));
-        entries = rest;
+        let results = unless_given_up(&inner.abort_token, releasing).await.unwrap_or_default();
+        for (index, message) in messages.iter().enumerate() {
+            inner.report_release(&message.message_id, results.get(index).is_some_and(Result::is_ok));
+        }
     }
 }
 

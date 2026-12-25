@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -1658,9 +1658,19 @@ async fn failed_retries_releases_and_requeues_are_counted() {
     }
 }
 
+/// How many `message.released` events were emitted, each with the id of its message.
+fn released_events(fx: &Fixture) -> usize {
+    let events = fx.client.events().drain(1_000);
+    let released: Vec<_> = events.iter().filter(|event| event.kind == EventKind::MessageReleased).collect();
+    let ids: HashSet<String> = released.iter().map(|event| format!("{:?}", event.fields)).collect();
+    assert_eq!(ids.len(), released.len(), "one for each message: {released:?}");
+    released.len()
+}
+
 #[tokio::test(start_paused = true)]
 async fn releases_are_counted_when_they_happened() {
     let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::MessageReleased]);
     fx.send("dropped").await;
     fx.send("unsettled").await;
     let engine = fx.engine(|c| {
@@ -1679,6 +1689,7 @@ async fn releases_are_counted_when_they_happened() {
     let metrics = engine.stats().metrics;
     assert_eq!(metrics["messages_released"], 2, "{metrics:?}");
     assert_eq!(metrics["release_failures"], 0, "{metrics:?}");
+    assert_eq!(released_events(&fx), 2, "each release has its event, whoever released the message");
     assert!(fx.stored().iter().all(|message| !message.in_flight));
 }
 
@@ -1931,6 +1942,7 @@ async fn messages_received_while_receiving_stops_are_released_at_once() {
     // A graceful stop waits for the long poll in flight: what it brings is not handed out, and is
     // made visible again right away instead of after the visibility timeout.
     let fx = fixture(ClientConfig::default()).await;
+    fx.client.events().set_enabled(&[EventKind::MessageReleased]);
     let engine = fx.engine(|c| c.wait_time = 20.0);
     tokio::time::sleep(Duration::from_millis(100)).await; // the long poll is in flight
     let stopping = tokio::spawn({
@@ -1945,6 +1957,7 @@ async fn messages_received_while_receiving_stops_are_released_at_once() {
     let metrics = engine.stats().metrics;
     assert_eq!(metrics["messages_received"], 0, "{metrics:?}");
     assert_eq!(metrics["messages_released"], 3, "{metrics:?}");
+    assert_eq!(released_events(&fx), 3);
     let stored = fx.stored();
     assert_eq!(stored.len(), 3);
     assert!(stored.iter().all(|message| !message.in_flight && message.receive_count == 1), "{stored:?}");
@@ -1965,11 +1978,13 @@ async fn messages_beyond_those_asked_for_are_released_at_once() {
     for i in 0..3 {
         fx.send(&format!("m{i}")).await;
     }
+    fx.client.events().set_enabled(&[EventKind::MessageReleased]);
     let engine = fx.engine(|c| c.max_in_flight = 1);
     let delivery = collect(&engine, 1).await.remove(0);
     let metrics = engine.stats().metrics;
     assert_eq!(metrics["messages_received"], 1, "{metrics:?}");
     assert_eq!(metrics["messages_released"], 2, "{metrics:?}");
+    assert_eq!(released_events(&fx), 2);
     let stored = fx.stored();
     let in_flight = stored.iter().filter(|message| message.in_flight).count();
     assert_eq!(in_flight, 1, "{stored:?}");
