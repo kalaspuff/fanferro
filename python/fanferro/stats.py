@@ -134,7 +134,8 @@ class QueueCounts(_Snapshot):
 class EngineStats(_Snapshot):
     """Counters and gauges of a consumer's receive engine (the Rust core).
 
-    Counters count since the consumer was created; gauges (``in_flight``, ``settling``, ``buffered``,
+    Counters count since the consumer last started (those of :class:`ConsumerStats` since it was
+    created); gauges (``in_flight``, ``settling``, ``buffered``,
     ``pollers``) are current values. Before the consumer first starts, every value is 0.
 
     Attributes:
@@ -238,7 +239,7 @@ class ConsumerStats(_Snapshot):
         name: The consumer's name.
         queue: Name of the consumed queue.
         state: The consumer's state.
-        active: Messages being processed by handlers right now.
+        active: Handler calls running right now (that of a batch counts once).
         processed: Messages whose handler returned (or that were settled by an action).
         failed: Handler calls that raised, those that raised :class:`~fanferro.Retry`,
             :class:`~fanferro.Requeue` or :class:`~fanferro.Reject` included (not
@@ -417,7 +418,7 @@ class ConsumerHealth(_HealthSnapshot):
             event loop, last ran (UTC; ``None`` before it first ran).
         dispatch_gap: Seconds since the dispatcher last ran (``None`` before it first ran). It runs
             at least twice a second while the event loop is responsive.
-        active: Messages being processed by handlers right now.
+        active: Handler calls running right now (that of a batch counts once).
         in_flight: Messages received and not yet settled (buffered, processing or settling).
         failed: Whether the consumer stopped by itself: its start failed, or ``max_receive_failures``
             receives did.

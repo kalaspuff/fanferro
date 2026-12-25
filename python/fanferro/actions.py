@@ -24,7 +24,7 @@ class HandlerAction(Exception):  # noqa: N818 - these are control-flow signals, 
 
 
 class Retry(HandlerAction):
-    """Retry the message (after ``delay`` seconds, or the retry policy's backoff).
+    """Retry the message (after ``delay`` seconds, or the retry policy's backoff; see :meth:`Message.retry`).
 
     Counts as an attempt: once ``max_attempts`` is reached ``DeadLetterPolicy.on_exhausted`` applies (by default the
     message is dead-lettered).
@@ -38,6 +38,8 @@ class Retry(HandlerAction):
 class Requeue(HandlerAction):
     """Send a copy of the message back to the queue (attempt counter + 1) and delete this one.
 
+    ``delay`` is at most 900 seconds; on a FIFO queue it has no effect, and the copy goes behind its group.
+
     Counts as an attempt, like :class:`Retry`: once ``max_attempts`` is reached ``DeadLetterPolicy.on_exhausted``
     applies.
     """
@@ -48,7 +50,10 @@ class Requeue(HandlerAction):
 
 
 class Reject(HandlerAction):
-    """The message can never be processed: forward it to the dead-letter queue immediately."""
+    """The message can never be processed: forward it to the dead-letter queue immediately.
+
+    Without one, ``DeadLetterPolicy.on_missing_queue`` applies: by default the message stays in its queue.
+    """
 
     def __init__(self, reason: str = "rejected by handler") -> None:
         super().__init__(reason)

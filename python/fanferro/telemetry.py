@@ -91,7 +91,8 @@ class Telemetry:
     """OpenTelemetry settings.
 
     Attributes:
-        tracing: Create producer and consumer spans.
+        tracing: Create producer and consumer spans. ``False`` also keeps handlers from going on with the trace
+            that a message carries.
         metrics: Record messaging metrics.
         propagation: How trace context travels with messages.
         consumer_span_parent: ``"child"`` makes the processing span a child of the producer's span;
@@ -209,7 +210,7 @@ _ENGINE_INSTRUMENTS: tuple[tuple[str, str, str, str], ...] = (
 # "gauge", unit, description). decode_failures is exported as message_decode_failures, since it
 # counts envelope and codec failures besides the engine's transport ones (decode_failures).
 _CONSUMER_INSTRUMENTS: tuple[tuple[str, str, str, str, str], ...] = (
-    ("active", "active", "gauge", "{message}", "Messages being processed by handlers."),
+    ("active", "active", "gauge", "{message}", "Handler calls running (that of a batch counts once)."),
     ("duplicates", "duplicates", "counter", "{message}", "Messages skipped as duplicates by the idempotency store."),
     ("unroutable", "unroutable", "counter", "{message}", "Messages no route matched."),
     ("retried", "retried", "counter", "{message}", "Messages settled to be processed again (retried or requeued)."),

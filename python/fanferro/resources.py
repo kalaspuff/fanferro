@@ -837,6 +837,10 @@ class Topic(_Destination):
         Raises:
             MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
                 payload is over ``LargePayloads.max_bytes``.
+            EncodeError: No codec could encode the body.
+            ProvisioningError: The destination does not exist, or could not be looked up.
+            ResourceUnavailableError: The same in the failure modes ``"log"`` and ``"ignore"``, or soon after a
+                failed lookup.
             ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)
@@ -1095,6 +1099,10 @@ class Queue(_Destination):
         Raises:
             MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
                 payload is over ``LargePayloads.max_bytes``.
+            EncodeError: No codec could encode the body.
+            ProvisioningError: The destination does not exist, or could not be looked up.
+            ResourceUnavailableError: The same in the failure modes ``"log"`` and ``"ignore"``, or soon after a
+                failed lookup.
             ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)

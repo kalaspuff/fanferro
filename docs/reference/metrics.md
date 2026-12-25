@@ -67,7 +67,7 @@ the same attributes:
 
 | `ConsumerStats` field | Instrument | Kind | Unit | Description |
 | --- | --- | --- | --- | --- |
-| `active` | `fanferro.consumer.active` | gauge | `{message}` | Messages being processed by handlers right now. |
+| `active` | `fanferro.consumer.active` | gauge | `{message}` | Handler calls running right now (that of a batch counts once). |
 | `duplicates` | `fanferro.consumer.duplicates` | counter | `{message}` | Messages skipped as duplicates by the idempotency store. |
 | `unroutable` | `fanferro.consumer.unroutable` | counter | `{message}` | Messages no route matched. |
 | `retried` | `fanferro.consumer.retried` | counter | `{message}` | Messages settled to be processed again: retried after a backoff (by the handler, an exception or a failure action) or requeued as a new copy. Settlements that failed are not counted (the message comes back when its visibility timeout runs out). |
