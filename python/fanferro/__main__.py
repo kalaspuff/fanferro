@@ -177,7 +177,8 @@ def _print_left(result: RedriveResult | DeleteMessagesResult, *, stopped: bool) 
         if result.unreached is None and not stopped:
             why = " (the queue's counts were out of date, or the answer to a receive was lost): run it again in a while"
         print(f"did not reach {count} message(s){why}")
-        if isinstance(result, DeleteMessagesResult) and result.dry_run and result.matched and not stopped:
+        behind = result.unreached is not None  # else nothing says that they are behind others
+        if behind and isinstance(result, DeleteMessagesResult) and result.dry_run and result.matched and not stopped:
             print("  deleting the messages in front of them may bring up more to delete")
     if result.unreleased:
         print(f"could not make {result.unreleased} message(s) visible again: they reappear within minutes")
