@@ -91,7 +91,8 @@ class Telemetry:
     """OpenTelemetry settings.
 
     Attributes:
-        tracing: Create producer and consumer spans.
+        tracing: Create producer and consumer spans. ``False`` also keeps handlers from going on with the trace
+            that a message carries.
         metrics: Record messaging metrics.
         propagation: How trace context travels with messages.
         consumer_span_parent: ``"child"`` makes the processing span a child of the producer's span;

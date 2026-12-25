@@ -700,7 +700,9 @@ async def drain(
     idle_for: Duration | None = None,
     pending: bool = False,
 ) -> list[Message[bytes]]:
-    """Receives everything ``queue`` holds, acks it and returns the messages in the order received.
+    """Receives everything ``queue`` holds, acks it and returns the messages.
+
+    Those of a FIFO message group are in order, others in no guaranteed one.
 
     Runs a consumer of the queue's client with a handler that keeps every message, until the queue
     is idle (:meth:`Consumer.run_until_idle <fanferro.Consumer.run_until_idle>`). The bodies are not

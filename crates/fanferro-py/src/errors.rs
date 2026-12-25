@@ -55,7 +55,12 @@ create_exception!(
 create_exception!(fanferro.errors, AccessDeniedError, AwsError, "Credentials are missing or lack permissions.");
 create_exception!(fanferro.errors, ThrottledError, AwsError, "The request was throttled.");
 create_exception!(fanferro.errors, TransportError, FanferroError, "A network, HTTP, timeout or checksum failure.");
-create_exception!(fanferro.errors, PayloadError, FanferroError, "Storing or fetching a large payload failed.");
+create_exception!(
+    fanferro.errors,
+    PayloadError,
+    FanferroError,
+    "A pointer to a large payload cannot be used (a failed S3 call is an AwsError)."
+);
 create_exception!(
     fanferro.errors,
     PayloadIntegrityError,

@@ -853,7 +853,8 @@ class Consumer:
     manager, or with explicit ``await consumer.start()`` / ``await consumer.stop()``. Routes can be
     added directly on the consumer (``@consumer.route(...)``).
 
-    Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``.
+    Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``,
+    those of a wrong type ``TypeError``.
 
     Args:
         client: The client (``client.consumer(...)`` passes it).
@@ -862,8 +863,8 @@ class Consumer:
         name: Name in events and metrics (default: the queue's name).
         concurrency: Handlers (or batch handler calls) running at once. Raise it for throughput:
             receives follow, so ``pollers`` rarely needs changing.
-        prefetch: Messages leased ahead of the handlers (default: a receive batch per poller, and at
-            least the largest ``Batch.max_size`` of the batch routes).
+        prefetch: Messages leased ahead of the handlers (default: a receive batch per poller, or
+            ``concurrency`` if that is less, and at least the largest ``Batch.max_size`` of the batch routes).
         batch_size: Messages per receive call (1-10).
         min_receive_batch: Free slots a poller waits for before receiving (default ``batch_size``,
             1 on FIFO queues).
@@ -1173,7 +1174,7 @@ class Consumer:
 
     @property
     def in_flight(self) -> int:
-        """Messages currently being processed by handlers."""
+        """Handler calls running right now (that of a batch counts once)."""
         return self._active
 
     def stats(self) -> ConsumerStats:
@@ -1247,7 +1248,7 @@ class Consumer:
     def pause(self) -> None:
         """Stops receiving new messages until :meth:`resume` (in-flight messages continue).
 
-        A long poll that is in flight goes on, and may still deliver up to ``batch_size`` messages.
+        Long polls that are in flight go on, and each may still deliver up to ``batch_size`` messages.
 
         A consumer that is paused before it runs, or while it starts, starts without receiving.
         """

@@ -113,7 +113,8 @@ class RetryPolicy:
             runs: a message whose last attempt did not end (a crash, a stop) runs again, also with 1.
         backoff: Delays between attempts.
         strategy: ``"visibility"`` changes the message visibility (cheap, keeps SQS receive count) -
-            ``"requeue"`` sends a copy with ``fanferro.attempt`` and deletes the original.
+            ``"requeue"`` sends a copy with ``fanferro.attempt`` and deletes the original
+            (standard queues only; delays of at most 900 seconds).
         retry_on: Exceptions considered transient (others are dead-lettered immediately when
             ``dead_letter_unknown`` is set; by default every exception is retried).
         dead_letter_on: Exceptions that are never retried.
@@ -156,7 +157,8 @@ class RetryPolicy:
 
 type FailureAction = Literal["dead_letter", "retry", "discard", "leave"]
 """What to do with a message: forward to the dead-letter queue, retry with backoff, delete it, or
-leave it (its visibility times out and SQS redrive applies)."""
+leave it: it comes back after the longest backoff (``Backoff.maximum``, 300 seconds by default), until SQS
+moves it if the queue has a ``RedrivePolicy``."""
 
 _FAILURE_ACTIONS: tuple[FailureAction, ...] = ("dead_letter", "retry", "discard", "leave")
 
@@ -255,7 +257,8 @@ class Heartbeat:
     """Visibility heartbeats that keep messages invisible while they are processed.
 
     Attributes:
-        interval: Seconds between extensions (default: a third of the visibility timeout).
+        interval: Seconds between extensions (default: a third of the visibility timeout, or of ``extend_by`` if
+            that is shorter).
         extend_by: Visibility timeout set by each extension (default: the visibility timeout).
         max_duration: Stop extending after this long (default and maximum: 12 hours after receipt);
             the message then becomes visible again when its visibility runs out.
