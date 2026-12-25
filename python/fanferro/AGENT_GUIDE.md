@@ -471,7 +471,7 @@ tests). A claim lasts `lock_ttl` (15 minutes): make that longer than the handler
 message of a crashed worker waits as long. While the store is out, messages go back for longer each time, for about an hour until they are dead-lettered
 (a call of the store may take 10 s). With `auto_ack=False`, a message left unsettled keeps its claim until it is settled or comes back. Several processes need a shared store: implement `fanferro.idempotency.IdempotencyStore`
 (`claim`, `complete`, `release`) on Redis, DynamoDB or SQL. For exactly-once *effects*, use the
-inbox pattern instead: insert `message.id` into a processed-messages table in the same database
+inbox pattern instead: insert `f"{message.queue}:{message.id}"` into a processed-messages table in the same database
 transaction as the handler's writes, and return without doing anything when it is already there.
 `message.id` is the publisher's id (stable across its retries); messages without one (AWS
 notifications, other producers) get the SQS message id, which differs between AWS's own duplicate
