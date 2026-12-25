@@ -98,7 +98,7 @@ it moves them but leaves requeued ones the attempts they have used.
     lifespan, and at shutdown calls `client.stop()` and awaits that task.
     The probes and `client.health()` include outbox relays (`relay.health().not_ready()` says why one does
     not publish); a relay or consumer that is created but not run is not ready.
-    Nor is one that stopped: `client.remove(consumer)` after stopping a consumer for good.
+    Nor is one that stopped: `client.remove(consumer)` or `client.remove(relay)` after stopping it for good.
     Consumers verify SNS signatures and fetch SNS's certificate over HTTPS (`sns.<region>.amazonaws.com`):
     private subnets need a NAT gateway or an SNS interface VPC endpoint, or SNS-wrapped messages are
     retried for about an hour, then dead-lettered (`sns.certificate_unavailable`, `consumer.health()`). SNS does not sign the

@@ -426,7 +426,7 @@ class Client:
         self._consumers: list[Consumer] = []
         self._running_consumers: set[Consumer] = set()
         self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()
-        """Calls of a consumer's ``run()`` that have not begun, also of consumers that others replaced."""
+        """Calls of ``run()`` of consumers and relays that have not begun, also of those that others replaced."""
         self._replaced: set[Consumer] = set()
         """Those that were asked to stop and have not yet, while another was created in their place."""
         self._runs: weakref.WeakSet[_Run] = weakref.WeakSet()
@@ -586,8 +586,6 @@ class Client:
             run.stop()
         for pending in list(self._pending_runs):
             pending.stopped = True
-        for relay in self.relays:
-            relay._stop_pending_runs()
         consumers = list(self._running_consumers)
         for consumer in consumers:
             # Before the first await: a close() cancelled at once still stops every consumer (the
@@ -1270,28 +1268,39 @@ class Client:
         """
         return list(self._consumers)
 
-    def remove(self, consumer: Consumer) -> None:
-        """Forgets a consumer that is not to run again: a stopped one counts as work that is not done.
+    def remove(self, target: Consumer | OutboxRelay) -> None:
+        """Forgets a consumer or outbox relay that is not to run again: a stopped one counts as work that is not done.
 
-        It leaves :attr:`consumers`, :meth:`health` and so the probes of :mod:`fanferro.health`, :meth:`metrics` and
-        what :meth:`run` without arguments runs::
+        It leaves :attr:`consumers` or :attr:`relays`, :meth:`health` and so the probes of :mod:`fanferro.health`,
+        :meth:`metrics` and what :meth:`run` without arguments runs::
 
             await consumer.stop()
             client.remove(consumer)
+
+            relay.stop()
+            client.remove(relay)  # leaves once its round has ended
 
         So does one that failed, which the client is not live with, and one that never ran. Starting it again makes it
         count again; a :meth:`run` that was called before does not start it. Removing one that was removed before does
         nothing.
 
         Raises:
-            TypeError: It is no consumer.
-            ConsumerStateError: It has not stopped; stop it first.
-            ConfigurationError: It is a consumer of another client.
+            TypeError: It is neither a consumer nor a relay.
+            ConsumerStateError: The consumer has not stopped; stop it first.
+            RuntimeError: The relay is running; stop it first.
+            ConfigurationError: It belongs to another client.
         """
         from fanferro.consumer import Consumer
+        from fanferro.outbox import OutboxRelay
 
-        if not isinstance(consumer, Consumer):
-            raise TypeError(f"client.remove() takes a consumer, got {type(consumer).__name__}")
+        if isinstance(target, OutboxRelay):
+            self._remove_relay(target)
+        elif isinstance(target, Consumer):
+            self._remove_consumer(target)
+        else:
+            raise TypeError(f"client.remove() takes a consumer or an outbox relay, got {type(target).__name__}")
+
+    def _remove_consumer(self, consumer: Consumer) -> None:
         if consumer._client is not self:
             raise ConfigurationError(f"consumer {consumer.name!r} belongs to another client; remove it from that one")
         if consumer.state == "stopping":
@@ -1306,6 +1315,23 @@ class Client:
         self._keep_from_starting(consumer)
         self._forget(consumer)
 
+    def _remove_relay(self, relay: OutboxRelay) -> None:
+        if relay.client is not self:
+            raise ConfigurationError(f"outbox relay {relay.name!r} belongs to another client; remove it from that one")
+        if relay.state == "running":
+            raise RuntimeError(f"outbox relay {relay.name!r} is running; stop it before you remove it: relay.stop()")
+        self._keep_from_starting(relay)
+        if relay.state == "stopping":  # until then close() waits for it
+            relay._removed = True
+        else:
+            self._forget_relay(relay)
+
+    def _forget_relay(self, relay: OutboxRelay) -> None:
+        """Lists a relay no more."""
+        self._relays = [
+            other for other in self._relays if (other() if isinstance(other, weakref.ref) else other) is not relay
+        ]
+
     def _keep_from_starting(self, target: Consumer | OutboxRelay) -> None:
         """Keeps every :meth:`run` called so far from starting ``target``, if it has not come to it yet."""
         for run in list(self._runs):
@@ -1315,9 +1341,9 @@ class Client:
     def relays(self) -> list[OutboxRelay]:
         """Outbox relays created with this client.
 
-        One that ended is replaced by the next of its name. One that the application drives with
-        :meth:`OutboxRelay.run_once() <fanferro.outbox.OutboxRelay.run_once>` is listed while the application
-        keeps it.
+        One that ended is replaced by the next of its name, or leaves with :meth:`remove`. One that the
+        application drives with :meth:`OutboxRelay.run_once() <fanferro.outbox.OutboxRelay.run_once>` is
+        listed while the application keeps it.
         """
         known = [relay() if isinstance(relay, weakref.ref) else relay for relay in list(self._relays)]
         return [relay for relay in known if relay is not None]
@@ -1778,11 +1804,12 @@ def _place(relay: OutboxRelay) -> tuple[object, ...]:
 
 
 def _current(relays: Sequence[OutboxRelay]) -> list[OutboxRelay]:
-    """Those to run: none that the application drives itself, nor one that ended and has a successor."""
+    """Those to run: none that the application drives itself or removed, nor one that ended and has a successor."""
     return [
         relay
         for position, relay in enumerate(relays)
         if not relay._driven
+        and not relay._removed
         and not (
             relay.state == "stopped"
             and _place(relay) in {_place(later) for later in relays[position + 1 :] if not later._driven}
