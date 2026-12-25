@@ -8,6 +8,9 @@ handlers with side effects should be idempotent. The :class:`IdempotencyMiddlewa
   the handler hands the message back for another attempt (``message.retry()``, ``requeue()``,
   ``release()``, or ``dead_letter()``, which a redrive may undo; a message handed back without a
   delay may arrive again before the handler returned, and is then retried after ``retry_delay``);
+  With ``auto_ack=False``, a message that its handler left unsettled keeps its claim: the key is marked
+  completed or released once the message is settled (by a task the handler started), and released when it
+  comes back unsettled: its visibility timeout runs out, the consumer stops or the invocation ends;
 * completed key: the message is acknowledged without running the handler (``message.duplicate``);
 * key in progress elsewhere: the message is postponed by ``retry_delay`` seconds (another consumer
   is working on it, or crashed while holding the claim, which expires after ``lock_ttl``).
@@ -32,6 +35,7 @@ single-process workers.
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -40,12 +44,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _Postpone, _report_error
+from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from fanferro.consumer import _Held
     from fanferro.messages import Message
     from fanferro.middleware import HandlerNext
 
@@ -191,10 +196,6 @@ class InMemoryIdempotencyStore:
             return self._size()
 
 
-_PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"})
-"""Outcomes of explicit settlements after which the message is delivered again (or may be)."""
-
-
 _MAX_ID_LENGTH = 200
 """Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
 
@@ -229,7 +230,8 @@ class IdempotencyMiddleware:
             than 200 characters replaced by ``"sha256:<hex digest>"`` of them, since senders choose
             ids and stores limit the length of keys).
         ttl: How long completed keys are remembered (seconds; cover your maximum redelivery window).
-        lock_ttl: How long an in-progress claim is held (should exceed the handler's run time).
+        lock_ttl: How long an in-progress claim is held (should exceed the handler's run time, and with
+            ``auto_ack=False`` that of a task that settles the message later).
             A message whose earlier delivery crashed while holding the claim waits this long.
         retry_delay: Delay before a message that is in progress elsewhere is tried again
             (postponements do not count as attempts of the retry policy). On FIFO queues, where SQS
@@ -257,6 +259,7 @@ class IdempotencyMiddleware:
     async def __call__(self, message: Message[Any], call_next: HandlerNext) -> None:
         """Runs the handler unless the message was already processed."""
         key = self.key(message)
+        claimed = time.monotonic()
         try:
             # A store may return strings.
             claim = Claim(await _answer(self.store.claim(key, lock_ttl=self.lock_ttl), _STORE_TIMEOUT))
@@ -274,32 +277,45 @@ class IdempotencyMiddleware:
         try:
             await call_next(message)
         except BaseException:
-            await self._release(message, key)
+            await self._release(message, key, repeat=not message.settled)
             raise
-        if message.outcome in _PROCESSED_AGAIN or message._settled_as:  # handed back, but dropped
+        if _hold(message, functools.partial(self._settled_later, key, claimed)):
+            return  # auto_ack=False: a task that the handler gave the message to may still settle it
+        if _processed_again(message):
             # The handler handed the message back (or to the dead-letter queue, from where it may be
             # redriven): its next delivery must run the handler again, not be skipped as a duplicate.
-            await self._release(message, key)
+            await self._release(message, key, repeat=not message.settled)
             return
+        await self._complete(message, key)
+
+    async def _settled_later(self, key: str, claimed: float, held: _Held, processed: bool) -> None:
+        """Ends the claim of a message that its handler left, now that it is settled or comes back."""
+        if processed:
+            await self._complete(held, key)
+        elif time.monotonic() - claimed < self.lock_ttl:  # else another delivery may have the key by now
+            await self._release(held, key, repeat=held.settled is None)
+
+    async def _complete(self, message: Message[Any] | _Held, key: str) -> None:
+        """Marks the message as processed."""
         # A store that fails does not fail the message, which would run the handler again (or, while the
         # claim is live, postpone it until it expires): the effects are done, so the message is acked.
         await self._tell(
             message, lambda: self.store.complete(key, ttl=self.ttl), f"could not mark message {message.id} as processed"
         )
 
-    async def _release(self, message: Message[Any], key: str) -> None:
+    async def _release(self, message: Message[Any] | _Held, key: str, *, repeat: bool) -> None:
         """Drops the claim; it expires after ``lock_ttl`` if the store fails."""
         # Not twice when the handler has handed the message back: another worker may have the claim by then.
         await self._tell(
             message,
             lambda: self.store.release(key),
             f"could not release the claim on message {message.id}",
-            repeat=not message.settled,
+            repeat=repeat,
         )
 
     async def _tell(
         self,
-        message: Message[Any],
+        message: Message[Any] | _Held,
         call: Callable[[], Awaitable[None]],
         failure: str,
         *,

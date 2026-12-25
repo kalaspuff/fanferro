@@ -444,6 +444,8 @@ Since 0.14, a message is given up only once a handler has had it, which changes 
   copy, which was given up when it arrived.
 * A message that `retry()`, `requeue()` or `dead_letter()` was to hand back, and that a policy dropped instead, is not marked as
   processed by `idempotent()`: sent again, it runs.
+* With `auto_ack=False` and `idempotent()`, a message that its handler leaves unsettled [runs again](patterns.md#idempotent-consumer-inbox).
+  It was taken for processed, and its next delivery deleted.
 * While consumers of 0.13 still run on the queue, use `on_exhausted="dead_letter"` rather than `"discard"`: what they give up
   unseen can then be redriven.
 

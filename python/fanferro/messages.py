@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from asyncio import _get_running_loop
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -342,6 +343,7 @@ class Message[T]:
         "_cut_off",
         "_data",
         "_handed_back",
+        "_held",
         "_json",
         "_settled",
         "_settled_as",
@@ -396,6 +398,7 @@ class Message[T]:
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
         self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
+        self._held: Any = None  # what middleware does once the message is settled, when its handler has not
         self._cut_off: tuple[float, str] | None = None  # in an invocation: when that ends, and what its error says
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
@@ -430,6 +433,7 @@ class Message[T]:
         message._settlements = None
         message._slot = None
         message._clock = None
+        message._held = None
         message._cut_off = None
         message._unprepared = None
         message._body = _UNSET
@@ -657,6 +661,9 @@ class Message[T]:
             ) from None
 
     def _start(self, operation: str, coroutine: Coroutine[Any, Any, None] | None) -> Settlement:
+        if self._settled and self._held is not None and coroutine is not None and _get_running_loop() is not None:
+            held, self._held = self._held, None
+            coroutine = held.settle(self, coroutine)
         settlement = Settlement(operation, coroutine)
         if settlement._task is not None:
             if self._settlements is None:
