@@ -1470,12 +1470,12 @@ class Client:
         for consumer in run.started():
             if consumer._failure is not None:
                 raise consumer._failure
-        for outcome in stops:
-            if isinstance(outcome, Exception):
-                raise outcome
         for task in run.relaying.values():
             if not task.cancelled() and (error := task.exception()) is not None:
                 raise error
+        for outcome in stops:
+            if isinstance(outcome, Exception):
+                raise outcome
 
     _run.__qualname__ = "Client.run"  # in the repr of its task and the warning about a run that nobody awaits
 
