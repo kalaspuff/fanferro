@@ -13,6 +13,8 @@ import collections
 import itertools
 import os
 import random
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -133,6 +135,9 @@ async def _run_until(step: int, how: str, *, fifo: bool, auto_ack: bool, drain: 
         end()
     _, pending = await asyncio.wait(ending, timeout=drain + 60)
     assert not pending, "the consumer did not end"
+    for task in ending:
+        if not task.cancelled():
+            task.result()
     await consumer.stop()
     if later:
         await asyncio.wait(later)
@@ -142,10 +147,10 @@ async def _run_until(step: int, how: str, *, fifo: bool, auto_ack: bool, drain: 
     assert consumer.stats().active == 0
     assert not process.holds()
     left = set(store._in_progress)
-    # A drain of 0 may cut off the release of the claim of a message that its handler gave back, which is not repeated
-    # (docs/guides/patterns.md).
+    # The end of a drain may cut off the release of the claim of a message that its handler gave back, which is not
+    # repeated (docs/guides/patterns.md).
     given_back = {f"{consumer.queue.name}:m{n}" for n in (2, 3)}
-    assert left <= (set() if drain else given_back), "a claim is left"
+    assert left <= (given_back if drain < 30 else set()), "a claim is left"
     for key in left:
         await store.release(key)
 
@@ -155,8 +160,8 @@ async def _run_until(step: int, how: str, *, fifo: bool, auto_ack: bool, drain: 
         assert clock.now - began < 200, f"left: {[message.number for message in sqs.messages]}"
         await asyncio.sleep(0.5)
     for n in range(MESSAGES):
-        # What a stop without a drain cuts off may be a discard, which then runs again.
-        allowed = 1 + cut_off[n] + (n == 6 and not auto_ack) + (n == 4 and not drain)
+        # What the end of a drain cuts off may be a discard, which then runs again.
+        allowed = 1 + cut_off[n] + (n == 6 and not auto_ack) + (n == 4 and drain < 30)
         assert 1 <= effects[n] <= allowed, f"message {n} had its effect {effects[n]} times: {sqs.history[n]}"
     await successor.consumer.stop()
     if later:
@@ -169,10 +174,12 @@ async def _run_until(step: int, how: str, *, fifo: bool, auto_ack: bool, drain: 
 @pytest.mark.parametrize("fifo", [False, True], ids=["standard", "fifo"])
 @pytest.mark.parametrize("how", ["stop", "cancel", "a cancelled stop"])
 def test_a_consumer_that_ends_at_any_step_leaves_nothing_behind(
-    how: str, fifo: bool, auto_ack: bool, drain: float
+    how: str, fifo: bool, auto_ack: bool, drain: float, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for step in itertools.count(1, STRIDE):
         clock = Clock()
+        for module in ("consumer", "idempotency"):
+            monkeypatch.setattr(f"fanferro.{module}.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
         try:
             acted = clock.run(_run_until(step, how, fifo=fifo, auto_ack=auto_ack, drain=drain, clock=clock))
         except Exception as error:
