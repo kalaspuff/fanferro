@@ -117,6 +117,10 @@ _ANSWER_ON_ITS_WAY = 0.1
 """Seconds that ``run_until_idle()`` waits for the answer to a receive that SQS may have counted already."""
 _DECODED_TOGETHER = 0.05
 """Seconds an invocation waits for all of its records to be decoded, before it handles those that are."""
+_CLOSES_WITHIN = 14.0
+"""Seconds after which a stop waits no longer for stores that are told of messages settled late (``auto_ack=False``).
+
+As long as the engine waits for SQS at most: settlements come before the store, and one wait would follow the other."""
 _DELIVERY_WAIT = 0.5
 """Seconds the dispatcher waits for deliveries per call (stopping wakes it at once)."""
 
@@ -238,6 +242,9 @@ def _after_handler(message: Message[Any] | _Held, limit: float) -> Generator[flo
     until the message's task is cancelled and what became of the message is lost (another middleware may ask, too).
     """
     if isinstance(message, _Held):  # its handler's time limit is over
+        closes_at = message._consumer._closes_at
+        if closes_at is not None:
+            limit = min(limit, max(closes_at - time.monotonic(), 1.0))
         within = _within_invocation(message._consumer, limit)
         # The invocation waits for these at the end, for its grace at least: also when they are asked just before it is
         # over (see Consumer._process_records).
@@ -1112,6 +1119,7 @@ class Consumer:
         self._batches_until: float | None = None
         self._dispatches = 0  # messages being processed by fanferro.testing.dispatch()
         self._held: set[_Held] = set()  # of messages that their handlers left unsettled (auto_ack=False)
+        self._closes_at: float | None = None  # when a stop is to end that waits for these (monotonic)
 
     # -- routing shortcuts -----------------------------------------------------------------
 
@@ -1528,6 +1536,7 @@ class Consumer:
             self._engine.pause()
         self._semaphore = asyncio.Semaphore(self.concurrency)
         self._stopping = False
+        self._closes_at = None
         self._forget_finished_tasks()
         self._leave_running(self._tasks)  # handlers that an earlier stop could not end: no stop of this run waits
         self._tasks = set()
@@ -2007,6 +2016,7 @@ class Consumer:
             cancelled = await _outlast(stop_receiving)
             if self._abort_receiving is not None:
                 cancelled = await _outlast(self._abort_receiving) or cancelled
+            self._closes_at = time.monotonic() + _CLOSES_WITHIN
             closing = asyncio.ensure_future(engine.close(policy.release_unfinished))
             held = _begun_task(self._end_held(), f"fanferro-{self.name}-unsettled")
             cancelled = await _outlast(closing) or cancelled
