@@ -427,7 +427,7 @@ async def apply(message: fanferro.Message[PaymentCaptured]) -> None:
 The queue belongs in the key: the copies of one topic message in several queues have the same id, and consumers that share the table
 would take each other's for duplicates.
 
-Until 0.14 this recipe inserted `message.id` alone. If you copied it then and only one queue uses the table, it is still right:
+Up to and including 0.14, this recipe inserted `message.id` alone. If you copied it then and only one queue uses the table, it is still right:
 leave it as it is. To add the queue to the key, so that other queues can share the table, you have to deal with the old rows, which the
 new code does not find: a message applied before the switch would be applied again if it came once more. The column must hold the longer
 key (`text`, not `uuid`). For a while, insert both keys:
