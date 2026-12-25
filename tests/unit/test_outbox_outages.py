@@ -612,9 +612,10 @@ async def test_the_failures_of_a_round_that_was_cut_off_count(
         assert len(relay._failures) == 10
 
 
+@pytest.mark.parametrize("timeout", [30, 0.4])
 @pytest.mark.parametrize("name", ["orders", "orders.fifo"])
 def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
-    monkeypatch: pytest.MonkeyPatch, name: str
+    monkeypatch: pytest.MonkeyPatch, name: str, timeout: float
 ) -> None:
     # Each record of a batch that failed had the store told of it, for as long as the store's timeout: 50 records
     # at 30 s held up a round, and the shutdown that waited for it, for 25 minutes.
@@ -625,7 +626,7 @@ def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
 
         async def mark_failed(self, record: OutboxRecord, error: BaseException) -> None:
             self.calls.append("mark_failed")
-            await asyncio.sleep(30)
+            await asyncio.sleep(timeout)
             raise TimeoutError("database is locked")
 
         async def release(self, records: Sequence[OutboxRecord]) -> None:
@@ -647,8 +648,9 @@ def test_a_locked_database_holds_up_a_round_once_not_for_each_record(
 
     prepared = _prepared(name)[name]
     took, calls, counted = _on_a_clock(monkeypatch, refuse, main, clock)
-    assert took < 40
-    assert calls == ["mark_failed", "release 50"]
+    assert took < timeout + 10
+    tried = 2 if timeout < 0.5 else 1  # short timeouts add up
+    assert calls == [*["mark_failed"] * tried, "release 50"]
     assert counted == (1 if name.endswith(".fifo") else 50)  # towards max_attempts all the same
 
 

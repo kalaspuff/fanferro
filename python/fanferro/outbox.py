@@ -193,8 +193,8 @@ _STOP_PATIENCE = 30.0
 _LAST_ANSWERS = 5.0
 """Seconds that all further calls may take together after that."""
 
-_SLOW_FAILURE = 0.5
-"""Seconds from which on a call of the store that failed is taken for a sign that others would wait as long."""
+_FAILING_CALLS = 0.5
+"""Seconds that a round's calls of the store may take to fail, before it tells it of no other failed record alone."""
 
 _MAX_CONCURRENT_GROUPS = 8
 """FIFO message groups of a destination a round publishes at once (each group's records one after another)."""
@@ -1276,8 +1276,8 @@ class OutboxRelay:
         """The tasks of the round in progress, but for the one that settles it."""
         self._clocks: set[asyncio.Timeout] = set()
         """Those of the calls of the store in progress: they run from the stop on."""
-        self._store_waits = False
-        """A call of the store failed slowly in this round (a locked database): it is told of no other record alone."""
+        self._waited = 0.0
+        """Seconds that calls of the store took in this round to fail, or to be cut off (a locked database)."""
         self._answers_left: float | None = None
         """Seconds left for the store's answers, once it did not answer in time after a stop or a cancellation."""
         self._cancelled = False
@@ -1420,7 +1420,7 @@ class OutboxRelay:
         Published records are marked as soon as they are known, and the claims of records not
         attempted are released (``OutboxStore.release``), also when the round is cancelled or
         stopped by an error. An error of the store while recording one record's failure is reported
-        and does not end the round; after one that took long, the other failures are released instead.
+        and does not end the round; once such errors took long, the other failures are released instead.
         Records that the store failed to mark stay claimed, and the next
         round marks them first. A round that takes longer than ``round_timeout`` ends as if it were
         cancelled, and returns.
@@ -1439,7 +1439,7 @@ class OutboxRelay:
             self._answers_left = None
         self._waiting_since = time.monotonic()
         self._store_error = None
-        self._store_waits = False
+        self._waited = 0.0
         try:
             count = await self._run_round()
         except asyncio.CancelledError as error:
@@ -1719,7 +1719,7 @@ class OutboxRelay:
             failures[record.id] = count  # most recent last
             if len(failures) > _MAX_FAILING_RECORDS:
                 del failures[next(iter(failures))]
-        if self._store_waits:
+        if self._waited >= _FAILING_CALLS:
             return False  # released with the others, in one call: each of its own would wait for the store as long
         if self.max_attempts is not None and count >= self.max_attempts:
             abandon = getattr(self.store, "mark_abandoned", None)
@@ -1750,12 +1750,12 @@ class OutboxRelay:
 
     @contextlib.contextmanager
     def _noting_waits(self) -> Generator[None]:
-        """Notes a call of the store that fails, or is cut off, only after a while."""
+        """Adds up how long the store's calls take to fail, or to be cut off."""
         began = time.monotonic()
         try:
             yield
         except BaseException:
-            self._store_waits |= time.monotonic() - began >= _SLOW_FAILURE
+            self._waited += time.monotonic() - began
             raise
 
     async def _tells(
