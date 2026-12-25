@@ -2371,6 +2371,7 @@ async fn pause_and_resume() {
     let engine = fx.engine(|_| {});
     assert!(!engine.is_paused());
     engine.pause();
+    assert_eq!(fx.client.events().drain(10).len(), 1);
     engine.pause(); // it is already
     assert!(engine.is_paused());
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2379,7 +2380,7 @@ async fn pause_and_resume() {
     engine.resume();
     engine.resume();
     let kinds: Vec<_> = fx.client.events().drain(10).into_iter().map(|event| event.kind).collect();
-    assert_eq!(kinds, [EventKind::ConsumerPaused, EventKind::ConsumerResumed], "one each");
+    assert_eq!(kinds, [EventKind::ConsumerResumed], "once");
     let delivery = collect(&engine, 1).await.remove(0);
     delivery.lease.ack().await.unwrap();
     engine.close(true).await;
@@ -3366,7 +3367,7 @@ async fn a_receive_that_begins_after_a_long_wait_does_not_make_a_gap_of_it() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn slots_that_extra_receive_loops_added_are_taken_back_whenever_they_come_free() {
+async fn slots_that_extra_receive_loops_added_are_taken_back_before_more_is_received() {
     // Else more and more messages are in flight at once.
     let fx = fixture(ClientConfig::default()).await;
     let engine = fx.engine(|config| {
@@ -3392,7 +3393,7 @@ async fn slots_that_extra_receive_loops_added_are_taken_back_whenever_they_come_
 }
 
 #[tokio::test(start_paused = true)]
-async fn messages_released_while_a_poll_is_orphaned_stay_away_until_it_is_over() {
+async fn messages_released_beside_an_orphaned_poll_stay_away_for_whole_seconds() {
     let fx = fixture(ClientConfig::default()).await;
     let engine = fx.engine(|config| {
         config.external = true;
@@ -3422,7 +3423,7 @@ async fn a_message_damaged_on_its_way_from_sqs_fails_to_decode() {
     let wrong = "0".repeat(32);
     for (with_attributes, of_body, of_attributes, good) in [
         (true, Some(&body_md5), Some(&attributes_md5), true),
-        (true, None, None, true), // LocalStack leaves them out, for one
+        (true, None, None, true), // a record may come without them
         (false, Some(&body_md5), None, true),
         (true, Some(&wrong), Some(&attributes_md5), false),
         (true, Some(&body_md5), Some(&wrong), false),
@@ -3467,8 +3468,8 @@ async fn sns_documents_that_sns_did_not_sign_fail_to_decode() {
         .collect();
     outcomes.sort();
     let health = engine.receive_health();
-    let certificates = (health.sns_certificates.failures, health.foreign_certificates.failures);
-    assert_eq!(certificates, (0, 0), "a forged message is no outage of the SNS endpoint");
+    let failed = [&health.sns_certificates, &health.foreign_certificates].map(|fetches| fetches.last_error.is_some());
+    assert_eq!(failed, [false, false], "a forged message is no outage of the SNS endpoint");
     assert!(outcomes[0].contains("SNS message is not signed"), "{outcomes:?}");
     assert!(outcomes[1].contains("does not verify"), "{outcomes:?}");
     assert_eq!(outcomes[2], "ok drop");
