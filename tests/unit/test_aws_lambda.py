@@ -1097,17 +1097,33 @@ async def _on_a_fast_enough_machine[T](
 ) -> tuple[T, list[fanferro.Event]]:
     """What ``invoke`` returns, and its events, once no pause kept its handler from starting or ending in time.
 
-    It gets the seconds of grace after an invocation's deadline: longer ones at each try.
+    It gets the seconds of grace after an invocation's deadline: longer ones after each try that a pause of the event
+    loop spoiled. A message that was cut off without one is the test's to judge.
     """
+    longest = 0.0
+
+    async def watch() -> None:
+        nonlocal longest
+        while True:
+            before = time.monotonic()
+            await asyncio.sleep(0.01)
+            longest = max(longest, time.monotonic() - before - 0.01)
+
     for grace in (1.0, 3.0, 10.0):
         monkeypatch.setattr("fanferro.consumer._DEADLINE_GRACE", grace)
         events: list[fanferro.Event] = []
-        async with asyncio.timeout(3 * grace + 5):
-            result = await invoke(grace, events)
+        longest = 0.0
+        watching = asyncio.create_task(watch())
+        try:
+            async with asyncio.timeout(3 * grace + 5):
+                result = await invoke(grace, events)
+        finally:
+            watching.cancel()
         released = any(event.kind == "message.released" for event in events)  # before its handler started
-        if not released and not any("unfinished message tasks" in event.message for event in events):
+        cut_off = released or any("unfinished message tasks" in event.message for event in events)
+        if not cut_off or longest < 0.02 * grace:
             return result, events
-    raise AssertionError("the message was cut off each time, although its handler should have ended before")
+    raise AssertionError(f"pauses of the event loop of up to {longest:.1f} s cut the message off each time")
 
 
 @pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
