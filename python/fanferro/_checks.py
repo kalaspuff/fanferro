@@ -31,6 +31,9 @@ _NAMED: dict[Any, str] = {
     Any: "anything",
 }
 
+_NONE = inspect.Parameter.empty
+"""In place of the default of an option that has none."""
+
 _WHERE = ("collections.abc", "datetime", "fanferro", "fanferro.codecs", "fanferro.consumer", "fanferro.middleware")
 """Modules whose names annotations use that are imported for type checkers only."""
 
@@ -63,6 +66,15 @@ def _annotations(owner: Any) -> dict[str, Any]:
         except NameError:
             found[name] = Any
     return found
+
+
+@functools.cache
+def _defaults(owner: Any) -> dict[str, Any]:
+    """The defaults of a function's parameters or a dataclass's fields, which need no check.
+
+    Applications call ``client.queue(name)`` for each message: checking all its other options took longer than sending.
+    """
+    return {name: parameter.default for name, parameter in inspect.signature(owner).parameters.items()}
 
 
 def _members(annotation: Any) -> tuple[Any, ...]:
@@ -186,15 +198,18 @@ def check_options(function: Callable[..., Any], given: Mapping[str, object], *, 
         TypeError: One is of a wrong type.
         ConfigurationError: One is none of the values it may have.
     """
+    defaults = _defaults(function)
     for name, annotation in _annotations(function).items():
-        if name not in but:
-            _check(name, given[name], annotation)
+        if (value := given[name]) is not defaults.get(name, _NONE) and name not in but:
+            _check(name, value, annotation)
 
 
 def check_fields(options: Any, owner: type) -> None:
     """Checks the fields that the dataclass ``owner`` declares, of which ``options`` is one, or one of a subclass."""
+    defaults = _defaults(owner)
     for name, annotation in _annotations(owner).items():
-        _check(name, getattr(options, name), annotation)
+        if (value := getattr(options, name)) is not defaults.get(name, _NONE):
+            _check(name, value, annotation)
 
 
 def check_function(value: Callable[..., Any] | None, name: str) -> None:
