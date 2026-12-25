@@ -6,6 +6,7 @@ import datetime
 import gc
 import itertools
 import logging
+import time
 import weakref
 from collections.abc import Iterator
 from typing import Any
@@ -1021,3 +1022,29 @@ async def test_a_handler_that_a_stop_cut_off_did_not_succeed(otel: Any, release:
     assert span.status.description == "cancelled before the message was handled"
     (point,) = metric_points(reader, "messaging.process.duration")
     assert (point.count, point.attributes["error.type"]) == (1, "asyncio.exceptions.CancelledError")
+
+
+@pytest.mark.parametrize("prefetched", [True, False], ids=["released", "handled"])
+async def test_messages_prefetched_at_a_stop_are_consumed_messages_too(otel: Any, prefetched: bool) -> None:
+    # messaging.client.consumed.messages fell behind messages_received with each stop under load.
+    tracer_provider, _exporter, meter_provider, reader = otel
+    telemetry = fanferro.Telemetry(tracer_provider=tracer_provider, meter_provider=meter_provider)
+    client = testing.memory_client(telemetry=telemetry)
+    queue = client.queue("orders")
+    shutdown = fanferro.ShutdownPolicy(release_prefetched=prefetched)
+    consumer = client.consumer(queue, wait_time=1, concurrency=1, prefetch=20, shutdown=shutdown)
+
+    @consumer.default
+    async def handle(body: dict[str, int]) -> None:
+        pass
+
+    async with client:
+        await consumer.start()
+        await queue.send_batch([{"n": n} for n in range(20)])
+        # The engine receives meanwhile, and the consumer's tasks take nothing from it.
+        time.sleep(0.5)  # noqa: ASYNC251 - deliberately blocks the event loop
+        await consumer.stop()
+    received = consumer.stats().engine.messages_received
+    assert received > 10
+    (point,) = metric_points(reader, "messaging.client.consumed.messages")
+    assert point.value == received

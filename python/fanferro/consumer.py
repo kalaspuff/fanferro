@@ -2105,6 +2105,8 @@ class Consumer:
         await self._drain()
         await self._wait_for_receiving(stop_receiving)
         buffered = engine.drain_buffered()
+        if buffered:
+            self._client._telemetry.record_consumed(self.queue.name, len(buffered))
         deadline = self._drain_deadline
         if not policy.release_prefetched and (deadline is None or time.monotonic() < deadline):
             for delivery in buffered:
