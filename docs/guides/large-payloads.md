@@ -157,7 +157,8 @@ queue, a publish retry of the same bytes) points to the same object, which the a
 copy deletes. A consumer with this option therefore treats a payload object that no longer exists
 (S3 answers `NoSuchKey`) as the sign of a message that was already processed: it acks the message
 without running a handler and emits `message.duplicate` (with `reason="payload_deleted"`), as
-`IdempotencyMiddleware` does for a completed message.
+`IdempotencyMiddleware` does for a completed message. Nothing tells it whether the message was processed, so it warns, too:
+`payload.missing` names the object, whose key holds the message's id.
 
 Take into account before enabling it:
 
@@ -166,8 +167,9 @@ Take into account before enabling it:
   manual or scripted delete, a consumer of another queue (SNS fan-out) that deleted the shared
   object. Keep a lifecycle rule's expiry well above the longest time a message can wait in the
   queue (its retention period, and the time it spends in redrive from a dead-letter queue), and
-  enable the option only on point-to-point queues. Watch `message.duplicate` events with
-  `reason="payload_deleted"` if such losses must be noticed.
+  enable the option only on point-to-point queues. Alarm on `payload.missing`: duplicates are few, so more than one
+  now and then means that messages are lost. Leave the option off where that must not happen: the message is
+  dead-lettered then.
 * A missing bucket (`NoSuchBucket`), denied access and other errors are not affected: the message fails to
   decode (`on_decode_error`), or [goes back to its queue](failure-handling.md#when-s3-or-sns-cannot-be-reached).
 * Without the option, a missing object stays a decode failure and the message is dead-lettered.

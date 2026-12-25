@@ -463,6 +463,8 @@ Other changes of 0.14 that an application may notice:
   when it is cancelled no longer holds it either.
 * `handler_timeout` no longer covers the time in which an idempotency store marks a message as processed.
 * `redrive()` lists messages whose visibility ran out before they were moved in `not_moved`: run it again for them.
+* With `delete_offloaded_payloads=True`, a message whose payload object no longer exists comes with a warning, `payload.missing`,
+  which names the object: it is acked as a duplicate, [but may be lost](large-payloads.md#cleanup).
 * A message that is too large for its trace context goes out without that instead of raising `MessageTooLargeError`.
 
 Since 0.13, `prepare()` refuses what its own client could not send. An application that prepares

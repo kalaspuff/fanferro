@@ -25,6 +25,7 @@ available as `fanferro events`.
 | `payload.unavailable` | warning | The offloaded payload of a message cannot be fetched for now (no answer, an error of S3 or KMS, denied access); the message goes back to the queue for a while. Reported at most once a minute. |
 | `payload.fetched` | debug | An offloaded payload was downloaded. |
 | `payload.deleted` | debug | An offloaded payload object was deleted after processing. |
+| `payload.missing` | warning | A message was acked without a handler, as its offloaded payload no longer exists (`delete_offloaded_payloads=True`): the ack of another copy deleted it, or it is lost. |
 | `consumer.starting` | info | A consumer is starting. |
 | `consumer.started` | info | A consumer started receiving messages. |
 | `consumer.paused` | info | A consumer paused receiving. |

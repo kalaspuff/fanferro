@@ -574,7 +574,9 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
             Ok(data) => return Ok(data),
             // The payload is there, but not what the pointer says: its URL refers to the same object.
             Err(err @ Error::PayloadIntegrity(_)) => return Err(err),
-            Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => missing_object = Some(err),
+            Err(err) if method == FetchPreference::S3 && is_missing_object(&err) => {
+                missing_object = Some(name_object(err, pointer));
+            }
             // An error that may pass is not hidden by the other way's, such as a URL that expired. Who reads by URL may
             // have no access to the bucket, though: that says nothing.
             Err(err)
@@ -593,6 +595,17 @@ pub async fn fetch(backend: &Backend, settings: &FetchSettings, pointer: &Payloa
     Err(missing_object
         .or(last_error)
         .unwrap_or_else(|| Error::Payload("claim check pointer has neither bucket/key nor url".into())))
+}
+
+/// Adds the object to an error that says it does not exist: its key holds the id of the message, which nothing else
+/// tells once the payload is gone.
+fn name_object(mut error: Error, pointer: &PayloadPointer) -> Error {
+    if let (Error::Aws(aws), Some(bucket), Some(key)) = (&mut error, &pointer.bucket, &pointer.key) {
+        // Whoever wrote the message chose both.
+        let named = format!("s3://{}/{}", bucket.escape_debug(), key.escape_debug());
+        aws.message = Some(format!("{} ({named})", aws.message.as_deref().unwrap_or("the object does not exist")));
+    }
+    error
 }
 
 /// The payload object, compared with S3's checksum only when `verify` does not compare it with the
@@ -1122,6 +1135,7 @@ mod tests {
         for prefer in [FetchPreference::S3, FetchPreference::Url] {
             let error = fetch(&backend, &FetchSettings { prefer, ..fetch_settings() }, &pointer).await.unwrap_err();
             assert!(is_missing_object(&error), "{prefer:?}: {error}");
+            assert!(error.to_string().contains(&format!("s3://b/{}", pointer.key.as_deref().unwrap())), "{error}");
         }
         // For a consumer that may not read the bucket, the URL's error tells why.
         let refused = FetchSettings { allowed_buckets: vec!["other".into()], ..fetch_settings() };

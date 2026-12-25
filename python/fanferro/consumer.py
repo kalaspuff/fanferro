@@ -2419,7 +2419,7 @@ class Consumer:
         slot.release()
         try:
             if self.delete_offloaded_payloads and _is_missing_payload(failure):
-                return self._counted(await self._payload_gone(delivery))
+                return self._counted(await self._payload_gone(delivery, failure))
             return self._counted(await self._undecodable(delivery, failure))
         finally:
             del failure  # its traceback refers to this frame: no cycle that holds the delivery
@@ -3160,11 +3160,12 @@ class Consumer:
             await self._apply_action(message, self.dead_letter_policy.on_decode_error, "decode failed", error)
         return None if message._settlement_failed else message.outcome
 
-    async def _payload_gone(self, delivery: Delivery) -> Outcome | None:
+    async def _payload_gone(self, delivery: Delivery, error: BaseException) -> Outcome | None:
         # The offloaded payload no longer exists: with delete_offloaded_payloads, the ack of
         # another copy of this message (a duplicate delivery or a publisher retry) deleted it, so
         # this copy is skipped as already processed. A payload that expired for another reason (a
-        # lifecycle rule) is acked this way too: that is the documented cost of the option.
+        # lifecycle rule) is acked this way too: that is the documented cost of the option. Nothing here
+        # tells the two apart, so an event of its own warns of it.
         message = self._undecoded_message(delivery)
         self._stats.duplicates += 1
         self._emit(
@@ -3172,6 +3173,14 @@ class Consumer:
             "duplicate message skipped: its offloaded payload was already deleted",
             message=message,
             reason="payload_deleted",
+        )
+        self._emit(
+            EventKind.PAYLOAD_MISSING,
+            "message acked without a handler: its offloaded payload no longer exists, because the ack of another copy "
+            "deleted it, or because it is lost (a lifecycle rule, a delete)",
+            message=message,
+            receive_count=delivery.receive_count,
+            error=str(error),
         )
         await self._settle_safely(message, "ack", None)
         return None if message._settlement_failed else message.outcome
