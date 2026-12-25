@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -154,7 +155,7 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
 
 
 @pytest.mark.parametrize("out", [False, True])
-@pytest.mark.parametrize("key", ["default", "id", "body"])
+@pytest.mark.parametrize("key", ["default", "id", "hash", "body"])
 async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key: str) -> None:
     # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
     # is claimed elsewhere nor when the store is out, as it may be claimed all the same. A key made of the body is the
@@ -165,7 +166,11 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
                 raise ConnectionError("the store is out")
             return Claim.IN_PROGRESS
 
-    keys: dict[str, Any] = {"id": lambda message: f"mine:{message.id}", "body": lambda message: str(message.json())}
+    keys: dict[str, Any] = {
+        "id": lambda message: f"mine:{message.id}",
+        "hash": lambda message: hashlib.sha256(message.id.encode()).hexdigest(),
+        "body": lambda message: message.json()["id"],  # an int, which this store takes as well
+    }
     client = memory_client()
     consumer = client.consumer(
         client.queue("orders"),
