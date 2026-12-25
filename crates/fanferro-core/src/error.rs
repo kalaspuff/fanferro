@@ -140,6 +140,12 @@ impl AwsError {
             || is_time_refusal(code, &self.message.as_deref().unwrap_or_default().to_ascii_lowercase())
     }
 
+    /// Whether AWS knew who asked and denied what they asked for, which another permission may allow: credentials that
+    /// expired, or could not be loaded, are access errors too.
+    pub(crate) fn lacks_permission(&self) -> bool {
+        self.kind == AwsErrorKind::AccessDenied && (self.code.is_some() || self.status.is_some()) && !self.is_unread()
+    }
+
     /// Creates an error with the given classification and message.
     pub fn new(service: &'static str, operation: &'static str, kind: AwsErrorKind, message: impl Into<String>) -> Self {
         Self { service, operation, kind, code: None, message: Some(message.into()), request_id: None, status: None }

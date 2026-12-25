@@ -346,7 +346,7 @@ pub async fn expected_owner(backend: &Backend, configured: Option<String>) -> Re
 /// another owner.
 pub fn explain_owner_denied(error: Error, bucket: &str, owner: &str, setting: &str) -> Error {
     let Error::Aws(mut aws) = error else { return error };
-    if aws.kind != crate::error::AwsErrorKind::AccessDenied || aws.status.is_none() {
+    if !aws.lacks_permission() || aws.status.is_none() {
         return Error::Aws(aws);
     }
     let detail = aws.message.take().unwrap_or_else(|| "Access Denied".into());

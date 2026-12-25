@@ -29,7 +29,7 @@ use super::EngineInner;
 use super::config::MAX_VISIBILITY;
 use super::settle::{Reply, SettleCommand, SettleKind, gave_up, unless_given_up};
 use crate::backend::{ReceivedMessage, SendRequest};
-use crate::error::{AwsErrorKind, Error, Result};
+use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
 use crate::transport::SQS_MAX_MESSAGE_SIZE;
@@ -553,7 +553,7 @@ impl Lease {
                     .field("reason", reason)
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
-                let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
+                let denied = error.aws().is_some_and(AwsError::lacks_permission);
                 let text = match (sent, denied) {
                     (true, true) => {
                         "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
