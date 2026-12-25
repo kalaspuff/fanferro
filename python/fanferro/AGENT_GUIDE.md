@@ -648,8 +648,8 @@ batch's other records their time), and the consumer's `concurrency`, `retry`, `d
 `auto_confirm_subscriptions`, `delete_offloaded_payloads`, `name`. The function's role needs,
 besides the event source mapping's `sqs:ReceiveMessage`, `sqs:DeleteMessage` and
 `sqs:GetQueueAttributes`: `sqs:GetQueueUrl` (unless the queue is declared with
-`Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry backoff), `sqs:SendMessage` on the
-dead-letter queue (and the queue, for `Requeue` and messages handed back untried), `s3:GetObject` and `s3:ListBucket` on payload buckets and
+`Provisioning.assume()`), `sqs:ChangeMessageVisibility` (retry backoff), `sqs:SendMessage`,
+`sqs:GetQueueUrl` and `sqs:GetQueueAttributes` on the dead-letter queue (`sqs:SendMessage` also on the queue, for `Requeue` and messages handed back untried), `s3:GetObject` and `s3:ListBucket` on payload buckets and
 `kms:Decrypt` for encrypted queues (`kms:GenerateDataKey` too for those it sends to, such as the dead-letter queue). On a FIFO queue give the mapping `BatchSize: 1`, or the messages behind a failing one lose
 their attempts. Permissions and details:
 `fanferro guide deployment`.

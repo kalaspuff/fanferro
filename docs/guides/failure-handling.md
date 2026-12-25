@@ -84,7 +84,7 @@ has a redrive policy with a lower `maxReceiveCount`: after 5 crashes with a `Dea
 queue. An idempotency store makes it slower, as each next try waits for the claim of the crashed worker (`lock_ttl`, 15
 minutes): about two hours in all. It takes as many crashes as in the table on a standard queue then, also with a lower `maxReceiveCount`, since
 what waits for a claim goes back as a copy whose receives SQS counts anew, and about 9 on a FIFO queue. A message without a publisher's id
-goes back itself, unless your `key=` does not read `message.id` (SQS's then): 5 crashes at the defaults, in about an hour, and 2 with a
+goes back itself, unless your `key=` reads neither `message.id` (SQS's then) nor `message.sqs_message_id`: 5 crashes at the defaults, in about an hour, and 2 with a
 `DeadLetterQueue` of the defaults. With `on_exhausted="retry"` or
 `max_attempts=None` only SQS ends it, and on a standard queue with a store not even SQS does while copies are sent: it runs again after each claim
 until you remove it. On a standard queue, `max_attempts` lowers the bound; on a FIFO queue it is `max_receive_count` that does, at the
