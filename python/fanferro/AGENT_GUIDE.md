@@ -265,7 +265,7 @@ async def store(messages: list[fanferro.Message[OrderPlaced]]) -> fanferro.Batch
 `BatchResult({message_or_position: error})` gives each failed message its error (`Reject` →
 dead-letter, `Retry(delay=...)`, any exception → retry policy); `result = fanferro.BatchResult()`
 then `result.fail(message, error)` builds one. A batch handler that raises fails the whole batch with
-that error (`Reject` dead-letters all of it, others retry it), ignoring a `BatchResult` it was
+that error (`Reject` dead-letters all of it, `Discard` drops it, others follow the retry policy), ignoring a `BatchResult` it was
 building: catch the error and fail the messages it concerns instead. `concurrency` counts batch calls;
 `prefetch` grows to fit `max_size` unless set explicitly. On FIFO queues a batch holds at most one
 message per group. A batch holds the messages of one route: for several types that go to one bulk
@@ -668,7 +668,7 @@ their attempts. Permissions and details:
   pass `report_batch_item_failures=False`.
 * Creating a client per request: create it once and share it.
 * `max_receive_count` (SQS redrive) lower than `RetryPolicy.max_attempts`: SQS moves messages before
-  fanferro's retries finish (fanferro logs a `config.warning`); on FIFO queues keep it at twice that (see Ordering).
+  fanferro's retries finish (fanferro logs a `config.warning`); on FIFO queues keep it at least twice that (unset, it is 20).
 * Using more than 100 attributes, empty attribute values, or names starting with `fanferro.`.
 * Ordering numbers with a text operand: `m.header("schemaversion") >= "2"` compares text, so `"10"`
   is below it. Compare with a number: `>= 2`.
