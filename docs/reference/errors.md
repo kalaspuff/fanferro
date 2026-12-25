@@ -6,7 +6,7 @@ retrying the same operation unchanged may succeed). Errors raised by the Rust co
 and `status`.
 
 Invalid options of the client, resources, consumers, policies and middleware raise
-`ConfigurationError` where they are given (a misspelt codec name lists the registered ones), and
+`ConfigurationError` where they are given, or as the client or consumer starts (a misspelt codec name lists the registered ones), and
 settling a message twice raises `LeaseError`. Both also derive from the built-in exception that
 Python code expects for them, `ValueError` and `RuntimeError`, as `HandlerTimeoutError` derives
 from `TimeoutError`. Arguments of the wrong type raise `TypeError`.
@@ -34,11 +34,11 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `AwsError` "Signature expired" / "Signature not yet current" (`kind="transient"`) | The clock of the host is more than five minutes off, was set, or the process slept. Calls are signed by the time of AWS's answers from then on, so the next one succeeds; correct the clock all the same, since the times of logs and events go by it | yes |
 | `ThrottledError` | Throttled after SDK retries; also SQS refusing to create a queue again within 60 seconds of deleting it (`QueueDeletedRecently`) or to purge it again within 60 seconds (`PurgeQueueInProgress`) | yes |
 | `TransportError` | Network/HTTP/timeout/checksum failure outside the SDK | yes |
-| `PayloadError` | Storing or fetching a claim-check payload failed (also: URL not allowed) | no |
+| `PayloadError` | A claim-check pointer cannot be used: malformed, its bucket or URL not allowed, its URL expired, its payload over `PayloadFetch.max_bytes`. A failed S3 call is an `AwsError` like any other | no |
 | `PayloadIntegrityError` | Downloaded payload size or SHA-256 does not match | no |
 | `EnvelopeError` | Envelope could not be produced or parsed | no |
 | `LeaseError` | Message already settled, or its lease is no longer valid (also a `RuntimeError`) | no |
-| `ShutdownError` | Consumer/client closed, or used after `fork()` | no |
+| `ShutdownError` | A message settled after its consumer closed, a redrive that the close of the client stopped (as the cause), or a client used in a child after `fork()`. A closed client that is used again opens anew | no |
 | `ProvisioningError` | Provisioning failed with failure mode `"raise"` (`.report`) | by cause |
 | `ResourceUnavailableError` | A resource could not be resolved (log/ignore mode); re-resolved later | yes |
 | `EncodeError` / `DecodeError` (`CodecError`) | A codec could not encode/decode | no |
