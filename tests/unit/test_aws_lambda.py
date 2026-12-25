@@ -1003,7 +1003,7 @@ async def test_a_store_that_answers_is_asked_also_after_a_clean_up_that_outlasts
 async def _on_a_fast_enough_machine[T](
     monkeypatch: pytest.MonkeyPatch, invoke: Callable[[float, list[fanferro.Event]], Awaitable[T]]
 ) -> tuple[T, list[fanferro.Event]]:
-    """What ``invoke`` returns, and its events, once no pause of the machine kept its handler from starting or ending in time.
+    """What ``invoke`` returns, and its events, once no pause kept its handler from starting or ending in time.
 
     It gets the seconds of grace after an invocation's deadline: longer ones at each try.
     """
