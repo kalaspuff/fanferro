@@ -417,11 +417,11 @@ What a consumer cannot read goes to its dead-letter queue with `message.decode_f
 row that a relay cannot read stays in the table, with an error in the log; a relay of 0.11 sends
 none of the others either until it is upgraded.
 
-The rows add up: from 0.11, read those of 0.12 and 0.13 too, like the notes for each version below.
+The rows add up: from 0.11, read those of 0.12 to 0.14 too, like the notes for each version below.
 
 | From | What needs the order |
 | --- | --- |
-| 0.14 | Whoever calls `redrive()` first. Copies that this version sends back to the queue name the first SQS id of a message without a publisher's id (`fanferro.sqs-id`; not on notifications that SNS wrapped), so that `message.id` stays. Consumers of 0.14 read all of them, but give each copy another `message.id`. So while both versions run, neither finds the idempotency claim of the other on such a copy: if its worker crashes or cannot delete it, the other version may run it again. For a handler that must never run twice, stop the old consumers before the new ones start (and the other way round in a rollback), or publish with an id of your own: a message with a publisher's id is not affected. A redrive of 0.14 may move such a message a second time if it is dead-lettered again. |
+| 0.14 | Whoever calls `redrive()` first. Copies that this version sends back to the queue name the first SQS id of a message without a publisher's id (`fanferro.sqs-id`; not on notifications that SNS wrapped), so that `message.id` stays. Consumers of 0.14 read all of them, but give each copy another `message.id`. So while both versions run, neither finds the idempotency claim of the other on such a copy: if its worker crashes or cannot delete it, the other version may run it again. That concerns `idempotent()` with its default key or a `key=` that reads `message.id`, and tables of your own keyed on `message.id`; not a `key=` made from the body, nor messages with a publisher's id, which fanferro gives by default. For a handler that must never run twice, stop the old consumers before the new ones start, and see [below](#rolling-back-to-014) before a rollback. A redrive of 0.14 may move such a message a second time if it is dead-lettered again. |
 | 0.13 | No message or row needs it, but upgrade consumers first all the same, all of a queue's at once if you can: one of 0.13 still gives up messages past `max_attempts` that no handler has seen. Relays before publishers: a row close to the size limit may name trace attributes that the relay is to leave out if they do not fit (`trace_attributes`); one of 0.13 does not know that and may refuse the message as too large. |
 | 0.12, 0.11 | Nothing but one kind of outbox row: relays before 0.13 give up a message with a `Number` attribute of more than 128 decimal places, such as `1.5E-128`. |
 | 0.10 | Dataclass fields of type `timedelta` are ISO 8601 durations since 0.11.0, which 0.10 refuses ([message formats](message-formats.md#codecs)). Relays of 0.10 take ten attributes in a message, nine beside an offloaded payload: they give up a row with more, which stays in the table. Consumers of 0.10 dead-letter a message of ten attributes or more without the reason, and `redrive()` does not know where it came from: pass it the queue. |
@@ -440,6 +440,52 @@ While both versions run:
   of the later version removes it.
 * 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
   later versions, so a message with such an id may be processed once by each.
+
+### Rolling back to 0.14
+
+Consumers of 0.14 do not recognise the copies of messages without a publisher's id that later ones sent back, neither those left in the
+queue nor those in the dead-letter queue: one that was handled and could not be deleted runs again. For a handler that must never run twice:
+
+1. stop the publishers, and let the consumers empty the queue: nothing visible, in flight or delayed;
+2. redrive the dead-letter queue with the later version and let the consumers finish, or check each message in it before you redrive it with 0.14;
+3. stop the consumers, then start those of 0.14.
+
+Where publishers cannot be stopped, as with S3 or EventBridge, give `idempotent()` on 0.14 a key that knows the first id. For all other messages
+it is the default key, but for ids of over 200 characters:
+
+```python
+def first_id(message: fanferro.Message[object]) -> str:
+    first = message.raw_attributes.get("fanferro.sqs-id")
+    if first is not None and isinstance(first.value, str):
+        return f"{message.queue}:{first.value}"
+    return f"{message.queue}:{message.id}"
+```
+
+### What each version changed
+
+Since 0.15, options and headers are checked, and what fanferro tells of its messages has changed:
+
+* **Options of a wrong type are refused** when they are set, with `TypeError` (`ConfigurationError` where an option has a set of choices): also text
+  from the environment where a number or a boolean belongs, `1` for a boolean, `5.0` or a numpy integer for an integer, `None` where the
+  option does not take it, a single class, a union or a list for `retry_on` and `dead_letter_on` (write `(ValueError,)`), lists for the options of
+  `Propagation`, numbers as values of an `attributes` mapping, a generator for a sequence, an `async def` for `classify`, `naming` or the `key` of
+  `idempotent()`, and a `Mock()` without a `spec=` for a policy. Create your clients, consumers and policies once in a test
+  before you deploy. A `classify` that returns something else than a decision or `None` is reported as `consumer.error`, and the default rules decide.
+* **A header whose name starts with `fanferro.`** raises `ValidationError` with the envelopes that send headers as message attributes, `Raw` among them. Pass `type=` instead of a header `fanferro.type`.
+* **Error rates rise** while a stop cuts handlers off, as such a handler is an error in its span and in `messaging.process.duration`, and where
+  batches fail in part, as the span of such a batch is one. They fall where duplicates are skipped, which are no errors.
+* **Counts rise:** `retried`, `discarded`, `messaging.client.consumed.messages` and the events `message.released` include messages that were left out.
+  A failed delete has one `message.ack_failed` instead of two in some cases, without `consumer` and `message_id`. A message that could not be handed back
+  has `message.release_failed` (new) alone: alert on it beside `message.ack_failed` and `consumer.error`.
+* **A message without a publisher's id whose claim another worker holds** goes back itself, not as a copy, on standard queues and with a key that reads SQS's id,
+  as the default one of `idempotent()` does; so it does when the store cannot be reached and `strategy="requeue"` would send a copy. That counts towards `maxReceiveCount`: with a `DeadLetterQueue` of the defaults it may be dead-lettered sooner.
+* More entries of a batch to a FIFO destination can fail: a group stops at a message that cannot be encoded. A redrive or a delete on a FIFO
+  queue may take a minute or two longer, and is not `ok` while messages wait behind those that others hold.
+* An outbox store of your own that has `release()` may get it for failed records instead of `mark_failed()`, once its failing calls have taken half a second in a
+  round: their rows get no attempt and no error then.
+* In Lambda, an invocation with `idempotent()` whose handler is cut off may take up to 0.25 seconds longer: leave `timeout_margin` at its default of 1 second, or above.
+* Roles that were written by the guides of 0.14 or before may lack [permissions](provisioning.md#iam-permissions): for KMS keys of your own, for publishers that offload
+  with `reference="url"` or `"both"`, for Lambda functions and for `delete_messages()`.
 
 Since 0.14, a message is given up only once a handler has had it, unless it is far past `max_attempts`. That changes what a
 handler has to stand:
