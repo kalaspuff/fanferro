@@ -47,7 +47,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Task | Command |
 | --- | --- |
 | Install/refresh everything (builds the extension) | `uv sync` |
-| All checks (what CI runs, but for the Rust emulator tests, uvloop, the oldest Rust version, packaging and the audit) | `make check` |
+| Most of what CI runs (not: other Python versions and platforms, uvloop, PostgreSQL, the Rust emulator tests, the oldest Rust version, packaging, the audit) | `make check` |
 | Python tests (unit + integration on memory and MiniStack + e2e) | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, for debugging single tests) |
 | Only fast tests (no emulator) | `uv run pytest -n auto --dist worksteal -m "not e2e"` |
 | Async tests on uvloop instead of asyncio | `FANFERRO_TEST_EVENT_LOOP=uvloop uv run pytest tests/integration` |

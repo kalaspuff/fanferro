@@ -18,5 +18,6 @@ pip-installable emulator that runs without Docker.
 ## Consequences
 
 * `uv run pytest` runs the full suite locally and in CI with no Docker requirement.
-* Behaviour that MiniStack does not emulate (KMS key policies; IAM policies unless it runs with `AUTH=true`) is covered by unit
-  tests of the request mapping, not end to end.
+* What MiniStack does not emulate by default (IAM and KMS key policies: with `AUTH=true` it evaluates them, but not a key's
+  policy when a message is sent to an encrypted queue) is covered by unit tests of the request mapping; end to end only
+  queue and topic policies across accounts are.
