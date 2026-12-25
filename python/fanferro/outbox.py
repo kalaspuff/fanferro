@@ -1215,6 +1215,8 @@ class OutboxRelay:
         self._stopped = asyncio.Event()
         self._one_more = False
         """Whether to run a last round once :meth:`stop` was called."""
+        self._consumers_ended = 0
+        """How many consumers of the client had stopped when the relay last looked for records."""
         self._hurried = False
         """Whether :meth:`run` was cut off: no further round follows."""
         self._state: RelayState = "created"
@@ -1457,11 +1459,13 @@ class OutboxRelay:
         deadline = None if self.round_timeout is None else asyncio.get_running_loop().time() + self.round_timeout
         clock = asyncio.timeout_at(deadline)
         self._calling = "claim_batch"
+        earlier, self._consumers_ended = self._consumers_ended, self._ended_consumers()
         try:
             async with clock:
                 records = list(await self._answer(self.store.claim_batch(self._claims())))
-        except TimeoutError as error:
-            if not clock.expired():
+        except BaseException as error:
+            self._consumers_ended = earlier  # it has seen nothing
+            if not isinstance(error, TimeoutError) or not clock.expired():
                 raise
             raise TimeoutError(
                 f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
@@ -1785,6 +1789,10 @@ class OutboxRelay:
 
     _run_until_stopped.__qualname__ = "OutboxRelay.run"  # in the repr of its task
 
+    def _ended_consumers(self) -> int:
+        """How often a consumer of the client has stopped."""
+        return getattr(self.client, "_consumers_ended", 0)  # a stand-in for the client may lack it
+
     def _stop_pending_runs(self) -> None:
         """Keeps the calls of :meth:`run` whose tasks have not begun from starting the relay."""
         for run in list(self._pending_runs):
@@ -1943,11 +1951,13 @@ class OutboxRelay:
     def _stop_for_run(self, *, one_more: bool = False) -> None:
         """:meth:`stop`, called by what ran the relay: a :meth:`Client.run` called since may start it again.
 
-        ``one_more``: after one more round, for what the last handlers of the consumers added.
+        ``one_more``: after one more round if a consumer has stopped since the relay last looked for records, for
+        what its last handlers added.
         """
         self._stop_pending_runs()
+        if one_more and self._state in ("running", "stopping"):
+            self._one_more = self._one_more or self._ended_consumers() != self._consumers_ended
         if self._state == "running":
-            self._one_more = one_more or self._one_more
             self._state = "stopping"
             self._limit_answers()
         self._stopped.set()
