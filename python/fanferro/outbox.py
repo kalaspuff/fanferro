@@ -1968,16 +1968,17 @@ class OutboxRelay:
             keep(self)
         self._stop_for_run()
 
-    def _stop_for_run(self, *, one_more: bool = False) -> None:
+    def _stop_for_run(self, *, one_more: bool | None = False) -> None:
         """:meth:`stop`, called by what ran the relay: a :meth:`Client.run` called since may start it again.
 
-        ``one_more``: after one more round for what the last handlers of the consumers added, unless a round has found
-        no records left since a consumer last stopped.
+        ``one_more``: after one more round, for what the last handlers of the consumers added. ``None``: only if a
+        consumer has stopped since a round found no records left.
         """
         self._stop_pending_runs()
-        if one_more and self._state == "running":
-            self._one_more = self._ended_consumers() != self._emptied_after
-        elif one_more and self._state == "stopping" and self._ended_consumers() != self._round_after:
+        ended = self._ended_consumers()
+        if self._state == "running":
+            self._one_more = one_more or self._one_more or (one_more is None and ended != self._emptied_after)
+        elif self._state == "stopping" and one_more is not False and ended != self._round_after:
             self._one_more = True  # the round in progress may have looked before
         if self._state == "running":
             self._state = "stopping"

@@ -603,7 +603,7 @@ class Client:
         # handlers add.
         stops = await asyncio.shield(_begun_task(_stop_in_order(consumers, relays), "fanferro-client-close"))
         for relay in relays:  # also one that ended and was run again meanwhile
-            relay._stop_for_run(one_more=True)
+            relay._stop_for_run(one_more=bool(consumers) or None)
         await asyncio.gather(*(relay._wait_ended() for relay in relays))
         failure = next((result for result in stops if isinstance(result, BaseException)), None)
         await self._stop_redrives()
@@ -1442,16 +1442,15 @@ class Client:
             raise
         finally:
             # The handlers stay installed while consumers drain: a second signal cuts it short.
+            others = False
             try:
                 await asyncio.gather(*map(run.stop_consumer, run.started()), return_exceptions=True)
                 if not cancelled:
-                    await self._other_consumers_ended(run)
+                    others = await self._other_consumers_ended(run)
             finally:
-                for relay in run.relaying if consumers else ():
-                    if relay.client is not self:  # which counts its own consumers only
-                        relay._emptied_after = -1
                 try:
-                    await _end_relays(run.relaying, one_more=not run.forced)
+                    one_more = False if run.forced else bool(consumers) or others or None
+                    await _end_relays(run.relaying, one_more=one_more)
                 finally:
                     if remove_signal_handler is not None:
                         remove_signal_handler()
@@ -1492,17 +1491,18 @@ class Client:
                 )
         return consumers, relays
 
-    async def _other_consumers_ended(self, run: _Run) -> None:
+    async def _other_consumers_ended(self, run: _Run) -> bool:
         """Waits for consumers outside ``run`` that are being stopped too, whose handlers add to the outbox.
 
-        Not for those that go on, nor when ``run`` has no relay left to end or was asked twice.
+        Returns whether there were any. Not for those that go on, nor when ``run`` has no relay left to end or
+        was asked twice.
         """
         if not run.stopping.is_set() or run.forced or all(task.done() for task in run.relaying.values()):
-            return
+            return False
         stopped = {consumer for other in self._begun_runs if other.stopping.is_set() for consumer in other.started()}
         ending = [consumer for consumer in self._running_consumers if consumer in stopped or consumer._asked_to_stop()]
         if not ending:
-            return
+            return False
         # stop() of a consumer that is asked to stop joins the stop that its own run begins, whichever is first.
         run.waiting = [asyncio.create_task(consumer._stop_for_run()) for consumer in ending]
         try:
@@ -1512,6 +1512,7 @@ class Client:
                 waiting.cancel()
                 if waiting.done() and not waiting.cancelled():
                     waiting.exception()  # whoever runs the consumer raises it
+        return True
 
     def _on_signals(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Calls ``callback`` on SIGINT and SIGTERM until the returned function is called.
@@ -1780,10 +1781,10 @@ async def _stop_in_order(consumers: list[Consumer], relays: list[OutboxRelay]) -
     finally:
         for relay, run in runs:
             if relay._ended is run:  # not one that ended and was run again meanwhile
-                relay._stop_for_run(one_more=True)
+                relay._stop_for_run(one_more=bool(consumers) or None)
 
 
-async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool) -> None:
+async def _end_relays(relaying: Mapping[OutboxRelay, asyncio.Task[None]], *, one_more: bool | None) -> None:
     """Stops relays after their rounds, or cuts the rounds off when it is cancelled, and waits for their end."""
     tasks = relaying.values()
     for relay, task in relaying.items():
