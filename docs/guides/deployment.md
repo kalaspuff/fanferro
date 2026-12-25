@@ -436,16 +436,23 @@ While both versions run:
 * 0.10 keeps an idempotency key for a message id of over 200 characters under another name than
   later versions, so a message with such an id may be processed once by each.
 
-Since 0.14, a message is given up only once a handler has had it, which changes what a handler has to stand:
+Since 0.14, a message is given up only once a handler has had it, unless it is far past `max_attempts`. That changes what a
+handler has to stand:
 
 * **A message runs again past `max_attempts`** when it comes back and the consumer did not see its last attempt end: after a
   crash, a kill, or a stop whose drain ended before the handler did, or when another process had it. `max_attempts=1` never
   meant "at most once", and now each deployment may show it: a handler that must not run twice needs [a record of its
-  own](failure-handling.md#at-most-once). Consumers of the version before left no such record: until none runs, reject
-  `message.attempt > 1` without one too. A message that crashes its workers does so [more often](failure-handling.md#a-message-that-crashes-its-workers)
-  than `max_attempts`: with a `DeadLetterQueue` of the defaults 5 times on a standard queue, as before, and 20 times on a FIFO
-  queue; without a redrive policy 10 and 20 times. Lower `max_receive_count` where that is too often. With an idempotency store it
-  is 10 times on a standard queue whatever `max_receive_count` says (`max_attempts` lowers it there), and about 9 on a FIFO queue.
+  own](failure-handling.md#at-most-once). Consumers of the version before left no such record, and what the last of them
+  held comes back after it is gone. So for as long as the queue keeps messages after that (4 days by default), also reject
+  `message.attempt > 1` where the record is new, once it is written ([as in the recipe](failure-handling.md#at-most-once)). Don't redrive
+  dead letters from their time unchecked: those arrive as attempt 1, without a record.
+* **A message that crashes its workers** does so [more often](failure-handling.md#a-message-that-crashes-its-workers) than
+  `max_attempts`: `max_attempts` + 5 times on a standard queue and 20 times on a FIFO queue (twice `max_attempts` if that is
+  more), unless SQS moves it before. With a `DeadLetterQueue` of the defaults on a standard queue that is 5 times, also with
+  `max_attempts=1`, where it was once. Where that is too often, lower `max_receive_count` if the queue has a
+  redrive policy (on a FIFO queue not below twice `max_attempts`, or SQS moves messages behind it unseen), and `max_attempts` on
+  a standard queue without one or with an idempotency store. With an
+  idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, and about 9 on a FIFO queue.
 * **SQS moves messages that the consumer used to give up**: one past `max_attempts` goes on until the queue's `maxReceiveCount`,
   and then arrives in the dead-letter queue without a reason and without a `message.dead_lettered` event. Alarm on that
   queue's length, not on the event alone.
@@ -455,8 +462,8 @@ Since 0.14, a message is given up only once a handler has had it, which changes 
   processed by `idempotent()`: sent again, it runs.
 * With `auto_ack=False` and `idempotent()`, a message that its handler leaves unsettled [runs again](patterns.md#idempotent-consumer-inbox).
   It was taken for processed, and its next delivery deleted.
-* While consumers of 0.13 still run on the queue, use `on_exhausted="dead_letter"` rather than `"discard"`: what they give up
-  unseen can then be redriven.
+* Consumers of 0.13 with `on_exhausted="discard"` delete what they give up unseen while both versions run: deploy them with
+  `"dead_letter"` before you upgrade, and it can be redriven (not unchecked, if a handler must not run twice).
 
 Other changes of 0.14 that an application may notice:
 
@@ -471,7 +478,11 @@ Other changes of 0.14 that an application may notice:
   to 45 minutes, which counts as an attempt, instead of holding the invocation. A handler that does not end
   when it is cancelled no longer holds it either.
 * `handler_timeout` no longer covers the time in which an idempotency store marks a message as processed.
-* `redrive()` lists messages whose visibility ran out before they were moved in `not_moved`: run it again for them.
+* `redrive()` lists messages whose visibility ran out before they were moved in `not_moved`: run it again for them. A filter with
+  so low a `max_per_second` that ten messages take longer than `visibility_timeout`, in a role without
+  `sqs:ChangeMessageVisibility`, meets this in every run.
+* `fanferro.testing.dispatch()` runs the handler for a message up to five attempts past `max_attempts` (on FIFO queues up to
+  attempt 20, or twice `max_attempts`), where it was given up at once.
 * A message that the dead-letter queue refused, and that comes back without attempts left, is forwarded again by the same
   process with the reason and error of its last attempt. It got `maximum attempts exceeded` as its reason, and `on_exhausted="discard"` deleted it.
 * With `delete_offloaded_payloads=True`, a message whose payload object no longer exists comes with a warning, `payload.missing`,

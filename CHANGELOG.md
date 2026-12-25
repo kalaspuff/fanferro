@@ -8,6 +8,100 @@ Entries are generated from conventional commits with [git-cliff](https://git-cli
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-25
+
+**A message is now given up only once a handler has had it, unless it is far past `max_attempts`. So a handler can run again after a crash, a kill or a stop that outlasts its drain, even with `max_attempts=1`.** A handler that must not run twice, one that charges a card for example, needs a record of its own from before the call: [the "At most once" recipe](https://github.com/kalaspuff/fanferro/blob/v0.14.0/docs/guides/failure-handling.md#at-most-once). Consumers of 0.13.0 leave no such record. So for as long as the queue keeps messages after the last of them stopped (4 days by default), also reject a message with `message.attempt > 1` whose record is new, once that is written: what they held comes back. And don't redrive dead letters from their time unchecked: those arrive as attempt 1, without a record (#587).
+
+Type checkers show none of the changes below: all of them are behaviour. Read them, or [Upgrading fanferro](https://github.com/kalaspuff/fanferro/blob/v0.14.0/docs/guides/deployment.md#upgrading-fanferro), before you deploy. No message format changed, and outbox rows only gained an optional field, but upgrade consumers first, all of a queue's at once if you can, then outbox relays, then publishers: a relay of 0.13.0 may refuse a row of 0.14.0 that is close to the size limit.
+
+The rest of the release is about messages that were given up, dropped or repeated without a handler's say: in fleets of several processes, around stops and deployments, and at the end of a Lambda invocation.
+
+### Breaking changes
+
+- **consumer:** A message past `max_attempts` runs again each time the consumer did not see its last attempt end: after a crash, a kill, a stop whose drain ended before the handler did, or when another process had it. Before, it was dead-lettered, or deleted with `on_exhausted="discard"`, often without any handler having seen it (#587). What to do:
+  - A handler that must not run twice needs the record described above. `max_attempts=1` never meant "at most once", and now a deployment can show it.
+  - A message that crashes its workers does so up to `max_attempts` + 5 times on a standard queue and 20 times on a FIFO queue, or twice `max_attempts` if that is more, unless SQS moves it before at `maxReceiveCount`. With a `DeadLetterQueue` of the defaults on a standard queue that is 5 times, as before with the default `max_attempts=5`, but also with `max_attempts=1`, where it was once. If that is too often, lower `max_receive_count` where there is a redrive policy (on a FIFO queue not below twice `max_attempts`, or SQS moves messages behind the crashing one unseen), and `max_attempts` on a standard queue without one or with an idempotency store. With an idempotency store it is `max_attempts` + 5 times on a standard queue whatever `max_receive_count` says, and about 9 on a FIFO queue.
+  - SQS now moves some messages that the consumer used to give up, once they reach `maxReceiveCount`. They arrive in the dead-letter queue without a reason and without a `message.dead_lettered` event: alarm on the length of that queue too.
+  - If your consumers of 0.13.0 have `on_exhausted="discard"`, deploy them with `"dead_letter"` before you upgrade: what they give up unseen while both versions run can then be redriven (not unchecked for a handler that must not run twice).
+- **consumer:** `await message.requeue()` on the last attempt applies `on_exhausted` at once, as `raise Requeue` and `message.retry()` do (with `"retry"` it still sends copies). It sent one more copy, which was given up when it arrived (#587).
+- **idempotency:** With `auto_ack=False` and `idempotent()`, a message that its handler leaves unsettled runs again when it comes back. It was taken for processed, and its next delivery deleted. Its key now stays claimed until the message is settled or comes back. If you relied on the old behaviour to finish such a message, call `await message.ack()` (#621).
+- **idempotency:** A message that `message.retry()` or `message.dead_letter()` was to hand back, and that a policy dropped instead, is not marked as processed: sent again, it runs (#587).
+- **consumer:** On a FIFO queue, a consumer that receives a message for the third time or more, together with others of its group, takes one message at a time until none has come for the third time or more for 15 minutes. The messages behind a failing one lose two or three receives to it in each process, no longer one for each retry; in Lambda functions they still do. Meanwhile there are up to ten times the receive requests, and quick handlers get some 200 messages a second at the defaults: raise `max_pollers` or `concurrency` if that is too few. With `on_exhausted="leave"` or `"retry"`, messages of one group that fail for good now hold it up one after another, with `"leave"` for some 100 minutes each at the defaults (#590).
+- **outbox:** A consumer's handler that runs an outbox relay (`relay.run()`, `client.run(relay)`) gets a `RuntimeError` that says where to run it. It used to work until the shutdown, which then waited for the whole drain (#577).
+- **outbox:** A relay that is to stop, or is cancelled, gives a call of its store 30 seconds, or 5 more than twice the store's `timeout` if that is longer, then cancels it and gives all further calls 5 seconds together. What it could not mark is published again when the claim runs out. Give a store of your own whose calls take longer a `timeout` attribute (#602, #610).
+- **testing:** `run_until_idle()` raises what made its consumer fail, and `fanferro.testing.dispatch()` runs the handler for a message up to five attempts past `max_attempts` (on FIFO queues up to attempt 20, or twice `max_attempts`): a test that expects it to be given up at once fails now (#577, #587).
+- **consumer:** `pause()` holds until `resume()`, also when it is called before the start, during it or between two starts. A consumer that was paused and stopped starts paused (#577).
+- **lambda:** One event may reach a batch route in several batches: a batch waits for records whose payload is still being fetched for `Batch.max_wait` at most, and no longer than for half of the invocation's time. A payload that is not there when the time is up sends its record back for 10 seconds to 45 minutes, which counts as an attempt until S3 is known to be silent. It used to hold all records of the event, for up to a minute (#581).
+- **lambda:** A handler that ignores its cancellation at the deadline, or shields itself from it, holds the invocation for about half a second at most, where it held it until it ended. It goes on, frozen in between, while the next one runs (#607).
+- **idempotency:** `handler_timeout` no longer covers the time in which the store marks or releases a key. The limit of 10 seconds for each call of the store does (#582).
+- **redrive:** `redrive()` leaves a message in the dead-letter queue, listed in `result.not_moved`, when its visibility ran out before its turn. Run it again for those. A filter with so low a `max_per_second` that ten messages take longer than `visibility_timeout`, in a role without `sqs:ChangeMessageVisibility`, now meets this in every run (#588).
+
+### What may have hurt you on 0.13.0
+
+Messages that were lost, or given up without a handler:
+
+- **Given up unseen:** SQS counts a receive for every message of a FIFO group behind a failing one, and for those that a process had prefetched when it stopped. Another process took these for attempts. In a model of a fleet at the default settings, a handler outage of five minutes dead-lettered 268 of 2,400 FIFO messages that no handler had seen (#587, #590).
+- **Dropped with an INFO line only:** with `delete_offloaded_payloads=True`, a message whose payload object is gone, by a lifecycle rule for instance, is taken for a second copy and deleted. That stays so, but the new event `payload.missing`, a WARNING, names the object. Alert on it (#622).
+- **Deleted with `on_exhausted="discard"` when the dead-letter queue refused a message:** a rejected or undecodable message whose forward was denied, mostly for a missing `sqs:SendMessage`, came back until its attempts ran out and was then deleted. With `"dead_letter"` it lost its reason. It is now forwarded again with its own reason and error by the process that rejected it. Alert on `message.dead_letter_failed` (#623).
+- **Left in the outbox:** what the last handlers stored stayed there until the next start when the application had stopped the consumers itself before the client, or when `client.close()` was cancelled, by `asyncio.wait_for()` for example (#604, #618).
+- **Too large for a copy:** a message larger than the queue's own `MaximumMessageSize`, which SNS delivers all the same, could not go back as a copy (`strategy="requeue"`, `message.requeue()`, a claimed idempotency key). The backoff was ignored, and one that waited for another worker's claim could be given up unseen. The message itself goes back now, with the delay; that counts towards `maxReceiveCount`, which a copy does not, and a `config.warning` says to raise the queue's limit (#606).
+
+Messages that were handled or moved twice:
+
+- **A store that hung after the handler:** an idempotency store that stopped answering while the handler ran made `handler_timeout`, or the deadline in Lambda, end a handler that was done, and the handler ran again, five times in a test (#582).
+- **A stop while a key was marked:** a message whose task was cancelled just then came back after `lock_ttl`, 15 minutes by default, and ran again (#589).
+- **Batch routes:** a message whose task was cancelled while its batch was collected, waited for a slot or had just ended could be handled and handed back both (#600).
+- **Two redrives of one dead-letter queue** could move a message twice, if one held it for more than 60 seconds and could not extend that (#588).
+
+Stops, starts and shutdowns:
+
+- `stop()`, `request_stop()` and `client.close()` had no effect on a `run()` whose task had not begun, nor `relay.stop()` on a relay that `client.run()` was about to start: each then ran on. A stop that was cancelled itself left messages hidden for their visibility timeout (#577, #599).
+- `consumer.stop()` could wait for ever with small receives (`batch_size=1`) and an event loop that was blocked at that moment (#598).
+- A relay did not stop while its database hung, nor did a cancelled one, so `asyncio.run()` never returned (#602, #610).
+- `run_until_idle()` and `fanferro.testing.drain()` could return while a message had just been received, which a test then missed (#603).
+
+AWS Lambda:
+
+- One payload in an S3 that did not answer used up the invocation: 50 seconds and no record handled, with 10 seconds left. Each record is now handled as soon as its own payload is there (#581).
+- An invocation that was cut off waited without limit for a handler that ignored its cancellation, and could affect the later ones of the same environment: batches waited for their whole `max_wait`, a batch that had been reported as failed could still run, and on FIFO queues every later record could be reported as failed (#584, #607).
+
+### Features
+
+- **client:** `client.remove()` takes a consumer or an outbox relay that was stopped for good and is not to run again, so that it no longer keeps the client from being ready (#586, #608)
+- **client:** A `config.warning` names an outbox relay that nobody runs while `client.run()` was given targets of its own, and a relay that is run twice (#624)
+- **consumer:** The event `payload.missing` for a message that is dropped because its payload object no longer exists (#622)
+- **idempotency:** A `config.warning` when a process has skipped five messages with different ids for one key of your own (`idempotent(key=...)`), as such a key deletes all but the first (#625)
+- **events:** `lease.lapsed` has the visibility timeout and says when heartbeats are off, and `message.dead_letter_failed` names the permission that is missing (#626)
+
+### Bug fixes
+
+- **telemetry:** A message close to the size limit no longer fails with `MessageTooLargeError` because of its trace context, which is left out instead, with a `config.warning` once per destination. An `OutgoingMessage` that is sent again carries the trace of the span it is sent in (#579, #596)
+- **redrive:** A source whose lookup failed for a moment is asked again: one `ServiceUnavailable` left all of its messages in the dead-letter queue for that run (#583)
+- **credentials:** An answer of the EC2 metadata service that the AWS SDK cannot read, such as a proxy's page, is reported by `credentials.load_failed` instead of showing first as `ExpiredToken` (#619)
+- **consumer:** A message whose task was cancelled no longer keeps the rest of its FIFO group hidden, and a handler that outlived a stop no longer upsets the counters of the next start (#577, #584)
+- **consumer:** `run_until_idle(pending=True)` ends when the consumer is stopped, and the `TimeoutError` of `run_until_idle()` says what the messages of a FIFO group wait for (#577, #620)
+- **lambda:** With `asyncio.eager_task_factory`, a batch route gets the records of an event together (#609)
+- **lambda:** Records that got no handler slot in an invocation that was cut off go back at once (#617)
+- **cli:** The guides that `fanferro guide` prints link to pages outside the wheel by their URL (#627)
+
+### Performance
+
+- `idempotent()` costs about 3 µs more CPU per message than in 0.13.0, some 10 % in the worst case: a store in memory, no network and a handler that does nothing. It buys marks that a hanging store or a stop no longer loses (#582, #587, #589). Publishing, consuming and batch routes cost the same as before, within 5 %
+
+### Documentation
+
+- [What each call does](https://github.com/kalaspuff/fanferro/blob/v0.14.0/docs/reference/life-cycle.md) to a consumer, a relay and a client in each state (#577)
+- The guides say how to make a call at most once, how long a shutdown takes at worst, what to alert on, how to route messages without a type, and how to test a worker that is killed (#612, #631)
+- The [performance page](https://github.com/kalaspuff/fanferro/blob/v0.14.0/docs/performance.md) has the numbers of 0.13.0 (#594)
+
+### Build
+
+- The GitHub release is public only once PyPI has its files, and a release's pull request waits for its builds (#605)
+
+### Tests
+
+- A model of several processes on one queue, on a clock that never waits, and a state machine of starts and stops found many of these faults (#577, #587). Tests that depended on the speed of the machine no longer do (#580, #585, #614, #616), and pull requests run half of the pytest jobs (#597)
+
 ## [0.13.0] - 2026-12-24
 
 This release is about what happens when AWS, the network or something your handlers need is away: messages wait instead of ending in the dead-letter queue, calls that failed are not reported as sent, and consumers, relays and shutdowns recover in seconds. Outbox relays now run like consumers. No wire format changed. Upgrade consumers first, then outbox relays, then publishers, and roll back in the reverse order; [the deployment guide](https://github.com/kalaspuff/fanferro/blob/v0.13.0/docs/guides/deployment.md#upgrading-fanferro) says what each step is for (#562).
