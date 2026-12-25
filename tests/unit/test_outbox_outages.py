@@ -1361,3 +1361,48 @@ def test_a_relay_hurried_as_its_round_times_out_ends(monkeypatch: pytest.MonkeyP
     relay: OutboxRelay
     task: asyncio.Task[None]
     _on_a_clock(monkeypatch, answer, main, _Clock())
+
+
+@pytest.mark.parametrize("max_attempts", [20, None], ids=["given-up", "kept"])
+@pytest.mark.parametrize("before", ["AccessDenied", "ThrottlingException"])
+def test_health_tells_why_the_records_that_are_left_are_not_published(
+    before: str, max_attempts: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The permission was given, and the relay went on naming it: the record that was left is refused for what it is.
+    def error(kind: type[fanferro.AwsError], code: str, *, retryable: bool) -> fanferro.AwsError:
+        failure = kind(f"sqs:SendMessage failed [{code}]")
+        failure.service, failure.operation, failure.code, failure.retryable = "sqs", "SendMessage", code, retryable
+        return failure
+
+    denied = before == "AccessDenied"
+    outage = error(fanferro.AccessDeniedError if denied else fanferro.ThrottledError, before, retryable=not denied)
+    invalid = error(fanferro.AwsError, "InvalidMessageContents", retryable=False)
+    clock = _Clock()
+    answers: list[Exception] = [outage]
+
+    async def answer(_messages: Sequence[fanferro.PreparedMessage]) -> None:
+        raise answers[-1]
+
+    async def main(client: fanferro.Client) -> None:
+        store = InMemoryOutbox()
+        store.add(_prepared_here["orders"])
+        relay = OutboxRelay(client, store, max_attempts=max_attempts)
+        running = asyncio.ensure_future(relay.run())
+        await asyncio.sleep(30)
+        health = relay.health()
+        assert (health.refusing or health.failing)["orders"].code == before
+        answers.append(fanferro.ValidationError("not sent"))  # says nothing of the destination
+        await asyncio.sleep(10)
+        health = relay.health()
+        assert (health.refusing or health.failing)["orders"].code == before
+        answers.append(invalid)
+        await asyncio.sleep(60)
+        health = relay.health()
+        told = health.refusing or health.failing
+        assert {name: failure.code for name, failure in told.items()} == {"orders": "InvalidMessageContents"}
+        assert (health.oldest_pending_at is None) == (max_attempts is not None) == bool(store.abandoned)
+        relay.stop()
+        await running
+
+    _prepared_here = _prepared("orders")
+    _on_a_clock(monkeypatch, answer, main, clock)
