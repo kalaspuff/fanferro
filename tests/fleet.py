@@ -460,9 +460,8 @@ class Process:
         return self.engine
 
     def _count(self, event: fanferro.Event) -> None:
-        if event.kind != "message.failed" or not event.message.startswith("retries exhausted after"):
-            self.events[event.kind] += 1
-            self.unmade += event.message.startswith("handler could not run")
+        self.events[event.kind] += 1
+        self.unmade += event.message.startswith(("handler could not run", "retries exhausted after"))
 
     def tell(self, end: str) -> None:
         stats, health = self.consumer.stats(), self.consumer.health()

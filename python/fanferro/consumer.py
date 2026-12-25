@@ -487,6 +487,16 @@ def _reported(message: Message[Any], error: BaseException) -> bool:
     return message.outcome in ("acked", "discarded") and not isinstance(error, LeaseError)
 
 
+_COUNTED = frozenset({"retried", "requeued", "discarded"})
+"""Outcomes that :meth:`Consumer._count_settled` counts."""
+
+
+async def _outlasted(call: asyncio.Future[None]) -> None:
+    """Waits for a call that goes on when the wait is cancelled (``asyncio.shield()`` logs it if it fails then)."""
+    await asyncio.wait((call,))
+    call.result()
+
+
 class _Settler:
     """Settles messages for the consumer (used by :class:`Message` methods)."""
 
@@ -525,10 +535,20 @@ class _Settler:
         delivery = self._delivery(message)
         consumer = self._consumer
         slot: _Slot | None = message._slot
+        kept: asyncio.Future[None] | None = None
+
+        def begin() -> Awaitable[None]:
+            nonlocal kept
+            call = operation(delivery)
+            if settlement and message.outcome in _COUNTED and asyncio.isfuture(call):
+                kept = call  # its answer tells whether it counts, also when a stop cuts off the wait for it
+                return _outlasted(call)
+            return call
+
         try:
             if slot is not None and slot.held:
                 delivery.mark_awaited(consumer._awaited_settlements() if slot.block() else None)
-                future = asyncio.ensure_future(operation(delivery))
+                future = asyncio.ensure_future(begin())
                 # Not waiting any more once the call completed, even before the handler resumes.
                 future.add_done_callback(slot.unblock)
                 await future
@@ -537,15 +557,15 @@ class _Settler:
                 consumer._group_waits += 1
                 try:
                     delivery.mark_awaited(consumer._awaited_settlements() if consumer._all_waiting() else None)
-                    await operation(delivery)
+                    await begin()
                 finally:
                     if counts is consumer._counts:  # else its invocation, or run, is over (Consumer._count_anew)
                         consumer._group_waits -= 1
             else:
-                await operation(delivery)
+                await begin()
         except asyncio.CancelledError:
-            if settlement:  # the engine has it, and completes it
-                consumer._count_settled(message.outcome)
+            if kept is not None:  # the engine has it, and completes it
+                kept.add_done_callback(functools.partial(consumer._count_answered, message.outcome))
             raise
         except Exception:
             if settlement:
@@ -582,6 +602,7 @@ class _Settler:
             f"retries exhausted after {message.attempt} attempts; applying {on_exhausted!r}",
             message=message,
         )
+        consumer._stats.failed += 1
         message._settled_as = f"its last attempt ended, so on_exhausted={on_exhausted!r} applied"
         await self.perform(message, on_exhausted, "retries exhausted", error)
         return True
@@ -1110,6 +1131,7 @@ class Consumer:
         self._active = 0  # handlers holding a slot
         self._batched = 0  # messages of batch routes whose middleware has not ended, which hold none after their batch
         self._waiting = 0  # messages scheduled for a handler that have no slot yet
+        self._received = 0  # messages the engine of this run handed over
         self._blocked = 0  # handlers waiting for a settlement they requested
         self._group_waits = 0  # settlements of sequenced messages whose group's next message waits
         self._last_activity = 0.0
@@ -1476,7 +1498,7 @@ class Consumer:
                 delivery = await records.pop(0)
                 if delivery is None:
                     continue  # an SNS subscription confirmation
-                self._client._telemetry.record_consumed(self.queue.name, 1)
+                self._note_received(1)
                 counted, waiting = waiting, False
                 outcome = await self._run(delivery, counted=counted)
                 if outcome in ("acked", "discarded", "dead_lettered", "requeued"):  # gone from the queue
@@ -1500,10 +1522,14 @@ class Consumer:
                 self._flush_if_idle()
             self._task_ended()
 
+    def _note_received(self, count: int) -> None:
+        self._received += count
+        self._client._telemetry.record_consumed(self.queue.name, count)
+
     async def _hand_back(self, record: Awaitable[Delivery | None]) -> None:
         delivery = await record
         if delivery is not None:
-            self._client._telemetry.record_consumed(self.queue.name, 1)
+            self._note_received(1)
             self._note_handed_back(delivery)
             await self._release_quietly(delivery)
 
@@ -1558,6 +1584,7 @@ class Consumer:
         # Built-in envelopes are unwrapped by the engine while it decodes messages (off the event
         # loop); custom ones here, for each message.
         builtin = [envelope for envelope in self._unwrap_with if isinstance(envelope, _BUILTIN_ENVELOPES)]
+        self._received = 0
         self._engine = core.consumer(config, builtin if len(builtin) == len(self._unwrap_with) else None)
         self._engine_started = True
         if self._paused and not external:
@@ -2053,6 +2080,9 @@ class Consumer:
                 cancelled = await _outlast(release) or cancelled
             self._closes_at = None  # nothing waits for a message that is settled from now on
             closing.result()
+            # And those that never came here: undecodable, or their payloads were gone or still being downloaded.
+            if (received := engine.stats()["metrics"].get("messages_received", 0)) > self._received:
+                self._note_received(received - self._received)
             if cancelled is not None:
                 raise cancelled
 
@@ -2108,7 +2138,7 @@ class Consumer:
         await self._wait_for_receiving(stop_receiving)
         buffered = engine.drain_buffered()
         if buffered:
-            self._client._telemetry.record_consumed(self.queue.name, len(buffered))
+            self._note_received(len(buffered))
         deadline = self._drain_deadline
         if not policy.release_prefetched and (deadline is None or time.monotonic() < deadline):
             for delivery in buffered:
@@ -2284,7 +2314,7 @@ class Consumer:
             if not deliveries:
                 continue
             self._last_activity = time.monotonic()
-            self._client._telemetry.record_consumed(self.queue.name, len(deliveries))
+            self._note_received(len(deliveries))
             self._schedule_all(deliveries)
             # Not kept across the next wait for deliveries: a delivery nothing else holds must be
             # dropped (released) when its task ends.
@@ -2562,6 +2592,11 @@ class Consumer:
             self._stats.retried += 1
         elif outcome == "discarded":
             self._stats.discarded += 1
+
+    def _count_answered(self, outcome: Outcome | None, call: asyncio.Future[None]) -> None:
+        """Counts a settlement that nobody waited for any more, once SQS took it."""
+        if not call.cancelled() and call.exception() is None:
+            self._count_settled(outcome)
 
     async def _process_message(self, message: Message[Any], slot: _Slot, started: float) -> Outcome | None:
         """Handles a message built from a delivery (or by :func:`fanferro.testing.dispatch`)."""
