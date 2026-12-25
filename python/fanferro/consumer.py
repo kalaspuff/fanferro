@@ -533,10 +533,17 @@ class _Settler:
                         consumer._group_waits -= 1
             else:
                 await operation(delivery)
+        except asyncio.CancelledError:
+            if settlement:  # the engine has it, and completes it
+                consumer._count_settled(message.outcome)
+            raise
         except Exception:
             if settlement:
                 message._settlement_failed = True
             raise
+        # Here, and not once the handler returned: a task it started may settle the message later.
+        if settlement:
+            consumer._count_settled(message.outcome)
 
     async def ack(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.ack())
@@ -683,8 +690,13 @@ class _Settler:
         await self._call(message, lambda delivery: delivery.release())
 
     async def discard(self, message: Message[Any], reason: str) -> None:
-        await self._call(message, lambda delivery: delivery.ack())
-        self._consumer._emit(EventKind.MESSAGE_DROPPED, f"message dropped: {reason}", message=message, reason=reason)
+        text = f"message dropped: {reason}"
+        try:
+            await self._call(message, lambda delivery: delivery.ack())
+        except asyncio.CancelledError:  # the engine completes it, and it is counted
+            self._consumer._emit(EventKind.MESSAGE_DROPPED, text, message=message, reason=reason)
+            raise
+        self._consumer._emit(EventKind.MESSAGE_DROPPED, text, message=message, reason=reason)
 
     async def extend(self, message: Message[Any], timeout: float) -> None:
         begun = monotonic()
@@ -2455,6 +2467,7 @@ class Consumer:
             try:
                 delay = self.retry_policy.backoff.delay(max(delivery.receive_count, 1))
                 await delivery.nack(min(delay, _MAX_VISIBILITY_DELAY))
+                self._count_settled("retried")
             except Exception:  # noqa: BLE001 - last resort: make it visible again
                 await self._release_quietly(delivery)
 
@@ -2531,18 +2544,17 @@ class Consumer:
         slot.release()
         try:
             if self.delete_offloaded_payloads and _is_missing_payload(failure):
-                return self._counted(await self._payload_gone(delivery, failure))
-            return self._counted(await self._undecodable(delivery, failure))
+                return await self._payload_gone(delivery, failure)
+            return await self._undecodable(delivery, failure)
         finally:
             del failure  # its traceback refers to this frame: no cycle that holds the delivery
 
-    def _counted(self, outcome: Outcome | None) -> Outcome | None:
-        """Counts a message settled to be retried or discarded in the statistics, and returns its outcome."""
+    def _count_settled(self, outcome: Outcome | None) -> None:
+        """Counts a message settled to be retried or discarded in the statistics."""
         if outcome in ("retried", "requeued"):
             self._stats.retried += 1
         elif outcome == "discarded":
             self._stats.discarded += 1
-        return outcome
 
     async def _process_message(self, message: Message[Any], slot: _Slot, started: float) -> Outcome | None:
         """Handles a message built from a delivery (or by :func:`fanferro.testing.dispatch`)."""
@@ -2563,7 +2575,6 @@ class Consumer:
                         error = HandlerTimeoutError(cut_off[1])
                         telemetry.mark_error(span, error)
                         await self._failed(message, error)
-                        self._counted(None if message._settlement_failed else message.outcome)
                     elif self.shutdown_policy.release_unfinished:
                         with contextlib.suppress(Exception):
                             message.outcome = "released"
@@ -2594,7 +2605,7 @@ class Consumer:
             if message._settlements is not None:
                 await self._confirm_settlements(message)
         # None when a settlement failed: the message comes back, so a FIFO group must wait for it.
-        return self._counted(None if message._settlement_failed else message.outcome)
+        return None if message._settlement_failed else message.outcome
 
     async def _end_undecided(self, held: _Held, message: Message[Any]) -> None:
         """Ends what middleware holds for a message that did not get to wait: one around it failed, or was cancelled."""
