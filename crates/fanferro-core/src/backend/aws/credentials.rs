@@ -363,10 +363,13 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let interrupted = || LoadFailure::passing("loading them was interrupted");
+        let panicked = std::thread::panicking();
         let loaded = self.outcome.take();
-        let told = loaded.is_some();
-        let mut outcome = Err(interrupted());
+        // Not of a load that is dropped with the runtime.
+        let told = loaded.is_some() || panicked;
+        let failure = if panicked { self.load.exchange.panicked() } else { "loading them was interrupted".to_owned() };
+        let interrupted = LoadFailure::passing(failure);
+        let mut outcome = Err(interrupted.clone());
         if let Some(shared) = self.shared.upgrade() {
             let now = (shared.now)();
             let mut state = shared.state.lock();
@@ -374,8 +377,7 @@ impl Drop for Running {
             if state.load.as_ref().is_some_and(|load| Arc::ptr_eq(load, &self.load)) {
                 state.load = None;
                 state.ended = Some(Instant::now());
-                outcome =
-                    loaded.unwrap_or_else(|| Err(interrupted())).and_then(|credentials| state.hold(credentials, now));
+                outcome = loaded.unwrap_or(Err(interrupted)).and_then(|credentials| state.hold(credentials, now));
                 if outcome.is_ok() {
                     state.failures = 0;
                 } else {

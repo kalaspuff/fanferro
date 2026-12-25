@@ -16,6 +16,7 @@ import pytest
 import fanferro
 from fanferro.outbox import InMemoryOutbox, OutboxRecord, OutboxRelay, SqliteOutbox
 from fanferro.testing import drain, wait_for
+from fanferro.testing import memory_client as new_memory_client
 
 type ClientFactory = Callable[..., fanferro.Client]
 
@@ -81,6 +82,200 @@ async def test_what_the_last_handlers_store_goes_out(stop: str, memory_client: f
         assert consumer.stats().processed == 1
         assert len(outbox.published) == 1
         assert not outbox.pending
+
+
+@pytest.mark.parametrize("ends", ["close", "stop"])
+@pytest.mark.parametrize("removed", [False, True])
+async def test_what_a_consumer_stopped_before_has_stored_goes_out(
+    ends: str, removed: bool, memory_client: fanferro.Client
+) -> None:
+    # The application stopped the consumer itself: the relay, in a long pause, ended without another round.
+    outbox = InMemoryOutbox()
+    queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
+    relay = OutboxRelay(memory_client, outbox, poll_interval=60)
+    consumer = memory_client.consumer(queue, wait_time=1)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        await wait_for(lambda: consumer.state == "stopping")
+        outbox.add(await answers.prepare({"n": 1}))
+
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        await wait_for(lambda: relay.health().last_round_at is not None)
+        await consumer.start()
+        await queue.send({"n": 0})
+        await wait_for(lambda: consumer.stats().active == 1)
+        await consumer.stop()
+        if removed:
+            memory_client.remove(consumer)
+        assert len(outbox.pending) == 1
+        if ends == "close":
+            await memory_client.close()
+        else:
+            memory_client.stop()
+        await asyncio.wait_for(run, 10)
+        assert (len(outbox.published), outbox.pending) == (1, [])
+
+
+@pytest.mark.parametrize("trouble", ["more than a batch", "AWS was away"])
+async def test_a_round_that_left_records_behind_is_not_the_last_one(
+    trouble: str, memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outbox = InMemoryOutbox()
+    queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
+    relay = OutboxRelay(memory_client, outbox, batch_size=2, poll_interval=60)
+    publish, publishing, go_on = memory_client.publish_prepared_batch, asyncio.Event(), asyncio.Event()
+
+    async def slow(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        if trouble == "AWS was away" and not publishing.is_set():
+            publishing.set()
+            raise ConnectionError("AWS is away")
+        publishing.set()
+        await go_on.wait()
+        return await publish(messages)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        for n in range(4 if trouble == "more than a batch" else 1):
+            outbox.add(await answers.prepare({"n": n}))
+
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", slow)
+    async with memory_client:
+        await queue.send({"n": 0})
+        await memory_client.consumer(queue, handle, wait_time=1).run_until_idle()
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        await asyncio.wait_for(publishing.wait(), 10)
+        if trouble == "AWS was away":
+            await wait_for(lambda: relay.health().last_round_at is not None)
+        memory_client.stop()
+        await wait_for(lambda: relay.state == "stopping")
+        go_on.set()
+        await asyncio.wait_for(run, 10)
+        assert outbox.pending == []
+
+
+@pytest.mark.parametrize(("foreign", "runs"), [("relay", "one run"), ("relay", "two runs"), ("consumer", "one run")])
+async def test_what_the_last_handlers_store_goes_out_through_a_relay_of_another_client(
+    foreign: str, runs: str, memory_client: fanferro.Client
+) -> None:
+    other, outbox = new_memory_client(broker=memory_client.broker), InMemoryOutbox()
+    of_consumer, of_relay = (memory_client, other) if foreign == "relay" else (other, memory_client)
+    queue, answers = of_consumer.queue("run-orders"), of_relay.queue("run-answers")
+    relay = OutboxRelay(of_relay, outbox, poll_interval=60)
+    consumer = of_consumer.consumer(queue, wait_time=1)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        await wait_for(lambda: consumer.state == "stopping")
+        outbox.add(await answers.prepare({"n": 1}))
+
+    async with other, memory_client:
+        await queue.send({"n": 0})
+        together = [(consumer, relay)] if runs == "one run" else [(consumer,), (relay,)]
+        begun = [asyncio.create_task(memory_client.run(*those, install_signal_handlers=False)) for those in together]
+        await wait_for(lambda: consumer.stats().active == 1 and relay.health().last_round_at is not None)
+        memory_client.stop()
+        await asyncio.wait_for(asyncio.gather(*begun), 10)
+        assert outbox.pending == []
+
+
+async def test_what_was_stored_goes_out_when_the_drain_is_cut_short(memory_client: fanferro.Client) -> None:
+    outbox = InMemoryOutbox()
+    queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
+    relay = OutboxRelay(memory_client, outbox, poll_interval=60)
+    consumer = memory_client.consumer(queue, wait_time=1, concurrency=2)
+    release, hangs = asyncio.Event(), asyncio.Event()
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        if message.json()["n"] == 0:
+            outbox.add(await answers.prepare({"n": 1}))
+        else:
+            hangs.set()
+            await release.wait()
+
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(install_signal_handlers=False))
+        await wait_for(lambda: relay.health().last_round_at is not None)
+        await queue.send_batch([{"n": 0}, {"n": 1}])
+        await wait_for(lambda: bool(outbox.pending) and hangs.is_set())
+        memory_client.stop()
+        with pytest.raises(TimeoutError):  # the consumer has not ended
+            await asyncio.wait_for(run, 0.2)
+        assert outbox.pending == []
+        release.set()
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+@pytest.mark.parametrize("ends", ["close", "stop", "cancel"])
+async def test_a_relay_that_has_looked_since_the_last_consumer_ended_makes_no_other_round(
+    ends: str, consumed: bool, memory_client: fanferro.Client
+) -> None:
+    # With a database that hangs by then, it would take the whole round_timeout.
+    claims = 0
+
+    class CountingOutbox(InMemoryOutbox):
+        async def claim_batch(self, limit: int) -> Sequence[OutboxRecord]:
+            nonlocal claims
+            claims += 1
+            return await super().claim_batch(limit)
+
+    relay = OutboxRelay(memory_client, CountingOutbox(), poll_interval=60)
+    async with memory_client:
+        goes_on = memory_client.consumer("goes-on", _ignore, wait_time=1)
+        if consumed:
+            async with memory_client.consumer("ended", _ignore, wait_time=1):
+                pass
+            if ends == "cancel":
+                await goes_on.start()
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        await wait_for(lambda: relay.health().last_round_at is not None)
+        if ends == "cancel":
+            run.cancel()
+            await asyncio.wait([run], timeout=10)
+        else:
+            memory_client.stop() if ends == "stop" else await memory_client.close()
+            await asyncio.wait_for(run, 10)
+        assert (relay.state, claims) == ("stopped", 1)
+
+
+async def test_a_close_during_the_last_round_gives_another_for_the_consumers_it_stops(
+    memory_client: fanferro.Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # client.stop() had asked the relay to stop, but not the consumer that the application started itself.
+    outbox = InMemoryOutbox()
+    queue, answers = memory_client.queue("run-orders"), memory_client.queue("run-answers")
+    relay = OutboxRelay(memory_client, outbox, poll_interval=0.05)
+    consumer = memory_client.consumer(queue, wait_time=1)
+    publish, publishing, go_on = memory_client.publish_prepared_batch, asyncio.Event(), asyncio.Event()
+
+    async def slow(messages: Sequence[fanferro.PreparedMessage]) -> fanferro.BatchPublishResult:
+        publishing.set()
+        await go_on.wait()
+        return await publish(messages)
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        await wait_for(lambda: consumer.state == "stopping")
+        outbox.add(await answers.prepare({"n": 2}))
+
+    monkeypatch.setattr(memory_client, "publish_prepared_batch", slow)
+    async with memory_client:
+        await consumer.start()
+        await queue.send({"n": 0})
+        await wait_for(lambda: consumer.stats().active == 1)
+        run = asyncio.create_task(memory_client.run(relay, install_signal_handlers=False))
+        outbox.add(await answers.prepare({"n": 1}))
+        await publishing.wait()
+        memory_client.stop()
+        await wait_for(lambda: relay.state == "stopping")
+        closing = asyncio.create_task(memory_client.close())
+        await wait_for(lambda: consumer.state == "stopped")
+        await asyncio.sleep(0.05)
+        go_on.set()
+        await asyncio.wait_for(closing, 10)
+        await asyncio.wait_for(run, 10)
+        assert (len(outbox.published), outbox.pending) == (2, [])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX signals")

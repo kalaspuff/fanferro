@@ -1229,6 +1229,7 @@ class Consumer:
         """
         counts = self._counts
         waiting = True
+        delivery: Delivery | None = None
         try:
             while records:
                 delivery = await records.pop(0)
@@ -1242,6 +1243,14 @@ class Consumer:
                 if _cancelled() or outcome not in ("acked", "discarded", "dead_lettered"):
                     later, records = records, []
                     await asyncio.gather(*map(self._hand_back, later))
+        except asyncio.CancelledError:
+            # The invocation's time is over. What had no slot yet would stay hidden for its visibility timeout.
+            later = [record for record in records if isinstance(record, asyncio.Future) and record.done()]
+            if delivery is not None and delivery.lease_status == "buffered":
+                self._note_handed_back(delivery)
+                await self._release_quietly(delivery)
+            await asyncio.gather(*map(self._hand_back, later))
+            raise
         except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
             self._task_failed(error)
         finally:
@@ -2282,7 +2291,13 @@ class Consumer:
                 if message._settlements is not None:
                     self._abandon_settlements(message)
                 if not message.settled:
-                    if self.shutdown_policy.release_unfinished:
+                    if (cut_off := message._cut_off) is not None and asyncio.get_running_loop().time() >= cut_off[0]:
+                        # Its handler had its time, and its clean-up outlasts the invocation: a failure all the same.
+                        error = HandlerTimeoutError(cut_off[1])
+                        telemetry.mark_error(span, error)
+                        await self._failed(message, error)
+                        self._counted(None if message._settlement_failed else message.outcome)
+                    elif self.shutdown_policy.release_unfinished:
                         with contextlib.suppress(Exception):
                             message.outcome = "released"
                             await delivery.release()
@@ -2423,6 +2438,8 @@ class Consumer:
             if timeout is not None or self._deadline is not None:
                 limit, exceeded = self._handler_limit(timeout)
                 clock = message._clock = asyncio.timeout(limit)
+                if self._deadline is not None and not batch:
+                    message._cut_off = (asyncio.get_running_loop().time() + limit, f"handler {route.name} {exceeded}")
                 try:
                     async with clock:
                         await call(message)
@@ -2576,6 +2593,10 @@ class Consumer:
                     if self.handler_timeout is not None or self._deadline is not None:
                         limit, exceeded = self._handler_limit(self.handler_timeout)
                         clock = asyncio.timeout(limit)
+                        if self._deadline is not None:
+                            until = asyncio.get_running_loop().time() + limit
+                            for message in messages:
+                                message._cut_off = (until, f"handler {route.name} {exceeded}")
                         try:
                             async with clock:
                                 result = await route.invoke_batch(messages)
@@ -2600,7 +2621,9 @@ class Consumer:
             finally:
                 self._stats.handler_seconds += monotonic() - started
                 slot.release()
-            for (_message, future), outcome in zip(entries, outcomes, strict=True):
+            for (message, future), outcome in zip(entries, outcomes, strict=True):
+                if outcome is None:
+                    message._cut_off = None  # handled: a middleware that is cut off after it does not fail it
                 if not future.done():
                     future.set_result(outcome)
         except BaseException:
