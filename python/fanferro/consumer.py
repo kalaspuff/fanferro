@@ -1994,6 +1994,7 @@ class Consumer:
             cancelled = await _outlast(held) or cancelled
             for release in releases:
                 cancelled = await _outlast(release) or cancelled
+            self._closes_at = None  # nothing waits for a message that is settled from now on
             closing.result()
             if cancelled is not None:
                 raise cancelled

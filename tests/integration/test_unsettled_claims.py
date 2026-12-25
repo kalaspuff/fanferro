@@ -474,6 +474,37 @@ async def test_a_stop_waits_for_sqs_and_the_store_together_no_longer_than_for_sq
         assert store.told == ["complete"]
 
 
+async def test_a_message_settled_after_the_stop_has_all_the_time_of_the_store(
+    memory_client: fanferro.Client, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The time limit of the stop still held: a slow store missed the mark, and the message's next receive ran the
+    # handler again.
+    monkeypatch.setattr("fanferro.consumer._CLOSES_WITHIN", 0.0)
+    kept: list[fanferro.Message[Any]] = []
+    marked: list[str] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    class Slow(InMemoryIdempotencyStore):
+        async def complete(self, key: str, *, ttl: float) -> None:
+            await asyncio.sleep(1.3)  # more than a stop that is late leaves it
+            await super().complete(key, ttl=ttl)
+            marked.append(key)
+
+    client = memory_client
+    queue = client.queue(name("settled-after-the-stop"))
+    consumer = _consumer(client, queue, handle, middleware=[idempotent(Slow())])
+    async with client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().processed == 1)
+        await consumer.stop()
+        with pytest.raises(fanferro.ShutdownError):
+            await kept[0].ack()
+        assert len(marked) == 1
+
+
 @pytest.mark.parametrize("trouble", ["fails", "hangs"])
 async def test_a_store_that_fails_does_not_fail_the_settlement(
     memory_client: fanferro.Client, name: Any, trouble: str, monkeypatch: pytest.MonkeyPatch
