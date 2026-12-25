@@ -139,6 +139,21 @@ impl Exchange {
         *self.0.lock() = Some(Asked { service, host: host.to_owned(), answer });
     }
 
+    /// Says what a load was at as it panicked. Without the panic's text, which may hold a part of an answer.
+    pub fn panicked(&self) -> String {
+        match self.asked() {
+            Some(asked @ Asked { answer: Answer::Status(_), .. }) => format!(
+                "the AWS SDK could not read what {} answered, and panicked (see standard error): does something else \
+                 answer there, such as a proxy?",
+                asked.describe()
+            ),
+            // A relative AWS_CONTAINER_CREDENTIALS_FULL_URI does it, for one.
+            _ => "the AWS SDK panicked as it loaded them (see standard error): is the configuration of their source \
+                  complete, such as `http://` in AWS_CONTAINER_CREDENTIALS_FULL_URI?"
+                .to_owned(),
+        }
+    }
+
     /// Says what the load is waiting for.
     pub fn awaited(&self) -> String {
         match &*self.0.lock() {

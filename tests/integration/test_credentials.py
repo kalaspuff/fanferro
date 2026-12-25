@@ -334,6 +334,7 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("assumed-role", "denied", False, "403 AccessDenied: Not authorized to perform sts:AssumeRole"),
         ("assumed-role", "skewed", True, "403 SignatureDoesNotMatch: Signature expired: 2026"),
         ("instance", "down", True, r"the EC2 instance metadata service at 127\.0\.0\.1:\d+ answered 500"),
+        ("instance", "nonsense", True, r"could not read what the EC2 .* service at 127\.0\.0\.1:\d+ answered"),
         ("web-identity", "proxy", True, r"AWS STS at 127\.0\.0\.1:\d+ answered 403 without an error of AWS's"),
         ("sso", "proxy", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 403 without an error of AWS's"),
         ("sso-token-expired", "proxy", True, r"\(SSO\) at 127\.0\.0\.1:\d+ answered 403 without an error"),
@@ -344,6 +345,12 @@ SAYS_A_SECRET = f"import sys; sys.stderr.write('{SECRET}'); print('{SECRET}'); s
         ("sso-expired", "ok", False, "run `aws sso login`"),
         ("sso-legacy-signed-out", "ok", False, "run `aws sso login`"),
         ("unreachable", "ok", True, f"the container credentials endpoint at .* {UNREACHABLE}"),
+        (
+            "url-without-scheme",
+            "ok",
+            True,
+            "is the .* complete, such as `http://` in AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        ),
         ("forbidden-url", "ok", False, "AWS_CONTAINER_CREDENTIALS_FULL_URI .* cannot be used"),
         ("no-token-file", "ok", False, "a file with a token .* cannot be read"),
         ("process-fails", "ok", False, "credential_process failed: it ended with exit (status|code): 3"),
@@ -368,6 +375,8 @@ async def test_failures_say_what_to_do_and_no_secret(
             environment.setenv("AWS_PROFILE", "nowhere")
         case "unreachable":
             environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://127.0.0.1:1/creds?id={SECRET}")
+        case "url-without-scheme":
+            environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", "127.0.0.1:1234")
         case "forbidden-url":
             environment.setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", f"http://192.0.2.1/creds?id={SECRET}")
         case "no-token-file":
