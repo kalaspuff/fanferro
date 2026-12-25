@@ -543,3 +543,29 @@ async def test_memory_broker_buckets_and_objects_for_tests() -> None:
         broker.put_object("missing", "k", b"")
     with pytest.raises(fanferro.ResourceNotFoundError, match="NoSuchBucket"):
         broker.get_object("missing", "k")
+
+
+@pytest.mark.parametrize("pending", [False, True])
+async def test_run_until_idle_says_what_the_messages_of_a_fifo_group_wait_for(pending: bool) -> None:
+    # They stay visible to SQS's count behind one that is due for a retry: the queue is not idle, and they are not lost.
+    client = memory_client()
+    handled: list[tuple[int, int]] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        handled.append((message.json()["n"], message.attempt))
+        if handled == [(1, 1)]:
+            raise RuntimeError("not yet")
+
+    async with client:
+        queue = client.queue("orders.fifo")
+        for n in (1, 2):
+            await queue.send({"n": n}, group_id="g")
+        retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(2))
+        consumer = client.consumer(queue, handler, wait_time=1, retry=retry)
+        with pytest.raises(
+            TimeoutError, match=r"holds 1 visible message.* behind one of their message group .*timeout="
+        ):
+            await consumer.run_until_idle(timeout=0.5, pending=pending)
+        assert handled == [(1, 1)]
+        await consumer.run_until_idle(timeout=10, pending=pending)
+        assert handled == [(1, 1), (1, 2), (2, 1)]

@@ -1544,6 +1544,10 @@ class Consumer:
         for a retry (their visibility timeout) or sent with a delay are processed before this
         returns. Messages another consumer holds count as in flight too.
 
+        On a FIFO queue, the messages of a group behind one that waits for its retry stay visible, so the
+        queue is not idle: this waits for the retry and then for them, with or without ``pending``. Give a
+        ``timeout`` longer than the backoffs of a group's retries together.
+
         A stop meanwhile (a handler's ``consumer.stop()``, :meth:`request_stop`, ``client.close()``) ends it like
         :meth:`run`, whatever the queue still holds.
 
@@ -1615,6 +1619,11 @@ class Consumer:
         except Exception as error:  # noqa: BLE001 - only describes the timeout
             return f"the queue's counts could not be read ({type(error).__name__})"
         busy = f"the queue holds {counts.visible} visible message(s)"
+        if self.queue.fifo and counts.visible and counts.in_flight:
+            busy += (
+                " (which may wait behind one of their message group that is in flight: due for a retry, or held by"
+                " another consumer; if so, give a longer timeout=)"
+            )
         if pending:
             busy += (
                 f", {counts.in_flight} in flight and {counts.delayed} delayed (waiting for a retry's backoff,"
