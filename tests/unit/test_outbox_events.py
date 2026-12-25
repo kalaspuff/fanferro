@@ -435,6 +435,28 @@ async def test_a_bucket_that_recovers_is_not_a_destination_that_does() -> None:
     ]
 
 
+async def test_a_bucket_is_not_blamed_for_a_message_that_sqs_refuses_for_what_it_is() -> None:
+    client = memory_client(large_payloads=fanferro.LargePayloads(bucket="events-payloads", threshold=1000))
+    seen = _events(client)
+    outbox = InMemoryOutbox()
+    queue = client.queue("events-uploaded")
+    assert client.broker is not None
+    async with client:
+        outbox.add(await queue.prepare({"text": "x" * 5000}))
+        relay = OutboxRelay(client, outbox, poll_interval=0.01, max_attempts=None)
+        with client.broker.fail("s3:PutObject", code="AccessDenied", status=403):
+            await relay.run_once()
+            assert list(relay.health().refusing) == ["events-uploaded (large payloads)"]
+        with client.broker.fail("sqs:SendMessage", code="InvalidMessageContents", status=400):
+            await wait_for(lambda: _round(relay, not relay.health().refusing))
+        assert len(outbox.pending) == 1
+        assert relay.health().failing == {}
+    assert [event.fields.get("reason", event.kind.value) for event in seen] == [
+        "outbox.destination_refused",
+        "uploaded",
+    ]
+
+
 async def _round(relay: OutboxRelay, done: bool) -> bool:
     if not done:
         await relay.run_once()
