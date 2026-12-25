@@ -19,7 +19,7 @@ inbox, fan-out), `deployment` (IAM policies, probes, shutdown, Lambda), `provisi
    A declared resource that is missing raises `fanferro.ProvisioningError` when the client
    provisions it (`error.report.status == "missing"`), not `ResourceNotFoundError`.
 3. **Name message types explicitly and version them**: `@fanferro.message_type("billing.invoice_paid.v1")`.
-4. **Handlers must be idempotent.** Delivery is at least once. Use `message.id` (stable across
+4. **Handlers must be idempotent.** Delivery is at least once. Use the queue with `message.id` (stable across
    producer retries) as the idempotency key; prefer the inbox pattern (dedup row in the same DB
    transaction) or `fanferro.idempotency.IdempotencyMiddleware`.
 5. **Publish from DB transactions with the outbox** (`topic.prepare()` + `OutboxRelay`), never

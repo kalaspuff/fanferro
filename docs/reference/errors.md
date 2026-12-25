@@ -38,7 +38,7 @@ every attribute. `AttributeValue` and `WireMessage` pickle too.
 | `PayloadIntegrityError` | Downloaded payload size or SHA-256 does not match | no |
 | `EnvelopeError` | Envelope could not be produced or parsed | no |
 | `LeaseError` | Message already settled, or its lease is no longer valid (also a `RuntimeError`) | no |
-| `ShutdownError` | A message settled after its consumer closed, a redrive that the close of the client stopped (as the cause), or a client used in a child after `fork()`. A closed client that is used again opens anew | no |
+| `ShutdownError` | A message settled after its consumer closed, a redrive or `delete_messages()` that the close of the client stopped (as the cause), or a client used in a child after `fork()`. A closed client that is used again opens anew | no |
 | `ProvisioningError` | Provisioning failed with failure mode `"raise"` (`.report`) | by cause |
 | `ResourceUnavailableError` | A resource could not be resolved (log/ignore mode); re-resolved later | yes |
 | `EncodeError` / `DecodeError` (`CodecError`) | A codec could not encode/decode | no |
