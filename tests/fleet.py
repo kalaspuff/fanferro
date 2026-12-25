@@ -89,6 +89,8 @@ class _Stored:
     visible_at: float
     id: str = dataclasses.field(default_factory=fanferro.new_message_id)
     receives: int = 0
+    held_until: float = 0.0
+    """When its visibility was to end, if a receive before the last one made it visible sooner."""
 
     @property
     def number(self) -> int:
@@ -107,6 +109,8 @@ class Sqs:
         """The dead-letter queue: the message's number, and who moved it there."""
         self.history: collections.defaultdict[int, list[str]] = collections.defaultdict(list)
         self.receives = 0
+        self.needless: list[int] = []
+        """Messages that were received, or copied, while the one who received them last still held them."""
         self._sequence = 0
         self._arrived = asyncio.Event()
 
@@ -136,6 +140,9 @@ class Sqs:
         for message in taken:
             message.receives += 1
             self.receives += 1
+            if now < message.held_until:
+                self.needless.append(message.number)
+            message.held_until = 0.0
             message.visible_at = now + self.visibility
         return [(message, message.receives) for message in taken]
 
@@ -147,6 +154,10 @@ class Sqs:
         if message not in self.messages:
             return False
         return not self.fifo or (message.receives == handle and message.visible_at > asyncio.get_running_loop().time())
+
+    def taken(self, message: _Stored, handle: int) -> bool:
+        """Whether a later receive than that of ``handle`` holds the message."""
+        return message.receives != handle and message.visible_at > asyncio.get_running_loop().time()
 
     async def wait(self) -> None:
         """Until something may have become visible."""
@@ -179,6 +190,7 @@ class _Delivery:
         self.copy_refused = False
         self.remaining_visibility = engine.sqs.visibility
         self.visible_until = asyncio.get_running_loop().time() + engine.sqs.visibility
+        self.lapsed = False
         self.sent_at = self.received_at = self.first_received_at = _EPOCH
 
     @property
@@ -228,13 +240,19 @@ class _Delivery:
             self._engine.sqs.messages.remove(self._stored)
         self._engine.sqs.changed()
 
+    def lapse(self) -> bool:
+        """Whether the message was visible at some time since it was received: another may hold it."""
+        self.lapsed = self.lapsed or asyncio.get_running_loop().time() >= self.visible_until
+        return self.lapsed
+
     def _change(self, delay: float) -> Callable[[], None]:
         def change() -> None:
-            sqs = self._engine.sqs
-            late = asyncio.get_running_loop().time() >= self.visible_until  # the engine drops only those it repeats
-            if late or not sqs.held(self._stored, self._handle):
-                raise LeaseError("the receipt handle has expired")
-            self._stored.visible_at = asyncio.get_running_loop().time() + math.ceil(delay)
+            sqs, now = self._engine.sqs, asyncio.get_running_loop().time()
+            if self.lapse() or not sqs.held(self._stored, self._handle):
+                raise LeaseError("the visibility of the message has run out")
+            if sqs.taken(self._stored, self._handle):
+                self._stored.held_until = self._stored.visible_at
+            self._stored.visible_at = now + math.ceil(delay)
             sqs.changed()
 
         return change
@@ -289,6 +307,10 @@ class _Delivery:
 
     def requeue(self, attempt: int, delay: float | None = None, *, otherwise: float | None = None) -> Awaitable[None]:
         def copy() -> None:
+            if self.lapse():
+                raise LeaseError("the visibility of the message has run out")
+            if self._engine.sqs.taken(self._stored, self._handle):
+                self._engine.sqs.needless.append(self._stored.number)
             wire = self._stored.wire
             first = {} if "fanferro.id" in wire.attributes else {"fanferro.sqs-id": self._stored.id}
             attributes = {**first, **wire.attributes, "fanferro.attempt": attempt}
@@ -358,6 +380,7 @@ class _Engine:
             now = asyncio.get_running_loop().time()
             for lease in list(self.leases):
                 if self.sqs.held(lease._stored, lease._handle):
+                    lease.lapse()
                     lease._stored.visible_at = max(now + visibility, lease._stored.visible_at)
                     lease.visible_until = now + visibility
                 elif lease.lease_status in ("buffered", "active"):

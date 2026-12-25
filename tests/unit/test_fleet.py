@@ -152,6 +152,7 @@ def simulate(plan: Plan) -> Report:
     rng = random.Random(plan.seed)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("fanferro.consumer.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+        patch.setattr("fanferro.idempotency.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
         patch.setattr("fanferro.policies.random", rng)
         return clock.run(_simulate(plan, rng, clock))
 
@@ -361,6 +362,8 @@ def _problems(report: Report) -> list[str]:
             problem(n, f"is given up ({', '.join(dead) or 'dropped'}), and no handler failed on it")
         if ledger.effects[n] > 1 + ledger.cut_off[n]:
             problem(n, f"had its effect {ledger.effects[n]} times")
+    for n in sqs.needless:
+        problem(n, "was handed on while another process had it")
     if not plan.suspensions:
         problems += ledger.overlaps
     if plan.fifo and not plan.suspensions and plan.strategy == "visibility":
@@ -432,6 +435,18 @@ def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> Non
     # Only the process that handed a message back knows that its receive was no attempt: another one gave it up.
     problems = _problems(simulate(plan))
     assert not problems, "\n".join(problems[:5])
+
+
+@pytest.mark.parametrize("strategy", ["visibility", "requeue"])
+@pytest.mark.parametrize("store", [False, True], ids=["", "idempotent"])
+def test_a_process_that_froze_hands_no_message_on_that_another_has_by_now(
+    strategy: Literal["visibility", "requeue"], store: bool
+) -> None:
+    for seed in range(8):
+        # Each process loses the messages it holds for a while, again and again, and half of the messages fail.
+        plan = Plan(seed=seed, fifo=False, strategy=strategy, store=store, max_attempts=8, max_receive_count=50)
+        plan = dataclasses.replace(plan, failing=0.5, failures=(1, 2, 4), suspensions=25)
+        assert not (problems := _problems(simulate(plan))), "\n".join(problems[:5])
 
 
 @pytest.mark.parametrize(("fifo", "max_attempts", "crashes"), [(False, 3, 8), (False, 5, 10), (True, 3, 20)])

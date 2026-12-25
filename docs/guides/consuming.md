@@ -254,7 +254,9 @@ accepting a receipt handle after the message was received again, so the engine a
 clock: when a message's visibility ran out while it was held (extensions failed for longer than the
 visibility left, or a handler settled it too late without heartbeats or after `max_duration`), a
 `lease.lapsed` warning is emitted and `leases_lapsed` counted, once per message, and heartbeats go
-on extending it. Messages received by an AWS Lambda event source mapping are not watched: their
+on extending it. Such a message is not handed back any more: a retry, requeue or release of it fails (`message.ack_failed` or
+`message.release_failed`, and a `LeaseError` where the handler called `message.retry()`), since another consumer may hold it by
+then and would lose it to a third. It comes back by itself instead, without the backoff. Messages received by an AWS Lambda event source mapping are not watched: their
 visibility is the mapping's. An extension that fails
 otherwise is retried: after a second for a transient error, and backing off from a second up to the
 heartbeat interval for throttling and errors a retry cannot fix, with a `lease.extension_failed`

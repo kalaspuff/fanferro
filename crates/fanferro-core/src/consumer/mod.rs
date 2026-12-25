@@ -711,9 +711,16 @@ impl EngineInner {
     }
 
     /// When the message of a lease becomes visible by itself (`None`: whoever received it knows, or an extension may
-    /// have changed it: one that was in flight as the entry was removed does not write its outcome there).
+    /// have changed it: one that was in flight as the entry was removed does not write its outcome there). Once it was
+    /// visible, that time stays, also when it was extended since: another consumer may hold it from then on.
     pub(crate) fn visible_until(&self, entry: &LeaseEntry) -> Option<Instant> {
-        (!self.settings.external && entry.extending.is_none()).then_some(entry.visible_until)
+        if self.settings.external {
+            return None;
+        }
+        if entry.lapsed {
+            return Some(entry.received_at);
+        }
+        entry.extending.is_none().then_some(entry.visible_until)
     }
 
     /// Counts a lease whose visibility ran out `overdue` ago while it was held, and reports it

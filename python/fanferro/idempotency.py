@@ -308,14 +308,14 @@ class IdempotencyMiddleware:
         try:
             await call_next(message)
         except BaseException:
-            await self._release(message, key, repeat=not message.settled)
+            await self._give_back(message, key, claimed)
             raise
         if _hold(message, functools.partial(self._settled_later, key, claimed)):
             return  # auto_ack=False: a task that the handler gave the message to may still settle it
         if _processed_again(message):
             # The handler handed the message back (or to the dead-letter queue, from where it may be
             # redriven): its next delivery must run the handler again, not be skipped as a duplicate.
-            await self._release(message, key, repeat=not message.settled)
+            await self._give_back(message, key, claimed)
             return
         await self._complete(message, key)
 
@@ -338,11 +338,15 @@ class IdempotencyMiddleware:
         elif len(skipped) > _KEYS_WATCHED:
             skipped.popitem(last=False)
 
+    async def _give_back(self, message: Message[Any], key: str, claimed: float) -> None:
+        if time.monotonic() - claimed < self.lock_ttl:  # else it is over, and another delivery may have the key by now
+            await self._release(message, key, repeat=not message.settled)
+
     async def _settled_later(self, key: str, claimed: float, held: _Held, processed: bool) -> None:
         """Ends the claim of a message that its handler left, now that it is settled or comes back."""
         if processed:
             await self._complete(held, key)
-        elif time.monotonic() - claimed < self.lock_ttl:  # else another delivery may have the key by now
+        elif time.monotonic() - claimed < self.lock_ttl:  # as below
             await self._release(held, key, repeat=held.settled is None)
 
     async def _complete(self, message: Message[Any] | _Held, key: str) -> None:

@@ -27,7 +27,7 @@ use tokio_util::task::TaskTracker;
 
 use super::EngineInner;
 use super::config::MAX_VISIBILITY;
-use super::settle::{Reply, SettleCommand, SettleKind, gave_up, unless_given_up};
+use super::settle::{Reply, SettleCommand, SettleKind, gave_up, too_late, unless_given_up};
 use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
@@ -255,6 +255,12 @@ impl Lease {
             .map_or(Duration::ZERO, |entry| entry.visible_until.saturating_duration_since(Instant::now()))
     }
 
+    /// When the message becomes visible by itself, or did, if known ([`EngineInner::visible_until`]).
+    fn visible_until(&self) -> Option<Instant> {
+        let left = *self.left.lock();
+        self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry)).or(left)
+    }
+
     /// Stops protecting the message without settling it: heartbeats stop, its in-flight slot is
     /// freed, and it becomes visible again when its visibility timeout runs out (instead of right
     /// away, as when an unsettled lease is dropped). Until then it can still be settled. Does
@@ -397,9 +403,7 @@ impl Lease {
         };
         let mut command = SettleCommand::new(self.message.receipt_handle.clone(), kind, Some(reply));
         if matches!(kind, SettleKind::Visibility(_)) {
-            let left = *self.left.lock();
-            let held = self.inner.leases.lock().get(&self.id).and_then(|entry| self.inner.visible_until(entry));
-            command.visible_until = held.or(left);
+            command.visible_until = self.visible_until();
         }
         command.awaited = self.awaited.swap(false, Ordering::SeqCst);
         command.waiting_handlers = Some(self.waiting_handlers.swap(0, Ordering::SeqCst)).filter(|&n| n > 0);
@@ -733,6 +737,12 @@ impl Lease {
     /// same delay ([`Lease::copy_refused`]).
     pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
+        if self.visible_until().is_some_and(|until| until <= Instant::now()) {
+            // A copy would be handled beside the message itself.
+            let result = Err(too_late());
+            self.finish(Outcome::Requeued, &result);
+            return result;
+        }
         let message = &self.message;
         let fifo = self.inner.settings.fifo;
         // SQS delays no single message of a FIFO queue, none for longer than 15 minutes, and all by whole seconds.

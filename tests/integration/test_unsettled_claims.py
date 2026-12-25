@@ -12,7 +12,7 @@ import pytest
 import fanferro
 from fanferro.consumer import _hold
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
-from fanferro.testing import build_message, consume_until, dispatch, wait_for
+from fanferro.testing import build_message, consume_until, dispatch, memory_client, wait_for
 from tests.helpers import OrderCreated
 
 if TYPE_CHECKING:
@@ -620,3 +620,28 @@ async def test_an_application_that_cancels_every_task_leaves_no_key_behind(
         assert (first._size(), second._size()) == (1, 1)
         assert acked.done()
     assert "InvalidStateError" not in caplog.text
+
+
+@pytest.mark.parametrize("how", ["fails", "retry"])
+async def test_a_handler_that_outlasts_its_claim_leaves_that_of_the_next_one(how: str) -> None:
+    client = memory_client()
+    queue = client.queue("outlasted")
+    store = _Store()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        await asyncio.sleep(0.3)
+        assert await store.claim("key", lock_ttl=60) == Claim.ACQUIRED  # another worker has the message by now
+        if how == "fails":
+            raise ValueError("too late")
+        await message.retry(delay=60)
+
+    middleware = idempotent(store, key=lambda message: "key", lock_ttl=0.2)
+    retry = fanferro.RetryPolicy(backoff=fanferro.Backoff.constant(60))
+    consumer = client.consumer(queue, handle, wait_time=1, middleware=[middleware], retry=retry)
+    async with client:
+        await queue.send({"n": 1})
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().retried == 1)
+        await consumer.stop()
+    assert store.told == []
+    assert await store.claim("key", lock_ttl=60) == Claim.IN_PROGRESS
