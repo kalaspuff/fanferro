@@ -274,6 +274,22 @@ async def test_only_subscriptions_the_client_made_are_confirmed() -> None:
         handler = fanferro.aws_lambda.sqs_handler(client, handle, auto_confirm_subscriptions=True)
         records = [record(body, message_id=f"m{index}") for index, body in enumerate(requests)]
         await handler.handle({"Records": records})
+        first = list(events)
+
+        # Nor does a batch wait for one, in this invocation or the next.
+        router = fanferro.Router()
+        handled: list[int] = []
+
+        @router.route(batch=fanferro.Batch(max_wait=60))
+        async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+            handled.append(len(messages))
+
+        handler = fanferro.aws_lambda.sqs_handler(client, router, auto_confirm_subscriptions=True)
+        for _ in range(2):
+            async with asyncio.timeout(10):
+                await handler.handle({"Records": [RAW, *records]})
+        assert handled == [1, 1]
+    events = first
     confirmed = [event.fields["topic_arn"] for event in events if event.kind == "sns.subscription_confirmed"]
     assert confirmed == topics[:1]
     refused = [event for event in events if "does not subscribe the queue" in event.message]
@@ -1026,3 +1042,69 @@ async def test_records_that_need_nothing_fetched_are_handled_in_the_order_of_the
         await handler.handle({"Records": records}, _Context(remaining=30))
     assert handled == [list(range(10))] * 20
     await client.close()
+
+
+async def test_a_batch_waits_for_records_whose_middleware_takes_longer() -> None:
+    client = memory_client()
+    queue = client.queue("orders")
+    router = fanferro.Router()
+    batches: list[list[int]] = []
+
+    @router.route(batch=fanferro.Batch(max_wait=60))
+    async def handle(messages: list[fanferro.Message[dict[str, int]]]) -> None:
+        batches.append(sorted(message.body["n"] for message in messages))
+
+    async def slow(message: fanferro.Message[Any], call_next: Any) -> None:
+        await asyncio.sleep(0.2 * message.json()["n"])
+        await call_next(message)
+
+    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, middleware=[slow])
+    async with client:
+        await queue.send_batch([{"n": 0}, {"n": 1}])
+        await handler.handle(await fanferro.testing.receive_sqs_event(queue), _Context(remaining=30))
+    assert batches == [[0, 1]]
+
+
+async def test_records_of_a_fair_queue_with_one_group_do_not_wait_for_each_other() -> None:
+    # A standard queue takes group ids too: they say whose messages they are, not in which order to handle them.
+    client = memory_client()
+    queue = client.queue("orders")
+    second = asyncio.Event()
+
+    async def handle(message: fanferro.Message[dict[str, int]]) -> None:
+        if message.body["n"] == 1:
+            second.set()
+            return
+        async with asyncio.timeout(5):
+            await second.wait()
+        raise ValueError("card declined")
+
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue)
+    async with client:
+        for n in range(2):
+            await queue.send({"n": n}, group_id="tenant")
+        event = await fanferro.testing.receive_sqs_event(queue)
+        response = await handler.handle(event, _Context(remaining=30))
+    failed = [record["messageId"] for record in event["Records"] if json.loads(record["body"])["n"] == 0]
+    assert [failure["itemIdentifier"] for failure in response["batchItemFailures"]] == failed
+
+
+async def test_receives_behind_a_failing_record_of_a_group_stay_no_attempts_once_the_record_fails_itself() -> None:
+    client = memory_client()
+    queue = client.queue("orders.fifo")
+    attempts: list[tuple[str, int]] = []
+
+    async def handle(message: fanferro.Message[dict[str, str]]) -> None:
+        attempts.append((message.body["n"], message.attempt))
+        if message.attempt < 3:
+            raise ValueError("card declined")
+
+    retry = fanferro.RetryPolicy(max_attempts=3, backoff=fanferro.Backoff.constant(0))
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, retry=retry)
+    async with client:
+        for n in ("1", "2"):
+            await queue.send({"n": n}, group_id="a")
+        for _ in range(6):
+            await fanferro.testing.invoke_sqs_handler(handler, queue)
+        assert (await queue.approximate_count()).total == 0
+    assert attempts == [(n, attempt) for n in ("1", "2") for attempt in (1, 2, 3)]

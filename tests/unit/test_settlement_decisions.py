@@ -465,3 +465,22 @@ async def test_a_message_that_was_dropped_instead_of_handed_back_is_not_marked_a
         result = await dispatch(consumer, build_message({"id": 1}, id="order-1"))
         assert processed or result.outcome == "discarded"
     assert len(runs) == (1 if processed else 2)
+
+
+@pytest.mark.parametrize("how", ["retry", "requeue"])
+async def test_a_handler_goes_on_after_it_asked_for_another_try_at_the_last_attempt(how: str) -> None:
+    # The message is dead-lettered then, once, and the call does not raise.
+    client = memory_client()
+    queue = client.queue("orders", dead_letter=fanferro.DeadLetterQueue("orders-dlq"))
+    went_on: list[str] = []
+
+    async def handler(message: fanferro.Message[Any]) -> None:
+        await getattr(message, how)()
+        went_on.append(message.id)
+
+    consumer = client.consumer(queue, handler, wait_time=1, retry=fanferro.RetryPolicy(max_attempts=1))
+    async with client:
+        await queue.send({"id": 1}, id="order-1")
+        await consumer.run_until_idle()
+        assert [message.id for message in await peek(client.queue("orders-dlq"))] == ["order-1"]
+    assert (went_on, consumer.stats().failed) == (["order-1"], 0)
