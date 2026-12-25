@@ -14,6 +14,7 @@ import weakref
 from typing import TYPE_CHECKING, Any, Literal, Self, TypeGuard, Unpack, overload
 
 from fanferro import _core
+from fanferro._checks import check_function, check_options
 from fanferro._core import CoreClient, MemoryBroker
 from fanferro._utils import Duration, LoopLocal, PendingRun, maybe_await, seconds
 from fanferro.codecs import Codec, CodecRegistry
@@ -375,6 +376,8 @@ class Client:
         auto_provision: bool = True,
         startup_patience: Duration = 300.0,
     ) -> None:
+        check_options(Client.__init__, locals())
+        check_function(naming, "naming")
         self.queue_prefix: str = _checked_prefix("queue_prefix", "queue", queue_prefix)
         self.topic_prefix: str = _checked_prefix("topic_prefix", "topic", topic_prefix)
         self.bucket_prefix: str = _checked_bucket_prefix(bucket_prefix)
@@ -796,6 +799,7 @@ class Client:
             group_id: Default FIFO group id or a function computing it from the message.
             codec: Codec (or codec name) for this topic.
         """
+        check_options(Client.topic, locals())
         if arn is not None:
             # The ARN identifies the topic itself, so its name is used as is.
             name = _resource_name("topic", arn.rsplit(":", 1)[-1] if name is None else name)
@@ -868,6 +872,7 @@ class Client:
             group_id: Default FIFO group id or a function computing it from the message.
             codec: Codec (or codec name) for this queue.
         """
+        check_options(Client.queue, locals())
         if url is not None:
             # The URL identifies the queue itself, so its name is used as is.
             name = _resource_name("queue", url.rstrip("/").rsplit("/", 1)[-1] if name is None else name)
@@ -941,6 +946,7 @@ class Client:
                 default ``True``).
             provisioning: Provisioning policy (default: the client's).
         """
+        check_options(Client.subscription, locals())
         topic_handle = topic if isinstance(topic, Topic) else self.topic(topic)
         queue_handle = queue if isinstance(queue, Queue) else self.queue(queue)
         dead_letter_handle = (
