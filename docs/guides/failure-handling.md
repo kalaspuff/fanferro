@@ -149,7 +149,7 @@ reached until its attempts were used up.
 | Idempotency: already processed | acked | `message.duplicate` |
 | Idempotency: claimed elsewhere (in progress, or its worker crashed) | postponed by `retry_delay`, not counted as an attempt | `message.requeued` (FIFO: `message.retry_scheduled`) |
 | Idempotency store fails to claim, or a codec cannot reach what it asks | [goes back for about an hour in all](#when-a-store-or-a-registry-is-out), then `on_exhausted` | `message.failed` |
-| Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed | `message.duplicate` |
+| Offloaded payload missing, with `delete_offloaded_payloads=True` | acked as already processed, although [it may be lost](large-payloads.md#cleanup) | `payload.missing`, `message.duplicate` |
 
 ### When S3 or SNS cannot be reached
 

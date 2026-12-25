@@ -363,7 +363,7 @@ what consumers download by default: `PayloadFetch.max_bytes`) raise `MessageTooL
 anything is uploaded; raise both together for larger ones (`None`: up to S3's 5 GiB).
 `delete_offloaded_payloads=True` (point-to-point queues only) deletes the object on ack and
 acks a copy whose object is gone as a duplicate (`message.duplicate`): it would also drop a message
-whose object expired or was deleted for another reason. Settings per destination: `client.topic(name, large_payloads=LargePayloads(...))` (and
+whose object expired or was deleted for another reason, so alarm on `payload.missing`, which names the object. Settings per destination: `client.topic(name, large_payloads=LargePayloads(...))` (and
 `client.queue`) override the client's, which suits a publisher module that another service
 imports. Consumers fetch presigned URLs from S3
 endpoints only (`PayloadFetch(allowed_url_hosts=[...])` for other hosts) and read (or delete)
