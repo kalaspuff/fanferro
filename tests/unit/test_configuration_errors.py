@@ -218,6 +218,8 @@ def test_the_error_says_what_to_write(create: Callable[[], object], text: str | 
 def test_the_items_of_a_list_are_not_blamed_where_a_mapping_is_wanted() -> None:
     with pytest.raises(TypeError, match=r"tags must be a mapping of .*, got list$"):
         memory_client().queue("orders", tags=[("team", "shop")])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="got the class EventKind$"):  # it has items
+        fanferro.PayloadFetch(allowed_buckets=fanferro.EventKind)  # type: ignore[arg-type]
 
 
 class _Policy(fanferro.RetryPolicy):

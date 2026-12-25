@@ -196,7 +196,7 @@ def _check(name: str, value: object, annotation: Any) -> None:
     choices = [member for member in members if typing.get_origin(member) is Literal]
     if choices and isinstance(value, str | int | None):
         got = repr(value)
-    elif item := _misfit(value, annotation):
+    elif not isinstance(value, type) and (item := _misfit(value, annotation)):  # an Enum class has items
         got = f"{_got(value)} with {item}"
     else:
         got = _got(value)
