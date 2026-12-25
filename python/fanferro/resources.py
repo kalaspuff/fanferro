@@ -47,7 +47,7 @@ from fanferro.messages import (
     PublishResult,
     to_attribute_value,
 )
-from fanferro.middleware import PublishContext, chain_publish
+from fanferro.middleware import PrepareNext, PublishContext, chain_publish
 from fanferro.provisioning import (
     DEFAULT_DEAD_LETTER_ATTRIBUTES,
     DeadLetterQueue,
@@ -535,15 +535,38 @@ class _Destination(_Resource):
         except FanferroError:
             return False  # refused for something else, with or without the trace
 
-    async def _prepare_message(self, message: OutgoingMessage, info: Any) -> PreparedMessage:
+    async def _prepare_message(
+        self, message: OutgoingMessage, info: Any, failed: list[OutgoingMessage] | None = None
+    ) -> PreparedMessage:
+        """Runs the publish middleware and encodes.
+
+        ``failed`` gets what the middleware had made of the message where it failed.
+        """
         if not self._client.publish_middleware:
             return self._encode_now(message, info)
         context = PublishContext(message=message, destination=self.name, kind=self.kind, fifo=self.fifo)  # type: ignore[arg-type]
+        middleware = self._client.publish_middleware
 
         async def final(ctx: PublishContext) -> PreparedMessage:
+            if failed is not None and isinstance(ctx.message, OutgoingMessage):
+                failed.append(ctx.message)  # a middleware may still fail with what comes back, or return nothing
             return await self._encode(ctx, info)
 
-        return await chain_publish(self._client.publish_middleware, final)(context)
+        if failed is not None:
+
+            async def note(ctx: PublishContext, call_next: PrepareNext) -> PreparedMessage:
+                failed.clear()  # of a call that a middleware makes again
+                try:
+                    return await call_next(ctx)
+                except Exception:
+                    # Here, as the middleware before may put another message back; it may also have passed on anything.
+                    given: object = getattr(ctx, "message", None)
+                    if not failed and isinstance(given, OutgoingMessage):
+                        failed.append(given)
+                    raise
+
+            middleware = [note, *(step for item in middleware for step in (item, note))]
+        return await chain_publish(middleware, final)(context)
 
     async def _prepare(self, body: Any, options: Mapping[str, Any]) -> PreparedMessage:
         message = self._message(body, options)
@@ -673,15 +696,16 @@ class _Destination(_Resource):
             # not sent, so that sending it again does not put it after them.
             failed_groups: dict[str, Exception] = {}
             for index, message in enumerate(outgoing):
+                failed: list[OutgoingMessage] | None = [] if self.fifo else None
                 try:
                     if prepare_now:
                         prepared = self._encode_now(message, info)
                     else:
-                        prepared = await self._prepare_message(message, info)
+                        prepared = await self._prepare_message(message, info, failed)
                     group = prepared.group_id
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
-                    if self.fifo and isinstance(group := self._group_of(message), str):
+                    if self.fifo and isinstance(group := self._group_of(failed[0] if failed else message), str):
                         failed_groups.setdefault(group, error)
                 else:
                     if isinstance(group, str) and group in failed_groups:
