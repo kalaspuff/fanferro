@@ -40,7 +40,7 @@ These changes are only in what is told of your application, not in what it does:
 - **More `message.released` events,** which are logged at debug by default: every message that goes back unhandled has one (#654).
 - **One `message.ack_failed` for each failed delete.** There were two on FIFO queues, with `delete_offloaded_payloads=True` and for a settlement that was not awaited. The one that is left has `queue` and `sqs_message_id`, but not `consumer` or `message_id` (#656).
 - **A new warning, `message.release_failed`,** for a message that could not be handed back and stays away until its visibility timeout runs out. It is the only event for that: an alert on `message.ack_failed` or `consumer.error` no longer sees it (#681).
-- **Other names and values:** a second consumer of one queue is `orders#2` in `client.metrics().consumers`, where it hid the first (#649). `message.requeued` and `message.retry_scheduled` give the delay in the whole seconds that SQS was asked for, 0 for a requeue on a FIFO queue (#660). `message.failed` has no `action` when the handler had settled the message before it raised `Retry`, `Requeue` or `Reject` (#661). While a topic and a queue of one name are both in trouble, a relay's health calls them `orders (topic)` and `orders (queue)`, and the events of its destinations and of records given up have a field `kind` (#665).
+- **Other names and values:** a second consumer of one queue is `orders#2` in `client.metrics().consumers`, where it hid the first (#649). `message.requeued` and `message.retry_scheduled` give the delay in the whole seconds that SQS was asked for, 0 for a requeue on a FIFO queue (#660). `message.failed` has no `action`, `exhausted`, `error` or `error_type` when the handler had settled the message before it raised `Retry`, `Requeue` or `Reject` (#661). While a topic and a queue of one name are both in trouble, a relay's health calls them `orders (topic)` and `orders (queue)`, and the events of its destinations and of records given up have a field `kind` (#665).
 
 ### What may have hurt you on 0.14.0
 
@@ -83,7 +83,7 @@ fanferro asks for no other permissions than before, but the guides lacked some. 
 - **outbox:** `OutboxRelay(batch_size=0)` or less raises `ConfigurationError` (#650)
 - **codecs:** A body nested too deeply for msgspec is a `DecodeError` (#645)
 - **consumer:** `messages_released` counts a release during that of a stop once (#684)
-- **events:** A delete that fails after its client has closed is reported at once (#672)
+- **events:** A delete that fails for a handler that outlived its consumer's stop is reported when the handler ends, also after the client has closed (#672)
 
 ### Performance
 
