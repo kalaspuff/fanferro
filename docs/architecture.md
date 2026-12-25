@@ -17,7 +17,7 @@ anything non-trivial; update it in the same change when you move a responsibilit
  crates/fanferro-py         conversions, fork-aware Tokio runtime, asyncio bridge,
                             exception mapping. No business logic.
  ───────────────────────────────────────────────────────────────────────────────────────────
- crates/fanferro-core       envelope/      CloudEvents JSON · CloudEvents protobuf · raw
+ crates/fanferro-core       envelope/      raw · CloudEvents JSON and protobuf · tomodachi · AWS
  (Tokio, no Python)         transport/     base64 for binary bodies · claim checks (S3,
                                            presigned URLs, SSRF allow-list) · SNS unwrapping
                             publish.rs     send/publish, batches, FIFO dedup, MD5 checks
@@ -46,15 +46,15 @@ loop), and is testable without Python. See [ADR 0001](adr/0001-rust-core-python-
 Publishing (`topic.publish(obj)`):
 
 ```text
-Python  obj ─ codec ─▶ Payload(data, content_type, type, id, time, source, headers)
-        middleware (PublishContext) · telemetry injects trace context
+Python  obj ─ middleware (PublishContext) ─ telemetry injects trace context
+        ─ codec ─▶ Payload(data, content_type, type, id, time, source, headers)
         Envelope.wrap ─▶ WireMessage(body bytes, attributes)     [builtin = Rust, custom = Python]
         user attributes merged (fanferro.* is reserved)            ─▶ PreparedMessage (outbox-ready)
 Rust    transport: non-text body → base64 + fanferro.encoding
                    size > threshold or limit → S3 + pointer + fanferro.claim-check   (or AWS extended format)
                    size > limit without offloading → MessageTooLargeError (fail fast)
                    (`prepare()` runs these checks too, `Client::check`: an outbox stores nothing they refuse)
-        FIFO: group id required, dedup id defaults to the message id
+        FIFO: group id required, dedup id defaults to the message id (unless content-based)
         SendMessage/Publish (+ batches, partial-failure retries, optional MD5 verification)
 ```
 
@@ -92,7 +92,7 @@ These are relied upon across layers; tests cover each of them.
 1. **At-least-once, never silently dropped.** A received message is always settled: acked,
    retried (visibility), requeued, dead-lettered, released, or explicitly discarded with an event.
    Dropping a `Delivery` without settling releases the message (Rust `Drop`), unless it was left
-   to time out (`auto_ack=False`) or the consumer stops with `release_unfinished=False`. `Drop` is
+   to time out (`auto_ack=False`), the consumer stops with `release_unfinished=False`, or runs in Lambda. `Drop` is
    the safety net, not the path: a message whose task fails unexpectedly is retried with the
    backoff explicitly, and the dispatcher keeps no delivery in a local across awaits.
    A message, a copy or a payload counts as stored only with an answer that says what AWS always
@@ -101,7 +101,8 @@ These are relied upon across layers; tests cover each of them.
 2. **Bounded in-flight.** A consumer never holds more than `concurrency + prefetch` unsettled
    messages, plus one batch per extra receive loop when `prefetch` is left at its default
    (`extra_poller_slots`, [ADR 0012](adr/0012-receives-follow-the-backlog.md)); pollers acquire
-   one in-flight permit per requested message before calling `ReceiveMessage`. A settlement exchanges the message's permit for one of `max_settling`
+   one in-flight permit per requested message before calling `ReceiveMessage`. Messages that a handler left unsettled
+   (`auto_ack=False`) and Lambda's records do not count. A settlement exchanges the message's permit for one of `max_settling`
    settling permits (default: four times the in-flight limit, at least 20) when it starts, so
    receiving continues during the settlement's round trip and the settlement backlog is bounded
    too. A payload or an SNS certificate that cannot be fetched holds its message's permit for about a minute, so a source that is
@@ -129,19 +130,19 @@ These are relied upon across layers; tests cover each of them.
    (a lost connection, a timeout, a server error; not throttling, nor a refusal of its credentials or of the time it was signed at) is not sent again, by the settle
    loop or the AWS SDK: a standard queue takes earlier receipt handles, so the change sent again
    could make the message visible while a consumer that received it since processes it. The
-   message comes back when its visibility runs out instead. Nor is one that SQS refused unread sent again after that
-   time, where the consumer knows it (AWS Lambda received its messages itself). The lease stays tracked until its settlement completed.
+   message comes back when its visibility runs out instead. A change that SQS refused unread is sent again, but not after that
+   time (which the consumer does not know in Lambda). The lease stays tracked until its settlement completed.
 4. **Stable message ids.** The fanferro message id is generated once per message and reused on
-   retries; FIFO destinations use it as the deduplication id; idempotency keys default to it.
+   retries; FIFO destinations use it as the deduplication id, unless one is given or deduplication is content-based; idempotency keys default to it.
 5. **Transport details are invisible to handlers.** Base64, claim checks and SNS wrapping are
    undone before envelopes see the message; `fanferro.*` attributes are hidden from
-   `message.attributes` (still in `message.raw_attributes`).
+   `message.attributes` (`message.raw_attributes` has those that decoding did not take off).
 6. **Fail fast before the network.** Queue and topic names (AWS naming rules, environment prefix
    included), attribute limits (100, names, numbers, empty values), reserved names, FIFO group ids and size
    limits are validated locally with actionable messages.
 7. **No hidden I/O on import.** Importing fanferro does nothing; the client connects lazily or
-   on `async with`. Optional libraries (pydantic, protobuf, msgspec, OpenTelemetry) are never
-   imported by fanferro unless the application uses them.
+   on `async with`. Optional libraries (pydantic, protobuf, msgspec) are never
+   imported by fanferro unless the application uses them; `opentelemetry-api`, if installed, when a client is created.
 8. **Graceful shutdown leaks nothing.** Stopping aborts the long poll in flight and keeps
    messages it releases invisible until SQS ended that poll (or waits for the poll, see
    [ADR 0007](adr/0007-shutdown-and-orphaned-long-polls.md) and [ADR 0008](adr/0008-lean-defaults.md)),
@@ -206,7 +207,7 @@ These are relied upon across layers; tests cover each of them.
   returns.
 * Per Python consumer: one dispatcher task, one task per message (or per FIFO group), a
   semaphore of `concurrency` permits held while decoding, middleware and the handler run; the
-  task settles the message after giving its permit back. Automatic acks are not awaited: the
+  task settles the message after giving its permit back. Automatic acks are not awaited (except with `delete_offloaded_payloads=True`): the
   engine deletes the message in the background (`message.ack_failed` events report failures).
   A FIFO group's task awaits them (`strict_ordering`): its next message starts once the delete
   is confirmed, and a settlement that failed hands the group's later messages back.

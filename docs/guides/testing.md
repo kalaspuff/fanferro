@@ -246,7 +246,8 @@ with broker.fail("sqs:ReceiveMessage", code="AccessDenied", resource="orders-dlq
   still fail calls.
 * Each injected fault fails one call as its caller sees it. On AWS, the SDK retries throttling and
   server errors a few times first (`AwsRetry`), so `times=1` stands for a call that failed even
-  after those retries.
+  after those retries. fanferro itself repeats deletes and provisioning calls that failed so, and retries and releases
+  only after throttling (four attempts): leave `times` out to make those fail.
 * A fault fails whole calls, not single entries of a batch.
 
 SQS can also answer `GetQueueAttributes` with attributes from before a recent `SetQueueAttributes`
@@ -367,7 +368,8 @@ noted.
   happening rather than with an empty queue.
 * `await drain(queue)` receives everything a queue holds, acks it and returns the messages, with
   their bodies encoded (`message.json()`, `message.data`), `message.type`, `message.attributes` and
-  `message.dead_letter_info`. `pending=True` waits for in-flight and delayed messages too.
+  `message.dead_letter_info`. `pending=True` waits for in-flight and delayed messages too. Messages whose envelope or offloaded
+  payload it cannot read, or that the client's middleware refuses, stay in the queue unmentioned: assert that a queue is empty with `peek(queue)`.
 * `record_published(client)` records every message the client publishes, as a publish middleware
   (the innermost: it sees what other middleware changed). Each `PublishedMessage` has the
   `destination`, `kind`, `body` (not encoded), `type`, `id`, `attributes`, `headers`, `group_id`,
@@ -443,8 +445,8 @@ async def test_function() -> None:
     assert await invoke_sqs_handler(handler, payments) == {"batchItemFailures": []}
 ```
 
-Hand-written events work too (`await handler.handle({"Records": [...]})`): settling them needs no
-receipt handle, except for retries and releases, whose visibility change then fails (the record
+Hand-written events work too (`await handler.handle({"Records": [...]})`): each record needs a
+`receiptHandle` of its own. Any text will do, but the visibility change of a retry or release then fails (the record
 is still reported as failed). For an invocation that runs out of time, pass `context=` (to `invoke_sqs_handler` or
 `handle`) an object of yours with a method `get_remaining_time_in_millis()`.
 

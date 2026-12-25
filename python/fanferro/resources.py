@@ -640,6 +640,18 @@ class _Destination(_Resource):
         client._drain_core_events()
         return result
 
+    def _group_of(self, message: OutgoingMessage) -> str | None:
+        """The FIFO group of a message that failed, maybe before it was given its declared one."""
+        declared = self._group_id
+        if message.group_id is not None:
+            return message.group_id
+        if not callable(declared):
+            return declared
+        try:
+            return declared(message)
+        except Exception:  # noqa: BLE001 - reported already: it is what failed
+            return None
+
     async def _publish_batch(
         self, messages: Iterable[Any], raise_on_failure: bool, defaults: Mapping[str, Any]
     ) -> BatchPublishResult:
@@ -657,14 +669,25 @@ class _Destination(_Resource):
         with client._telemetry.publish_span(self.name, self.kind, None, batch_size=len(outgoing)) as span:
             entries: list[tuple[int, PreparedMessage]] = []
             prepare_now = not client.publish_middleware
+            # As in the core, which does not see what fails here: a FIFO group's messages after one that failed are
+            # not sent, so that sending it again does not put it after them.
+            failed_groups: dict[str, Exception] = {}
             for index, message in enumerate(outgoing):
                 try:
                     if prepare_now:
-                        entries.append((index, self._encode_now(message, info)))
+                        prepared = self._encode_now(message, info)
                     else:
-                        entries.append((index, await self._prepare_message(message, info)))
+                        prepared = await self._prepare_message(message, info)
+                    group = prepared.group_id
                 except Exception as error:  # noqa: BLE001 - deliberate catch-all; the error is reported, never swallowed silently
                     results[index] = BatchFailure(index, message, error)
+                    if self.fifo and isinstance(group := self._group_of(message), str):
+                        failed_groups.setdefault(group, error)
+                else:
+                    if isinstance(group, str) and group in failed_groups:
+                        results[index] = BatchFailure(index, message, failed_groups[group])
+                    else:
+                        entries.append((index, prepared))
             if entries:
                 try:
                     receipts = await core.publish_batch(
@@ -837,6 +860,10 @@ class Topic(_Destination):
         Raises:
             MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
                 payload is over ``LargePayloads.max_bytes``.
+            EncodeError: No codec could encode the body.
+            ProvisioningError: The destination does not exist, or could not be looked up.
+            ResourceUnavailableError: The same in the failure modes ``"log"`` and ``"ignore"``, or soon after a
+                failed lookup.
             ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)
@@ -1095,6 +1122,10 @@ class Queue(_Destination):
         Raises:
             MessageTooLargeError: The message is over the size limit and this client does not offload it, or its
                 payload is over ``LargePayloads.max_bytes``.
+            EncodeError: No codec could encode the body.
+            ProvisioningError: The destination does not exist, or could not be looked up.
+            ResourceUnavailableError: The same in the failure modes ``"log"`` and ``"ignore"``, or soon after a
+                failed lookup.
             ValidationError: The message could not be published for another reason.
         """
         return await self._prepare(body, options)

@@ -40,7 +40,7 @@ configuration and sent larger requests:
 ## Consequences
 
 * Messages are smaller, cheaper to send, receive and decode, and readable by any SQS/SNS client
-  without knowledge of CloudEvents. A typed raw message uses 2 of the 10 attribute slots, an
+  without knowledge of CloudEvents. A typed raw message uses 2 attribute slots, an
   untyped one 1.
 * The id attribute stays on by default because it is cheap: preparing a message costs about
   0.25 µs more with it (encoding a dict body as JSON costs about 3.6 µs), and publish benchmarks

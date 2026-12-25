@@ -543,8 +543,9 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
-        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
-        let result = match result {
+        let forwarded = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
+        let sent = forwarded.is_ok();
+        let result = match forwarded {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
         };
@@ -562,11 +563,20 @@ impl Lease {
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
                 let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
-                let text = if denied {
-                    "failed to forward message to the dead-letter queue: access denied; grant the consumer \
-                     sqs:SendMessage on it, or its messages come back to their own queue until they expire"
-                } else {
-                    "failed to forward message to the dead-letter queue"
+                let text = match (sent, denied) {
+                    (true, true) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         access denied; grant the consumer sqs:DeleteMessage on its queue, or each receive adds a copy"
+                    }
+                    (true, false) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         it comes back and may be sent there again"
+                    }
+                    (false, true) => {
+                        "failed to forward message to the dead-letter queue: access denied; grant the consumer \
+                         sqs:SendMessage on it, or its messages come back to their own queue until they expire"
+                    }
+                    (false, false) => "failed to forward message to the dead-letter queue",
                 };
                 Event::new(EventKind::MessageDeadLetterFailed, text)
                     .field("queue", queue)

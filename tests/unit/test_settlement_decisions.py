@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -11,7 +12,8 @@ from typing import Any, Literal
 import pytest
 
 import fanferro
-from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
+from fanferro._core import Payload
+from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
 from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek
@@ -151,6 +153,51 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
     assert await _postponed("orders", full) == [("nack", {"delay": 28.0})]
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
+
+
+@pytest.mark.parametrize("out", [False, True])
+@pytest.mark.parametrize("key", ["default", "id", "hash", "body"])
+async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key: str) -> None:
+    # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
+    # is claimed elsewhere nor when the store is out, as it may be claimed all the same. A key made of the body is the
+    # copy's too, and going back itself would only use up maxReceiveCount.
+    class Store(InMemoryIdempotencyStore):
+        async def claim(self, key: str, *, lock_ttl: float) -> Claim:
+            if out:
+                raise ConnectionError("the store is out")
+            return Claim.IN_PROGRESS
+
+    keys: dict[str, Any] = {
+        "id": lambda message: f"mine:{message.id}",
+        "hash": lambda message: hashlib.sha256(message.id.encode()).hexdigest(),
+        "body": lambda message: message.json()["id"],  # an int, which this store takes as well
+    }
+    client = memory_client()
+    consumer = client.consumer(
+        client.queue("orders"),
+        fails,
+        middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
+        retry=fanferro.RetryPolicy(strategy="requeue"),
+    )
+    for identified, operation in ((True, "requeue"), (False, "nack")):
+        message = build_message({"id": 1})
+        if not identified:
+            message.payload = Payload(message.data, content_type=message.content_type)
+        [(called, _)] = (await dispatch(consumer, message)).calls
+        assert called == ("requeue" if key == "body" else operation)
+
+
+async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:
+    class Registry(fanferro.codecs.JsonCodec):
+        def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
+            raise ConnectionError("the registry is out")
+
+    client = memory_client(codecs=[Registry()])
+    consumer = client.consumer(client.queue("orders"), fails, retry=fanferro.RetryPolicy(strategy="requeue"))
+    message = build_message({"id": 1})
+    message.payload = Payload(message.data, content_type=message.content_type)
+    [(called, _)] = (await dispatch(consumer, message)).calls
+    assert called == "requeue"
 
 
 @pytest.mark.parametrize(

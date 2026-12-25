@@ -175,8 +175,9 @@ class _Postpone(HandlerAction):
     Raised by the idempotency middleware for messages whose claim is held elsewhere.
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
-    for a ``RedrivePolicy``); FIFO queues, and messages without room for ``fanferro.attempt``, change
-    the visibility, and only the consumer that postponed the message knows it was no attempt.
+    for a ``RedrivePolicy``); FIFO queues, messages without room for ``fanferro.attempt`` and those
+    whose key holds SQS's id change the visibility, and only the consumer that postponed the message
+    knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
     """
 
@@ -865,7 +866,8 @@ class Consumer:
     manager, or with explicit ``await consumer.start()`` / ``await consumer.stop()``. Routes can be
     added directly on the consumer (``@consumer.route(...)``).
 
-    Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``.
+    Options in seconds also take a ``timedelta``; invalid values raise ``ConfigurationError``,
+    and seconds or counts of a wrong type ``TypeError``.
 
     Args:
         client: The client (``client.consumer(...)`` passes it).
@@ -874,8 +876,8 @@ class Consumer:
         name: Name in events and metrics (default: the queue's name).
         concurrency: Handlers (or batch handler calls) running at once. Raise it for throughput:
             receives follow, so ``pollers`` rarely needs changing.
-        prefetch: Messages leased ahead of the handlers (default: a receive batch per poller, and at
-            least the largest ``Batch.max_size`` of the batch routes).
+        prefetch: Messages leased ahead of the handlers (default: a receive batch per poller, or
+            ``concurrency`` if that is less, and at least the largest ``Batch.max_size`` of the batch routes).
         batch_size: Messages per receive call (1-10).
         min_receive_batch: Free slots a poller waits for before receiving (default ``batch_size``,
             1 on FIFO queues).
@@ -1190,7 +1192,7 @@ class Consumer:
 
     @property
     def in_flight(self) -> int:
-        """Messages currently being processed by handlers."""
+        """Handler calls running right now (that of a batch counts once)."""
         return self._active
 
     def stats(self) -> ConsumerStats:
@@ -1267,7 +1269,7 @@ class Consumer:
     def pause(self) -> None:
         """Stops receiving new messages until :meth:`resume` (in-flight messages continue).
 
-        A long poll that is in flight goes on, and may still deliver up to ``batch_size`` messages.
+        Long polls that are in flight go on, and each may still deliver up to ``batch_size`` messages.
 
         A consumer that is paused before it runs, or while it starts, starts without receiving.
         """
@@ -3041,6 +3043,8 @@ class Consumer:
         attributes = message.raw_attributes
         room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
         copy = room and self._copies and time.monotonic() >= self._no_copies_until
+        if claim is not None and message._keyed_by_sqs_id:
+            copy = False  # a copy has another id, and with it a key that finds no claim
         itself_after = delay
         if claim is not None:
             # Its next receive is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
@@ -3082,9 +3086,15 @@ class Consumer:
                 now = time.monotonic()
                 told, self._no_copies_until = now < self._no_copies_until, now + _DENIED_COPIES
                 if not told:
+                    # Without the delete after it, each receive of the message and of its copies would add another copy.
+                    missing = (
+                        "send to its queue (sqs:SendMessage)"
+                        if settle_error.operation.startswith("SendMessage")
+                        else "delete from its queue (sqs:DeleteMessage)"
+                    )
                     self._emit(
                         EventKind.CONFIG_WARNING,
-                        f"consumer {self.name} may not send to its queue (sqs:SendMessage), as it does to hand back "
+                        f"consumer {self.name} may not {missing}, as it does to hand back "
                         "messages that were not tried: for the next ten minutes they go back themselves, which "
                         "counts towards the queue's maxReceiveCount",
                         message=message,
@@ -3203,8 +3213,12 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        if action == "retry" and self.retry_policy.strategy == "requeue" and self._copies:
-            await self._settle_safely(message, "requeue", error, delay=delay)  # no receive for maxReceiveCount
+        # A copy is no receive for ``maxReceiveCount``. With SQS's id in its key it would have another one, which finds
+        # no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
+        keyless = message._unprepared is not None and message._keyed_by_sqs_id
+        copy = self.retry_policy.strategy == "requeue" and self._copies and not keyless
+        if action == "retry" and copy:
+            await self._settle_safely(message, "requeue", error, delay=delay)
         else:
             await self._apply_action(message, action, "retries exhausted", error, delay)
 

@@ -455,7 +455,8 @@ class Router:
         Args:
             message_type: A message class (matches its type name and decodes into it) or a type name.
                 Omit it to route by the handler's annotation (typed handlers) or ``when`` only; a
-                handler of ``Message``, ``Message[Any]`` or an untyped body then matches every message.
+                handler of ``Message``, ``Message[Any]``, a union or an untyped body then matches every message,
+                and with ``when`` the annotation only decides the decoding.
             when: Additional matcher (attributes, headers, body fields, topic...): with ``message_type``, both
                 must match, so leave that out for messages without a type.
             priority: Higher priorities are evaluated first.
@@ -481,7 +482,7 @@ class Router:
         return handler
 
     def include(self, router: Router) -> None:
-        """Adds all routes of another router (keeping their priorities and order)."""
+        """Adds all routes that another router has now (keeping their priorities and order)."""
         self._routes.extend(router._routes)
         self._sorted = None
 
