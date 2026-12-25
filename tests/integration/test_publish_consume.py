@@ -1356,6 +1356,17 @@ async def test_a_fifo_group_stops_at_a_message_that_cannot_be_encoded(
         assert sorted(message.json()["n"] for message in await drain(queue)) == [0, 3]
 
 
+async def test_middleware_that_returns_nothing_fails_its_message_only() -> None:
+    async def forgets(context: fanferro.PublishContext, call_next: Any) -> Any:
+        prepared = await call_next(context)
+        return None if context.message.body == {"n": 1} else prepared
+
+    client = fanferro.testing.memory_client(publish_middleware=[forgets])
+    async with client:
+        result = await client.queue("orders").send_batch([{"n": n} for n in range(3)], raise_on_failure=False)
+    assert [failure.index for failure in result.failed] == [1]
+
+
 async def test_a_group_id_of_a_wrong_type_fails_its_message_only(memory_client: fanferro.Client) -> None:
     queue = memory_client.queue("orders.fifo")
     wrong: Any = ["g"]
