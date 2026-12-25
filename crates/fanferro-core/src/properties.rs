@@ -83,7 +83,7 @@ fn any_attribute_name() -> impl Strategy<Value = String> {
     prop_oneof![
         2 => proptest::sample::select(&[
             "content-type", "fanferro.type", "fanferro.id", "fanferro.encoding", "fanferro.claim-check",
-            "fanferro.attempt", "fanferro.dead-letter", "ExtendedPayloadSize", "SQSLargePayloadSize",
+            "fanferro.attempt", "fanferro.sqs-id", "fanferro.dead-letter", "ExtendedPayloadSize", "SQSLargePayloadSize",
             "traceparent", "RequestID", "ErrorCode", "ErrorMessage", "detail-type",
         ][..]).prop_map(str::to_string),
         1 => "[a-zA-Z][a-zA-Z0-9_.-]{0,8}",

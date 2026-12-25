@@ -884,7 +884,7 @@ impl EngineInner {
             // Attributes added at the SQS level by fanferro (retries, dead-lettering) survive
             // re-enqueueing of SNS-wrapped messages. Those in the notification are its publisher's:
             // an attempt there would count for every copy, and the message be retried forever.
-            for name in [reserved::ATTEMPT, reserved::DEAD_LETTER] {
+            for name in [reserved::ATTEMPT, reserved::SQS_ID, reserved::DEAD_LETTER] {
                 match message.attributes.get(name) {
                     Some(value) => attributes.insert(name.to_string(), value.clone()),
                     None => attributes.remove(name),
@@ -911,7 +911,12 @@ impl EngineInner {
         }
         let unwrapped = match (&self.envelopes, &decoded) {
             (Some(envelopes), Ok(decoded)) => match envelopes.unwrap_indexed(&decoded.wire) {
-                Ok(Some((payload, envelope))) => Unwrapped::Payload { payload, envelope },
+                Ok(Some((payload, envelope))) => {
+                    if let Some(lease) = held {
+                        let _ = lease.identified.set(payload.id.as_ref().is_some_and(|id| !id.is_empty()));
+                    }
+                    Unwrapped::Payload { payload, envelope }
+                }
                 Ok(None) => Unwrapped::Unrecognised {
                     tried: envelopes.envelopes().iter().map(|e| e.name()).collect::<Vec<_>>().join(", "),
                 },

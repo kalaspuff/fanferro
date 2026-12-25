@@ -193,10 +193,13 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
         middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
-    for identified, operation in ((True, "requeue"), (False, "nack")):
-        message = build_message({"id": 1})
+    # A copy that names the first SQS id keeps it as its key here, but gets another from a consumer of 0.14.
+    first: dict[str, AttributeInput] = {"fanferro.sqs-id": "the first"}
+    for identified, attributes, operation in ((True, None, "requeue"), (False, None, "nack"), (False, first, "nack")):
+        message = build_message({"id": 1}, attributes=attributes)
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
+        assert (message.id == "the first") == (attributes is first)
         [(called, _)] = (await dispatch(consumer, message)).calls
         assert called == ("requeue" if key == "body" else operation)
 

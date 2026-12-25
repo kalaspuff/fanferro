@@ -44,6 +44,11 @@ ATTRIBUTE_DESCRIPTIONS = {
         " untried).",
         "consumer",
     ),
+    "fanferro.sqs-id": (
+        "First SQS message id of a copy that was sent back to the queue: it stays the `message.id` of a message without"
+        " a publisher's id. Not written on notifications that SNS wrapped (read there, too).",
+        "consumer",
+    ),
     "fanferro.dead-letter": (
         "JSON describing why fanferro dead-lettered the message (reason, source, receive count, error, time);"
         " left out where the message has no room for it.",
@@ -105,8 +110,9 @@ def render_attributes() -> str:
         "uses 2 (`content-type`, `fanferro.type`). A binary body adds `fanferro.encoding`, and trace context with",
         "message-attribute propagation 1-2,",
         "a message whose payload is offloaded one for the pointer (`fanferro.claim-check` or",
-        "`ExtendedPayloadSize`), a requeue and dead-lettering one each. For a system that reads the messages",
-        "and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,",
+        "`ExtendedPayloadSize`), a copy sent back to the queue one (two without a",
+        "publisher's id) and dead-lettering one. For a system that reads the",
+        "messages and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,",
         "`CloudEvents(content_type_attribute=False, type_attribute=None)`,",
         "`Propagation(inject=(Carrier.AWS_TRACE_HEADER,))`).",
     ]

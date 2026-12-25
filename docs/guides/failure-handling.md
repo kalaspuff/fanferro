@@ -50,7 +50,7 @@ async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
 
 A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
 charge again until the row is deleted. For messages without a publisher's id (sent by boto3 or an AWS service), key the row on
-the payment's own id: `message.id` is SQS's then, and a redrive or `strategy="requeue"` changes it. Two copies are no case for a person, so let the row tell them apart. Store the outcome
+the payment's own id: `message.id` is SQS's then, which a redrive changes, and `strategy="requeue"` for some messages ([retry strategies](#retry-strategies)). Two copies are no case for a person, so let the row tell them apart. Store the outcome
 in it, and return when it says done. Store when the call began, and `raise fanferro.Retry(delay=60)` while the call may still
 run: that copy came beside the first. Look for rows that began long ago without an outcome too, as a crashed worker's message may
 not have reached the dead-letter queue yet.
@@ -124,7 +124,9 @@ consumer = client.consumer(
 
 * `"visibility"` (default): `ChangeMessageVisibility` to the backoff delay. Cheap; the SQS receive
   count keeps growing; delays up to 12 hours; a FIFO group is blocked while its message waits.
-* `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. Resets the SQS
+* `"requeue"`: send a copy with `fanferro.attempt` incremented and delete the original. The copy has another
+  `message.sqs_message_id`. Its `message.id` stays, except where that is SQS's as the publisher gave none, and SNS delivers without raw
+  delivery or the message has 98 attributes or more. Resets the SQS
   receive count (a queue `RedrivePolicy` never cuts the sequence short before `max_attempts`) and supports delays up to
   15 minutes on standard queues. A crash between send and delete can duplicate the message. On a
   FIFO queue the copy goes behind the rest of its message group, which loses its order (consumers

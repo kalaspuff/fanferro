@@ -13,8 +13,8 @@
 //! ([`ConsumerEngine::leave_unsettled`](super::ConsumerEngine::leave_unsettled)).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -32,10 +32,10 @@ use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
-use crate::transport::SQS_MAX_MESSAGE_SIZE;
+use crate::transport::{SQS_MAX_MESSAGE_SIZE, sns_notification};
 use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::text::is_sqs_safe_text;
-use crate::types::{AttributeValue, reserved};
+use crate::types::{AttributeValue, MessageAttributes, reserved};
 
 /// Lifecycle state of a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +143,8 @@ pub struct Lease {
     /// Tracks the settlements of the records accepted with it (`external` messages, see
     /// [`ConsumerEngine::wait_settlements`](super::ConsumerEngine::wait_settlements)).
     accepted: Option<TaskTracker>,
+    /// Whether its publisher gave the message an id, once it is decoded.
+    pub(crate) identified: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Lease {
@@ -210,6 +212,7 @@ impl Lease {
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
             accepted,
+            identified: OnceLock::new(),
         }
     }
 
@@ -627,7 +630,10 @@ impl Lease {
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(sqs_safe_json(serde_json::Value::Object(info).to_string()));
             attributes.insert(reserved::DEAD_LETTER.into(), info);
-            if message.body.len() + attributes_encoded_len(&attributes) > SQS_MAX_MESSAGE_SIZE {
+            let too_large =
+                |attributes: &_| message.body.len() + attributes_encoded_len(attributes) > SQS_MAX_MESSAGE_SIZE;
+            // The reason, and where to redrive the message to, matter more than the SQS id that it had first.
+            if too_large(&attributes) && (attributes.remove(reserved::SQS_ID).is_none() || too_large(&attributes)) {
                 attributes.clone_from(&plain);
             }
         }
@@ -688,6 +694,20 @@ impl Lease {
         }
     }
 
+    /// Whether a copy, which gets an SQS id of its own, is to name this message's: only that tells an idempotency store
+    /// that it knows a message without a publisher's id already.
+    ///
+    /// Not where consumers of 0.14 would read the message otherwise with one more attribute: they do not unwrap an SNS
+    /// notification then, and could not add the reason to a dead letter with 100 attributes (ADR 0028).
+    fn names_sqs_id(&self, attributes: &MessageAttributes) -> bool {
+        let has_id =
+            || attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty());
+        !attributes.contains_key(reserved::SQS_ID)
+            && attributes.len() + 1 < MAX_ATTRIBUTES
+            && !self.identified.get().copied().unwrap_or_else(has_id)
+            && !sns_notification::is_wrapped(&self.message.body, &self.message.attributes)
+    }
+
     /// Sends a copy of the message back to the queue with an incremented attempt counter
     /// (and optional delay on standard queues), then deletes the original.
     ///
@@ -710,6 +730,9 @@ impl Lease {
             )))
         } else {
             attributes.insert(reserved::ATTEMPT.into(), AttributeValue::number(attempt.to_string()));
+            if self.names_sqs_id(&attributes) {
+                attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
+            }
             let request = SendRequest {
                 body: message.body.clone(),
                 attributes,

@@ -1829,11 +1829,13 @@ async fn dead_letter_and_requeue() {
     fx.send("flaky").await;
     let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
     let deliveries = collect(&engine, 2).await;
+    let mut flaky = None;
     for delivery in deliveries {
         if body(&delivery) == "poison" {
             let details = BTreeMap::from([("error_type".to_string(), "ValueError".to_string())]);
             delivery.lease.dead_letter("handler failed", &details).await.unwrap();
         } else {
+            flaky = Some(delivery.message().message_id.clone());
             delivery.lease.requeue(Some(Duration::from_secs(2)), 1, None).await.unwrap();
         }
     }
@@ -1852,7 +1854,13 @@ async fn dead_letter_and_requeue() {
         requeued.decoded.as_ref().unwrap().wire.attributes.get("fanferro.attempt"),
         Some(&AttributeValue::number("1"))
     );
-    requeued.lease.ack().await.unwrap();
+    let first_id = AttributeValue::string(flaky.unwrap());
+    assert_ne!(first_id, AttributeValue::string(requeued.message().message_id.clone()));
+    assert_eq!(requeued.message().attributes.get("fanferro.sqs-id"), Some(&first_id));
+    requeued.lease.requeue(None, 2, None).await.unwrap();
+    let again = collect(&engine, 1).await.remove(0);
+    assert_eq!(again.message().attributes.get("fanferro.sqs-id"), Some(&first_id), "the id of the first of them");
+    again.lease.ack().await.unwrap();
     engine.close(true).await;
 }
 
@@ -3263,6 +3271,45 @@ async fn only_external_engines_accept_records() {
     assert!(error.to_string().contains("created"), "{error}");
 }
 
+/// Consumers of 0.14 do not unwrap a notification with an attribute that they do not know (ADR 0028), but this one does,
+/// so that a later release can name the id there too.
+#[tokio::test(start_paused = true)]
+async fn copies_of_a_wrapped_notification_name_no_sqs_id_unless_it_came_with_one() {
+    let fx = fixture(ClientConfig::default()).await;
+    let engine = fx.engine(|_| {});
+    let notification = r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"placed"}"#;
+    let first = AttributeValue::string("the first");
+    for named in [false, true] {
+        let mut attributes = MessageAttributes::new();
+        if named {
+            attributes.insert(reserved::SQS_ID.into(), first.clone());
+        }
+        let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
+        fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+        for attempt in 1..3 {
+            let delivery = collect(&engine, 1).await.remove(0);
+            let wire = &delivery.decoded.as_ref().unwrap().wire;
+            assert_eq!(&wire.body[..], b"placed");
+            assert_eq!(wire.attributes.get(reserved::SQS_ID), named.then_some(&first));
+            if attempt == 1 {
+                delivery.lease.requeue(None, attempt, None).await.unwrap();
+            } else {
+                assert!(delivery.message().attributes.contains_key(reserved::ATTEMPT));
+                delivery.lease.ack().await.unwrap();
+            }
+        }
+    }
+    // Consumers of 0.14 do not unwrap this one either, as it was sent with an attribute of its own.
+    let attributes = MessageAttributes::from([("kind".to_string(), AttributeValue::string("mine"))]);
+    let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
+    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+    collect(&engine, 1).await.remove(0).lease.requeue(None, 1, None).await.unwrap();
+    let copy = collect(&engine, 1).await.remove(0);
+    assert!(copy.message().attributes.contains_key(reserved::SQS_ID));
+    copy.lease.ack().await.unwrap();
+    engine.close(true).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn decoding_keeps_the_body_intact_and_shares_a_raw_one() {
     let fx = fixture(ClientConfig::default()).await;
@@ -3814,6 +3861,44 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
     assert_eq!(requeued.len(), 1);
     assert_eq!(requeued[0].attributes.len(), 100);
     assert_eq!(requeued[0].attributes.get("fanferro.attempt"), Some(&AttributeValue::number("2")));
+    engine.close(true).await;
+}
+
+/// A copy names the first SQS id of a message without a publisher's, but never takes the place of the reason that a
+/// dead letter gets.
+#[tokio::test(start_paused = true)]
+async fn the_first_sqs_id_takes_no_place_that_is_needed() {
+    let fx = fixture(ClientConfig::default()).await;
+    let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
+    for (count, extra, named) in [
+        (97, None, true),
+        (98, None, false),
+        (0, Some((reserved::MESSAGE_ID, "the publisher's")), false),
+        (0, Some(("kind", "mine")), true),
+    ] {
+        let mut attributes: MessageAttributes =
+            (0..count).map(|index| (format!("a{index}"), AttributeValue::string("x"))).collect();
+        attributes.extend(extra.map(|(name, value)| (name.to_string(), AttributeValue::string(value))));
+        let request = SendRequest { body: "work".into(), attributes, ..SendRequest::default() };
+        fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+        collect(&engine, 1).await.remove(0).lease.requeue(None, 1, None).await.unwrap();
+        let copy = collect(&engine, 1).await.remove(0);
+        assert_eq!(copy.message().attributes.contains_key(reserved::SQS_ID), named, "{count} {extra:?}");
+        copy.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+        let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
+        assert_eq!(letter.attributes.contains_key(reserved::SQS_ID), named);
+        assert!(letter.attributes.contains_key(reserved::DEAD_LETTER), "{count} {extra:?}");
+    }
+    // So near the size limit that only one of the two fits.
+    let named = MessageAttributes::from([(reserved::SQS_ID.to_string(), AttributeValue::string("1".repeat(300)))]);
+    let request =
+        SendRequest { body: "x".repeat(SQS_MAX_MESSAGE_SIZE - 500), attributes: named, ..SendRequest::default() };
+    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
+    collect(&engine, 1).await.remove(0).lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
+    let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
+    assert!(!letter.attributes.contains_key(reserved::SQS_ID));
+    assert!(letter.attributes.contains_key(reserved::DEAD_LETTER));
     engine.close(true).await;
 }
 

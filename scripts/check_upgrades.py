@@ -10,8 +10,9 @@ A rolling deployment runs two versions at once, and a rollback leaves the old on
 ``run`` installs the releases from PyPI, each in an environment of its own, starts one MiniStack and lets every
 version (the checkout too) read what every other wrote: messages in each envelope and codec, compressed and offloaded
 ones, through queues and topics; retries, dead letters and their history, redrives and filtered deletes; idempotency
-keys; prepared messages and the rows of ``SqliteOutbox``, also with relays of both versions on one table; and queue
-policies. What a version reads is compared with what the version that wrote it reads itself. A version may refuse what a
+keys; copies of messages without a publisher's id, sent back by one and then by the other; prepared messages and the
+rows of ``SqliteOutbox``, also with relays of both versions on one table; and queue policies. What a version reads is
+compared with what the version that wrote it reads itself. A version may refuse what a
 newer one wrote only where ``KNOWN`` says so, and then the message has to be in the dead-letter queue.
 
 ``sample`` writes ``tests/samples/wire/<version>.json``: what that version puts on the wire and how it reads it.
@@ -620,6 +621,68 @@ class NoKeys(SqliteKeys):
         raise ConnectionError("the store is out")
 
 
+FOREIGN = Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)  # as from boto3 or an AWS service
+WAYS = ("plain", "wrapped")
+
+
+async def send_back(client: fanferro.Client, queue: fanferro.Queue) -> Json:
+    """Receives the one message of a queue and sends a copy of it back: what a handler that takes any type sees."""
+    seen: list[Json] = []
+    copied = asyncio.Event()
+    client.on("message.requeued", lambda _event: copied.set())
+
+    async def fail(message: fanferro.Message[Any]) -> None:
+        seen.append(copy_view(message))
+        raise RuntimeError("the handler fails")
+
+    # Long enough for the consumer to stop before the copy arrives.
+    retry = fanferro.RetryPolicy(max_attempts=5, strategy="requeue", backoff=fanferro.Backoff.constant(4))
+    consumer = client.consumer(queue, fail, wait_time=1, retry=retry)
+    await consumer.start()
+    with contextlib.suppress(TimeoutError):  # reported by what is missing
+        await asyncio.wait_for(copied.wait(), 20)
+    await consumer.stop()
+    return seen[0] if len(seen) == 1 else {"received": seen}
+
+
+def copy_view(message: fanferro.Message[Any]) -> Json:
+    topic = (message.topic_arn or "").rpartition(":")[2]
+    return {"body": readable(message.data), "topic": topic, "attempt": message.attempt, "id": message.id}
+
+
+async def pass_on(setup: Setup, name: Callable[[str], str], *, send: bool) -> Json:
+    """A message without a publisher's id, sent by the version that writes if ``send``: received and sent back."""
+
+    async def one(way: str) -> Json:
+        async with setup.client() as client:
+            queue, topic = client.queue(name(f"copies-{way}")), client.topic(name("copies-topic"))
+            if way == "wrapped":
+                client.subscription(topic, queue, raw_message_delivery=False)
+            await client.provision()
+            if send:
+                await (topic.publish if way == "wrapped" else queue.send)({"n": 1}, envelope=FOREIGN)
+            return await send_back(client, queue)
+
+    return dict(zip(WAYS, await asyncio.gather(*(one(way) for way in WAYS)), strict=True))
+
+
+async def last_copies(setup: Setup, name: Callable[[str], str]) -> Json:
+    """What the version that wrote them sees of the copies that the other one sent back."""
+
+    async def one(way: str) -> list[Json]:
+        seen: list[Json] = []
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            seen.append(copy_view(message))
+
+        async with setup.client() as client:
+            queue = client.queue(name(f"copies-{way}"))
+            await client.consumer(queue, handle, wait_time=1).run_until_idle(idle_for=1.0, pending=True, timeout=30)
+        return seen
+
+    return dict(zip(WAYS, await asyncio.gather(*(one(way) for way in WAYS)), strict=True))
+
+
 STRATEGIES = {"visibility": "visibility", "requeue": "requeue", "store-out": "visibility", "store-out-copy": "requeue"}
 
 
@@ -679,10 +742,11 @@ async def step_write(setup: Setup) -> Json:
     for other, name in setup.pairs(written=True):
         await send_cases(setup, name)
         await prepare_rows(setup, name)
-        letters, processed, _, _ = await asyncio.gather(
-            bury(setup, name), process(setup, name), subscribe(setup, name, ["a", "b"]), fail_once(setup, name)
-        )
-        found[other] = {"letters": letters, "processed": processed}
+        letters, processed, copies, _, _ = await asyncio.gather(
+            bury(setup, name), process(setup, name), pass_on(setup, name, send=True),
+            subscribe(setup, name, ["a", "b"]), fail_once(setup, name),
+        )  # fmt: skip
+        found[other] = {"letters": letters, "processed": processed, "copies": copies}
     return found
 
 
@@ -694,15 +758,16 @@ async def step_read(setup: Setup) -> Json:
         reads = asyncio.gather(*(read_all(setup, queue) for queue in [*queues, *(f"{queue}.fifo" for queue in queues)]))
         rest = asyncio.gather(
             fail_again(setup, name), dig_out(setup, name), relay_rows(setup, name), process(setup, name),
-            subscribe(setup, name, ["a", "b"]),
+            subscribe(setup, name, ["a", "b"]), pass_on(setup, name, send=False),
         )  # fmt: skip
         messages, raw, wrapped, *fifo = await reads
-        retries, dead, outbox, processed, reports = await rest
+        retries, dead, outbox, processed, reports, copies = await rest
         await subscribe(setup, name, ["a", "b", "c"])
         found[other] = {
             "messages": messages, "raw": raw, "wrapped": wrapped, "retries": retries,
             "fifo": dict(zip(("messages", "raw", "wrapped"), (queue["order"] for queue in fifo), strict=True)),
             "dead": dead, "outbox": outbox, "processed": processed, "reports": reports,
+            "copies": copies,
         }  # fmt: skip
 
     await asyncio.gather(*(read(other, name) for other, name in setup.pairs(written=False)))
@@ -714,15 +779,17 @@ async def step_return(setup: Setup) -> Json:
     found: Json = {}
 
     async def come_back(other: str, name: Callable[[str], str]) -> None:
-        redriven, both = await asyncio.gather(
+        redriven, both, copies = await asyncio.gather(
             read_all(setup, name("dead"), retry=fanferro.RetryPolicy(max_attempts=1)),
             delivered(setup, name, ["a", "b", "c"], "both"),
+            last_copies(setup, name),
         )
         await subscribe(setup, name, ["a", "b"])
         await unsubscribe(setup, name, "b")
         await subscribe(setup, name, ["a"], prune=True)
         found[other] = {
             "redriven": redriven,
+            "copies": copies,
             "both": both,
             "after": await delivered(setup, name, ["a", "b", "c"], "after"),
         }
@@ -982,6 +1049,7 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
             check(writer, reader, "dead letters: a redriven message begins again", {1},
                   {v["attempt"] for v in redriven["seen"].values()})  # fmt: skip
             check(writer, reader, "dead letters: the undecodable one comes back to it", 1, redriven["dead"])
+            compare_copies(findings, writer, reader, written[reader]["copies"], seen["copies"], back["copies"])
             compare_outbox(findings, writer, reader, own["outbox"], seen["outbox"])
             for what in IDS:
                 check(writer, reader, f"idempotency: {what} is processed", True, what in written[reader]["processed"])
@@ -1006,6 +1074,24 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
                     check(writer, reader, "shared table: order in a FIFO group", order,
                           [n for n in shared["fifo"] if n in order])  # fmt: skip
     return findings
+
+
+def compare_copies(findings: Findings, writer: str, reader: str, first: Json, second: Json, last: Json) -> None:
+    """A message without a publisher's id that went back as a copy twice: by ``writer``, by ``reader``."""
+    for way in WAYS:
+        topic = f"copies-topic-{slug(writer)}-{slug(reader)}" if way == "wrapped" else ""
+        expected = {"body": readable(b'{"n":1}'), "topic": topic}
+        seen = [first[way], second[way], *last[way]]
+        for attempt, message in enumerate(seen, 1):
+            message = dict(message)
+            message.pop("id", None)  # each version reads what it knows of
+            findings.check(
+                writer, reader, f"copies: {way}: receive {attempt}", expected | {"attempt": attempt}, message
+            )
+        findings.check(writer, reader, f"copies: {way}: how often it is received", 3, len(seen))
+        if writer == MAIN and way == "plain":  # the first copy names the id, and a release passes it on
+            known = [seen[0], seen[2]] if reader != MAIN else seen
+            findings.check(writer, reader, "copies: plain: message.id stays", 1, len({m.get("id") for m in known}))
 
 
 def compare_outbox(findings: Findings, writer: str, reader: str, own: Json, seen: Json) -> None:

@@ -494,9 +494,18 @@ class Message[T]:
 
     @property
     def id(self) -> str:
-        """The message id (envelope id, or the SQS message id for envelope-less messages)."""
+        """The message id (envelope id, or the SQS message id for envelope-less messages).
+
+        A copy that a consumer sent back to the queue has another SQS message id. Without an envelope id this is still
+        the first one, unless SNS wrapped the message (or it has 98 attributes or more).
+        """
         if self.payload.id:
             return self.payload.id
+        # Also where a copy would name it: a consumer of 0.14 does not read that, and would find no claim (ADR 0028).
+        self._gave_sqs_id = True
+        first = self.raw_attributes.get("fanferro.sqs-id")
+        if first is not None and isinstance(first.value, str) and first.value:
+            return first.value
         return self.sqs_message_id or ""
 
     @property

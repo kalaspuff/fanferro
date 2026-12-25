@@ -1230,6 +1230,84 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
     assert handled == [(sent.transport_message_id, 1)]
 
 
+@pytest.mark.parametrize(
+    ("envelope", "named"),
+    [
+        (fanferro.envelopes.Raw(), False),
+        (fanferro.envelopes.CloudEvents(), False),
+        (fanferro.envelopes.Raw(id_attribute=None), True),
+    ],
+    ids=["raw", "cloudevents", "without"],
+)
+async def test_a_copy_names_the_sqs_id_only_where_the_publisher_gave_none(
+    client_factory: ClientFactory, name: Any, envelope: fanferro.envelopes.Envelope, named: bool
+) -> None:
+    # A redrive of 0.14 knows a message by its attributes, too: it would move one that came back with another again.
+    seen: list[tuple[str, str | None, bool]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        seen.append((message.id, message.sqs_message_id, "fanferro.sqs-id" in message.raw_attributes))
+        if len(seen) == 1:
+            raise RuntimeError("the handler fails")
+
+    client = client_factory()
+    queue = client.queue(name("copies"))
+    retry = fanferro.RetryPolicy(strategy="requeue", backoff=fanferro.Backoff.constant(1))
+    async with client.consumer(queue, handle, wait_time=1, retry=retry):
+        await queue.send({"n": 1}, envelope=envelope)
+        await wait_for(lambda: len(seen) == 2)
+    (first, its_sqs_id, before), (second, other_sqs_id, after) = seen
+    assert first == second
+    assert its_sqs_id != other_sqs_id
+    assert (before, after) == (False, named)
+
+
+async def test_a_copy_sent_while_a_codec_is_out_finds_what_was_done_with_the_message(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # The message was handled, but its delete failed, and it comes back while the schema registry is out.
+    class Registry(fanferro.codecs.JsonCodec):
+        failures = 2
+
+        def decode(self, data: bytes, target: Any, content_type: str | None) -> Any:
+            if self.failures:
+                self.failures -= 1
+                raise ConnectionError("the registry is out")
+            return super().decode(data, target, content_type)
+
+    client = client_factory(codecs=[Registry()])
+    queue = client.queue(name("foreign-codec"))
+    store = InMemoryIdempotencyStore()
+    requeued: list[fanferro.Event] = []
+    duplicates: list[fanferro.Event] = []
+    client.on("message.requeued", requeued.append)
+    client.on("message.duplicate", duplicates.append)
+    handled: list[str] = []
+
+    async def handler(message: fanferro.Message[dict[str, int]]) -> None:
+        handled.append(message.id)
+
+    consumer = client.consumer(
+        queue,
+        handler,
+        wait_time=1,
+        middleware=[idempotent(store)],
+        retry=fanferro.RetryPolicy(strategy="requeue"),
+    )
+    foreign = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+    async with client:
+        sent = await queue.send({"n": 1}, envelope=foreign)
+        key = f"{queue.name}:{sent.transport_message_id}"
+        await store.claim(key, lock_ttl=60)
+        await store.complete(key, ttl=3600)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("fanferro.consumer._UNFETCHED_BACKOFF", fanferro.Backoff(initial=1, maximum=1))
+            await consume_until(consumer, lambda: bool(duplicates or handled))
+    assert len(requeued) == 2
+    assert handled == []
+    assert [event.fields["message_id"] for event in duplicates] == [sent.transport_message_id]
+
+
 @pytest.mark.parametrize("on_exhausted", ["dead_letter", "discard"])
 async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
     memory_client: fanferro.Client, name: Any, on_exhausted: Literal["dead_letter", "discard"]

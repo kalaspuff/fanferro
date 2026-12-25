@@ -284,7 +284,9 @@ async def _simulate(plan: Plan, rng: random.Random, clock: Clock) -> Report:
     began = clock.now
     envelope = memory_client().envelope
     for n in range(plan.messages):
-        payload = fanferro.Payload(f'{{"n": {n}}}'.encode(), content_type="application/json", id=f"m{n}")
+        # Every other one has no publisher's id: its copies keep the SQS id of the first of them.
+        identified = f"m{n}" if n % 2 else None
+        payload = fanferro.Payload(f'{{"n": {n}}}'.encode(), content_type="application/json", id=identified)
         wire = envelope.wrap(payload)
         sqs.send(wire, groups[n] if plan.fifo else None)
         if rng.random() < 0.5:
@@ -358,6 +360,62 @@ def test_a_message_that_crashes_every_process_is_given_up(fifo: bool, max_attemp
     assert not _problems(report)
     assert max(report.ledger.began.values()) == crashes
     assert report.took < 3600
+
+
+def test_messages_that_wait_for_a_silent_source_are_known_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An hour without S3 (issue #670): half of the messages were handled before it, but their deletes failed.
+
+    None has a publisher's id. They go back as copies, since receives would use up ``maxReceiveCount``.
+    """
+    clock = Clock()
+    monkeypatch.setattr("fanferro.consumer.time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+    build = fanferro.Consumer._build_message
+    until = clock.now + 3600
+    asked = 0.0
+    handled: collections.Counter[int] = collections.Counter()
+
+    def fetch(consumer: fanferro.Consumer, delivery: Any) -> fanferro.Message[Any]:
+        nonlocal asked
+        if clock.now < until:
+            delivery.unfetched, delivery.unasked = True, clock.now - asked < 15  # as transport/silence.rs asks
+            asked = asked if delivery.unasked else clock.now
+            raise fanferro.FanferroError("S3 does not answer")
+        return build(consumer, delivery)
+
+    monkeypatch.setattr(fanferro.Consumer, "_build_message", fetch)
+
+    async def run() -> Sqs:
+        sqs = Sqs(fifo=False, max_receive_count=5)
+        store = InMemoryIdempotencyStore(clock=clock.monotonic)
+
+        def make_consumer(process: Process, client: fanferro.Client, queue: fanferro.Queue) -> fanferro.Consumer:
+            async def handle(message: fanferro.Message[Any]) -> None:
+                handled[message.json()["n"]] += 1
+
+            return client.consumer(queue, handle, middleware=[idempotent(process.store(store))])
+
+        fleet = Fleet(sqs, make_consumer, random.Random(1))
+        for n in range(100):
+            sqs.send(fanferro.WireMessage(f'{{"n": {n}}}'.encode(), {}), None)
+            if n < 50:
+                handled[n] = sqs.messages[-1].receives = 1
+                key = f"orders:{sqs.messages[-1].id}"
+                await store.claim(key, lock_ttl=900)
+                await store.complete(key, ttl=7 * 24 * 3600)
+        for _ in range(2):
+            await fleet.start()
+        while sqs.messages and clock.now < until + 7200:  # noqa: ASYNC110 - of a clock that never waits
+            await asyncio.sleep(5)
+        await fleet.end()
+        return sqs
+
+    sqs = clock.run(run())
+    assert not sqs.messages
+    assert max(handled.values()) == 1
+    # Those that were asked for at each of their attempts are given up, as everywhere (ADR 0028).
+    given_up = {number for number, _ in sqs.dead}
+    assert len(given_up) < 5
+    assert {n for n in range(100) if not handled[n]} <= given_up
 
 
 _ROUNDS = int(os.environ.get("FANFERRO_SOAK_ROUNDS", "60"))

@@ -27,6 +27,9 @@ pub const CLAIM_CHECK: &str = "fanferro.claim-check";
 /// Retry attempt counter carried across re-enqueues.
 pub const ATTEMPT: &str = "fanferro.attempt";
 
+/// SQS message id that the original of a requeued copy had: the message's id where its publisher gave none.
+pub const SQS_ID: &str = "fanferro.sqs-id";
+
 /// JSON document describing why a message was dead-lettered by fanferro.
 pub const DEAD_LETTER: &str = "fanferro.dead-letter";
 
@@ -57,6 +60,7 @@ pub const ALL: &[&str] = &[
     ENCODING,
     CLAIM_CHECK,
     ATTEMPT,
+    SQS_ID,
     DEAD_LETTER,
     EXTENDED_PAYLOAD_SIZE,
     LEGACY_EXTENDED_PAYLOAD_SIZE,
