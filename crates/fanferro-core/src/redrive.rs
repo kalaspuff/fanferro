@@ -792,11 +792,13 @@ impl Moved {
 }
 
 /// Whether a consumer may have dead-lettered `message` as a requeued copy, which has an SQS id of its
-/// own: those have an attempt, unless there was no room to say why it was dead-lettered. What SQS's
-/// redrive policy moved kept its id.
+/// own: those have an attempt or the SQS id that it had first, unless there was no room to say why it was
+/// dead-lettered. What SQS's redrive policy moved kept its id.
 fn may_be_requeued(message: &ReceivedMessage) -> bool {
     let has = |name| message.attributes.contains_key(name);
-    has(reserved::ATTEMPT) || !has(reserved::DEAD_LETTER) && message.system.dead_letter_queue_source_arn.is_none()
+    has(reserved::ATTEMPT)
+        || has(reserved::SQS_ID)
+        || !has(reserved::DEAD_LETTER) && message.system.dead_letter_queue_source_arn.is_none()
 }
 
 fn hash(value: impl std::hash::Hash) -> u64 {

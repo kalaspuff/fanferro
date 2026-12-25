@@ -1198,36 +1198,59 @@ async def test_dead_letter_events_name_the_queue_that_holds_the_message(
     assert [event.fields["dead_letter_queue"] for event in events] == [expected]
 
 
+@pytest.mark.parametrize("way", ["few attributes", "98 attributes", "99 attributes", "wrapped by SNS"])
 async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
-    client_factory: ClientFactory, name: Any
+    client_factory: ClientFactory, name: Any, way: str
 ) -> None:
-    # Its id is SQS's, and so is its default key. A copy got another id, which nobody had claimed: the handler ran
-    # beside the one of the worker that held the message.
+    # Its id is SQS's, and so is its default key. A copy keeps that one: else the handler would run beside the one of
+    # the worker that holds the message. Only 99 attributes leave no place for what a copy says of itself: such a message
+    # goes back itself, which SQS counts.
     client = client_factory()
+    count, itself = int(way[:2]) if way[0] == "9" else 0, way.startswith("99")
+    receives = 50 if itself else 1
     queue = client.queue(
-        name("foreign"), dead_letter=fanferro.DeadLetterQueue(name("foreign-dlq"), max_receive_count=50)
+        name("foreign"), dead_letter=fanferro.DeadLetterQueue(name("foreign-dlq"), max_receive_count=receives)
     )
+    topic = client.topic(name("foreign-topic"))
+    if way == "wrapped by SNS":
+        client.subscription(topic, queue, raw_message_delivery=False)
     now = [0.0]
     store = InMemoryIdempotencyStore(clock=lambda: now[0])
-    postponed: list[fanferro.Event] = []
-    client.on("message.requeued", postponed.append)
-    client.on("message.retry_scheduled", postponed.append)
+    postponed: list[str] = []
+    warnings: list[str] = []
+    client.on("message.requeued", lambda event: postponed.append("copy"))
+    client.on("message.retry_scheduled", lambda event: postponed.append("itself"))
+    client.on("config.warning", lambda event: warnings.append(event.message))
+    claimed: list[str] = []
     handled: list[tuple[str, int]] = []
+
+    async def claim_elsewhere(message: fanferro.Message[Any], call_next: Any) -> None:
+        if not claimed:
+            claimed.append(message.id)
+            assert await store.claim(f"{queue.name}:{message.id}", lock_ttl=60) is Claim.ACQUIRED
+        await call_next(message)
 
     async def handler(message: fanferro.Message[bytes]) -> None:
         handled.append((message.id, message.attempt))
 
-    consumer = client.consumer(queue, handler, wait_time=1, middleware=[idempotent(store, lock_ttl=60, retry_delay=1)])
+    consumer = client.consumer(
+        queue, handler, wait_time=1, middleware=[claim_elsewhere, idempotent(store, lock_ttl=60, retry_delay=1)]
+    )
     foreign = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
     async with client:
-        sent = await queue.send(b"from boto3", envelope=foreign)
-        assert await store.claim(f"{queue.name}:{sent.transport_message_id}", lock_ttl=60) is Claim.ACQUIRED
+        await client.provision()
+        if way == "wrapped by SNS":
+            await topic.publish(b"from boto3", envelope=foreign)
+        else:
+            await queue.send(b"from boto3", envelope=foreign, attributes={f"a{n}": "x" for n in range(count)})
         await consumer.start()
         await wait_for(lambda: len(postponed) >= 2 or bool(handled))
         assert handled == []
         now[0] = 61.0  # the claim of the other worker runs out
         await consume_until(consumer, lambda: bool(handled))
-    assert handled == [(sent.transport_message_id, 1)]
+    assert handled == [(claimed[0], 1)]
+    assert set(postponed) == {"itself" if itself else "copy"}
+    assert len([text for text in warnings if "send a copy" in text]) == itself
 
 
 @pytest.mark.parametrize(
@@ -1242,7 +1265,6 @@ async def test_a_claimed_message_without_a_publishers_id_waits_for_the_claim(
 async def test_a_copy_names_the_sqs_id_only_where_the_publisher_gave_none(
     client_factory: ClientFactory, name: Any, envelope: fanferro.envelopes.Envelope, named: bool
 ) -> None:
-    # A redrive of 0.14 knows a message by its attributes, too: it would move one that came back with another again.
     seen: list[tuple[str, str | None, bool]] = []
 
     async def handle(message: fanferro.Message[Any]) -> None:
@@ -1260,6 +1282,37 @@ async def test_a_copy_names_the_sqs_id_only_where_the_publisher_gave_none(
     assert first == second
     assert its_sqs_id != other_sqs_id
     assert (before, after) == (False, named)
+
+
+async def test_a_dead_letter_with_98_attributes_says_why_and_keeps_its_first_id(
+    client_factory: ClientFactory, name: Any
+) -> None:
+    # The two of a copy fill the hundred: the reason takes the place of the attempt, which a redrive resets anyway.
+    client = client_factory()
+    letters = client.queue(name("full-dlq"))
+    queue = client.queue(name("full"), dead_letter=fanferro.DeadLetterQueue(letters.name))
+    seen: list[tuple[str, int]] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        seen.append((message.id, message.attempt))
+        if len(seen) < 3:
+            raise RuntimeError("the handler fails")
+
+    retry = fanferro.RetryPolicy(max_attempts=2, strategy="requeue", backoff=fanferro.Backoff.constant(1))
+    foreign = fanferro.envelopes.Raw(content_type_attribute=None, type_attribute=None, id_attribute=None)
+    async with client:
+        await client.provision()
+        sent = await queue.send(b"from boto3", envelope=foreign, attributes={f"a{n}": "x" for n in range(98)})
+        await consume_until(client.consumer(queue, handle, wait_time=1, retry=retry), lambda: len(seen) == 2)
+        (letter,) = await letters.peek(wait_time=5)
+        assert letter.dead_letter_info is not None
+        assert letter.dead_letter_info.error_message == "the handler fails"
+        assert letter.dead_letter_info.attempt == 2
+        assert "fanferro.attempt" not in letter.raw_attributes
+        assert (await letters.redrive()).moved == 1
+        await consume_until(client.consumer(queue, handle, wait_time=1, retry=retry), lambda: len(seen) == 3)
+    first = sent.transport_message_id
+    assert seen == [(first, 1), (first, 2), (first, 1)]
 
 
 async def test_a_copy_sent_while_a_codec_is_out_finds_what_was_done_with_the_message(
@@ -1346,7 +1399,7 @@ async def test_a_claimed_message_too_large_for_a_copy_waits_for_the_claim(
         await consume_until(consumer, lambda: bool(handled), timeout=40)
     assert handled == [1]
     assert not errors
-    assert len([event for event in warnings if "refused the copy" in event.message]) == 1
+    assert len([event for event in warnings if "could not send a copy" in event.message]) == 1
 
 
 async def test_a_claimed_message_is_not_tried_by_a_copy_and_a_visibility_change_that_are_refused(name: Any) -> None:
@@ -1377,7 +1430,7 @@ async def test_a_claimed_message_is_not_tried_by_a_copy_and_a_visibility_change_
     assert fault.failures == 1
     assert len(errors) == 1, "the message came back after its visibility timeout"
     assert attempts == [1]
-    assert len([event for event in warnings if "refused the copy" in event.message]) == 1
+    assert len([event for event in warnings if "could not send a copy" in event.message]) == 1
 
 
 @pytest.mark.parametrize("by", ["policy", "action", "call"])

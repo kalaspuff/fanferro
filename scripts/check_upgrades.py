@@ -71,6 +71,8 @@ MAIN = "main"
 type Json = dict[str, Any]
 
 SINCE_0_11 = r"(?!0\.10\.).*"  # later releases too, and this checkout
+BEFORE_0_15 = r"0\.1[0-4]\..*"
+SINCE_0_16 = r"(?!0\.1[0-5]\.).*"
 
 KNOWN = (
     # (writers, readers, difference, why): what these readers refuse of what these writers wrote, and why that is right.
@@ -103,6 +105,20 @@ KNOWN = (
         SINCE_0_11,
         r"messages: dict \{'clusterArn'.*: written alike: .*",
         "AwsNotifications writes the whole EventBridge event since 0.11.0, its detail alone before: both are read",
+    ),
+    (
+        SINCE_0_16,
+        BEFORE_0_15,
+        r"copies: wrapped: receive 2: .*",
+        "a copy of what SNS wrapped names its first SQS id since 0.16.0, and releases before 0.15.0 do not unwrap it "
+        "then (ADR 0028): upgrade to 0.15.0 first",
+    ),
+    (
+        BEFORE_0_15,
+        SINCE_0_16,
+        r"copies: wrapped: receive 3: .*",
+        "a copy of what SNS wrapped names its first SQS id since 0.16.0, and releases before 0.15.0 do not unwrap it "
+        "then (ADR 0028): upgrade to 0.15.0 first",
     ),
 )
 
@@ -1076,6 +1092,15 @@ def judge(versions: Sequence[str], results: Mapping[str, Mapping[str, Json]]) ->
     return findings
 
 
+def reads_first_id(version: str) -> bool:
+    return not re.fullmatch(BEFORE_0_15, version)
+
+
+def names_first_id(version: str, way: str) -> bool:
+    """Whether a version's copies name the first SQS id: in 0.15 not beside a notification of SNS."""
+    return bool(re.fullmatch(SINCE_0_16, version)) or (reads_first_id(version) and way == "plain")
+
+
 def compare_copies(findings: Findings, writer: str, reader: str, first: Json, second: Json, last: Json) -> None:
     """A message without a publisher's id that went back as a copy twice: by ``writer``, by ``reader``."""
     for way in WAYS:
@@ -1089,9 +1114,14 @@ def compare_copies(findings: Findings, writer: str, reader: str, first: Json, se
                 writer, reader, f"copies: {way}: receive {attempt}", expected | {"attempt": attempt}, message
             )
         findings.check(writer, reader, f"copies: {way}: how often it is received", 3, len(seen))
-        if writer == MAIN and way == "plain":  # the first copy names the id, and a release passes it on
-            known = [seen[0], seen[2]] if reader != MAIN else seen
-            findings.check(writer, reader, "copies: plain: message.id stays", 1, len({m.get("id") for m in known}))
+        ids = [message.get("id") for message in seen]
+        if len(ids) == 3 and reads_first_id(writer):
+            # The writer's copy names the id, and a reader that does not know it passes it on. Else the reader's copy
+            # names the id of the one that it received.
+            known = ids if names_first_id(writer, way) else ids[1:] if names_first_id(reader, way) else []
+            if not reads_first_id(reader):
+                known = [ids[0], ids[2]] if known else []
+            findings.check(writer, reader, f"copies: {way}: message.id stays", min(len(known), 1), len(set(known)))
 
 
 def compare_outbox(findings: Findings, writer: str, reader: str, own: Json, seen: Json) -> None:

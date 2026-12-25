@@ -130,14 +130,6 @@ pub fn may_be_wrapped(attributes: &MessageAttributes) -> bool {
     attributes.keys().all(|name| [reserved::ATTEMPT, reserved::SQS_ID, reserved::DEAD_LETTER].contains(&name.as_str()))
 }
 
-/// Whether a consumer that unwraps notifications takes this received message for one, signed by SNS or not.
-///
-/// Up to and including 0.14 consumers know only `fanferro.attempt` and `fanferro.dead-letter` beside a notification and hand the whole
-/// document to a handler if there is another attribute, so copies of such a message get no `fanferro.sqs-id` (ADR 0028).
-pub fn is_wrapped(body: &str, attributes: &MessageAttributes) -> bool {
-    may_be_wrapped(attributes) && !matches!(unwrap(body, SnsUnwrap::Auto), Ok(None))
-}
-
 /// Unwraps `body` if it is an SNS notification (or confirmation) document.
 ///
 /// Check [`may_be_wrapped`] first: whoever can send to the queue can send such a document.

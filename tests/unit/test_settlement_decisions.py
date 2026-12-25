@@ -156,25 +156,23 @@ async def _postponed(queue_name: str, attributes: dict[str, AttributeInput]) -> 
     return (await dispatch(consumer, message)).calls
 
 
-async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribute_is_free() -> None:
+async def test_postponed_messages_are_copied_on_standard_queues() -> None:
     # A copy keeps the attempt (its receive is this attempt again); a nack would spend one.
     almost: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(99)}
     assert await _postponed("orders", almost) == [("requeue", {"attempt": 2, "delay": 7.0})]
     with_attempt: dict[str, AttributeInput] = {**almost, "fanferro.attempt": 3}
     assert await _postponed("orders", with_attempt) == [("requeue", {"attempt": 2, "delay": 7.0})]
-    # No room for fanferro.attempt, or a FIFO queue (a copy would go behind the group): the
-    # message is handed back, for longer with each receive, since SQS counts them (this is the third).
-    full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
-    assert await _postponed("orders", full) == [("nack", {"delay": 28.0})]
+    # On a FIFO queue a copy would go behind the group: the message is handed back, for longer with each receive,
+    # since SQS counts them (this is the third).
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
 
 
 @pytest.mark.parametrize("out", [False, True])
-@pytest.mark.parametrize("key", ["default", "id", "hash", "body"])
-async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key: str) -> None:
-    # A copy would have another SQS id, and with it another default key, that nobody has claimed: neither when the key
-    # is claimed elsewhere nor when the store is out, as it may be claimed all the same. A key made of the body is the
-    # copy's too, and going back itself would only use up maxReceiveCount.
+@pytest.mark.parametrize("key", ["default", "id", "hash", "body", "sqs"])
+async def test_only_a_message_keyed_by_its_present_sqs_id_goes_back_itself(out: bool, key: str) -> None:
+    # A copy has another SQS id, and nobody has claimed a key made of that: neither when the key is claimed elsewhere
+    # nor when the store is out, as it may be claimed all the same. The copy keeps message.id, with or without a
+    # publisher's id, and what goes back itself uses up maxReceiveCount.
     class Store(InMemoryIdempotencyStore):
         async def claim(self, key: str, *, lock_ttl: float) -> Claim:
             if out:
@@ -185,6 +183,7 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
         "id": lambda message: f"mine:{message.id}",
         "hash": lambda message: hashlib.sha256(message.id.encode()).hexdigest(),
         "body": lambda message: message.json()["id"],  # an int, which this store takes as well
+        "sqs": lambda message: message.sqs_message_id,
     }
     client = memory_client()
     consumer = client.consumer(
@@ -193,15 +192,15 @@ async def test_a_message_without_a_publishers_id_goes_back_itself(out: bool, key
         middleware=[idempotent(Store(), retry_delay=7) if key == "default" else idempotent(Store(), key=keys[key])],
         retry=fanferro.RetryPolicy(strategy="requeue"),
     )
-    # A copy that names the first SQS id keeps it as its key here, but gets another from a consumer of 0.14.
     first: dict[str, AttributeInput] = {"fanferro.sqs-id": "the first"}
-    for identified, attributes, operation in ((True, None, "requeue"), (False, None, "nack"), (False, first, "nack")):
+    for identified, attributes in ((True, None), (False, None), (False, first)):
         message = build_message({"id": 1}, attributes=attributes)
         if not identified:
             message.payload = Payload(message.data, content_type=message.content_type)
         assert (message.id == "the first") == (attributes is first)
+        assert message.sqs_message_id  # read by others than the key
         [(called, _)] = (await dispatch(consumer, message)).calls
-        assert called == ("requeue" if key == "body" else operation)
+        assert called == ("nack" if key == "sqs" else "requeue")
 
 
 async def test_a_message_without_an_id_goes_back_as_a_copy_while_a_codec_cannot_ask() -> None:

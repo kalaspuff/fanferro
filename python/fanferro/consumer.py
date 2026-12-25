@@ -176,8 +176,8 @@ class _Postpone(HandlerAction):
     Raised by the idempotency middleware for messages whose claim is held elsewhere.
 
     Standard queues get a copy that keeps the attempt number (which also resets SQS's receive count
-    for a ``RedrivePolicy``); FIFO queues, messages without room for ``fanferro.attempt`` and those
-    whose key holds SQS's id change the visibility, and only the consumer that postponed the message
+    for a ``RedrivePolicy``); FIFO queues, messages of which SQS takes no copy and those whose
+    key reads ``message.sqs_message_id`` change the visibility, and only the consumer that postponed the message
     knows it was no attempt.
     ``claim`` is how long the claim lasts at most.
     """
@@ -3120,11 +3120,9 @@ class Consumer:
         if message.settled or message.delivery is None:
             return
         delivery = message.delivery
-        attributes = message.raw_attributes
-        room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
-        copy = room and self._copies and time.monotonic() >= self._no_copies_until
+        copy = self._copies and time.monotonic() >= self._no_copies_until
         if claim is not None and message._keyed_by_sqs_id:
-            copy = False  # a copy has another id, and with it a key that finds no claim
+            copy = False  # a copy has another SQS id, and with it a key that finds no claim
         itself_after = delay
         if claim is not None:
             # Its next receive is one of the queue's ``maxReceiveCount``, which must outlast a crashed worker's claim.
@@ -3195,10 +3193,11 @@ class Consumer:
         self._copy_refused = True
         self._emit(
             EventKind.CONFIG_WARNING,
-            f"SQS refused the copy of a message that consumer {self.name} sends back to its queue, most likely as it "
-            "is larger than the queue's MaximumMessageSize (which SNS deliveries need not keep to): such messages go "
-            "back themselves, which counts towards maxReceiveCount. Raise the queue's maximum message size (reported "
-            "once per consumer)",
+            f"consumer {self.name} could not send a copy of a message back to its queue: SQS takes none that is larger "
+            "than the queue's MaximumMessageSize (which SNS deliveries need not keep to) or has more than "
+            f"{MAX_ATTRIBUTES} attributes, up to two of fanferro's included. Such messages go back themselves, which "
+            "counts towards maxReceiveCount. Raise the queue's maximum message size, or send fewer attributes "
+            "(reported once per consumer)",
             message=message,
         )
 
@@ -3298,8 +3297,8 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        # A copy is no receive for ``maxReceiveCount``. With SQS's id in its key it would have another one, which finds
-        # no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
+        # A copy is no receive for ``maxReceiveCount``. With its SQS id in its key it would have another one, which
+        # finds no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
         keyless = message._unprepared is not None and message._keyed_by_sqs_id
         copy = self.retry_policy.strategy == "requeue" and self._copies and not keyless
         if action == "retry" and copy:

@@ -539,9 +539,9 @@ impl PyDelivery {
         })
     }
 
-    /// Re-enqueues a copy with `fanferro.attempt=attempt`, then deletes the original (awaitable). When SQS refuses
-    /// the copy for its size, the message itself becomes visible after `otherwise` seconds (default: `delay`), see
-    /// `copy_refused`.
+    /// Re-enqueues a copy with `fanferro.attempt=attempt`, then deletes the original (awaitable). When SQS takes no
+    /// copy of the message (it is too large, or has too many attributes), the message itself becomes visible after
+    /// `otherwise` seconds (default: `delay`), see `copy_refused`.
     #[pyo3(signature = (attempt, delay=None, *, otherwise=None))]
     fn requeue<'py>(
         &self,
@@ -554,7 +554,7 @@ impl PyDelivery {
         self.settle(py, move |delivery| async move { delivery.lease.requeue(delay, attempt, otherwise).await })
     }
 
-    /// Whether `requeue` made the message itself visible again, as SQS refused its copy for its size.
+    /// Whether `requeue` made the message itself visible again, as SQS takes no copy of it.
     #[getter]
     fn copy_refused(&self) -> PyResult<bool> {
         Ok(self.leased()?.lease.copy_refused())

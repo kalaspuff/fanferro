@@ -3342,42 +3342,26 @@ async fn only_external_engines_accept_records() {
     assert!(error.to_string().contains("created"), "{error}");
 }
 
-/// Consumers of 0.14 do not unwrap a notification with an attribute that they do not know (ADR 0028), but this one does,
-/// so that a later release can name the id there too.
+/// The id is beside the notification, which is unwrapped nevertheless, and stays the first one.
 #[tokio::test(start_paused = true)]
-async fn copies_of_a_wrapped_notification_name_no_sqs_id_unless_it_came_with_one() {
+async fn copies_of_a_wrapped_notification_name_its_first_sqs_id() {
     let fx = fixture(ClientConfig::default()).await;
     let engine = fx.engine(|_| {});
     let notification = r#"{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:x","Message":"placed"}"#;
-    let first = AttributeValue::string("the first");
-    for named in [false, true] {
-        let mut attributes = MessageAttributes::new();
-        if named {
-            attributes.insert(reserved::SQS_ID.into(), first.clone());
-        }
-        let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
-        fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
-        for attempt in 1..3 {
-            let delivery = collect(&engine, 1).await.remove(0);
-            let wire = &delivery.decoded.as_ref().unwrap().wire;
-            assert_eq!(&wire.body[..], b"placed");
-            assert_eq!(wire.attributes.get(reserved::SQS_ID), named.then_some(&first));
-            if attempt == 1 {
-                delivery.lease.requeue(None, attempt, None).await.unwrap();
-            } else {
-                assert!(delivery.message().attributes.contains_key(reserved::ATTEMPT));
-                delivery.lease.ack().await.unwrap();
-            }
+    fx.send(&signed(notification)).await;
+    let mut first = None;
+    for attempt in 1..4 {
+        let delivery = collect(&engine, 1).await.remove(0);
+        let wire = &delivery.decoded.as_ref().unwrap().wire;
+        assert_eq!(&wire.body[..], b"placed");
+        assert_eq!(wire.attributes.get(reserved::SQS_ID), first.as_ref());
+        first.get_or_insert_with(|| AttributeValue::string(delivery.message().message_id.clone()));
+        if attempt < 3 {
+            delivery.lease.requeue(None, attempt, None).await.unwrap();
+        } else {
+            delivery.lease.ack().await.unwrap();
         }
     }
-    // Consumers of 0.14 do not unwrap this one either, as it was sent with an attribute of its own.
-    let attributes = MessageAttributes::from([("kind".to_string(), AttributeValue::string("mine"))]);
-    let request = SendRequest { body: signed(notification), attributes, ..SendRequest::default() };
-    fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
-    collect(&engine, 1).await.remove(0).lease.requeue(None, 1, None).await.unwrap();
-    let copy = collect(&engine, 1).await.remove(0);
-    assert!(copy.message().attributes.contains_key(reserved::SQS_ID));
-    copy.lease.ack().await.unwrap();
     engine.close(true).await;
 }
 
@@ -3900,9 +3884,10 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
     for (body, attempt) in [("dead", false), ("counted", true), ("full", false)] {
         let mut attributes = MessageAttributes::new();
-        for index in 0..99 {
+        for index in 0..98 {
             attributes.insert(format!("a{index}"), AttributeValue::string("x"));
         }
+        attributes.insert(reserved::MESSAGE_ID.into(), AttributeValue::string("the publisher's"));
         if attempt {
             attributes.insert("fanferro.attempt".into(), AttributeValue::number("1"));
         } else {
@@ -3919,8 +3904,12 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
             // fanferro.attempt is replaced.
             "counted" => delivery.lease.requeue(None, 2, None).await.unwrap(),
             _ => {
-                let error = delivery.lease.requeue(None, 2, None).await.unwrap_err();
-                assert!(error.to_string().contains("no room for fanferro.attempt"), "{error}");
+                // Goes back itself, as nothing can be added to a copy.
+                delivery.lease.requeue(None, 2, None).await.unwrap();
+                assert!(delivery.lease.copy_refused());
+                let full: Vec<_> = fx.stored().into_iter().filter(|message| message.body == "full").collect();
+                assert_eq!(full.len(), 1);
+                assert_eq!(full[0].message_id, delivery.message().message_id);
             }
         }
     }
@@ -3935,31 +3924,46 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
     engine.close(true).await;
 }
 
-/// A copy names the first SQS id of a message without a publisher's, but never takes the place of the reason that a
-/// dead letter gets.
+/// A copy keeps the first SQS id of a message without a publisher's. Where its attributes leave too few places for that,
+/// the attempt gives way to the reason of a dead letter, and then the message goes back itself.
 #[tokio::test(start_paused = true)]
-async fn the_first_sqs_id_takes_no_place_that_is_needed() {
+async fn a_message_keeps_its_first_sqs_id_whatever_the_number_of_its_attributes() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
     let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
-    for (count, extra, named) in [
-        (97, None, true),
-        (98, None, false),
-        (0, Some((reserved::MESSAGE_ID, "the publisher's")), false),
-        (0, Some(("kind", "mine")), true),
+    for (count, publishers, copied, named, counted) in [
+        (1, false, true, true, true),
+        (97, false, true, true, true),
+        (98, false, true, true, false),
+        (99, false, false, false, false),
+        (0, true, true, false, true),
+        (97, true, true, false, true),
+        (98, true, true, false, true),
     ] {
         let mut attributes: MessageAttributes =
             (0..count).map(|index| (format!("a{index}"), AttributeValue::string("x"))).collect();
-        attributes.extend(extra.map(|(name, value)| (name.to_string(), AttributeValue::string(value))));
+        if publishers {
+            attributes.insert(reserved::MESSAGE_ID.into(), AttributeValue::string("the publisher's"));
+        }
+        let case = format!("{count} attributes, a publisher's id: {publishers}");
         let request = SendRequest { body: "work".into(), attributes, ..SendRequest::default() };
         fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
-        collect(&engine, 1).await.remove(0).lease.requeue(None, 1, None).await.unwrap();
+        let original = collect(&engine, 1).await.remove(0);
+        original.lease.requeue(None, 1, None).await.unwrap();
+        assert_eq!(original.lease.copy_refused(), !copied, "{case}");
+        let id = &original.message().message_id;
         let copy = collect(&engine, 1).await.remove(0);
-        assert_eq!(copy.message().attributes.contains_key(reserved::SQS_ID), named, "{count} {extra:?}");
+        assert_eq!(copy.message().message_id == *id, !copied, "{case}");
+        let first = |message: &ReceivedMessage| {
+            message.attributes.get(reserved::SQS_ID).and_then(AttributeValue::as_text).map(str::to_owned)
+        };
+        assert_eq!(first(copy.message()), named.then(|| id.clone()), "{case}");
         copy.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap();
         let letter = fx.broker.queue_messages(&dlq).unwrap().pop().unwrap();
-        assert_eq!(letter.attributes.contains_key(reserved::SQS_ID), named);
-        assert!(letter.attributes.contains_key(reserved::DEAD_LETTER), "{count} {extra:?}");
+        assert_eq!(letter.attributes.contains_key(reserved::SQS_ID), named, "{case}");
+        assert_eq!(letter.attributes.contains_key(reserved::ATTEMPT), counted, "{case}");
+        // The publisher's id and an attempt fill the hundred here, as before.
+        assert_eq!(letter.attributes.contains_key(reserved::DEAD_LETTER), count < 98 || !publishers, "{case}");
     }
     // So near the size limit that only one of the two fits.
     let named = MessageAttributes::from([(reserved::SQS_ID.to_string(), AttributeValue::string("1".repeat(300)))]);
