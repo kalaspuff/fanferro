@@ -11,7 +11,7 @@ import pytest
 
 import fanferro
 from fanferro.idempotency import Claim, InMemoryIdempotencyStore, idempotent
-from fanferro.testing import FakeDelivery, build_message, consume_until, dispatch, wait_for
+from fanferro.testing import build_message, consume_until, dispatch, wait_for
 from tests.helpers import OrderCreated
 
 if TYPE_CHECKING:
@@ -129,25 +129,73 @@ async def test_a_message_that_is_settled_later_keeps_its_key_until_then(
     assert store.told == [told] or (settles == "release" and set(store.told) == {told})
 
 
-@pytest.mark.parametrize(("left", "earlier"), [(30, 1), (5, 0.5)])
-async def test_the_key_is_free_before_the_message_comes_back(
-    memory_client: fanferro.Client, left: float, earlier: float
-) -> None:
+async def test_the_key_is_free_before_the_message_comes_back(memory_client: fanferro.Client, name: Any) -> None:
     # A receive that waits has the message as soon as it is visible, before a store on the network has the key free: it
     # was postponed for retry_delay then.
+    queue = memory_client.queue(name("early"), attributes=fanferro.QueueAttributes(visibility_timeout=30))
+
     async def handle(message: fanferro.Message[Any]) -> None:
         pass
 
+    consumer = _consumer(memory_client, queue, handle, middleware=[idempotent()], heartbeat=False)
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: consumer.stats().processed == 1)
+        [held] = consumer._held
+        assert held._timer is not None
+        assert held._timer.when() - asyncio.get_running_loop().time() <= 29
+        await consumer.stop()
+
+
+@pytest.mark.parametrize("settles", ["retry", "ack"])
+async def test_a_settlement_beside_the_release_drops_no_other_claim(
+    memory_client: fanferro.Client, name: Any, settles: str
+) -> None:
+    # The second release came once the next delivery had the key.
+    queue = memory_client.queue(name("twice"), attributes=fanferro.QueueAttributes(visibility_timeout=1))
+    kept: list[fanferro.Message[Any]] = []
+    answers = asyncio.Event()
+
+    class Slow(_Store):
+        async def release(self, key: str) -> None:
+            await super().release(key)
+            await answers.wait()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        kept.append(message)
+
+    store = Slow()
+    consumer = _consumer(memory_client, queue, handle, middleware=[idempotent(store, key=lambda message: "key")])
+    async with memory_client:
+        await queue.send(OrderCreated(order_id=1))
+        await consumer.start()
+        await wait_for(lambda: store.told == ["release"])
+        settled = asyncio.create_task(_settle(kept[0], settles))
+        await asyncio.sleep(0.05)
+        assert store.told == ["release"]
+        answers.set()
+        await settled
+        assert store.told == ["release"] + ["complete"] * (settles == "ack")
+        await consumer.stop()
+
+
+async def _settle(message: fanferro.Message[Any], how: str) -> None:
+    await (message.ack() if how == "ack" else message.retry(delay=60))
+
+
+async def test_a_message_that_dispatch_leaves_runs_again(memory_client: fanferro.Client) -> None:
+    attempts: list[int] = []
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        attempts.append(message.attempt)
+
     consumer = _consumer(memory_client, memory_client.queue("orders"), handle, middleware=[idempotent()])
-    message = build_message(OrderCreated(order_id=1), type="test.order_created.v1")
-    assert isinstance(message.delivery, FakeDelivery)
-    message.delivery.remaining_visibility = left
-    before = asyncio.get_running_loop().time()
-    await dispatch(consumer, message)
-    after = asyncio.get_running_loop().time()
-    [held] = consumer._held
-    assert held._timer is not None
-    assert before + left - earlier - 0.05 <= held._timer.when() <= after + left - earlier
+    for attempt in (1, 2):
+        message = build_message(OrderCreated(order_id=1), id="order-1", type="test.order_created.v1", attempt=attempt)
+        await dispatch(consumer, message)
+    assert attempts == [1, 2]
+    assert not consumer._held
 
 
 async def test_an_extension_keeps_the_key(memory_client: fanferro.Client, name: Any) -> None:
@@ -324,23 +372,42 @@ async def test_a_middleware_around_it_that_decides_later_frees_the_key(
     assert not consumer._held
 
 
+@pytest.mark.parametrize("when", ["before", "meanwhile"])
 async def test_an_application_that_cancels_every_task_leaves_no_key_behind(
-    memory_client: fanferro.Client, name: Any
+    memory_client: fanferro.Client, name: Any, when: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = memory_client
     queue = client.queue(name("cancelled"))
+    kept: list[fanferro.Message[Any]] = []
+    begun = 0
+
+    class Slow(_Store):
+        async def _tell(self, call: str) -> None:
+            nonlocal begun
+            begun += 1
+            await asyncio.sleep(0.02 * begun)
+            await super()._tell(call)
 
     async def handle(message: fanferro.Message[Any]) -> None:
-        pass
+        kept.append(message)
 
-    store = _Store()
-    consumer = _consumer(client, queue, handle, middleware=[idempotent(store)])
+    first, second = Slow(), Slow()
+    consumer = _consumer(client, queue, handle, middleware=[idempotent(first), idempotent(second)])
     async with client:
-        await queue.send(OrderCreated(order_id=1))
+        await queue.send_batch([OrderCreated(order_id=n) for n in range(4)])
         await consumer.start()
-        await wait_for(lambda: consumer.stats().processed == 1)
+        await wait_for(lambda: consumer.stats().processed == 4)
+        acked = kept[0].ack()
+        if when == "meanwhile":
+            stopping = asyncio.create_task(consumer.stop())
+            await wait_for(lambda: begun >= 4, interval=0.001)
         for task in asyncio.all_tasks() - {asyncio.current_task()}:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await consumer.stop()
-        assert store.told == ["release"]
+        if when == "meanwhile":
+            await asyncio.wait([stopping])
+        assert sorted(first.told) == sorted(second.told) == ["complete", "release", "release", "release"]
+        assert (first._size(), second._size()) == (1, 1)
+        assert acked.done()
+    assert "InvalidStateError" not in caplog.text

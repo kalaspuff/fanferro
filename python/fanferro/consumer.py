@@ -263,20 +263,19 @@ class _Held:
     good holds it no longer.
     """
 
-    __slots__ = ("_consumer", "_ends", "_ids", "_lock", "_task", "_timer", "came_back", "id", "settled", "settling")
+    __slots__ = ("_came_back", "_consumer", "_ends", "_ids", "_lock", "_task", "_timer", "id", "settled")
 
     def __init__(self, message: Message[Any], consumer: Consumer) -> None:
         self._consumer = consumer
         self.id = message.id
         self._ids = _ids(message)
-        self._ends: list[Callable[[_Held, Message[Any] | None], Awaitable[None]]] = []
-        self._lock = asyncio.Lock()  # what the store is told keeps its order
+        self._ends: list[Callable[[_Held, bool], Awaitable[None]]] = []
+        self._lock = asyncio.Lock()  # what the middleware is told keeps its order
         self._timer: asyncio.TimerHandle | None = None
         self._task: asyncio.Task[None] | None = None  # kept: the loop holds tasks weakly
-        self.came_back = False
-        """Whether the middleware has been told that the message comes back unsettled."""
-        self.settling = False
-        self.settled: asyncio.Future[None] | None = None  # resolved once a settlement began and all is told
+        self._came_back = False  # the middleware was told so, or is being told
+        self.settled: asyncio.Future[None] | None = None
+        """Resolved once a settlement ended that began after the handler, and the middleware knows of it."""
         consumer._held.add(self)
 
     @property
@@ -290,21 +289,19 @@ class _Held:
         The middleware is told a little earlier: a receive may be waiting for the message, and what it still holds then
         would postpone it.
         """
-        if self.settling or self.came_back:
+        if self.settled is not None or self._came_back:
             return
         if self._timer is not None:
             self._timer.cancel()
+        delay = max(delay - min(delay / 10, 1.0), 0.0)
         context = self._consumer._batch_context or contextvars.Context()  # not the message's: it may be long
-        self._timer = asyncio.get_running_loop().call_later(
-            max(delay - min(delay / 10, 1.0), 0.0), self._came_back, context=context
-        )
+        self._timer = asyncio.get_running_loop().call_later(delay, self._give_up, context=context)
 
-    def _came_back(self) -> None:
-        self._task = asyncio.get_running_loop().create_task(self.end())
+    def _give_up(self) -> None:
+        self._task = _begun_task(self.end(), "fanferro-message-came-back")
 
     async def settle(self, message: Message[Any], settlement: Awaitable[None]) -> None:
         """Runs a ``settlement`` of ``message``, then tells the middleware what became of it."""
-        self.settling = True
         settled = self.settled = asyncio.get_running_loop().create_future()
         self._consumer._held.add(self)  # again, when its visibility timeout has run out
         try:
@@ -316,23 +313,28 @@ class _Held:
                 settled.set_result(None)
 
     async def end(self, message: Message[Any] | None = None) -> None:
-        """Tells the middleware what became of the message (``None``: it comes back unsettled)."""
-        self.settling = self.settling or message is not None
+        """Tells the middleware whether the message was processed (``None``: it comes back unsettled)."""
         if self._timer is not None:
             self._timer.cancel()
+        processed = message is not None and not _processed_again(message)
+        # Told once that it comes back: another delivery may hold something by the second time.
+        untold = processed or not self._came_back
+        self._came_back = self._came_back or not processed
+        cancelled: asyncio.CancelledError | None = None
         try:
-            async with self._lock:
-                if message is None and (self.settling or self.came_back):
-                    return
-                for end in reversed(self._ends):
-                    await end(self, message)
+            async with self._lock:  # also waits for what is being told
+                for end in reversed(self._ends) if untold else ():
+                    try:
+                        await end(self, processed)
+                    except asyncio.CancelledError as error:
+                        cancelled = error
         finally:
-            if message is not None or not self.settling:
-                self.came_back = self.came_back or message is None
-                self._consumer._held.discard(self)
+            self._consumer._held.discard(self)
+        if cancelled is not None:
+            raise cancelled
 
 
-def _hold(message: Message[Any], end: Callable[[_Held, Message[Any] | None], Awaitable[None]]) -> bool:
+def _hold(message: Message[Any], end: Callable[[_Held, bool], Awaitable[None]]) -> bool:
     """Keeps ``end`` until ``message`` is settled or comes back, if its handler has left it unsettled.
 
     ``False`` when it is known what becomes of the message: it is settled, or the consumer acks it.
@@ -344,6 +346,15 @@ def _hold(message: Message[Any], end: Callable[[_Held, Message[Any] | None], Awa
         message._held = _Held(message, settler._consumer)
     message._held._ends.append(end)
     return True
+
+
+_PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"})
+"""Outcomes of explicit settlements after which the message is delivered again (or may be)."""
+
+
+def _processed_again(message: Message[Any]) -> bool:
+    """Whether a settled message was handed back, even if it was dropped then."""
+    return message.outcome in _PROCESSED_AGAIN or message._settled_as is not None
 
 
 class _Stats:
@@ -1909,7 +1920,7 @@ class Consumer:
             if self._abort_receiving is not None:
                 cancelled = await _outlast(self._abort_receiving) or cancelled
             closing = asyncio.ensure_future(engine.close(policy.release_unfinished))
-            held = asyncio.ensure_future(self._end_held())
+            held = _begun_task(self._end_held(), f"fanferro-{self.name}-unsettled")
             cancelled = await _outlast(closing) or cancelled
             cancelled = await _outlast(held) or cancelled
             for release in releases:
@@ -1920,7 +1931,12 @@ class Consumer:
 
     async def _end_held(self) -> None:
         """Ends what middleware holds for unsettled messages, which come back, and waits for those being settled."""
-        await asyncio.gather(*(held.settled if held.settled is not None else held.end() for held in list(self._held)))
+        ends: list[asyncio.Future[None]] = [
+            _begun_task(held.end(), f"fanferro-{self.name}-came-back") if held.settled is None else held.settled
+            for held in list(self._held)
+        ]
+        for end in ends:
+            await _outlast(end)  # to the end, also when every task is cancelled
 
     async def _finish_work(self, stop_receiving: asyncio.Future[None], releases: list[asyncio.Future[Any]]) -> None:
         """Waits for the handlers within the drain deadline, and hands back or cancels what is left."""
@@ -2452,6 +2468,8 @@ class Consumer:
         finally:
             slot.release()
             self._dispatches -= 1
+            if message._held is not None:  # it has no visibility timeout that runs out
+                await message._held.end()
 
     def _handler_limit(self, limit: float | None) -> tuple[float, str]:
         """How long what starts now may run, ``limit`` at most, and what its error says when it runs longer.

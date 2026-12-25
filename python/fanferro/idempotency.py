@@ -44,7 +44,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _report_error
+from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _processed_again, _report_error
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
@@ -196,15 +196,6 @@ class InMemoryIdempotencyStore:
             return self._size()
 
 
-_PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"})
-"""Outcomes of explicit settlements after which the message is delivered again (or may be)."""
-
-
-def _processed_again(message: Message[Any]) -> bool:
-    """Whether a settled message was handed back, even if it was dropped then."""
-    return message.outcome in _PROCESSED_AGAIN or message._settled_as is not None
-
-
 _MAX_ID_LENGTH = 200
 """Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
 
@@ -297,13 +288,12 @@ class IdempotencyMiddleware:
             return
         await self._complete(message, key)
 
-    async def _settled_later(self, key: str, claimed: float, held: _Held, message: Message[Any] | None) -> None:
-        """Ends the claim of a message that its handler left, now that it is settled or comes back (``None``)."""
-        if message is not None and not _processed_again(message):
+    async def _settled_later(self, key: str, claimed: float, held: _Held, processed: bool) -> None:
+        """Ends the claim of a message that its handler left, now that it is settled or comes back."""
+        if processed:
             await self._complete(held, key)
-        elif not held.came_back and time.monotonic() - claimed < self.lock_ttl:
-            # Not twice, nor once the claim ran out: another delivery may have the key by then.
-            await self._release(held, key, repeat=message is None)
+        elif time.monotonic() - claimed < self.lock_ttl:  # else another delivery may have the key by now
+            await self._release(held, key, repeat=held.settled is None)
 
     async def _complete(self, message: Message[Any] | _Held, key: str) -> None:
         """Marks the message as processed."""

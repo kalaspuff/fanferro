@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from asyncio import _get_running_loop
 from collections.abc import Coroutine, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -657,7 +658,7 @@ class Message[T]:
             ) from None
 
     def _start(self, operation: str, coroutine: Coroutine[Any, Any, None] | None) -> Settlement:
-        if self._settled and self._held is not None and coroutine is not None:
+        if self._settled and self._held is not None and coroutine is not None and _get_running_loop() is not None:
             held, self._held = self._held, None
             coroutine = held.settle(self, coroutine)
         settlement = Settlement(operation, coroutine)
