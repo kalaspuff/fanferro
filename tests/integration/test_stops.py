@@ -466,6 +466,24 @@ async def test_a_stop_that_is_cancelled_with_every_task_ends_for_those_who_wait(
         await memory_client.close()
 
 
+async def test_an_application_that_cancels_every_task_does_not_wait_for_a_long_poll(
+    memory_client: fanferro.Client,
+) -> None:
+    # As the end of asyncio.run() does: its process would stay for up to 20 more seconds.
+    policy = fanferro.ShutdownPolicy(abort_receives=False)
+    consumer = memory_client.consumer("stops-long-poll", _ignore, wait_time=20, shutdown=policy)
+    async with memory_client:
+        await consumer.start()
+        await asyncio.sleep(0.2)  # its first long poll has begun
+        stop = asyncio.create_task(consumer.stop())
+        await wait_for(lambda: consumer.state == "stopping", interval=0)
+        await _turns(3)
+        for task in asyncio.all_tasks() - {asyncio.current_task(), stop}:
+            task.cancel()
+        await asyncio.wait_for(stop, 5)
+        assert consumer.state == "stopped"
+
+
 def test_a_consumer_cancelled_as_it_started_lets_go_of_its_queue() -> None:
     # Its dispatcher had not begun, and was cancelled before it ran any code: the consumer received on, without anyone
     # to handle the messages.
