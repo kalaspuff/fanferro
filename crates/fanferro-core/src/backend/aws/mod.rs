@@ -718,6 +718,7 @@ mod tests {
                 visibility_timeout: None,
                 attempt_id: None,
                 repeats: true,
+                unanswered: None,
             })
         });
         assert!(receives.buffer_unordered(20).all(|result| std::future::ready(result.is_err())).await);
