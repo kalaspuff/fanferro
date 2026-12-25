@@ -622,6 +622,10 @@ impl Lease {
         // Nor with that of an earlier time: it would name another queue and reason.
         let mut plain = attributes.clone();
         plain.remove(reserved::DEAD_LETTER);
+        if plain.len() >= MAX_ATTRIBUTES {
+            // The reason, and where to redrive the message to, matter more than the id of the first of its copies.
+            attributes.remove(reserved::SQS_ID);
+        }
         if attributes.len() < MAX_ATTRIBUTES || attributes.contains_key(reserved::DEAD_LETTER) {
             let info = AttributeValue::string(sqs_safe_json(serde_json::Value::Object(info).to_string()));
             attributes.insert(reserved::DEAD_LETTER.into(), info);

@@ -501,8 +501,8 @@ class Message[T]:
         if self.payload.id:
             return self.payload.id
         first = self.raw_attributes.get("fanferro.sqs-id")
-        if first is not None and first.base_type == "String" and first.value:
-            return str(first.value)
+        if first is not None and isinstance(first.value, str) and first.value:
+            return first.value
         return (self.delivery.sqs_message_id if self.delivery is not None else None) or ""
 
     @property

@@ -141,7 +141,7 @@ async def test_errors_classified_as_discarded_are_dropped_with_their_text_as_the
     assert reasons == ["card declined", "discarded"]
 
 
-async def _postponed(queue_name: str, attributes: dict[str, AttributeInput]) -> list[Any]:
+async def _postponed(queue_name: str, attributes: dict[str, AttributeInput], *, identified: bool = True) -> list[Any]:
     """The settlement of a message whose idempotency key is claimed elsewhere."""
     store = InMemoryIdempotencyStore()
     assert await store.claim("taken", lock_ttl=60) is not None
@@ -153,6 +153,8 @@ async def _postponed(queue_name: str, attributes: dict[str, AttributeInput]) -> 
     message = build_message(
         {"id": 1}, attempt=3, attributes=attributes, group_id="g" if ".fifo" in queue_name else None
     )
+    if not identified:
+        message.payload = Payload(message.data, content_type=message.content_type)
     return (await dispatch(consumer, message)).calls
 
 
@@ -167,11 +169,15 @@ async def test_postponed_messages_are_copied_on_standard_queues_while_an_attribu
     full: dict[str, AttributeInput] = {f"a{n}": "x" for n in range(100)}
     assert await _postponed("orders", full) == [("nack", {"delay": 28.0})]
     assert await _postponed("orders.fifo", {}) == [("nack", {"delay": 28.0})]
+    # Without a publisher's id the copy has to carry the message's as well.
+    assert await _postponed("orders", almost, identified=False) == [("nack", {"delay": 28.0})]
+    del almost["a0"]
+    assert await _postponed("orders", almost, identified=False) == [("requeue", {"attempt": 2, "delay": 7.0})]
 
 
 @pytest.mark.parametrize("out", [False, True])
 @pytest.mark.parametrize("key", ["default", "id", "hash", "body", "sqs"])
-async def test_a_message_goes_back_as_a_copy_unless_its_key_is_the_sqs_id_that_a_copy_has_anew(out: bool, key: str) -> None:
+async def test_a_message_goes_back_as_a_copy_unless_its_key_is_the_sqs_id(out: bool, key: str) -> None:
     # A copy keeps message.id, also that of a message without a publisher's id, and with it the default key: going back
     # itself would only use up maxReceiveCount. A key made of sqs_message_id would be one that nobody has claimed, both
     # when the key is claimed elsewhere and when the store is out, as it may be claimed all the same.

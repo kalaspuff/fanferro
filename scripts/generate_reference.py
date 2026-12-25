@@ -110,8 +110,8 @@ def render_attributes() -> str:
         "uses 2 (`content-type`, `fanferro.type`). A binary body adds `fanferro.encoding`, and trace context with",
         "message-attribute propagation 1-2,",
         "a message whose payload is offloaded one for the pointer (`fanferro.claim-check` or",
-        "`ExtendedPayloadSize`), a requeue and dead-lettering one each. For a system that reads the messages",
-        "and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,",
+        "`ExtendedPayloadSize`), a copy sent back to the queue two and dead-lettering one. For a system that reads the",
+        "messages and cannot take them, they can be turned off (`Raw(id_attribute=None, type_attribute=None)`,",
         "`CloudEvents(content_type_attribute=False, type_attribute=None)`,",
         "`Propagation(inject=(Carrier.AWS_TRACE_HEADER,))`).",
     ]

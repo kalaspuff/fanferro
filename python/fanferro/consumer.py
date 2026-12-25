@@ -3127,9 +3127,7 @@ class Consumer:
         if message.settled or message.delivery is None:
             return
         delivery = message.delivery
-        attributes = message.raw_attributes
-        room = len(attributes) < MAX_ATTRIBUTES or "fanferro.attempt" in attributes
-        copy = room and self._copies and time.monotonic() >= self._no_copies_until
+        copy = _has_room_for_a_copy(message) and self._copies and time.monotonic() >= self._no_copies_until
         if claim is not None and message._keyed_by_sqs_id:
             copy = False  # a copy has another ``sqs_message_id``, and with it a key that finds no claim
         itself_after = delay
@@ -3303,10 +3301,13 @@ class Consumer:
             error=str(error),
             error_type=type(error).__qualname__,
         )
-        # A copy is no receive for ``maxReceiveCount``. With ``sqs_message_id`` in its key it would have another one, which finds
-        # no claim once the store answers again (see _postpone()); a codec that failed says nothing of a claim.
+        # A copy is no receive for ``maxReceiveCount``. With ``sqs_message_id`` in its key it would have another one,
+        # which finds no claim once the store answers again (see _postpone()); a codec that failed says nothing of a
+        # claim.
         keyless = message._unprepared is not None and message._keyed_by_sqs_id
-        copy = self.retry_policy.strategy == "requeue" and self._copies and not keyless
+        copy = (
+            self.retry_policy.strategy == "requeue" and self._copies and not keyless and _has_room_for_a_copy(message)
+        )
         if action == "retry" and copy:
             await self._settle_safely(message, "requeue", error, delay=delay)
         else:
@@ -3473,6 +3474,12 @@ def _is_json(content_type: str) -> bool:
 def _is_missing_payload(error: BaseException) -> bool:
     """Whether a delivery could not be decoded because S3 no longer has its offloaded payload."""
     return isinstance(error, ResourceNotFoundError) and getattr(error, "code", None) == "NoSuchKey"
+
+
+def _has_room_for_a_copy(message: Message[Any]) -> bool:
+    """Whether a copy can carry its attempt and, if the publisher gave the message none, its id."""
+    added = {"fanferro.attempt"} if message.payload.id else {"fanferro.attempt", "fanferro.sqs-id"}
+    return len(message.raw_attributes.keys() | added) <= MAX_ATTRIBUTES
 
 
 def _raw_payload(delivery: Delivery) -> Any:

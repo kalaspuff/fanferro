@@ -3642,13 +3642,17 @@ async fn certificate_failures_end_when_no_message_fails_for_a_while() {
 async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_within_the_limit() {
     let fx = fixture(ClientConfig::default()).await;
     let dlq = fx.client.backend().sqs.create_queue("work-dlq", &StringMap::new(), &StringMap::new()).await.unwrap();
-    for (body, attempt) in [("dead", false), ("counted", true), ("full", false)] {
+    for (body, attempt) in [("dead", false), ("counted", true), ("full", false), ("again", true)] {
         let mut attributes = MessageAttributes::new();
         for index in 0..99 {
             attributes.insert(format!("a{index}"), AttributeValue::string("x"));
         }
         if attempt {
             attributes.insert("fanferro.attempt".into(), AttributeValue::number("1"));
+            if body == "again" {
+                attributes.remove("a0");
+                attributes.insert("fanferro.sqs-id".into(), AttributeValue::string("the first"));
+            }
         } else {
             attributes.insert("a99".into(), AttributeValue::string("x"));
         }
@@ -3656,10 +3660,11 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
         fx.client.backend().sqs.send_message(&fx.url, request).await.unwrap();
     }
     let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
-    for delivery in collect(&engine, 3).await {
+    for delivery in collect(&engine, 4).await {
         match body(&delivery).as_str() {
             // No room for fanferro.dead-letter: forwarded without it.
-            "dead" => delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap(),
+            // For one that was requeued the reason takes the place of the first SQS id.
+            "dead" | "again" => delivery.lease.dead_letter("handler failed", &BTreeMap::new()).await.unwrap(),
             // fanferro.attempt is replaced.
             "counted" => delivery.lease.requeue(None, 2, None).await.unwrap(),
             _ => {
@@ -3669,9 +3674,12 @@ async fn messages_with_a_hundred_attributes_are_dead_lettered_and_requeued_withi
         }
     }
     let dead = fx.broker.queue_messages(&dlq).unwrap();
-    assert_eq!(dead.len(), 1);
-    assert_eq!(dead[0].attributes.len(), 100);
-    assert!(!dead[0].attributes.contains_key("fanferro.dead-letter"));
+    assert_eq!(dead.len(), 2);
+    for message in dead {
+        assert_eq!(message.attributes.len(), 100);
+        assert!(!message.attributes.contains_key("fanferro.sqs-id"));
+        assert_eq!(message.attributes.contains_key("fanferro.dead-letter"), message.body == "again");
+    }
     let requeued: Vec<_> = fx.stored().into_iter().filter(|message| message.body == "counted").collect();
     assert_eq!(requeued.len(), 1);
     assert_eq!(requeued[0].attributes.len(), 100);

@@ -50,7 +50,7 @@ async def charge(message: fanferro.Message[PaymentCaptured]) -> None:
 
 A message that failed or was cut off at the call then waits in the dead-letter queue for a person, and a redrive does not
 charge again until the row is deleted. For messages without a publisher's id (sent by boto3 or an AWS service), key the row on
-the payment's own id: `message.id` is SQS's then, and a redrive changes it. Two copies are no case for a person, so let the row tell them apart. Store the outcome
+the payment's own id: `message.id` is SQS's then, and a redrive changes it (unless the message had been sent back as a copy). Two copies are no case for a person, so let the row tell them apart. Store the outcome
 in it, and return when it says done. Store when the call began, and `raise fanferro.Retry(delay=60)` while the call may still
 run: that copy came beside the first. Look for rows that began long ago without an outcome too, as a crashed worker's message may
 not have reached the dead-letter queue yet.
