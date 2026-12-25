@@ -1405,8 +1405,10 @@ enum Settlement {
 async fn a_message_settled_after_its_consumer_closed_gets_no_copy() {
     // A handler that outlives the stop: the original can no longer be deleted, and may be another consumer's by now.
     for settlement in [Settlement::Requeue, Settlement::DeadLetter, Settlement::Retry] {
-        for (release, during) in [(true, false), (false, false), (true, true)] {
-            let case = format!("{settlement:?}, released: {release}, during the close: {during}");
+        for (release, during, left) in
+            [(true, false, false), (false, false, false), (true, true, false), (true, false, true)]
+        {
+            let case = format!("{settlement:?}, released: {release}, during the close: {during}, left: {left}");
             let mut fx = fixture(ClientConfig::default()).await;
             let mut backend = fx.broker.backend();
             let slow = SlowSettlements::new(backend.sqs.clone(), Duration::from_secs(3));
@@ -1418,6 +1420,9 @@ async fn a_message_settled_after_its_consumer_closed_gets_no_copy() {
             let engine = fx.engine(|c| c.dead_letter_queue_url = Some(dlq.clone()));
             let delivery = collect(&engine, 1).await.remove(0);
             delivery.lease.mark_active();
+            if left {
+                delivery.lease.leave();
+            }
             engine.stop_receiving(true).await;
             let settle = async {
                 if during {
@@ -1439,7 +1444,7 @@ async fn a_message_settled_after_its_consumer_closed_gets_no_copy() {
             assert_eq!(fx.stored().len(), 1, "{case}");
             assert!(fx.broker.queue_messages(&dlq).unwrap().is_empty(), "{case}");
             let metrics = engine.stats().metrics;
-            assert_eq!(metrics["messages_released"], i64::from(release), "{case}");
+            assert_eq!(metrics["messages_released"], i64::from(release && !left), "{case}");
             assert_eq!(metrics["messages_retried"], 0, "{case}");
             assert_eq!(metrics["in_flight"], 0, "{case}");
         }

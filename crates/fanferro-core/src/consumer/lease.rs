@@ -565,8 +565,13 @@ impl Lease {
     /// Whether the engine has closed as far as this message goes: the close hands it back, or no settlement is taken any
     /// more. It may be another consumer's by now.
     fn is_closed(&self) -> bool {
-        self.inner.released_by_close.lock().contains_key(&self.id)
-            || self.inner.settle_queue().is_some_and(SettleQueue::is_closed)
+        // (A close that was cancelled before SQS answered dropped the sender: see `released_by_close`.)
+        let released = self.inner.released_by_close.lock().get(&self.id).is_some_and(|outcome| {
+            let told = outcome.borrow().is_some();
+            told || outcome.has_changed().is_ok()
+        });
+        // With `external`, a delete is only noted, for whoever received the message.
+        released || !self.inner.settings.external && self.inner.settle_queue().is_some_and(SettleQueue::is_closed)
     }
 
     /// Sets the visibility timeout to `timeout` from now without settling.
@@ -626,12 +631,14 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
+        let copying = self.inner.copying.read().await;
         let forwarded = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
         let sent = forwarded.is_ok();
         let result = match forwarded {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
         };
+        drop(copying);
         self.finish(Outcome::DeadLettered, &result);
         let message_id = self.message.message_id.as_str();
         let queue = self.inner.settings.queue_name();
@@ -678,7 +685,8 @@ impl Lease {
     }
 
     /// Sends the copy of a message that is deleted afterwards. None is begun once the closing engine gave up: with
-    /// too little time left for both, the message would stay beside its copy. Nor after it closed, which deletes nothing.
+    /// too little time left for both, the message would stay beside its copy. Nor of a message that the close handed back, or can no longer delete.
+    /// The caller holds [`EngineInner::copying`] until the delete is made.
     async fn send_copy(&self, queue_url: &str, request: SendRequest) -> Result<()> {
         if self.inner.give_up.is_cancelled() {
             return Err(gave_up());
@@ -847,6 +855,7 @@ impl Lease {
             attributes.insert(reserved::SQS_ID.into(), AttributeValue::string(message.message_id.clone()));
         }
         let fits = attributes.len() <= MAX_ATTRIBUTES;
+        let copying = self.inner.copying.read().await;
         let result = if fits {
             let request = SendRequest {
                 body: message.body.clone(),
@@ -863,6 +872,7 @@ impl Lease {
         } else {
             Ok(()) // nothing sent
         };
+        drop(copying);
         if !fits || refusal(&result) == Some(TOO_LARGE) {
             self.copy_refused.store(true, Ordering::SeqCst);
             if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {

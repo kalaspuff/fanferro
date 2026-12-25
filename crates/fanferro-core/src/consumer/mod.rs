@@ -302,6 +302,9 @@ pub(crate) struct EngineInner {
     /// How it goes with the leases whose messages the close hands back while their handlers go on, from when it takes
     /// them (`None` until SQS answered). The close tells of each; a release by the handler waits for this outcome.
     pub(crate) released_by_close: Mutex<HashMap<u64, watch::Receiver<Option<Result<()>>>>>,
+    /// Read-locked while a copy of a message is sent and its original deleted (a requeue, a dead letter): the close waits
+    /// for them before it ends the settle queue, and none begins in between.
+    pub(crate) copying: tokio::sync::RwLock<()>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
     /// When an empty receive may look at the queue's counts again (`None`: never; see
@@ -1271,6 +1274,7 @@ impl ConsumerEngine {
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
                 released_by_close: Mutex::default(),
+                copying: tokio::sync::RwLock::default(),
                 health: Mutex::new(HealthState::new()),
                 next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
@@ -1589,10 +1593,12 @@ impl ConsumerEngine {
                 outcome.send_replace(Some(result));
             }
         }
-        // Those that began meanwhile, such as a requeue, whose copy may be sent already: its original is to be deleted.
-        self.inner.settlements.wait().await;
-        if let Some(queue) = self.inner.settle_queue() {
-            queue.close();
+        {
+            // After the copies that are being sent meanwhile: their originals are to be deleted.
+            let _none = self.inner.copying.write().await;
+            if let Some(queue) = self.inner.settle_queue() {
+                queue.close();
+            }
         }
         self.inner.shutdown_token.cancel();
         let background: Vec<_> = self.inner.background.lock().drain(..).collect();

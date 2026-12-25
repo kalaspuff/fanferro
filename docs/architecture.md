@@ -149,7 +149,7 @@ These are relied upon across layers; tests cover each of them.
    [ADR 0007](adr/0007-shutdown-and-orphaned-long-polls.md) and [ADR 0008](adr/0008-lean-defaults.md)),
    drains handlers within the policy, releases or abandons what is left, flushes settlements. What SQS does
    not answer is given up after about 10 s and received again, as after a kill, but no copy (dead-letter, requeue) is
-   begun that late, nor by a handler that outlives the stop: its original could no longer be deleted.
+   begun that late, nor by a handler that outlives the stop: its original could no longer be deleted, or was released.
    A redrive or filtered delete whose caller is cancelled finishes its batch and releases the messages it
    holds in a task of its own, which `client.close()` waits for
    ([ADR 0019](adr/0019-filtered-redrives-hold-what-they-skip.md)).
