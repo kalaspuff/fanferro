@@ -360,7 +360,7 @@ impl Lease {
             }
             (Outcome::Retried, Ok(())) => metrics.messages_retried.inc(),
             (Outcome::Retried, Err(_)) => metrics.retry_failures.inc(),
-            (Outcome::Released, result) => metrics.count_release(result.is_ok()),
+            (Outcome::Released, result) => self.inner.report_release(message_id, result.is_ok()),
             (Outcome::Requeued, Ok(())) => metrics.messages_requeued.inc(),
             (Outcome::Requeued, Err(_)) => metrics.requeue_failures.inc(),
             (Outcome::DeadLettered, Ok(())) => metrics.messages_dead_lettered.inc(),
@@ -483,13 +483,6 @@ impl Lease {
         self.inner.after_extension(self.id).await;
         let result = self.settle(SettleKind::Visibility(self.inner.visibility_floor(Duration::ZERO))).await;
         self.finish(Outcome::Released, &result);
-        if result.is_ok() {
-            self.inner.client.events().emit(EventKind::MessageReleased, || {
-                Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", self.inner.settings.queue_name())
-                    .field("sqs_message_id", &self.message.message_id)
-            });
-        }
         result
     }
 
@@ -543,8 +536,9 @@ impl Lease {
             )));
         };
         self.begin(true).await?;
-        let result = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
-        let result = match result {
+        let forwarded = self.forward_to_dead_letter_queue(&dlq_url, reason, details, patience).await;
+        let sent = forwarded.is_ok();
+        let result = match forwarded {
             Ok(()) => self.settle(SettleKind::Delete).await,
             Err(error) => Err(error),
         };
@@ -562,11 +556,20 @@ impl Lease {
             }),
             Err(error) => self.inner.client.events().emit(EventKind::MessageDeadLetterFailed, || {
                 let denied = error.aws().is_some_and(|aws| aws.kind == AwsErrorKind::AccessDenied);
-                let text = if denied {
-                    "failed to forward message to the dead-letter queue: access denied; grant the consumer \
-                     sqs:SendMessage on it, or its messages come back to their own queue until they expire"
-                } else {
-                    "failed to forward message to the dead-letter queue"
+                let text = match (sent, denied) {
+                    (true, true) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         access denied; grant the consumer sqs:DeleteMessage on its queue, or each receive adds a copy"
+                    }
+                    (true, false) => {
+                        "the dead-letter queue has a copy of the message, but the message itself could not be deleted: \
+                         it comes back and may be sent there again"
+                    }
+                    (false, true) => {
+                        "failed to forward message to the dead-letter queue: access denied; grant the consumer \
+                         sqs:SendMessage on it, or its messages come back to their own queue until they expire"
+                    }
+                    (false, false) => "failed to forward message to the dead-letter queue",
                 };
                 Event::new(EventKind::MessageDeadLetterFailed, text)
                     .field("queue", queue)
@@ -754,14 +757,16 @@ impl Drop for Lease {
         // an extension in flight ended (it would hide the message again).
         let inner = self.inner.clone();
         let visible_until = inner.visible_until(&entry);
-        let receipt_handle = self.message.receipt_handle.clone();
+        let message = self.message.clone();
         let release = move || {
             if let Some(queue) = inner.settle_queue() {
                 // Counted once SQS answered (a closed queue leaves the message to time out).
-                let metrics = inner.metrics.clone();
-                let counted = Reply::Callback(Box::new(move |result| metrics.count_release(result.is_ok())));
+                let (engine, handle) = (inner.clone(), message.receipt_handle.clone());
+                let counted = Reply::Callback(Box::new(move |result| {
+                    engine.report_release(&message.message_id, result.is_ok());
+                }));
                 let timeout = SettleKind::Visibility(inner.visibility_floor(Duration::ZERO));
-                let mut command = SettleCommand::new(receipt_handle, timeout, Some(counted));
+                let mut command = SettleCommand::new(handle, timeout, Some(counted));
                 command.visible_until = visible_until;
                 let _ = queue.push(command);
             }

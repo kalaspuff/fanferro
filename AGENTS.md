@@ -47,7 +47,7 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Task | Command |
 | --- | --- |
 | Install/refresh everything (builds the extension) | `uv sync` |
-| All checks (what CI runs) | `make check` |
+| Most of what CI runs (not: other Python versions and platforms, uvloop, PostgreSQL, the Rust emulator tests, the oldest Rust version, packaging, the audit) | `make check` |
 | Python tests (unit + integration on memory and MiniStack + e2e) | `uv run pytest -n auto --dist worksteal` (`make test`; without `-n` they run one at a time, for debugging single tests) |
 | Only fast tests (no emulator) | `uv run pytest -n auto --dist worksteal -m "not e2e"` |
 | Async tests on uvloop instead of asyncio | `FANFERRO_TEST_EVENT_LOOP=uvloop uv run pytest tests/integration` |
@@ -59,11 +59,11 @@ Requirements: Rust (stable, see `rust-toolchain.toml`), [uv](https://docs.astral
 | Lint/format Rust | `cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings` |
 | Docs drift checks | `uv run python scripts/check_consistency.py` |
 | Type-check the Python code of the docs (README, guides, usage guide, skill, docstring examples) | `uv run python scripts/check_snippets.py` (part of `make typecheck`; `--checker pyrefly` for one, `--list` for the snippets; `tests/unit/test_snippets.py` compiles them and runs those fenced ```` ```python run ````) |
-| Regenerate event/attribute reference | `uv run python scripts/generate_reference.py` |
-| Release wheels for all Linux targets | `make wheels` (maturin + zig, `--profile dist`, like release.yml; `make wheels-fast` uses `build-wheels`) |
+| Regenerate the event, attribute and metric reference and `options.pyi` | `uv run python scripts/generate_reference.py` |
+| Release wheels for all Linux targets | `make wheels` (maturin + zig, `--profile dist`, like release.yml; `make wheels-fast` takes a `build-wheels` command that is not part of the repository) |
 | Smoke-test an installed wheel | `python -I scripts/smoke_test.py` |
 | Throughput per message (wall and CPU time) | `uv run python scripts/benchmark.py` (`--endpoint` for MiniStack) |
-| Measure a release for docs/performance.md, or compare builds | `uv run --no-project scripts/performance_page.py 0.12.0` (`--against VERSION-OR-WHEEL`, `--only NAME`) |
+| Measure a release for docs/performance.md, or compare builds | `uv run --no-project scripts/performance_page.py 0.12.0` (`--against VERSION-OR-WHEEL`; rewrites the page's tables unless `--only NAME` is given) |
 | Compare behaviour and errors with real AWS | `uv run python scripts/probe_backends.py run --target memory` (`ministack`, `localstack`, `aws`), then `compare`; raw API calls: `scripts/probe_aws_cli.sh` (see the e2e testing skill) |
 | Old and new versions side by side, before a release | `uv run python scripts/check_upgrades.py run` (releases from PyPI on one MiniStack, about a minute); `sample VERSION` records a release's wire format in `tests/samples/wire` |
 | Lint GitHub workflows | `uvx --from actionlint-py actionlint` and `uvx zizmor@1.33.1 .github/workflows` (risky patterns, configured in `.github/zizmor.yml`; both part of `make lint`) |

@@ -382,7 +382,8 @@ def sqs_handler(
         sns_unwrap: Unwrap SNS notifications (subscriptions without raw delivery).
             Turn it off for queues that only get raw deliveries: SNS does not sign the notifications
             of FIFO topics, so whoever may send to the queue can write one.
-        auto_confirm_subscriptions: Confirm SNS subscription requests that arrive on the queue.
+        auto_confirm_subscriptions: Confirm SNS subscription requests that arrive on the queue, of topics
+            that the client subscribes it to.
         delete_offloaded_payloads: Delete a message's offloaded payload once it was acked.
 
     Returns:

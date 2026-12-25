@@ -28,8 +28,9 @@ client = fanferro.Client(
 )
 ```
 
-Every record has `record.fanferro = {"kind", "fields", "error"}` for structured log processors
-(e.g. a JSON formatter or structlog's stdlib integration). Logger levels still apply: enable DEBUG
+The record of every event has `record.fanferro = {"kind", "fields", "error"}` for structured log processors
+(e.g. a JSON formatter or structlog's stdlib integration). `error` is a dataclass, `fanferro.events.ErrorInfo`: turn it into a dict with
+`dataclasses.asdict` for JSON. The few records that are no events, such as those of `fanferro.health`, lack the attribute. Logger levels still apply: enable DEBUG
 on `fanferro.message` to see per-message events.
 
 Message ids, types and errors come from the messages, which their senders write: the text of a
@@ -69,7 +70,8 @@ never reaches fanferro's operations: the first one is reported once on stderr (t
 Install `fanferro[otel]` and configure the OpenTelemetry SDK as usual. Then fanferro:
 
 * creates `send <queue>` / `publish <topic>` producer spans and `process <queue>` consumer spans
-  (messaging semantic conventions; handler spans nest under the consumer span);
+  (messaging semantic conventions; handler spans nest under the consumer span). The span of a batch
+  is an error when any of its messages failed, and says how many;
 * propagates trace context through the carriers you choose:
 
 ```python
@@ -97,18 +99,11 @@ attribute only. `Client(split_batches_by_trace_header=True)` sends such batches 
 trace header instead (at once on standard topics, one after the other on FIFO topics): up to ten
 calls per ten messages, for consumers that rely on the X-Ray header alone.
 
-Trace context attributes never make a message fail. A message carries at most 100 attributes,
-and fanferro's own (`fanferro.id`, `fanferro.type`, `content-type`...) count too; when the
-propagation attributes would push a message over the limit, `tracestate` (and any other key) is
-left out first, then `traceparent`, and a `config.warning` event names the destination (once per
-destination). The trace then continues through the AWS trace header, which takes no attribute slot
-(left out of `inject`, the context is not propagated). fanferro keeps one slot free for the
-transport where it may need one: a binary body's `fanferro.encoding` attribute, or the pointer of a
-payload offloaded to S3 when the destination has large payloads enabled. Only messages with more
-than 90 attributes of their own come near this. The same goes for a message that would be larger than the
-destination takes with the trace context (about 100 bytes with `traceparent` alone) and not without it, also in the
-envelope (`Carrier.ENVELOPE`). The pointer to an offloaded payload counts with its
-presigned URL (`reference="url"`), also when the message is prepared for an outbox and signed as the relay sends it.
+Trace context never makes a message fail. Where it would take a message over the 100 attributes (fanferro's own count too, and
+one slot stays free for the transport where it may need one) or over the size that the destination takes (about 100 bytes with
+`traceparent` alone, more with the presigned URL of an offloaded payload), it is left out, `tracestate` first, and a
+`config.warning` names the destination, once. The trace then goes on through the AWS trace header, which takes no attribute, if it is
+in `inject`.
 
 Context is injected from the current span (your web request's span if tracing is off for
 fanferro), so `Telemetry(tracing=False)` still propagates. `Telemetry.disabled()` turns everything off.
@@ -133,19 +128,22 @@ gauge of each consumer's `consumer.stats().engine` as a `fanferro.consumer.<fiel
 and codec failures) and its `fanferro.consumer.active` gauge (messages in handlers), plus
 `fanferro.client.*` counters for payloads, retries and bytes. The clients of a meter provider share
 these instruments: consumers of the same queue and the counters of every client are summed, and the
-counters keep what closed clients counted. The [metric reference](../reference/metrics.md) lists them
+counters keep what closed clients counted. In Lambda the `fanferro.consumer.*` instruments are missing: read
+`handler.consumers[queue_arn].stats()`, or alert on events. The [metric reference](../reference/metrics.md) lists them
 all. The ones to alert on:
 
 - `dead_letter_failures`: the dead-letter queue did not take a message, mostly as the consumer may not
-  `sqs:SendMessage` to it. The message comes back until SQS moves it there itself after `maxReceiveCount` receives, without a
-  reason (or, without a redrive policy, until it expires). `healthy()` and `ready()` stay true, and no `message.dead_lettered` is emitted:
-  this counter, the event `message.dead_letter_failed` and `dead_letter_failing_since` in `health().consumers[...]` tell;
-- `ack_failures`, `requeue_failures`: a delete or the sending of a copy failed, so the message comes
+  `sqs:SendMessage` to it, or took it, and the message itself could not be deleted. The message comes back until SQS moves it
+  there itself after `maxReceiveCount` receives, without a reason (or, without a redrive policy, until it expires). `healthy()` and
+  `ready()` stay true, and no `message.dead_lettered` is emitted: this counter, the event `message.dead_letter_failed` and, while it
+  takes nothing, `dead_letter_failing_since` in `health().consumers[...]` tell;
+- `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
   failed, so the message comes back only when its visibility timeout runs out.
-- `leases_lost` and `leases_lapsed`: a message may be processed twice (its receipt handle became
-  invalid, or its visibility ran out while it was held: `lease.lost` and `lease.lapsed` events say
-  which message).
+- `leases_lost`, `leases_lapsed` and `leases_expired`: a message may be processed twice (its receipt handle became
+  invalid, its visibility ran out while it was held, or its handler outlasted `Heartbeat(max_duration=)`: the events `lease.lost`,
+  `lease.lapsed` and `lease.expired` say which message). Without heartbeats a lapse is noticed only as the handler ends, and in
+  Lambda never.
 - `lease_extension_failures`, `receive_errors`: SQS calls failing; `in_flight`, `buffered`,
   `active` and `available_permits` show how full the consumer is.
 - `duplicates`, when there are more than your publishers can explain: an idempotency key that is the same for many
@@ -156,20 +154,19 @@ all. The ones to alert on:
 Alert on the length of dead-letter queues too (CloudWatch's `ApproximateNumberOfMessagesVisible`): what SQS moves there
 after `maxReceiveCount` receives has no event and no counter.
 
-One event has no counter and is worth an alert too: `receive.in_flight_limit` says that a consumer gets
-nothing although the queue has messages, because [too many are in
-flight](failure-handling.md#too-many-messages-in-flight). (A consumer that polls a standard queue with
-`wait_time=0` gets `receive.failed` with `OverLimit` instead.)
+These events are worth an alert too, as no counter tells of them:
 
-So is `config.warning`, logged on `fanferro.config`, mostly only once per process: it names mistakes that raise nothing, such as an
-outbox relay that nobody runs.
-
-Another is `credentials.load_failed`: the source of the AWS credentials is down, and calls go on with the ones in hand
-for the next `expires_in` seconds ([credentials](deployment.md#credentials-and-regions)).
-
-With `delete_offloaded_payloads=True`, alert on `payload.missing` as well: a message was acked without a handler because its
-payload object no longer exists, so it was a second copy or [is lost](large-payloads.md#cleanup). The event names the object,
-whose key holds the message's id; the `duplicates` counter includes such messages, but does not tell them apart.
+- `payload.unavailable` and `sns.certificate_unavailable`: messages wait because S3 or SNS cannot be reached, or
+  [denies the consumer access](failure-handling.md#when-s3-or-sns-cannot-be-reached);
+- `receive.in_flight_limit`: a consumer gets nothing although the queue has messages, because [too many are in
+  flight](failure-handling.md#too-many-messages-in-flight) (with `wait_time=0` on a standard queue it is `receive.failed` with `OverLimit`);
+- `credentials.load_failed`: the source of the AWS credentials is down, and calls go on with the ones in hand
+  for the next `expires_in` seconds ([credentials](deployment.md#credentials-and-regions));
+- `config.warning`: a mistake that raises nothing, such as an outbox relay that nobody runs. Some come once per process, others with each
+  message they concern;
+- `payload.missing`, with `delete_offloaded_payloads=True`: a message was acked without a handler because its payload object no longer
+  exists, so it was a second copy or [is lost](large-payloads.md#cleanup). The object's key holds the message's id. `duplicates`
+  counts such messages without telling them apart.
 
 `messages_released` counts the releases SQS confirmed (messages handed back unprocessed), not the
 ones attempted.
@@ -179,7 +176,7 @@ The same numbers are available on demand without OpenTelemetry:
 ```python
 metrics = client.metrics()          # fanferro.ClientMetrics
 metrics.client.messages_published   # ClientCounters: publishing and payload counters
-metrics.consumers["orders"]         # ConsumerStats of each consumer, by name
+metrics.consumers["orders"]         # ConsumerStats of each consumer, by name (not of Lambda handlers)
 
 stats = consumer.stats()            # fanferro.ConsumerStats
 stats.processed, stats.failed       # failed: handler calls that raised (Retry, Requeue, Reject too), or could not be made (store or registry out)

@@ -33,7 +33,7 @@ available as `fanferro events`.
 | `consumer.stopping` | info | A consumer is shutting down. |
 | `consumer.draining` | info | A stopping consumer is waiting for in-flight messages. |
 | `consumer.stopped` | info | A consumer stopped. |
-| `consumer.error` | error | A consumer hit an unrecoverable error. |
+| `consumer.error` | error | Something failed outside a handler: a settlement (the message comes back), a clean-up, or the consumer itself, which then stops. |
 | `receive.succeeded` | debug | A receive call returned messages. |
 | `receive.empty` | debug | A receive call returned no messages. |
 | `receive.failed` | warning | Receive calls fail; the consumer backs off and retries. Emitted at most once a minute for the same error. |
@@ -41,15 +41,15 @@ available as `fanferro events`.
 | `message.received` | debug | A message was received and leased. |
 | `message.decode_failed` | error | A message could not be decoded (transport, envelope or codec). |
 | `message.unroutable` | warning | No route matched a message. |
-| `message.processed` | debug | A handler processed a message successfully. |
+| `message.processed` | debug | A handler returned without an error; the outcome field says how the message was settled. |
 | `message.failed` | warning | A handler raised an error for a message, or could not run because the idempotency store or what a codec asks is out. |
 | `message.duplicate` | info | A message was skipped as an already processed duplicate. |
-| `message.acked` | debug | A message was deleted from the queue. |
-| `message.ack_failed` | warning | Deleting a message failed; it may be redelivered. |
+| `message.acked` | debug | A message was deleted from the queue (in AWS Lambda: is to be deleted once the function returned). |
+| `message.ack_failed` | warning | Deleting a message failed, or its settlement came too late; it may be redelivered. |
 | `message.retry_scheduled` | info | A failed message will become visible again after a backoff delay. |
 | `message.requeued` | info | A failed message was sent back to the queue as a new message. |
 | `message.dead_lettered` | warning | A message was forwarded to the dead-letter queue. |
-| `message.dead_letter_failed` | error | Forwarding a message to the dead-letter queue failed. |
+| `message.dead_letter_failed` | error | Forwarding a message to the dead-letter queue failed, or deleting it after that. |
 | `message.released` | debug | A message was made visible again without processing. |
 | `message.dropped` | warning | A message was deleted without being processed. |
 | `lease.extended` | debug | Message visibility was extended by the heartbeat. |
@@ -65,6 +65,6 @@ available as `fanferro events`.
 | `outbox.store_failed` | error | A call of an outbox relay's store failed; the relay backs off and tries again. Reported at most once a minute for each method of the store. |
 | `credentials.load_failed` | warning | New AWS credentials could not be loaded. Calls go on with the ones in hand while those are `valid`. Reported once as it starts, once more when calls are without valid credentials, and then not until it is recovered. |
 | `credentials.recovered` | info | AWS credentials are loaded again after `credentials.load_failed`. |
-| `hook.failed` | error | An event hook or middleware raised an exception. |
+| `hook.failed` | error | An event hook raised an exception. |
 | `config.warning` | warning | A configuration combination is likely a mistake. |
 | `events.dropped` | warning | Events were dropped because the event buffer was full, or async hooks were skipped because too many were running. |

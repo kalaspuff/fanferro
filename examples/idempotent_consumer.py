@@ -27,9 +27,11 @@ async def main() -> int:
     @consumer.default
     async def record_payment(message: fanferro.Message[dict[str, int]]) -> None:
         def apply() -> None:
+            # The queue too: copies of one topic message in several queues have the same id.
+            key = f"{message.queue}:{message.id}"
             try:
                 with db:  # one transaction: dedup record + business write
-                    db.execute("INSERT INTO processed (message_id) VALUES (?)", (message.id,))
+                    db.execute("INSERT INTO processed (message_id) VALUES (?)", (key,))
                     db.execute("INSERT INTO ledger VALUES (?, ?)", (message.id, message.body["amount"]))
             except sqlite3.IntegrityError:
                 print(f"skipping duplicate {message.id}")
