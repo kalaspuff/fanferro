@@ -341,6 +341,7 @@ class Message[T]:
         "_clock",
         "_data",
         "_handed_back",
+        "_held",
         "_json",
         "_settled",
         "_settled_as",
@@ -395,6 +396,7 @@ class Message[T]:
         self._settlements: list[Settlement] | None = None  # started by the methods below
         self._slot: Any = None  # the consumer's handler slot while the handler runs
         self._clock: asyncio.Timeout | None = None  # the limit the middleware and the handler run in
+        self._held: Any = None  # what middleware does once the message is settled, when its handler has not
         self._unprepared: BaseException | None = None  # what kept the handler from running (see the consumer)
         self._body: Any = body
         self._data: tuple[Payload, bytes] | None = None  # (payload, its data): read once per payload
@@ -428,6 +430,7 @@ class Message[T]:
         message._settlements = None
         message._slot = None
         message._clock = None
+        message._held = None
         message._unprepared = None
         message._body = _UNSET
         message._data = None
@@ -654,6 +657,9 @@ class Message[T]:
             ) from None
 
     def _start(self, operation: str, coroutine: Coroutine[Any, Any, None] | None) -> Settlement:
+        if self._settled and self._held is not None and coroutine is not None:
+            held, self._held = self._held, None
+            coroutine = held.settle(self, coroutine)
         settlement = Settlement(operation, coroutine)
         if settlement._task is not None:
             if self._settlements is None:

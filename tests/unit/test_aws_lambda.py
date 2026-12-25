@@ -7,6 +7,7 @@ import base64
 import contextlib
 import datetime
 import json
+import time
 from typing import Any
 
 import pytest
@@ -333,6 +334,74 @@ async def test_auto_ack_off_lists_records_the_handler_did_not_settle() -> None:
     response = await handler.handle({"Records": [RAW, CLOUDEVENT]})
     assert response == {"batchItemFailures": [{"itemIdentifier": "raw-1"}]}
     await client.close()
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize("settles", ["never", "later"])
+async def test_a_record_that_its_handler_left_frees_its_key_with_the_invocation(settles: str, batched: bool) -> None:
+    # Listed as failed, it was acked as a duplicate when it came back: its key was marked completed (#613).
+    client = memory_client()
+    queue = client.queue("orders")
+    handled: list[int] = []
+    duplicates: list[fanferro.Event] = []
+    client.on("message.duplicate", duplicates.append)
+    tasks: list[asyncio.Task[None]] = []
+    router = fanferro.Router()
+
+    async def acks(message: fanferro.Message[Any]) -> None:
+        await message.ack()
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        handled.append(message.attempt)
+        if settles == "later" or len(handled) == 2:
+            tasks.append(asyncio.create_task(acks(message)))
+
+    async def handle_batch(messages: list[fanferro.Message[Any]]) -> None:
+        await handle(messages[0])
+
+    if batched:
+        router.route(batch=fanferro.Batch())(handle_batch)
+    else:
+        router.default(handle)
+    store = fanferro.idempotency.idempotent()
+    handler = fanferro.aws_lambda.sqs_handler(client, router, queue=queue, auto_ack=False, middleware=[store])
+    async with client:
+        await queue.send({"n": "1"})
+        event = await fanferro.testing.receive_sqs_event(queue)
+        first = await handler.handle(event, _Context(remaining=30))
+        second = await handler.handle(event, _Context(remaining=30))  # as if it came back, or the delete was lost
+    assert len(first["batchItemFailures"]) == (settles == "never")
+    assert second["batchItemFailures"] == []
+    assert (len(handled), len(duplicates)) == ((2, 0) if settles == "never" else (1, 1))
+
+
+@pytest.mark.parametrize("remaining", [1.5, None])
+async def test_a_silent_store_delays_the_records_that_were_left_no_longer_than_the_invocation(
+    remaining: float | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("fanferro.idempotency._STORE_TIMEOUT", 60 if remaining is not None else 0.5)
+
+    class Store(fanferro.idempotency.InMemoryIdempotencyStore):
+        async def release(self, key: str) -> None:
+            await asyncio.sleep(3600)
+
+    async def handle(message: fanferro.Message[Any]) -> None:
+        pass
+
+    client = memory_client()
+    queue = client.queue("orders")
+    errors: list[fanferro.Event] = []
+    client.on("consumer.error", errors.append)
+    middleware = [fanferro.idempotency.idempotent(Store())]
+    handler = fanferro.aws_lambda.sqs_handler(client, handle, queue=queue, auto_ack=False, middleware=middleware)
+    async with client:
+        await queue.send_batch([{"n": "1"}, {"n": "2"}])
+        event = await fanferro.testing.receive_sqs_event(queue)
+        started = time.monotonic()
+        response = await handler.handle(event, None if remaining is None else _Context(remaining=remaining))
+        assert time.monotonic() - started < 1.5
+    assert len(response["batchItemFailures"]) == 2
+    assert ["could not release the claim" in error.message for error in errors] == [True, True]
 
 
 async def test_records_of_another_queue_are_refused() -> None:

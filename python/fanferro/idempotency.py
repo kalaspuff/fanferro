@@ -32,6 +32,7 @@ single-process workers.
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
 from collections import OrderedDict
 from enum import StrEnum
@@ -40,12 +41,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 from fanferro._fork import ForkSafeLock
 from fanferro._utils import Duration, seconds
 from fanferro.actions import HandlerAction
-from fanferro.consumer import Duplicate, _after_handler, _Postpone, _report_error
+from fanferro.consumer import Duplicate, _after_handler, _hold, _Postpone, _report_error
 from fanferro.errors import ConfigurationError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from fanferro.consumer import _Held
     from fanferro.messages import Message
     from fanferro.middleware import HandlerNext
 
@@ -195,6 +197,11 @@ _PROCESSED_AGAIN = frozenset({"retried", "requeued", "released", "dead_lettered"
 """Outcomes of explicit settlements after which the message is delivered again (or may be)."""
 
 
+def _processed_again(message: Message[Any]) -> bool:
+    """Whether a settled message was handed back, even if it was dropped then."""
+    return message.outcome in _PROCESSED_AGAIN or message._settled_as is not None
+
+
 _MAX_ID_LENGTH = 200
 """Longer message ids are keyed by their SHA-256 (ids are the sender's to choose)."""
 
@@ -257,6 +264,7 @@ class IdempotencyMiddleware:
     async def __call__(self, message: Message[Any], call_next: HandlerNext) -> None:
         """Runs the handler unless the message was already processed."""
         key = self.key(message)
+        claimed = time.monotonic()
         try:
             # A store may return strings.
             claim = Claim(await _answer(self.store.claim(key, lock_ttl=self.lock_ttl), _STORE_TIMEOUT))
@@ -274,32 +282,46 @@ class IdempotencyMiddleware:
         try:
             await call_next(message)
         except BaseException:
-            await self._release(message, key)
+            await self._release(message, key, repeat=not message.settled)
             raise
-        if message.outcome in _PROCESSED_AGAIN or message._settled_as:  # handed back, but dropped
+        if _hold(message, functools.partial(self._settled_later, key, claimed)):
+            return  # auto_ack=False: a task that the handler gave the message to may still settle it
+        if _processed_again(message):
             # The handler handed the message back (or to the dead-letter queue, from where it may be
             # redriven): its next delivery must run the handler again, not be skipped as a duplicate.
-            await self._release(message, key)
+            await self._release(message, key, repeat=not message.settled)
             return
+        await self._complete(message, key)
+
+    async def _settled_later(self, key: str, claimed: float, held: _Held, message: Message[Any] | None) -> None:
+        """Ends the claim of a message that its handler left, now that it is settled or comes back (``None``)."""
+        if message is not None and not _processed_again(message):
+            await self._complete(held, key)
+        elif not held.came_back and time.monotonic() - claimed < self.lock_ttl:
+            # Not twice, nor once the claim ran out: another delivery may have the key by then.
+            await self._release(held, key, repeat=message is None)
+
+    async def _complete(self, message: Message[Any] | _Held, key: str) -> None:
+        """Marks the message as processed."""
         # A store that fails does not fail the message, which would run the handler again (or, while the
         # claim is live, postpone it until it expires): the effects are done, so the message is acked.
         await self._tell(
             message, lambda: self.store.complete(key, ttl=self.ttl), f"could not mark message {message.id} as processed"
         )
 
-    async def _release(self, message: Message[Any], key: str) -> None:
+    async def _release(self, message: Message[Any] | _Held, key: str, *, repeat: bool) -> None:
         """Drops the claim; it expires after ``lock_ttl`` if the store fails."""
         # Not twice when the handler has handed the message back: another worker may have the claim by then.
         await self._tell(
             message,
             lambda: self.store.release(key),
             f"could not release the claim on message {message.id}",
-            repeat=not message.settled,
+            repeat=repeat,
         )
 
     async def _tell(
         self,
-        message: Message[Any],
+        message: Message[Any] | _Held,
         call: Callable[[], Awaitable[None]],
         failure: str,
         *,
