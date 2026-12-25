@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
@@ -13,7 +14,7 @@ import fanferro
 from fanferro.idempotency import InMemoryIdempotencyStore, idempotent
 from fanferro.messages import AttributeInput
 from fanferro.policies import FailureAction
-from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek
+from fanferro.testing import build_message, consume_until, dispatch, memory_client, peek, wait_for
 
 # Retries wait the attempt's delay (2 s for attempt 2), leaving a message waits the longest.
 _BACKOFF = fanferro.Backoff(initial=1.0, maximum=60.0, multiplier=2.0, jitter=False)
@@ -484,3 +485,25 @@ async def test_a_handler_goes_on_after_it_asked_for_another_try_at_the_last_atte
         await consumer.run_until_idle()
         assert [message.id for message in await peek(client.queue("orders-dlq"))] == ["order-1"]
     assert (went_on, consumer.stats().failed) == (["order-1"], 0)
+
+
+async def test_a_handler_that_waits_for_two_settlement_calls_at_once_counts_as_one_that_waits() -> None:
+    # Counted twice, or taken off twice, it would tell the engine for good that others wait, or that none does: every
+    # batch of settlements would leave too early, or only when its time is over.
+    client = memory_client()
+    queue = client.queue("orders")
+    consumer = client.consumer(queue, wait_time=1, visibility_timeout=5, concurrency=2)
+    counts: list[int] = []
+
+    @consumer.default
+    async def handle(message: fanferro.Message[Any]) -> None:
+        both = asyncio.gather(message.extend(5), message.extend(6))
+        await asyncio.sleep(0)
+        counts.append(consumer._blocked)
+        await both
+        counts.append(consumer._blocked)
+
+    async with client, consumer:
+        await queue.send({"n": 1})
+        await wait_for(lambda: consumer.stats().engine.messages_acked == 1)
+    assert counts == [1, 0]
