@@ -3328,6 +3328,38 @@ async fn a_record_whose_certificate_does_not_come_in_time_is_unfetched() {
     engine.close(true).await;
 }
 
+/// So a consumer of 0.14, which does not unwrap a notification with the attribute, still reads those of fanferro.
+#[tokio::test(start_paused = true)]
+async fn a_notification_that_could_not_be_read_keeps_to_the_id_that_its_publisher_gave() {
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    backend.http = Arc::new(SilentHttp);
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let fx = Fixture { broker, client, url };
+    let engine = fx.engine(|c| {
+        c.external = true;
+        c.heartbeat.enabled = false;
+    });
+    for (attributes, named) in
+        [("", true), (r#","MessageAttributes":{"fanferro.id":{"Type":"String","Value":"the publisher's"}}"#, false)]
+    {
+        let notification = format!(
+            r#"{{"Type":"Notification","MessageId":"1","TopicArn":"arn:aws:sns:us-east-1:000000000000:orders","Message":"placed","Timestamp":"2026-12-15T00:00:00.000Z"{attributes}}}"#
+        );
+        fx.send(&signed(&notification)).await;
+        let record = engine.accept_records(lambda_records(&fx).await).unwrap().pop().unwrap();
+        let delivery = record.decode(Some(Instant::now() + Duration::from_secs(9))).await.unwrap();
+        assert!(delivery.unfetched(), "{:?}", delivery.decoded);
+        delivery.lease.requeue(Some(Duration::from_secs(60)), 1, None).await.unwrap();
+        let copy = fx.stored().pop().unwrap();
+        assert_eq!(copy.attributes.contains_key(reserved::SQS_ID), named, "{attributes}");
+        fx.client.backend().sqs.purge_queue(&fx.url).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(61)).await; // SQS takes a purge a minute
+    }
+    engine.close(true).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_external_engines_accept_records() {
     let fx = fixture(ClientConfig::default()).await;

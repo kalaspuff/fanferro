@@ -32,7 +32,7 @@ use crate::backend::{ReceivedMessage, SendRequest};
 use crate::error::{AwsError, AwsErrorKind, Error, Result};
 use crate::events::{Event, EventKind};
 use crate::retry::Backoff;
-use crate::transport::SQS_MAX_MESSAGE_SIZE;
+use crate::transport::{SQS_MAX_MESSAGE_SIZE, sns_notification};
 use crate::types::attributes::{MAX_ATTRIBUTES, attributes_encoded_len, make_numbers_sendable};
 use crate::types::text::is_sqs_safe_text;
 use crate::types::{AttributeValue, MessageAttributes, reserved};
@@ -718,9 +718,20 @@ impl Lease {
 
     /// Whether a copy, which gets an SQS id of its own, is to name this message's: only that tells an idempotency store
     /// that it knows a message without a publisher's id already (ADR 0028).
+    ///
+    /// Of a message that could not be read, for its payload or certificate, the attributes tell, also those in a
+    /// notification of SNS.
     fn names_sqs_id(&self, attributes: &MessageAttributes) -> bool {
-        let has_id =
-            || attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty());
+        let named = |attributes: &MessageAttributes| {
+            attributes.get(reserved::MESSAGE_ID).and_then(AttributeValue::as_text).is_some_and(|id| !id.is_empty())
+        };
+        let has_id = || {
+            let wrapped = || match sns_notification::unwrap(&self.message.body, sns_notification::SnsUnwrap::Auto) {
+                Ok(Some(document)) => named(&document.attributes),
+                _ => false,
+            };
+            named(attributes) || sns_notification::may_be_wrapped(&self.message.attributes) && wrapped()
+        };
         !attributes.contains_key(reserved::SQS_ID) && !self.identified.get().copied().unwrap_or_else(has_id)
     }
 

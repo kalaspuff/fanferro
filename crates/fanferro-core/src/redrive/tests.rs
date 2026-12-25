@@ -1605,8 +1605,9 @@ impl Rejected {
         self.plain.backend().sqs.send_message(&self.dlq, request).await.unwrap();
     }
 
-    /// Rejects every message of the source queue after `requeues` copies, as consumers do, for ever.
-    async fn reject(&self, requeues: u32, handled: &std::sync::atomic::AtomicUsize) {
+    /// Rejects every message of the source queue after `requeues` copies, as consumers do, for ever. The copies of
+    /// `full` messages name their first SQS id, and the dead letters leave out the attempt for want of a place.
+    async fn reject(&self, requeues: u32, full: bool, handled: &std::sync::atomic::AtomicUsize) {
         let sqs = &self.plain.backend().sqs;
         loop {
             let request = ReceiveRequest {
@@ -1635,6 +1636,12 @@ impl Rejected {
                     (reserved::DEAD_LETTER, AttributeValue::string(info.to_string()))
                 };
                 copy.attributes.insert(name.into(), value);
+                if full && attempt < requeues {
+                    let id = AttributeValue::string(message.message_id.clone());
+                    copy.attributes.entry(reserved::SQS_ID.into()).or_insert(id);
+                } else if full {
+                    copy.attributes.remove(reserved::ATTEMPT);
+                }
                 let url = if attempt < requeues { &self.orders } else { &self.dlq };
                 sqs.send_message(url, copy).await.unwrap();
                 sqs.delete_message_batch(&self.orders, vec![message.receipt_handle.clone()]).await.unwrap();
@@ -1646,20 +1653,24 @@ impl Rejected {
 #[tokio::test(start_paused = true)]
 async fn messages_that_fail_again_are_moved_once() {
     let reason = || Some(MessageFilter { reason: Some("boom".into()), ..MessageFilter::default() });
-    for (requeues, behind, lost, filter) in [
-        (0, 0, 0, None),
-        (1, 0, 0, None),
+    for (requeues, full, behind, lost, filter) in [
+        (0, false, 0, 0, None),
+        (1, false, 0, 0, None),
+        (1, true, 0, 0, None),
         // By the client's clock the copies were sent before the run started.
-        (1, 3600, 0, None),
-        (1, -3600, 0, None),
+        (1, false, 3600, 0, None),
+        (1, false, -3600, 0, None),
         // They fail for another reason than the filter's.
-        (0, 0, 0, reason()),
-        (1, 0, 0, reason()),
+        (0, false, 0, 0, reason()),
+        (1, false, 0, 0, reason()),
         // Stored by SQS, whose answers were lost.
-        (0, 0, 100, None),
-        (1, 0, 100, None),
+        (0, false, 0, 100, None),
+        (1, false, 0, 100, None),
     ] {
-        let case = format!("{requeues} requeues, clock {behind} s behind, {lost} lost, filter {}", filter.is_some());
+        let case = format!(
+            "{requeues} requeues, full: {full}, clock {behind} s behind, {lost} lost, filter {}",
+            filter.is_some()
+        );
         let fx = Rejected::new(behind, lost, "").await;
         for body in ["a", "b", "c"] {
             fx.dead_letter(body, body, None, None).await;
@@ -1668,7 +1679,7 @@ async fn messages_that_fail_again_are_moved_once() {
         let options =
             RedriveOptions { filter, wait_time: Duration::from_secs(2), max_per_second: Some(10.0), ..options() };
         let report = tokio::select! {
-            () = fx.reject(requeues, &handled) => unreachable!(),
+            () = fx.reject(requeues, full, &handled) => unreachable!(),
             report = fx.client.redrive(&fx.dlq, &options) => report.unwrap(),
             () = tokio::time::sleep(Duration::from_secs(300)) => panic!("{case}: did not end"),
         };
