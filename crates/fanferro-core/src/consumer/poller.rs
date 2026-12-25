@@ -7,7 +7,7 @@ use crate::backend::{ReceiveRequest, ReceivedMessage, VisibilityChange};
 use crate::events::{Event, EventKind};
 use crate::retry::sleep_or_cancel;
 
-use super::settle::unless_given_up;
+use super::settle::{entry_error, unless_given_up};
 use super::{EngineInner, PollerSlot};
 
 /// The least time between two receives of a loop that return nothing. A short poll (`wait_time` 0) of an empty
@@ -253,9 +253,17 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
             .collect();
         let releasing = inner.client.backend().sqs.change_visibility_batch(&inner.settings.queue_url, entries);
         // A stop that aborts the receives waits for them.
-        let results = unless_given_up(&inner.abort_token, releasing).await.unwrap_or_default();
+        let results = unless_given_up(&inner.abort_token, releasing).await;
         for (index, message) in messages.iter().enumerate() {
-            inner.report_release(&message.message_id, results.get(index).is_some_and(Result::is_ok));
+            let result = match &results {
+                Ok(results) => match results.get(index) {
+                    Some(Ok(_)) => Ok(()),
+                    Some(Err(entry)) => Err(entry_error("ChangeMessageVisibilityBatch", entry)),
+                    None => Err(crate::error::Error::Http("the answer of SQS does not tell of the message".into())),
+                },
+                Err(error) => Err(error.clone()),
+            };
+            inner.report_release(&message.message_id, &result);
         }
     }
 }

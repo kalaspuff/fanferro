@@ -34,7 +34,7 @@ pub mod records;
 mod reports;
 pub(crate) mod settle;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -299,6 +299,8 @@ pub(crate) struct EngineInner {
     /// Receipt handles of messages settled with a delete, which an engine with
     /// `external` messages records instead of sending (see [`ConsumerEngine::take_deleted`]).
     pub(crate) deleted: Mutex<Vec<String>>,
+    /// The leases whose messages the close handed back, or could not, while their handlers went on: it told of each.
+    pub(crate) reported_by_close: Mutex<HashSet<u64>>,
     /// How receiving goes (see [`ConsumerEngine::receive_health`]).
     health: Mutex<HealthState>,
     /// When an empty receive may look at the queue's counts again (`None`: never; see
@@ -738,17 +740,21 @@ impl EngineInner {
         });
     }
 
-    /// Counts a release that SQS answered, and reports one that succeeded (`message.released`): each of them, also of a
-    /// message whose handler ignored a stop, or that no handler saw.
-    pub(crate) fn report_release(&self, message_id: &str, released: bool) {
-        self.metrics.count_release(released);
-        if released {
-            self.client.events().emit(EventKind::MessageReleased, || {
-                Event::new(EventKind::MessageReleased, "message released")
-                    .field("queue", self.settings.queue_name())
-                    .field("sqs_message_id", message_id)
-            });
-        }
+    /// Counts a release and reports what became of it (`message.released` or `message.release_failed`): each of them,
+    /// also of a message whose handler ignored a stop, or that no handler saw.
+    pub(crate) fn report_release(&self, message_id: &str, result: &Result<()>) {
+        self.metrics.count_release(result.is_ok());
+        let kind = if result.is_ok() { EventKind::MessageReleased } else { EventKind::MessageReleaseFailed };
+        self.client.events().emit(kind, || {
+            let event = match result {
+                Ok(()) => Event::new(kind, "message released"),
+                Err(error) => {
+                    let text = "failed to hand a message back; it comes back when its visibility timeout runs out";
+                    Event::new(kind, text).error(error)
+                }
+            };
+            event.field("queue", self.settings.queue_name()).field("sqs_message_id", message_id)
+        });
     }
 
     /// Counts newly leased messages and reports them (`message.received`).
@@ -1231,6 +1237,7 @@ impl ConsumerEngine {
                 orphaned_receives_until: Mutex::new(None),
                 envelopes,
                 deleted: Mutex::new(Vec::new()),
+                reported_by_close: Mutex::default(),
                 health: Mutex::new(HealthState::new()),
                 next_look_at_counts: Mutex::new(Some(Instant::now())),
                 settings,
@@ -1517,7 +1524,7 @@ impl ConsumerEngine {
             }))
             .await;
             let mut replies = Vec::new();
-            for (_, entry) in remaining {
+            for (id, entry) in remaining {
                 if matches!(entry.status, LeaseStatus::Buffered | LeaseStatus::Active) {
                     let (reply, receiver) = tokio::sync::oneshot::channel();
                     let visible_until = self.inner.visible_until(&entry);
@@ -1529,12 +1536,14 @@ impl ConsumerEngine {
                     command.urgent = true;
                     command.visible_until = visible_until;
                     if queue.push(command).is_ok() {
-                        replies.push((entry.message, receiver));
+                        replies.push((id, entry.message, receiver));
                     }
                 }
             }
-            for (message, receiver) in replies {
-                self.inner.report_release(&message.message_id, matches!(receiver.await, Ok(Ok(()))));
+            for (id, message, receiver) in replies {
+                let result = receiver.await.unwrap_or_else(|_| Err(Error::Shutdown("the consumer is closed".into())));
+                self.inner.report_release(&message.message_id, &result);
+                self.inner.reported_by_close.lock().insert(id);
             }
         }
         if let Some(queue) = self.inner.settle_queue() {

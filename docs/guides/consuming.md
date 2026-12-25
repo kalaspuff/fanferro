@@ -133,8 +133,8 @@ slot to the next message right away; the automatic ack completes in the backgrou
 The settlement methods settle the message when they are called and return a `fanferro.Settlement`
 to await: awaiting it waits for SQS's confirmation and raises the settlement's error. A settlement
 the handler forgot to await is not lost: the consumer completes it after the handler returns (a
-FIFO group's next message waits for it as usual), reports a failure as `message.ack_failed`, and
-emits a `config.warning` naming the call. Await it anyway, to keep the handler's slot until the
+FIFO group's next message waits for it as usual), reports a failure as `message.ack_failed`
+(of `message.release()` as `message.release_failed`), and emits a `config.warning` naming the call. Await it anyway, to keep the handler's slot until the
 settlement is confirmed and to see its errors.
 
 Settle on the consumer's event loop: in a thread without one (`asyncio.to_thread`, an executor)
@@ -404,7 +404,7 @@ Shutdown follows `ShutdownPolicy`:
 5. pending acks are flushed: automatic acks run in the background and complete, and so does a
    settlement that started (`await message.ack()`...) even if its handler was cancelled. They take
    milliseconds; while SQS does not answer, the stop waits about 10 s more for them (14 s at most; after `drain_timeout` where a handler awaits its settlement), and messages whose settlement
-   got no answer (`message.ack_failed` for an ack) may be received again. With `auto_ack=False` and
+   got no answer (`message.ack_failed` for an ack, `message.release_failed` for one that is handed back) may be received again. With `auto_ack=False` and
    [`idempotent()`](patterns.md#idempotent-consumer-inbox), the store is told within the same time what became of the messages that were left.
 
 A handler that should not start something new then, or that waits for something and can hand its message back at once

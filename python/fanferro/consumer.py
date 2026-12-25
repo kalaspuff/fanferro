@@ -475,12 +475,16 @@ class _Slot:
 
 
 def _reported(message: Message[Any], error: BaseException) -> bool:
-    """Whether the engine emitted ``message.ack_failed`` for ``error`` itself, as it does for each delete that fails.
+    """Whether the engine reported ``error`` itself, as it does for each delete or release that fails.
 
-    Not when nothing was deleted: a message settled twice, or a claim on it that could not be kept.
+    (``message.ack_failed`` and ``message.release_failed``.) Not when nothing was deleted: a message settled twice, or a
+    claim on it that could not be kept.
     """
-    deleted = message.outcome in ("acked", "discarded") and isinstance(message.delivery, Delivery)
-    return deleted and not isinstance(error, LeaseError)
+    if not isinstance(message.delivery, Delivery):
+        return False
+    if message.outcome == "released":
+        return True  # also with a LeaseError: SQS did not take it before the visibility ran out
+    return message.outcome in ("acked", "discarded") and not isinstance(error, LeaseError)
 
 
 class _Settler:
@@ -2970,7 +2974,7 @@ class Consumer:
         """Completes the settlements the handler started (``message.ack()``...) but did not await.
 
         Each one is waited for (a sequenced group's next message waits for its confirmation), a
-        failure is reported like a failed automatic ack (``message.ack_failed``), and a
+        failure is reported like a failed automatic ack (``message.ack_failed``, or ``message.release_failed``), and a
         ``config.warning`` names the call.
         """
         settlements = message._settlements
@@ -3267,6 +3271,8 @@ class Consumer:
                     exception=settle_error,
                 )
         except FanferroError as settle_error:
+            if operation == "release" and _reported(message, settle_error):
+                return
             self._emit(
                 EventKind.CONSUMER_ERROR,
                 f"failed to settle message ({operation}); it will be redelivered after its visibility timeout",

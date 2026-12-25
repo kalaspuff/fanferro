@@ -7,8 +7,8 @@ Everything notable is an `Event` of a stable `EventKind` (`"message.acked"`, `"l
 `fanferro events`). Events carry `level`, `message`, `time`, structured `fields` (`queue`,
 `message_id`, `sqs_message_id`, `message_type`, `attempt`, `duration`, ...), `error` details and,
 for Python-side failures, the `exception`. `queue` and `dead_letter_queue` are names in every event
-of a consumer and its messages, so that one search finds them all; durations are in seconds. A `message.ack_failed` of a delete that
-SQS refused or did not answer has `queue` and `sqs_message_id` only: look for the message's other events by the latter. It
+of a consumer and its messages, so that one search finds them all; durations are in seconds. A `message.ack_failed` or
+`message.release_failed` of a call that SQS refused or did not answer has `queue` and `sqs_message_id` only: look for the message's other events by the latter. It
 may have no `message.processed`, as when the consumer waited for the delete to keep a FIFO group in order.
 
 Kinds that nobody logs or hooks are never produced (the Rust core checks a flag per kind).
@@ -141,7 +141,7 @@ all. The ones to alert on:
   takes nothing, `dead_letter_failing_since` in `health().consumers[...]` tell;
 - `ack_failures`, `requeue_failures`: the delete after a handler, or a copy or the delete after it, failed, so the message comes
   back and may be processed twice; `retry_failures` and `release_failures`: the visibility change
-  failed, so the message comes back only when its visibility timeout runs out.
+  failed, so the message comes back only when its visibility timeout runs out (the event `message.release_failed` says which message was not released).
 - `leases_lost`, `leases_lapsed` and `leases_expired`: a message may be processed twice (its receipt handle became
   invalid, its visibility ran out while it was held, or its handler outlasted `Heartbeat(max_duration=)`: the events `lease.lost`,
   `lease.lapsed` and `lease.expired` say which message). Without heartbeats a lapse is noticed only as the handler ends, and in
