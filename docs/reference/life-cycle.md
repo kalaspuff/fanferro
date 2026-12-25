@@ -32,6 +32,8 @@ Three rules hold for all of them:
   handler. So does `client.close()`, also when a method of a running outbox relay's store awaits it. Await them there
   directly. Through a task made for the call (`asyncio.gather()`, a task group) it waits for itself, since fanferro cannot
   tell that anyone waits for that task: a handler until the `drain_timeout` cancels it, a store for 30 seconds.
+* `client.stop()` and a signal stop the consumers that `client.run()` started. One that the application stopped and
+  started again itself goes on, until the application or `client.close()` stops it.
 * `pause()` holds until `resume()`, over a restart too. `consumer.health().paused` tells.
 * `client.remove()` is for a consumer that is not to run again: a stopped one keeps the client not ready. It leaves
   `client.consumers`, `client.health()` and `client.metrics()`, and a `client.run()` called before does not start it.

@@ -226,12 +226,12 @@ class _Run:
 
     async def start(self, consumer: Consumer) -> None:
         if consumer.state in ("created", "stopped"):  # else its start is refused, and another run may have it
-            consumer._run_by = self
+            consumer._start_for = self
             self._started.append(consumer)
         await consumer.start()
 
     def started(self) -> list[Consumer]:
-        """The consumers it starts or started, without those that another run has started since."""
+        """The consumers it starts or started, without those that something else has started since."""
         return [consumer for consumer in self._started if consumer._run_by is self]
 
     async def stop_consumer(self, consumer: Consumer) -> None:

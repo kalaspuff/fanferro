@@ -894,7 +894,8 @@ class Consumer:
         self._dispatched: tuple[float, float] | None = None  # when the dispatcher last ran: monotonic, wall
         self._failure: BaseException | None = None  # why it stopped by itself: a failed start or receive
         self._starting: asyncio.Future[None] | None = None  # resolved when a start ends
-        self._run_by: object = None  # the latest client.run() that started it, which stops it too
+        self._start_for: object = None  # the client.run() that is about to start it
+        self._run_by: object = None  # that started it last, and stops it too; None: the application did
         # The drain timeout and abort_receives of a stop that began while the consumer was starting.
         self._stops_when_started: list[tuple[float | EllipsisType | None, bool | None]] = []
         self._pending_runs: weakref.WeakSet[PendingRun] = weakref.WeakSet()  # calls of run() that have not begun
@@ -1121,11 +1122,13 @@ class Consumer:
             starting.set_result(None)
 
     def _begin_start(self) -> None:
+        run, self._start_for = self._start_for, None
         if self._state not in ("created", "stopped"):
             raise ConsumerStateError(f"consumer {self.name!r} is {self._state}")
         if not len(self.router):
             raise ConsumerStateError(f"consumer {self.name!r} has no routes; add a handler or routes")
         self._state = "starting"
+        self._run_by = run
         self._failure = None
         self._dispatched = None
         self._stops_when_started = []

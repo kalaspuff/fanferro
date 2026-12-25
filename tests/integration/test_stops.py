@@ -991,6 +991,27 @@ async def test_a_run_of_a_relay_that_was_stopped_first_ends(memory_client: fanfe
         assert relay.state == "created"
 
 
+@pytest.mark.parametrize("by", ["start", "run"])
+async def test_a_consumer_that_the_application_started_again_is_its_own(
+    by: str, memory_client: fanferro.Client
+) -> None:
+    async def handle(message: fanferro.Message[Any]) -> None:
+        pass
+
+    first, second = (memory_client.consumer(memory_client.queue(n), handle, wait_time=1) for n in ("a", "b"))
+    async with memory_client:
+        run = asyncio.create_task(memory_client.run(first, second))
+        await wait_for(lambda: second.state == "running")
+        await second.stop()
+        again = asyncio.create_task(getattr(second, by)())
+        await wait_for(lambda: second.state == "running")
+        memory_client.stop()
+        await asyncio.wait_for(run, 10)
+        assert (first.state, second.state) == ("stopped", "running")
+        await second.stop()
+        await asyncio.wait_for(again, 10)
+
+
 async def _ends(run: Coroutine[Any, Any, None]) -> None:
     """Runs what might wait for itself, and ends it if it does."""
     task = asyncio.create_task(run)
