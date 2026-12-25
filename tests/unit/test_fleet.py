@@ -340,12 +340,14 @@ def _problems(report: Report) -> list[str]:
         Plan(outage=300, lasts=300, messages=120),
         # Until SQS moves them: each of them is left for five minutes, twenty times.
         Plan(processes=1, on_exhausted="leave", failing=0.4, failures=(99,), messages=30, groups=3),
+        # Each process sees a failing message again only after most of an hour, and must not have forgotten it.
+        Plan(seed=2, processes=9, on_exhausted="leave", max_attempts=4, failing=0.4, groups=2),
         # A stop hands back what its consumer prefetched.
         Plan(fifo=False, max_receive_count=5, max_attempts=1, on_exhausted="discard", deployments=5, concurrency=1),
         # And a crash costs the message, those prefetched and those behind it a receive.
         Plan(crashes=10, store=True, max_attempts=2, failing=0),
     ],
-    ids=["an outage", "left in the queue", "deployments", "crashes"],
+    ids=["an outage", "left in the queue", "left in the queue of many", "deployments", "crashes"],
 )
 def test_receives_that_no_handler_saw_do_not_use_a_message_up(plan: Plan) -> None:
     # Only the process that handed a message back knows that its receive was no attempt: another one gave it up.

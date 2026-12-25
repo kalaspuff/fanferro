@@ -2564,7 +2564,7 @@ async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
         c.max_pollers = Some(8);
         c.extra_poller_slots = 5;
     });
-    engine.inner.receive_one_by_one();
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE);
     let (took, _) = handle(&engine, 300, 5, Duration::from_millis(1)).await;
     assert_eq!(slow.receives.take_peak(), 8);
     assert!(took < Duration::from_millis(800), "took {took:?}");
@@ -3078,6 +3078,33 @@ async fn messages_behind_one_that_keeps_coming_back_are_not_received_with_it() {
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(engine.drain_buffered().len(), 3);
+    engine.close(true).await;
+}
+
+#[tokio::test]
+async fn a_message_that_has_long_been_coming_back_keeps_receives_at_one_for_longer() {
+    // Of many processes each gets it only now and then: after 15 minutes they received those behind it along again.
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    for body in ["failing", "second"] {
+        fixture.send(body).await;
+    }
+    let engine = fixture.engine(|_| {});
+    let received: Vec<_> = collect(&engine, 2).await.iter().map(|delivery| delivery.message().clone()).collect();
+    let window = |count: u32, minutes: i64, one: bool| {
+        let now = time::OffsetDateTime::now_utc();
+        let mut messages = received.clone();
+        messages[0].system.approximate_receive_count = count;
+        messages[0].system.approximate_first_receive_timestamp = Some(now - time::Duration::minutes(minutes));
+        poller::one_by_one_for(&messages[..if one { 1 } else { 2 }], one, now).map(|window| window.as_secs() / 60)
+    };
+    assert_eq!(window(2, 40, false), None);
+    for one in [false, true] {
+        assert_eq!([-5, 1, 40, 600].map(|minutes| window(3, minutes, one)), [15, 15, 40, 60].map(Some));
+    }
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE_AT_MOST);
+    let until = *engine.inner.one_by_one_until.lock();
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE);
+    assert_eq!(*engine.inner.one_by_one_until.lock(), until, "a younger message cut it short");
     engine.close(true).await;
 }
 

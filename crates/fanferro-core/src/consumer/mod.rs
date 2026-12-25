@@ -599,9 +599,10 @@ impl EngineInner {
         if one_by_one { 1 } else { usize::from(self.settings.batch_size) }
     }
 
-    /// Receives one message at a time for a while.
-    fn receive_one_by_one(&self) {
-        *self.one_by_one_until.lock() = Some(Instant::now() + poller::ONE_BY_ONE);
+    /// Receives one message at a time for `window`, or for as long as it was to do so already.
+    fn receive_one_by_one(&self, window: Duration) {
+        let mut until = self.one_by_one_until.lock();
+        *until = (*until).max(Some(Instant::now() + window));
     }
 
     /// Starts another receive loop after a full receive, if the in-flight slots of another one are

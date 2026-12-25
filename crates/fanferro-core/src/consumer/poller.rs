@@ -1,5 +1,6 @@
 //! Receive loops.
 
+use time::OffsetDateTime;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
@@ -22,11 +23,15 @@ const EXTRA_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 /// long poll that is sent while the network is gone would find out 35 s later that it has long been back.
 const PROBE_WAIT_TIME: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// How long a consumer of a FIFO queue receives one message at a time after one that holds up others came back. It
-/// outlasts a retry's delay by default (5 minutes at most), so that a message that keeps coming back keeps it so.
-/// Retries further apart cost those behind it a receive each: a few, for which the consumer is not
-/// slowed for hours.
+/// How long at least a consumer of a FIFO queue receives one message at a time after one that holds up others came
+/// back. It outlasts a retry's delay by default (5 minutes at most), so that a message that keeps coming back keeps it
+/// so.
 pub(super) const ONE_BY_ONE: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// How long at most. In between it is as long as the message has been coming back: of many processes, each gets it
+/// only now and then, so the longer it goes on, the longer until this one sees it again. Retries further apart cost those
+/// behind it a receive each: a few, for which the consumer is not slowed for hours.
+pub(super) const ONE_BY_ONE_AT_MOST: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// One receive loop. Runs until the engine's receive token is cancelled; an `extra` loop (see
 /// [`EngineInner::add_poller`]) ends earlier, at its first receive that does not come back full
@@ -144,8 +149,10 @@ pub(crate) async fn poll_loop(slot: PollerSlot, extra: bool) {
                         .field("queue", inner.settings.queue_name())
                         .field("count", messages.len())
                 });
-                if inner.settings.fifo && holds_up_others(&messages, batch_size == 1) {
-                    inner.receive_one_by_one();
+                if inner.settings.fifo
+                    && let Some(window) = one_by_one_for(&messages, batch_size == 1, OffsetDateTime::now_utc())
+                {
+                    inner.receive_one_by_one(window);
                 }
                 let full = messages.len() == batch_size;
                 permits.truncate(messages.len());
@@ -268,12 +275,22 @@ async fn release_now(inner: &EngineInner, messages: Vec<ReceivedMessage>) {
     }
 }
 
-/// Whether a message that keeps coming back brought others of its group along, which go back with it (or would have,
-/// if the receive had asked for more than one).
-fn holds_up_others(messages: &[ReceivedMessage], one: bool) -> bool {
-    messages.iter().enumerate().any(|(index, message)| {
+/// How long to receive one message at a time, if one that keeps coming back brought others of its group along, which go
+/// back with it (or would have, if the receive had asked for more than one).
+pub(super) fn one_by_one_for(
+    messages: &[ReceivedMessage],
+    one: bool,
+    now: OffsetDateTime,
+) -> Option<std::time::Duration> {
+    let holds_up_others = messages.iter().enumerate().filter(|(index, message)| {
         let group = &message.system.message_group_id;
         message.system.approximate_receive_count > 2
             && (one || messages[index + 1..].iter().any(|later| later.system.message_group_id == *group))
-    })
+    });
+    let windows = holds_up_others.map(|(_, message)| {
+        let first = message.system.approximate_first_receive_timestamp;
+        let coming_back = first.and_then(|first| (now - first).try_into().ok()).unwrap_or_default();
+        ONE_BY_ONE_AT_MOST.min(ONE_BY_ONE.max(coming_back))
+    });
+    windows.max()
 }
