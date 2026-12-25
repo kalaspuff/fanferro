@@ -545,12 +545,13 @@ class _Settler:
         reason: str,
         error: BaseException | None,
         delay: float | None = None,
+        failure: dict[str, str] | None = None,
     ) -> None:
         """Applies a failure action to an already-begun settlement (sets the final outcome); ``delay`` is a retry's."""
         backoff = self._consumer.retry_policy.backoff
         if action == "dead_letter":
             message.outcome = "dead_lettered"
-            await self.dead_letter(message, reason, error)
+            await self.dead_letter(message, reason, error, failure)
         elif action == "discard":
             message.outcome = "discarded"
             await self.discard(message, reason)
@@ -581,7 +582,14 @@ class _Settler:
                 message.outcome = "retried"
                 self._consumer._warn_of_refused_copy(message)
 
-    async def dead_letter(self, message: Message[Any], reason: str, error: BaseException | None) -> None:
+    async def dead_letter(
+        self,
+        message: Message[Any],
+        reason: str,
+        error: BaseException | None,
+        failure: dict[str, str] | None = None,
+    ) -> None:
+        """Forwards the message; ``failure`` describes the error of an earlier try that SQS refused."""
         consumer = self._consumer
         if not self._has_dead_letter_queue():
             fallback = consumer.dead_letter_policy.on_missing_queue
@@ -617,15 +625,23 @@ class _Settler:
             details["message_type"] = message.type
         if message.id:
             details["message_id"] = message.id
-        if error is not None and consumer.dead_letter_policy.include_error:
+        failure = failure or {}
+        if error is not None:
             info = error_details(error)
-            details["error_type"] = info["error_type"]
-            details["error_message"] = info["error_message"]
+            failure = {"error_type": info["error_type"], "error_message": info["error_message"]}
+        if consumer.dead_letter_policy.include_error:
+            details |= failure
         details = {name: as_encodable(value) for name, value in details.items()}
         # A handler that waits for it keeps its slot, which others could use while the dead-letter queue is out.
         slot: _Slot | None = message._slot
         patient = slot is None or not slot.held
-        await self._call(message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient))
+        try:
+            await self._call(
+                message, lambda delivery: delivery.dead_letter(as_encodable(reason), details, patient=patient)
+            )
+        except FanferroError:
+            consumer._note_refused(message, reason, failure)
+            raise
 
     async def release(self, message: Message[Any]) -> None:
         await self._call(message, lambda delivery: delivery.release())
@@ -1030,6 +1046,8 @@ class Consumer:
         # while an earlier message of its group was retried (by SQS message id).
         self._handed_back: dict[str, int] = {}
         self._tried: dict[str, None] = {}  # messages whose last attempt failed here (see _used_up())
+        # Messages that were to be dead-lettered and could not be: the reason and the error (by SQS message id).
+        self._refused: dict[str, tuple[str, dict[str, str]]] = {}
         self._receives_end_first = False  # the queue's maxReceiveCount is below RetryPolicy.max_attempts
         self._copy_refused = False  # reported: SQS takes no copies of messages larger than its queue's limit
         self._no_copies_until = 0.0  # monotonic: the consumer may not send to its queue
@@ -2565,13 +2583,34 @@ class Consumer:
             if len(self._tried) > _MAX_HANDED_BACK:
                 del self._tried[next(iter(self._tried))]
 
+    def _note_refused(self, message: Message[Any], reason: str, failure: dict[str, str]) -> None:
+        """Remembers why a message was to be dead-lettered that stays in its queue, as that failed."""
+        if message.sqs_message_id is not None:
+            self._refused[message.sqs_message_id] = (reason, failure)
+            if len(self._refused) > _MAX_HANDED_BACK:
+                del self._refused[next(iter(self._refused))]
+
+    async def _give_up(self, message: Message[Any]) -> None:
+        """Settles a message that came back after its last attempt.
+
+        One that was to be dead-lettered then still is, for the same reason: ``on_exhausted`` may drop it.
+        """
+        refused = self._refused.pop(message.sqs_message_id or "", None)
+        if refused is None:
+            await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", None)
+        else:
+            reason, failure = refused
+            await self._apply_action(message, "dead_letter", reason, None, failure=failure)
+
     async def _handle(self, message: Message[Any], slot: _Slot) -> None:
         """Routes, decodes and runs the handler while holding ``slot``, then settles without it."""
         # With on_exhausted="retry", retries go on past max_attempts: the handler runs each time.
         if self._used_up(message) and self.dead_letter_policy.on_exhausted != "retry":
             slot.release()
-            await self._apply_action(message, self.dead_letter_policy.on_exhausted, "maximum attempts exceeded", None)
+            await self._give_up(message)
             return
+        if self._refused:
+            self._refused.pop(message.sqs_message_id or "", None)  # this attempt decides anew
         route = self.router.resolve(message, self._client.types)
         if route is None:
             self._stats.unroutable += 1
@@ -3048,12 +3087,13 @@ class Consumer:
         reason: str,
         error: BaseException | None,
         delay: float | None = None,
+        failure: dict[str, str] | None = None,
     ) -> None:
         if message.settled:
             return
         message._begin("retried")
         try:
-            await self._settler_of(message).perform(message, action, reason, error, delay)
+            await self._settler_of(message).perform(message, action, reason, error, delay, failure)
         except (LeaseError, ShutdownError) as settle_error:
             self._emit(
                 EventKind.MESSAGE_ACK_FAILED,
