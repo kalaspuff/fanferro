@@ -1421,6 +1421,9 @@ class Client:
                 if not cancelled:
                     await self._other_consumers_ended(run)
             finally:
+                for relay in run.relaying if consumers else ():
+                    if relay.client is not self:  # which counts its own consumers only
+                        relay._emptied_after = -1
                 try:
                     await _end_relays(run.relaying, one_more=not run.forced)
                 finally:

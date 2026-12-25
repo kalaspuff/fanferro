@@ -70,8 +70,8 @@ the consumers (`client.run()` without arguments runs both), or in a task of its 
 * A `client.run()` whose consumers were all stopped one by one goes on until `client.stop()` or a signal.
 * `client.stop()` ends the calls of `client.run()`. Consumers and relays that the application runs itself
   (`consumer.run()`, `consumer.start()`, `relay.run()`) end with their own `stop()` or with `client.close()`.
-* `client.close()` stops the relays after the consumers, with one more round for what the last handlers added, also those
-  of a consumer that was stopped before.
+* `client.close()` stops the relays that still run after the consumers, with one more round for what the last handlers
+  added, also those of a consumer that was stopped before.
   When whoever waits for it is cancelled, both still stop in this order: a `relay.run()` goes on until the consumers have
   drained.
 * `client.close()` may be called by a handler or by an event hook. It ends the client also inside nested

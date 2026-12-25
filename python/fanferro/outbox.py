@@ -1215,8 +1215,10 @@ class OutboxRelay:
         self._stopped = asyncio.Event()
         self._one_more = False
         """Whether to run a last round once :meth:`stop` was called."""
-        self._consumers_ended = 0
-        """How many consumers of the client had stopped when the relay last looked for records."""
+        self._round_after = 0
+        """How many consumers of the client had stopped when the last round began."""
+        self._emptied_after = 0
+        """How many of them when a round last found no records left."""
         self._hurried = False
         """Whether :meth:`run` was cut off: no further round follows."""
         self._state: RelayState = "created"
@@ -1454,24 +1456,24 @@ class OutboxRelay:
         return count
 
     async def _run_round(self) -> int:
+        self._round_after = self._ended_consumers()
         await self._mark_again()
         self._progressed()
         deadline = None if self.round_timeout is None else asyncio.get_running_loop().time() + self.round_timeout
         clock = asyncio.timeout_at(deadline)
         self._calling = "claim_batch"
-        earlier, self._consumers_ended = self._consumers_ended, self._ended_consumers()
         try:
             async with clock:
                 records = list(await self._answer(self.store.claim_batch(self._claims())))
-        except BaseException as error:
-            self._consumers_ended = earlier  # it has seen nothing
-            if not isinstance(error, TimeoutError) or not clock.expired():
+        except TimeoutError as error:
+            if not clock.expired():
                 raise
             raise TimeoutError(
                 f"the outbox store did not answer claim_batch() within {self.round_timeout:g} s (round_timeout)"
             ) from error
         self._progressed()
         if not records:
+            self._emptied_after = self._round_after
             self._waiting = self._further = 0
             self._forget_troubles()
             if not self._troubles:  # else another relay may hold the records that could not be published
@@ -1951,12 +1953,14 @@ class OutboxRelay:
     def _stop_for_run(self, *, one_more: bool = False) -> None:
         """:meth:`stop`, called by what ran the relay: a :meth:`Client.run` called since may start it again.
 
-        ``one_more``: after one more round if a consumer has stopped since the relay last looked for records, for
-        what its last handlers added.
+        ``one_more``: after one more round for what the last handlers of the consumers added, unless a round has found
+        no records left since a consumer last stopped.
         """
         self._stop_pending_runs()
-        if one_more and self._state in ("running", "stopping"):
-            self._one_more = self._one_more or self._ended_consumers() != self._consumers_ended
+        if one_more and self._state == "running":
+            self._one_more = self._ended_consumers() != self._emptied_after
+        elif one_more and self._state == "stopping" and self._ended_consumers() != self._round_after:
+            self._one_more = True  # the round in progress may have looked before
         if self._state == "running":
             self._state = "stopping"
             self._limit_answers()
