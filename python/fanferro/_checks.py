@@ -140,8 +140,8 @@ def _misfit(value: object, annotation: Any) -> str | None:
         kind, arguments = typing.get_origin(member) or member, typing.get_args(member)
         if not arguments or not isinstance(kind, type) or not issubclass(kind, Iterable):
             continue
-        if issubclass(kind, Mapping) and isinstance(value, Mapping):
-            for key, item in value.items():
+        if issubclass(kind, Mapping):
+            for key, item in value.items() if isinstance(value, Mapping) else ():
                 if not _matches(key, arguments[0]):
                     return f"{_got(key)} as a key"
                 if not _matches(item, arguments[1]):
