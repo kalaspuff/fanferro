@@ -54,7 +54,10 @@ During 0.x only the latest minor release receives fixes.
   or ends the process. Annotate the collections of messages from other trust domains with
   `pydantic.FailFast()` (`Annotated[list[Item], FailFast()]`), which stops at the first wrong item, or
   use msgspec structs or dataclasses, whose codecs stop there anyway. Values senders choose are
-  bounded where fanferro keeps them: a `fanferro.attempt` counts as 0 to 1,000,000,000 attempts,
+  bounded where fanferro keeps them: a `fanferro.attempt` counts as 0 to 1,000,000,000 attempts (its
+  own envelopes publish none, but whoever may call `sqs:SendMessage` on the queue, or `sns:Publish` on a topic whose
+  subscription uses raw message delivery, can set it, and so have that message of theirs given up after
+  fewer attempts, in every such queue of the topic),
   cached decoders are capped per content type, and idempotency keys of ids longer than 200 characters
   are their SHA-256.
 * **What a message can cost**: a message is at most 1 MiB, but one that points to a payload in S3

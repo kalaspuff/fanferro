@@ -4029,12 +4029,13 @@ async fn a_consumer_at_the_in_flight_limit_says_why_it_receives_nothing() {
 #[tokio::test(start_paused = true)]
 async fn an_idle_consumer_reads_the_counts_of_its_queue_rarely() {
     use crate::backend::testing::FailingQueueAttributes;
-    for (denied, reads) in [(false, 13), (true, 1)] {
+    let refused = [("", 13), ("AccessDenied", 1), ("ExpiredToken", 13), ("SignatureDoesNotMatch", 13)];
+    for (code, reads) in refused {
         let broker = MemoryBroker::new("us-east-1", "000000000000");
         let mut backend = broker.backend();
-        let failures = if denied { usize::MAX } else { 0 };
+        let failures = if code.is_empty() { 0 } else { usize::MAX };
         let attributes = FailingQueueAttributes::new(backend.sqs.clone(), failures);
-        let attributes = Arc::new(attributes.with_error(AwsErrorKind::AccessDenied, "AccessDenied"));
+        let attributes = Arc::new(attributes.with_error(AwsErrorKind::AccessDenied, code));
         backend.sqs = attributes.clone();
         let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
         client.events().set_enabled(&[EventKind::ReceiveInFlightLimit, EventKind::ReceiveFailed]);
@@ -4042,8 +4043,9 @@ async fn an_idle_consumer_reads_the_counts_of_its_queue_rarely() {
         let fx = Fixture { broker, client, url };
         let engine = fx.engine(|config| config.pollers = 3);
         tokio::time::sleep(Duration::from_secs(3610)).await;
-        // Once in five minutes for all pollers; a consumer that may not read them stops asking.
-        assert_eq!(attributes.calls.load(Ordering::SeqCst), reads, "denied: {denied}");
+        // Once in five minutes for all pollers; a consumer that may not read them stops asking, but
+        // not one whose credentials are refused, as they are renewed.
+        assert_eq!(attributes.calls.load(Ordering::SeqCst), reads, "{code}");
         assert!(fx.client.events().drain(100).is_empty());
         engine.close(true).await;
     }
