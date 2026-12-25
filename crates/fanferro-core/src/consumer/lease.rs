@@ -132,6 +132,8 @@ pub struct Lease {
     /// When the message becomes visible by itself, once the lease was left (see [`Lease::leave`]).
     left: Mutex<Option<Instant>>,
     settled: AtomicBool,
+    /// See [`Lease::copy_refused`].
+    copy_refused: AtomicBool,
     /// The next settlement is awaited by a handler (see [`Lease::mark_awaited`]).
     awaited: AtomicBool,
     /// How many settlements are awaited, when everything that could settle waits (0: unknown;
@@ -199,6 +201,7 @@ impl Lease {
             settling: Mutex::new(None),
             left: Mutex::new(None),
             settled: AtomicBool::new(false),
+            copy_refused: AtomicBool::new(false),
             awaited: AtomicBool::new(false),
             waiting_handlers: AtomicUsize::new(0),
         }
@@ -212,6 +215,11 @@ impl Lease {
     /// Whether the lease has been settled (or settlement has started).
     pub fn is_settled(&self) -> bool {
         self.settled.load(Ordering::SeqCst)
+    }
+
+    /// Whether [`Lease::requeue`] made the message itself visible again, as SQS refused its copy for its size.
+    pub fn copy_refused(&self) -> bool {
+        self.copy_refused.load(Ordering::SeqCst)
     }
 
     /// Current status.
@@ -429,6 +437,11 @@ impl Lease {
     /// Makes the message visible again after `delay` (retry with backoff).
     pub async fn nack(&self, delay: Duration) -> Result<()> {
         self.begin(false).await?;
+        self.go_back(delay).await
+    }
+
+    /// [`Lease::nack`] once its settlement began.
+    async fn go_back(&self, delay: Duration) -> Result<()> {
         self.inner.after_extension(self.id).await;
         let delay = self.cap_visibility(self.inner.visibility_floor(delay));
         let result = self.settle(SettleKind::Visibility(delay)).await;
@@ -646,7 +659,11 @@ impl Lease {
 
     /// Sends a copy of the message back to the queue with an incremented attempt counter
     /// (and optional delay on standard queues), then deletes the original.
-    pub async fn requeue(&self, delay: Option<Duration>, attempt: u32) -> Result<()> {
+    ///
+    /// SQS refuses a copy that is larger than the queue's `MaximumMessageSize`, which limits what is sent, not what SNS
+    /// delivers (nor what was sent before it was lowered). Then the message goes back itself, after `otherwise` or the
+    /// same delay ([`Lease::copy_refused`]).
+    pub async fn requeue(&self, delay: Option<Duration>, attempt: u32, otherwise: Option<Duration>) -> Result<()> {
         self.begin(true).await?;
         let message = &self.message;
         let mut attributes = message.attributes.clone();
@@ -672,6 +689,13 @@ impl Lease {
                 Err(error) => Err(error),
             }
         };
+        if refusal(&result) == Some(TOO_LARGE) {
+            self.copy_refused.store(true, Ordering::SeqCst);
+            if let Some(entry) = self.inner.leases.lock().get_mut(&self.id) {
+                entry.deleting = false; // as a retry's: no extension after it
+            }
+            return self.go_back(otherwise.or(delay).unwrap_or_default()).await;
+        }
         self.finish(Outcome::Requeued, &result);
         if result.is_ok() {
             self.inner.client.events().emit(EventKind::MessageRequeued, || {

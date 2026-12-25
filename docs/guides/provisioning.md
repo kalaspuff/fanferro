@@ -295,7 +295,8 @@ the team that subscribed.
 `max_message_size`, `encryption` (`Kms(key_id, data_key_reuse)` or `SqsManagedEncryption()`),
 `content_based_deduplication`, `deduplication_scope`, `fifo_throughput_limit`, `policy`,
 `redrive_allow_policy`, `extra` (raw AWS names). `max_message_size` limits what is sent to the queue, not
-what SNS delivers there: a longer message published to a topic arrives all the same.
+what SNS delivers there: a longer message published to a topic arrives all the same (its consumer cannot send
+[copies](failure-handling.md#retry-strategies) of it back to the queue, though).
 `TopicAttributes`: `display_name`, `encryption`, `content_based_deduplication`, `tracing`
 (`"Active"` for X-Ray), `signature_version`, `max_message_size`, `fifo_throughput_scope`,
 `policy`, `delivery_policy`, `archive_policy`, `extra`.
