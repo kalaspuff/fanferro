@@ -128,6 +128,30 @@ async def test_the_copy_of_a_dead_letter_is_stored_before_the_original_is_delete
     assert len(await direct.queue(dead_letter.name).peek()) == 1
 
 
+async def test_messages_whose_payload_is_still_fetched_at_a_stop_count_as_consumed(
+    proxy: FaultProxy, name: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``messaging.client.consumed.messages`` agrees with ``messages_received`` once the consumer stopped."""
+    consumed: list[int] = []
+    async with connect(proxy, large_payloads=offload(), timeouts=fanferro.Timeouts(read=20)) as client:
+        monkeypatch.setattr(client._telemetry, "record_consumed", lambda _, count: consumed.append(count))
+        queue = client.queue(name("q"))
+        proxy.fail("s3:GetObject", Fault("hang"))
+
+        async def handle(message: fanferro.Message[Any]) -> None:
+            pass
+
+        shutdown = fanferro.ShutdownPolicy(drain_timeout=0)
+        consumer = client.consumer(queue, handle, wait_time=1, shutdown=shutdown)
+        await consumer.start()
+        await queue.send({"text": "small"})
+        await wait_for(lambda: consumer.stats().processed == 1, timeout=10)
+        await queue.send({"text": "x" * 300_000})
+        await wait_for(lambda: bool(proxy.of("s3:GetObject")), timeout=10)
+        await consumer.stop()
+        assert consumer.stats().engine.messages_received == sum(consumed) == 2
+
+
 @pytest.mark.parametrize("kind", ["empty", "html-200", "bad-json", "html-502", "html-429", "html-404", "html-403"])
 async def test_errors_name_what_answered_instead_of_aws(kind: Kind, proxy: FaultProxy, name: Any) -> None:
     async with connect(proxy, aws_retry=dataclasses.replace(RETRY, max_attempts=1)) as client:

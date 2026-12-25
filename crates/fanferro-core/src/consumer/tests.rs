@@ -8,8 +8,8 @@ use super::*;
 use crate::backend::memory::MemoryBroker;
 use crate::backend::memory::faults::Fault;
 use crate::backend::testing::{
-    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, Operation,
-    SlowBatches, SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
+    DeleteFailure, FailingDeletes, FailingVisibility, LostVisibilityAnswers, OddReceive, OddReceives, OddSends,
+    Operation, SlowBatches, SlowDownloads, SlowReceives, SlowSettlements, StuckVisibility, allow_topics,
 };
 use crate::backend::{SendRequest, StringMap};
 use crate::client::ClientConfig;
@@ -2762,7 +2762,7 @@ async fn receives_of_one_message_overlap_as_far_as_max_pollers_says() {
         c.max_pollers = Some(8);
         c.extra_poller_slots = 5;
     });
-    engine.inner.receive_one_by_one();
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE);
     let (took, _) = handle(&engine, 300, 5, Duration::from_millis(1)).await;
     assert_eq!(slow.receives.take_peak(), 8);
     assert!(took < Duration::from_millis(800), "took {took:?}");
@@ -3276,6 +3276,53 @@ async fn messages_behind_one_that_keeps_coming_back_are_not_received_with_it() {
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(engine.drain_buffered().len(), 3);
+    engine.close(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_has_long_been_coming_back_keeps_receives_at_one_for_longer() {
+    // Of many processes each gets it only now and then: after 15 minutes they received those behind it along again.
+    let fixture = fifo_fixture(ClientConfig::default()).await;
+    for body in ["failing", "second"] {
+        fixture.send(body).await;
+    }
+    let engine = fixture.engine(|_| {});
+    let received: Vec<_> = collect(&engine, 2).await.iter().map(|delivery| delivery.message().clone()).collect();
+    let window = |count: u32, minutes: i64, one: bool| {
+        let now = time::OffsetDateTime::now_utc();
+        let mut messages = received.clone();
+        messages[0].system.approximate_receive_count = count;
+        messages[0].system.approximate_first_receive_timestamp = Some(now - time::Duration::minutes(minutes));
+        poller::one_by_one_for(&messages[..if one { 1 } else { 2 }], one, now).map(|window| window.as_secs() / 60)
+    };
+    assert_eq!(window(2, 40, false), None);
+    for one in [false, true] {
+        assert_eq!([-5, 1, 40, 600].map(|minutes| window(3, minutes, one)), [15, 15, 40, 60].map(Some));
+    }
+    let mut unknown = received.clone();
+    unknown[0].system.approximate_receive_count = 3;
+    unknown[0].system.approximate_first_receive_timestamp = None;
+    let least = poller::one_by_one_for(&unknown, false, time::OffsetDateTime::now_utc());
+    assert_eq!(least, Some(poller::ONE_BY_ONE));
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE_AT_MOST);
+    let until = *engine.inner.one_by_one_until.lock();
+    engine.inner.receive_one_by_one(poller::ONE_BY_ONE);
+    assert_eq!(*engine.inner.one_by_one_until.lock(), until, "a younger message cut it short");
+    engine.close(true).await;
+
+    // And the receive loop asks for it: the queue's clock says that this one has been coming back for 40 minutes.
+    let mut backend = fixture.broker.backend();
+    backend.sqs = Arc::new(OddSends::new(backend.sqs.clone(), time::Duration::minutes(40), 0));
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let engine = Fixture { client, ..fixture }.engine(|_| {});
+    for _ in 0..2 {
+        for delivery in collect(&engine, 2).await {
+            delivery.lease.release().await.unwrap();
+        }
+    }
+    let _held = collect(&engine, 1).await;
+    let left = engine.inner.one_by_one_until.lock().unwrap() - Instant::now();
+    assert!(left > Duration::from_secs(39 * 60), "{left:?}");
     engine.close(true).await;
 }
 

@@ -548,7 +548,7 @@ async def test_a_handler_goes_on_after_it_asked_for_another_try_at_the_last_atte
         await queue.send({"id": 1}, id="order-1")
         await consumer.run_until_idle()
         assert [message.id for message in await peek(client.queue("orders-dlq"))] == ["order-1"]
-    assert (went_on, consumer.stats().failed) == (["order-1"], 0)
+    assert (went_on, consumer.stats().failed) == (["order-1"], 1)
 
 
 async def test_a_handler_that_waits_for_two_settlement_calls_at_once_counts_as_one_that_waits() -> None:
