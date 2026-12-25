@@ -758,6 +758,47 @@ async fn a_message_handed_back_too_late_is_left_to_the_consumer_that_has_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_heartbeat_that_arrives_after_the_visibility_ran_out_tells_of_another_consumer() {
+    // The extensions fail for a while, and the one sent just before the message becomes visible is applied after that.
+    // SQS takes it, though a second consumer has the message by then.
+    let broker = MemoryBroker::new("us-east-1", "000000000000");
+    let mut backend = broker.backend();
+    let direct = Client::with_backend(broker.backend(), ClientConfig::default()).unwrap();
+    let failing = FailingVisibility::new(backend.sqs.clone())
+        .with_error(AwsErrorKind::Throttling, "ThrottlingException")
+        .until(Instant::now() + Duration::from_secs(9));
+    let slow = SlowSettlements::new(Arc::new(failing), Duration::from_millis(2400)).only(Operation::ChangeVisibility);
+    backend.sqs = Arc::new(slow);
+    let client = Client::with_backend(backend, ClientConfig::default()).unwrap();
+    let url = client.backend().sqs.create_queue("work", &StringMap::new(), &StringMap::new()).await.unwrap();
+    let slow = Fixture { broker: broker.clone(), client, url: url.clone() };
+    let quick = Fixture { broker, client: direct, url };
+    slow.send("one").await;
+    let engine = |fx: &Fixture, interval: f64| {
+        fx.engine(|c| {
+            c.visibility_timeout = 10.0;
+            c.heartbeat.interval = Some(interval);
+            c.max_in_flight = 1;
+        })
+    };
+    let first = engine(&slow, 5.0);
+    let held = collect(&first, 1).await.remove(0);
+    first.pause();
+    let second = engine(&quick, 3.0);
+    let taken = collect_within(&second, 1, Duration::from_secs(12)).await.remove(0);
+    assert_eq!(taken.lease.message().system.approximate_receive_count, 2);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(first.stats().metrics["lease_extensions"], 1);
+    held.lease.nack(Duration::ZERO).await.unwrap();
+    let third = engine(&quick, 3.0);
+    assert!(collect_within(&third, 1, Duration::from_secs(5)).await.is_empty(), "a third consumer has it");
+    taken.lease.ack().await.unwrap();
+    for engine in [first, second, third] {
+        engine.close(true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_message_whose_last_extension_is_uncertain_goes_back_after_a_visibility_timeout() {
     // The extension failed but may have been made, or has no answer yet: the message is neither left hidden until it
     // ends nor handed to a third consumer.
