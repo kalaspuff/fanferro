@@ -60,6 +60,10 @@ or hand-over in that path. Only an agent that cannot push hands its work over as
   pushes that need less. People can also start `ci.yml` by hand on the branch, which runs all jobs.
   Main runs them after the merge: a job that fails there and not on the pull request is one of
   those left out, and gets a fix at once, since a release needs a green run of its commit.
+- **Main has one run at work and one that waits**, the newest: a merge replaces the waiting run of the one before,
+  which then shows as cancelled. That is no failure. The run that follows covers its commit too, and lists
+  the commits since the last green run in its `ci-ok` job's summary if it fails. A release's commit has a run that nothing
+  replaces, and so has a run that is started again (Re-run all jobs), to test a commit in between.
 
 ## 2. One pull request
 

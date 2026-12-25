@@ -15,11 +15,18 @@ on:
 # them. The label is read when a push starts a run: adding it starts none, as that would cancel the
 # run at work.
 
-# A pull request's new push cancels its previous run. Every commit on main gets a run of its own:
-# in a shared group, GitHub cancels a pending run when a newer one queues, so a burst of merges
-# left commits untested, and release.yml publishes only a commit whose push run succeeded.
+# A pull request's new push cancels its previous run. Main has one run at work and one that waits, the
+# newest: GitHub cancels the waiting run of a group when a newer one queues. So after a burst of merges
+# main as it is gets tested, not each commit in between, and pull requests get runners sooner; a run that
+# fails lists the commits it covers. Three kinds of run have a group of their own, which nothing
+# replaces: a release's commit (the condition of tag-release.yml), since release.yml publishes only a
+# commit whose push run succeeded; a run started again, which is how a commit in between gets tested, for
+# a tag made by hand for example; and a run started by hand.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: >-
+    ci-${{ github.event_name == 'pull_request' && github.ref
+    || github.event_name == 'push' && github.run_attempt == 1 && !contains(github.event.head_commit.message, 'chore(release): v') && 'main'
+    || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -413,7 +420,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: read  # the jobs of this run
+      actions: read  # the jobs of this run, and main's last green one
+      contents: read  # the commits since
     steps:
       - name: Every job succeeded or was skipped by its condition
         # A job is skipped when its `if:` is false (or when a job it needs failed, which fails this
@@ -451,3 +459,19 @@ jobs:
           done
           echo "$names"
           echo "::error::$found pytest jobs succeeded, not $expected: see the matrices in ci.yml"; exit 1
+      - name: Which commits a failed run on main covers
+        # Commits whose waiting run was replaced had none of their own: the fault may be in any since the last green one.
+        if: failure() && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for green in $(gh run list --repo "$REPO" --workflow ci.yml --branch main --event push --status success --limit 20 --json headSha --jq '.[].headSha'); do
+            commits=$(gh api "repos/$REPO/compare/$green...$GITHUB_SHA" \
+              --jq 'select(.status == "ahead") | .commits[] | "- \(.sha) \(.commit.message | split("\n")[0])"') || continue
+            if [ -n "$commits" ]; then  # none if the green run is of a later commit
+              { echo "Commits since the last green run on main, of $green:"; echo; echo "$commits"; } | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "None of main's last 20 green runs is of an earlier commit." | tee -a "$GITHUB_STEP_SUMMARY"
