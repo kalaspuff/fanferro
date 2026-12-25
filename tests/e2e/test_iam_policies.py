@@ -1,11 +1,12 @@
 """The IAM permissions that the docs name are the ones that fanferro uses.
 
 Every activity of the table in the provisioning guide runs behind ``tests/fault_proxy.py``, which writes down each call
-of AWS's API. What a role calls must be in the rows of its activities, and what a row names must be called by one of
-them. The other places that list permissions are compared with the same calls.
+of AWS's API. What a role calls must be in the rows of its activities, and what a row names must be called by a role that
+has it from no other row. The other places that list permissions are compared with the same calls.
 
 MiniStack grants everything, so this compares names: which action a call needs is AWS's (the `Service Authorization
-Reference <https://docs.aws.amazon.com/service-authorization/latest/reference/>`_), as are the permissions for keys.
+Reference <https://docs.aws.amazon.com/service-authorization/latest/reference/>`_). What AWS asks for without a call of
+its own, such as the permissions for keys, is written down here (``UNCALLED``).
 """
 
 from __future__ import annotations
@@ -37,8 +38,6 @@ PROVISIONING = ROOT / "docs/guides/provisioning.md"
 
 #: Operations that another action allows (a batch is allowed by the action for one).
 ACTIONS = {"s3:HeadBucket": "s3:ListBucket"}
-#: AWS asks for these without a call of their own: S3 tells a missing object from a forbidden one only to who may list.
-UNCALLED = {"s3:ListBucket"}
 #: Anyone may.
 FREE = {"sts:GetCallerIdentity"}
 
@@ -176,6 +175,10 @@ async def _consume(role: Role) -> None:
         await wait_for(lambda: seen["hang"] == 3, timeout=30)
         await consumer.stop()
 
+        async def ack(message: fanferro.Message[Any]) -> None: ...
+
+        await role.client.consumer(queue, ack, wait_time=1).run_until_idle(timeout=30)
+
 
 async def _lambda(role: Role) -> None:
     direct, queue = role.queue(role.direct), role.queue(role.client)
@@ -303,7 +306,7 @@ async def _confirm(role: Role) -> None:
 async def _tear_down(role: Role) -> None:
     for client in (role.direct, role.client):
         topic, queue = client.topic(role.name("t")), role.queue(client)
-        subscription = client.subscription(topic, queue)
+        subscription = client.subscription(topic, queue, provisioning=EXISTING if client is role.client else None)
         if client is role.direct:
             await client.provision()
     await queue.purge()
@@ -317,6 +320,17 @@ LOOK_UP, PUBLISH, SEND, CONSUME = "Look up what the client declares", "Publish t
 SEND_BACK, DEAD_LETTERS, CREATE = "Dead-letter / requeue", "Peek into, redrive or delete", "Create / update"
 OFFLOAD, FETCH, BUCKET = "Offload large payloads", "Fetch large payloads", "Payload bucket"
 CONFIRM, TEAR_DOWN = "Confirm subscriptions", "Teardown helpers"
+KEYS = "Keys of your own, on the key: to "
+
+#: What AWS asks for without a call of its own. S3 tells a missing object from a forbidden one only to who may list the
+#: bucket; for a presigned URL that is who signed it.
+UNCALLED = {
+    OFFLOAD: {"s3:ListBucket"},
+    FETCH: {"s3:ListBucket"},
+    KEYS + "publish": {"kms:GenerateDataKey", "kms:Decrypt"},
+    KEYS + "receive": {"kms:Decrypt"},
+    KEYS + "offload": {"kms:GenerateDataKey", "kms:Decrypt"},
+}
 
 #: What runs, with which options, and the rows of the table that its role would be given.
 SCENARIOS: dict[str, tuple[Scenario, dict[str, Any], tuple[str, ...]]] = {
@@ -329,11 +343,13 @@ SCENARIOS: dict[str, tuple[Scenario, dict[str, Any], tuple[str, ...]]] = {
     "verifier": (_verify, {}, (LOOK_UP,)),
     "provisioner": (_provision, {}, (LOOK_UP, CREATE)),
     "operator": (_dead_letters, {}, (LOOK_UP, DEAD_LETTERS)),
+    "operator that looks nothing up": (_dead_letters, {"provisioning": ASSUME}, (DEAD_LETTERS,)),
     "offloading publisher": (_offload, {"large_payloads": True}, (LOOK_UP, SEND, OFFLOAD)),
     "fetching consumer": (_fetch, {"large_payloads": True}, (LOOK_UP, CONSUME, FETCH)),
     "bucket": (_bucket, {}, (BUCKET,)),
     "confirming consumer": (_confirm, {}, (LOOK_UP, CONSUME, CONFIRM)),
     "teardown": (_tear_down, {}, (LOOK_UP, TEAR_DOWN)),
+    "teardown that looks nothing up": (_tear_down, {"provisioning": ASSUME}, (TEAR_DOWN,)),
 }
 
 
@@ -391,12 +407,14 @@ def _check_the_table(played: dict[str, Role]) -> None:
         missing = called - set[str]().union(*(table[activity] for activity in given))
         assert not missing, f"{scenario}: {sorted(missing)} is called, and none of the rows {given} names it"
         for activity in given:
-            used[activity] |= called
+            others = set[str]().union(*(table[other] for other in given if other != activity))
+            used[activity] |= called - others
+    uncalled = {row(start): actions for start, actions in UNCALLED.items()}
     for activity, granted in table.items():
-        keys = {action for action in granted if action.startswith("kms:")}
-        assert activity in {row(start) for _, _, starts in SCENARIOS.values() for start in starts} or granted == keys
-        idle = granted - used[activity] - keys - UNCALLED
-        assert not idle, f"{activity}: {sorted(idle)} is named, but not called"
+        needed = uncalled.get(activity, set())
+        assert needed <= granted, f"{activity}: {sorted(needed - granted)} is missing"
+        idle = granted - used[activity] - needed
+        assert not idle, f"{activity}: {sorted(idle)} is named, but no role that has it from this row alone calls it"
 
 
 def _check_the_environment(played: dict[str, Role]) -> None:
