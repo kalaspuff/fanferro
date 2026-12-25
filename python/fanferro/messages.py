@@ -726,8 +726,8 @@ class Message[T]:
         """Makes the message visible again immediately.
 
         SQS counts the receive, so it counts as an attempt: a message released at its last one is given up
-        (``DeadLetterPolicy.on_exhausted``) when it comes back to the same consumer. Another process, or a new
-        consumer, may run it again.
+        when it comes back (``DeadLetterPolicy.on_exhausted``), or may run again if it comes back to another consumer or
+        before this handler has returned.
         """
         settler = self._begin("released")
         return self._start("release", settler.release(self) if settler is not None else None)
@@ -949,7 +949,8 @@ class PreparedMessage:
     """A fully encoded message ready to be sent later, e.g. from a transactional outbox.
 
     Produced by ``topic.prepare(...)`` / ``queue.prepare(...)`` (codec, envelope, attributes and
-    trace context applied; only the destination is looked up, on first use) and sent with
+    trace context applied; only the destination is looked up, or created if ``provisioning`` says so, on first
+    use) and sent with
     ``client.publish_prepared(...)``.
     :meth:`to_json`/:meth:`from_json` round-trip it through a database column. Large payloads
     are offloaded at send time, not at prepare time, so the client that sends it needs the

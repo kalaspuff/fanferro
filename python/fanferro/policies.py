@@ -114,7 +114,7 @@ class RetryPolicy:
         backoff: Delays between attempts.
         strategy: ``"visibility"`` changes the message visibility (cheap, keeps SQS receive count) -
             ``"requeue"`` sends a copy with ``fanferro.attempt`` and deletes the original
-            (standard queues only; delays of at most 900 seconds).
+            (delays of at most 900 seconds; on FIFO queues it loses the order).
         retry_on: Exceptions considered transient (others are dead-lettered immediately when
             ``dead_letter_unknown`` is set; by default every exception is retried).
         dead_letter_on: Exceptions that are never retried.
